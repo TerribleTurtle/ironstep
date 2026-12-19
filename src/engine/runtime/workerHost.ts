@@ -6,6 +6,7 @@ import type {
   RenderFrame,
 } from '../sim/types.ts';
 import type {
+  ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
   WorkerTelemetry,
@@ -24,7 +25,7 @@ export interface WorkerLike<
     transfer?: Transferable[],
   ): void;
   onmessage:
-    | ((event: MessageEvent<WorkerToHostMessage<TWorldDelta, THud>>) => void)
+    | ((event: MessageEvent<WorkerToHostMessage<TWorldDelta, THud, TCmd>>) => void)
     | null;
   onerror: ((event: ErrorEvent) => void) | null;
   terminate(): void;
@@ -49,6 +50,27 @@ export interface InitSessionOptions {
   readonly paused?: boolean;
 }
 
+export interface InitFromSnapshotOptions<TCmd extends BaseSimCommand> {
+  readonly snapshotTick: number;
+  readonly snapshot: Uint8Array;
+  readonly expectedRootHash: number;
+  readonly branchId?: number;
+  readonly catchupTicks?: readonly RemoteTickEntry<TCmd>[];
+  readonly clockMode?: ClockMode;
+  readonly paused?: boolean;
+  readonly transferSnapshot?: boolean;
+}
+
+export interface ExportStateOptions {
+  readonly includeCommands?: boolean;
+}
+
+interface PendingExportRequest<TCmd extends BaseSimCommand> {
+  readonly sessionId: number;
+  readonly resolve: (value: ExportedWorkerState<TCmd>) => void;
+  readonly reject: (reason: Error) => void;
+}
+
 export interface ViteHotLike {
   dispose(cb: () => void): void;
 }
@@ -71,13 +93,15 @@ export class WorkerHost<
   private readonly onError: WorkerHostCallbacks<TWorldDelta, THud>['onError'];
 
   private sessionId = 0;
+  private nextExportRequestId = 1;
   private disposed = false;
   private frontFrame: RenderFrame<TWorldDelta, THud> | null = null;
   private telemetry: WorkerTelemetry | null = null;
   private lastFrameReceivedMs = 0;
+  private readonly pendingExports = new Map<number, PendingExportRequest<TCmd>>();
 
   private readonly boundOnMessage: (
-    event: MessageEvent<WorkerToHostMessage<TWorldDelta, THud>>,
+    event: MessageEvent<WorkerToHostMessage<TWorldDelta, THud, TCmd>>,
   ) => void;
   private readonly boundOnError: (event: ErrorEvent) => void;
 
@@ -96,6 +120,7 @@ export class WorkerHost<
     };
     this.boundOnError = (event) => {
       const msg = event.message || 'Worker runtime error';
+      this.rejectPendingExports(new Error(msg));
       this.onError?.(msg);
     };
 
@@ -142,6 +167,9 @@ export class WorkerHost<
     options: InitSessionOptions = {},
   ): number {
     this.assertNotDisposed();
+    this.rejectPendingExports(
+      new Error('WorkerHost session superseded before exportState completed'),
+    );
     this.sessionId = ((this.sessionId + 1) >>> 0) || 1;
     this.frontFrame = null;
     this.telemetry = null;
@@ -156,6 +184,49 @@ export class WorkerHost<
       ...(options.paused !== undefined ? { paused: options.paused } : {}),
     };
     this.worker.postMessage(msg);
+    return this.sessionId;
+  }
+
+  public initFromSnapshot(
+    seed: number,
+    config: TConfig,
+    options: InitFromSnapshotOptions<TCmd>,
+  ): number {
+    this.assertNotDisposed();
+    this.rejectPendingExports(
+      new Error('WorkerHost session superseded before exportState completed'),
+    );
+    this.sessionId = ((this.sessionId + 1) >>> 0) || 1;
+    this.frontFrame = null;
+    this.telemetry = null;
+    this.lastFrameReceivedMs = this.now();
+
+    const snap = options.snapshot;
+    const msg: HostToWorkerMessage<TConfig, TCmd> = {
+      type: 'loadSnapshot',
+      sessionId: this.sessionId,
+      seed: seed >>> 0,
+      config,
+      snapshotTick: options.snapshotTick,
+      snapshot: snap,
+      expectedRootHash: options.expectedRootHash >>> 0,
+      ...(options.branchId !== undefined ? { branchId: options.branchId >>> 0 } : {}),
+      ...(options.catchupTicks !== undefined
+        ? { catchupTicks: options.catchupTicks }
+        : {}),
+      clockMode: options.clockMode ?? 'remote',
+      ...(options.paused !== undefined ? { paused: options.paused } : {}),
+    };
+
+    if (
+      options.transferSnapshot === true &&
+      snap.byteOffset === 0 &&
+      snap.byteLength === snap.buffer.byteLength
+    ) {
+      this.worker.postMessage(msg, [snap.buffer]);
+    } else {
+      this.worker.postMessage(msg);
+    }
     return this.sessionId;
   }
 
@@ -235,6 +306,50 @@ export class WorkerHost<
     });
   }
 
+  public pushRemoteBranch(
+    branchId: number,
+    targetTick: number,
+    pause?: boolean,
+  ): void {
+    this.assertNotDisposed();
+    this.worker.postMessage({
+      type: 'remoteBranch',
+      sessionId: this.sessionId,
+      branchId: branchId >>> 0,
+      targetTick,
+      ...(pause !== undefined ? { pause } : {}),
+    });
+  }
+
+  public exportState(
+    options: ExportStateOptions = {},
+  ): Promise<ExportedWorkerState<TCmd>> {
+    if (this.disposed) {
+      return Promise.reject(new Error('WorkerHost has already been disposed'));
+    }
+    if (this.sessionId === 0) {
+      return Promise.reject(new Error('WorkerHost session has not been initialized'));
+    }
+
+    const requestId = this.nextExportRequestId;
+    this.nextExportRequestId = ((this.nextExportRequestId + 1) >>> 0) || 1;
+    const activeSession = this.sessionId;
+
+    return new Promise<ExportedWorkerState<TCmd>>((resolve, reject) => {
+      this.pendingExports.set(requestId, {
+        sessionId: activeSession,
+        resolve,
+        reject,
+      });
+      this.worker.postMessage({
+        type: 'exportState',
+        sessionId: activeSession,
+        requestId,
+        ...(options.includeCommands === true ? { includeCommands: true } : {}),
+      });
+    });
+  }
+
   public seek(targetTick: number, pause = true): void {
     this.assertNotDisposed();
     this.worker.postMessage({
@@ -272,6 +387,9 @@ export class WorkerHost<
     this.disposed = true;
     this.frontFrame = null;
     this.telemetry = null;
+    this.rejectPendingExports(
+      new Error('WorkerHost disposed before exportState completed'),
+    );
 
     this.worker.onmessage = null;
     this.worker.onerror = null;
@@ -283,19 +401,31 @@ export class WorkerHost<
     this.worker.terminate();
   }
 
-  private handleWorkerMessage(message: WorkerToHostMessage<TWorldDelta, THud>): void {
+  private handleWorkerMessage(
+    message: WorkerToHostMessage<TWorldDelta, THud, TCmd>,
+  ): void {
     if (this.disposed) {
       return;
     }
 
     if (message.type === 'error') {
       if (message.sessionId === this.sessionId || message.sessionId === 0) {
+        this.rejectPendingExports(new Error(message.message));
         this.onError?.(message.message);
       }
       return;
     }
 
     if ((message.sessionId >>> 0) !== this.sessionId) {
+      return;
+    }
+
+    if (message.type === 'exportedState') {
+      const pending = this.pendingExports.get(message.requestId);
+      if (pending !== undefined && pending.sessionId === this.sessionId) {
+        this.pendingExports.delete(message.requestId);
+        pending.resolve(message);
+      }
       return;
     }
 
@@ -330,6 +460,17 @@ export class WorkerHost<
     this.telemetry = message.telemetry;
     this.lastFrameReceivedMs = this.now();
     this.onFrame?.(nextFrame, message.telemetry);
+  }
+
+  private rejectPendingExports(reason: Error): void {
+    if (this.pendingExports.size === 0) {
+      return;
+    }
+    const entries = Array.from(this.pendingExports.values());
+    this.pendingExports.clear();
+    for (let i = 0; i < entries.length; i++) {
+      entries[i]?.reject(reason);
+    }
   }
 
   private assertNotDisposed(): void {

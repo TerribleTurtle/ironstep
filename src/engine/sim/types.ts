@@ -28,8 +28,11 @@ export interface BaseSimConfig {
 }
 
 export interface BaseSimCommand {
+  /** Unsigned 32-bit simulation tick (`0 .. 0xffffffff`). */
   readonly tick: number;
+  /** Unsigned 32-bit per-tick deterministic tie-breaker sequence (`0 .. 0xffffffff`). */
   readonly seq: number;
+  /** Unsigned match-local player slot (`0` = system/director, `1..8` = co-op players). */
   readonly playerId: number;
   readonly kind: number;
 }
@@ -76,6 +79,8 @@ export interface SimModule<
     lastWorldVersion: number,
     lastTerrainVersion?: number,
   ): PackedFrameMeta<TWorldDelta, THud>;
+  getTick?(): number;
+  setBranchId?(branchId: number): void;
 }
 
 export interface RenderFrame<TWorldDelta, THud = undefined> {

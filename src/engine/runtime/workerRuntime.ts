@@ -9,6 +9,7 @@ import type {
   ClockMode,
   PackedFrameMeta,
   SimModule,
+  SubsystemHashes,
 } from '../sim/types.ts';
 
 export const DEFAULT_BUFFER_POOL_SIZE = 3 as const;
@@ -19,6 +20,7 @@ export const DEFAULT_MAX_STEPS_PER_PUMP = 4 as const;
 export interface WorkerTelemetry {
   readonly sessionId: number;
   readonly tick: number;
+  readonly minReplayableTick: number;
   readonly maxRecordedTick: number;
   readonly branchId: number;
   readonly paused: boolean;
@@ -38,6 +40,18 @@ export interface RemoteTickEntry<TCmd extends BaseSimCommand> {
   readonly commands: readonly TCmd[];
 }
 
+export interface ExportedWorkerState<TCmd extends BaseSimCommand = BaseSimCommand> {
+  readonly sessionId: number;
+  readonly requestId: number;
+  readonly tick: number;
+  readonly branchId: number;
+  readonly minReplayableTick: number;
+  readonly maxRecordedTick: number;
+  readonly hashes: SubsystemHashes;
+  readonly snapshot: Uint8Array;
+  readonly commands?: readonly TCmd[];
+}
+
 export type HostToWorkerMessage<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
@@ -47,6 +61,19 @@ export type HostToWorkerMessage<
       readonly sessionId: number;
       readonly seed: number;
       readonly config: TConfig;
+      readonly clockMode?: ClockMode;
+      readonly paused?: boolean;
+    }
+  | {
+      readonly type: 'loadSnapshot';
+      readonly sessionId: number;
+      readonly seed: number;
+      readonly config: TConfig;
+      readonly snapshotTick: number;
+      readonly snapshot: Uint8Array;
+      readonly expectedRootHash: number;
+      readonly branchId?: number;
+      readonly catchupTicks?: readonly RemoteTickEntry<TCmd>[];
       readonly clockMode?: ClockMode;
       readonly paused?: boolean;
     }
@@ -90,6 +117,13 @@ export type HostToWorkerMessage<
       readonly ticks: readonly RemoteTickEntry<TCmd>[];
     }
   | {
+      readonly type: 'remoteBranch';
+      readonly sessionId: number;
+      readonly branchId: number;
+      readonly targetTick: number;
+      readonly pause?: boolean;
+    }
+  | {
       readonly type: 'seek';
       readonly sessionId: number;
       readonly targetTick: number;
@@ -102,6 +136,12 @@ export type HostToWorkerMessage<
       readonly pause?: boolean;
     }
   | {
+      readonly type: 'exportState';
+      readonly sessionId: number;
+      readonly requestId: number;
+      readonly includeCommands?: boolean;
+    }
+  | {
       readonly type: 'recycle';
       readonly sessionId: number;
       readonly buf: ArrayBuffer;
@@ -110,7 +150,11 @@ export type HostToWorkerMessage<
       readonly type: 'dispose';
     };
 
-export type WorkerToHostMessage<TWorldDelta, THud = undefined> =
+export type WorkerToHostMessage<
+  TWorldDelta,
+  THud = undefined,
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> =
   | {
       readonly type: 'frame';
       readonly sessionId: number;
@@ -123,15 +167,22 @@ export type WorkerToHostMessage<TWorldDelta, THud = undefined> =
       readonly sessionId: number;
       readonly telemetry: WorkerTelemetry;
     }
+  | ({
+      readonly type: 'exportedState';
+    } & ExportedWorkerState<TCmd>)
   | {
       readonly type: 'error';
       readonly sessionId: number;
       readonly message: string;
     };
 
-export interface WorkerTransport<TWorldDelta, THud = undefined> {
+export interface WorkerTransport<
+  TWorldDelta,
+  THud = undefined,
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> {
   postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud>,
+    message: WorkerToHostMessage<TWorldDelta, THud, TCmd>,
     transfer?: Transferable[],
   ): void;
 }
@@ -180,7 +231,7 @@ export class WorkerRuntime<
   THud = undefined,
 > {
   private readonly sim: SimModule<TConfig, TCmd, TWorldDelta, THud>;
-  private readonly transport: WorkerTransport<TWorldDelta, THud>;
+  private readonly transport: WorkerTransport<TWorldDelta, THud, TCmd>;
   private readonly scheduler: RuntimeScheduler;
   private readonly bufferPoolSize: number;
   private readonly snapshotIntervalTicks: number;
@@ -217,7 +268,7 @@ export class WorkerRuntime<
 
   public constructor(
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud>,
-    transport: WorkerTransport<TWorldDelta, THud>,
+    transport: WorkerTransport<TWorldDelta, THud, TCmd>,
     options: WorkerRuntimeOptions = {},
   ) {
     const bufferPoolSize = options.bufferPoolSize ?? DEFAULT_BUFFER_POOL_SIZE;
@@ -251,6 +302,7 @@ export class WorkerRuntime<
     return {
       sessionId: this.sessionId,
       tick: this.currentTick,
+      minReplayableTick: this.timeline.minReplayableTick,
       maxRecordedTick: this.maxRecordedTick,
       branchId: this.timeline.branchId,
       paused: this.paused,
@@ -281,6 +333,10 @@ export class WorkerRuntime<
             message.clockMode ?? 'local',
             message.paused ?? false,
           );
+          return;
+
+        case 'loadSnapshot':
+          this.handleLoadSnapshot(message);
           return;
 
         case 'enqueue':
@@ -320,6 +376,11 @@ export class WorkerRuntime<
           this.handleRemoteTicks(message.branchId, message.ticks);
           return;
 
+        case 'remoteBranch':
+          if (!this.isActiveSession(message.sessionId)) return;
+          this.handleRemoteBranch(message.branchId, message.targetTick, message.pause);
+          return;
+
         case 'seek':
           if (!this.isActiveSession(message.sessionId)) return;
           this.handleSeek(message.targetTick, message.pause ?? true);
@@ -328,6 +389,11 @@ export class WorkerRuntime<
         case 'branch':
           if (!this.isActiveSession(message.sessionId)) return;
           this.handleBranch(message.targetTick, message.pause ?? false);
+          return;
+
+        case 'exportState':
+          if (!this.isActiveSession(message.sessionId)) return;
+          this.handleExportState(message.requestId, message.includeCommands ?? false);
           return;
 
         case 'recycle':
@@ -392,16 +458,89 @@ export class WorkerRuntime<
 
     this.timeline.clear(0);
     this.sim.init(this.seed, this.config);
+    this.sim.setBranchId?.(0);
     this.timeline.saveSnapshot(0, this.sim.serialize(), this.sim.hash());
 
-    const requiredBytes = Math.max(
-      UNIT_STRIDE_BYTES,
-      Math.max(1, config.maxUnits) * UNIT_STRIDE_BYTES,
-    );
-    this.unitBufferBytes = requiredBytes;
+    this.allocateBufferPool(config.maxUnits);
+
+    this.initialized = true;
+    this.emitFrame();
+    this.syncLocalLoop();
+  }
+
+  private handleLoadSnapshot(
+    message: Extract<HostToWorkerMessage<TConfig, TCmd>, { readonly type: 'loadSnapshot' }>,
+  ): void {
+    this.clearTimer();
+    this.initialized = false;
+    this.sessionId = message.sessionId >>> 0;
     this.freeBuffers = [];
-    for (let i = 0; i < this.bufferPoolSize; i++) {
-      this.freeBuffers.push(new ArrayBuffer(requiredBytes));
+    this.timeline.clear(0);
+
+    const snapshotTick = message.snapshotTick;
+    if (!Number.isInteger(snapshotTick) || snapshotTick < 0 || snapshotTick > 0xffffffff) {
+      throw new RangeError(
+        `WorkerRuntime.loadSnapshot invalid snapshotTick: ${snapshotTick}`,
+      );
+    }
+    const nextBranchId = (message.branchId ?? 0) >>> 0;
+
+    this.sim.deserialize(message.snapshot);
+    const simTick = this.sim.getTick?.();
+    if (simTick !== undefined && simTick !== snapshotTick) {
+      throw new Error(
+        `WorkerRuntime.loadSnapshot tick mismatch: snapshot has tick ${simTick}, expected ${snapshotTick}`,
+      );
+    }
+
+    const hashes = this.sim.hash();
+    const actualRoot = hashes.root >>> 0;
+    const expectedRoot = message.expectedRootHash >>> 0;
+    if (actualRoot !== expectedRoot) {
+      const actualHex = actualRoot.toString(16).padStart(8, '0');
+      const expectedHex = expectedRoot.toString(16).padStart(8, '0');
+      throw new Error(
+        `WorkerRuntime.loadSnapshot root hash mismatch at tick ${snapshotTick}: got 0x${actualHex}, expected 0x${expectedHex}`,
+      );
+    }
+
+    this.sim.setBranchId?.(nextBranchId);
+    this.seed = message.seed >>> 0;
+    this.config = { ...message.config };
+    this.clockMode = message.clockMode ?? 'remote';
+    this.paused = message.paused ?? false;
+
+    this.currentTick = snapshotTick;
+    this.maxRecordedTick = snapshotTick;
+    this.activeUnits = 0;
+    this.nextLocalSeq = 0;
+    this.lastSimMs = 0;
+    this.simEmaMs = 0;
+    this.droppedFrameCount = 0;
+    this.lastSeekTicks = 0;
+    this.lastSeekMs = 0;
+    this.lastPackedWorldVersion = -1;
+    this.lastPackedTerrainVersion = -1;
+    this.pendingFrameFlush = false;
+
+    this.timeline.hydrateFromSnapshot(
+      snapshotTick,
+      message.snapshot,
+      hashes,
+      nextBranchId,
+    );
+    this.allocateBufferPool(message.config.maxUnits);
+
+    const catchupTicks = message.catchupTicks;
+    if (catchupTicks !== undefined && catchupTicks.length > 0) {
+      const t0 = this.scheduler.now();
+      const advanced = this.advanceRemoteTickEntries(nextBranchId, catchupTicks);
+      const elapsed = Math.max(0, this.scheduler.now() - t0);
+      this.lastSeekTicks = advanced;
+      this.lastSeekMs = elapsed;
+      if (advanced > 0) {
+        this.recordSimTiming(elapsed / advanced);
+      }
     }
 
     this.initialized = true;
@@ -409,7 +548,28 @@ export class WorkerRuntime<
     this.syncLocalLoop();
   }
 
+  private allocateBufferPool(maxUnits: number): void {
+    const requiredBytes = Math.max(
+      UNIT_STRIDE_BYTES,
+      Math.max(1, maxUnits) * UNIT_STRIDE_BYTES,
+    );
+    this.unitBufferBytes = requiredBytes;
+    this.freeBuffers = [];
+    for (let i = 0; i < this.bufferPoolSize; i++) {
+      this.freeBuffers.push(new ArrayBuffer(requiredBytes));
+    }
+  }
+
+  private assertLocalClockForMutation(action: string): void {
+    if (this.clockMode === 'remote') {
+      throw new Error(
+        `WorkerRuntime cannot execute local "${action}" while clockMode is "remote"`,
+      );
+    }
+  }
+
   private handleEnqueue(command: TCmd, packetBranchId?: number): void {
+    this.assertLocalClockForMutation('enqueue');
     if (
       packetBranchId !== undefined &&
       !this.timeline.isCurrentBranch(packetBranchId)
@@ -420,6 +580,7 @@ export class WorkerRuntime<
     // Issuing a new live command while previewing an earlier tick forks the branch cleanly.
     if (this.currentTick < this.maxRecordedTick) {
       this.timeline.branchAt(this.currentTick);
+      this.sim.setBranchId?.(this.timeline.branchId);
       this.maxRecordedTick = this.currentTick;
       this.lastPackedWorldVersion = -1;
     }
@@ -431,6 +592,7 @@ export class WorkerRuntime<
     commands: readonly TCmd[],
     packetBranchId?: number,
   ): void {
+    this.assertLocalClockForMutation('enqueueBatch');
     if (
       packetBranchId !== undefined &&
       !this.timeline.isCurrentBranch(packetBranchId)
@@ -453,6 +615,7 @@ export class WorkerRuntime<
     // after branchAt() increments timeline.branchId.
     if (this.currentTick < this.maxRecordedTick) {
       this.timeline.branchAt(this.currentTick);
+      this.sim.setBranchId?.(this.timeline.branchId);
       this.maxRecordedTick = this.currentTick;
       this.lastPackedWorldVersion = -1;
     }
@@ -469,7 +632,7 @@ export class WorkerRuntime<
     const scheduledTick =
       command.tick > this.currentTick ? command.tick : this.currentTick + 1;
     const seq = this.nextLocalSeq;
-    this.nextLocalSeq = (this.nextLocalSeq + 1) | 0;
+    this.nextLocalSeq = (this.nextLocalSeq + 1) >>> 0;
 
     const stamped: TCmd = {
       ...command,
@@ -490,6 +653,7 @@ export class WorkerRuntime<
   }
 
   private handleStepOnce(): void {
+    this.assertLocalClockForMutation('stepOnce');
     this.paused = true;
     this.clearTimer();
     this.advanceSingleTick();
@@ -513,16 +677,45 @@ export class WorkerRuntime<
       return;
     }
 
-    let advanced = 0;
     const t0 = this.scheduler.now();
+    const advanced = this.advanceRemoteTickEntries(branchId, entries);
+
+    if (advanced > 0) {
+      const elapsed = Math.max(0, this.scheduler.now() - t0);
+      this.recordSimTiming(elapsed / advanced);
+      this.emitFrame();
+    }
+  }
+
+  private advanceRemoteTickEntries(
+    branchId: number,
+    entries: readonly RemoteTickEntry<TCmd>[],
+  ): number {
+    let advanced = 0;
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (entry === undefined) continue;
-      if (entry.tick <= this.currentTick) continue;
+      if (entry.tick <= this.maxRecordedTick) continue;
+
+      if (this.currentTick < this.maxRecordedTick) {
+        const nearest = this.timeline.findNearestSnapshot(this.maxRecordedTick);
+        const canStepDirectly =
+          nearest === null || nearest.tick <= this.currentTick;
+        if (canStepDirectly) {
+          this.replayHeadlessRange(
+            this.currentTick + 1,
+            this.maxRecordedTick,
+            false,
+          );
+        } else {
+          this.restoreAndReplayHeadless(nearest, this.maxRecordedTick, false);
+        }
+        this.lastPackedWorldVersion = -1;
+      }
 
       for (let c = 0; c < entry.commands.length; c++) {
         const cmd = entry.commands[c];
-        if (cmd !== undefined) {
+        if (cmd !== undefined && (cmd.tick >>> 0) > this.maxRecordedTick) {
           this.timeline.acceptCommand(branchId, cmd);
         }
       }
@@ -540,12 +733,51 @@ export class WorkerRuntime<
         advanced++;
       }
     }
+    return advanced;
+  }
 
-    if (advanced > 0) {
-      const elapsed = Math.max(0, this.scheduler.now() - t0);
-      this.recordSimTiming(elapsed / advanced);
-      this.emitFrame();
+  private handleRemoteBranch(
+    branchId: number,
+    rawTargetTick: number,
+    pause?: boolean,
+  ): void {
+    if (!Number.isInteger(branchId) || branchId < 0 || branchId > 0xffffffff) {
+      throw new RangeError(`WorkerRuntime.remoteBranch invalid branchId: ${branchId}`);
     }
+    const nextBranchId = branchId >>> 0;
+    if (nextBranchId <= this.timeline.branchId) {
+      return;
+    }
+
+    const minTick = this.timeline.minReplayableTick;
+    if (
+      !Number.isInteger(rawTargetTick) ||
+      rawTargetTick < minTick ||
+      rawTargetTick > this.maxRecordedTick
+    ) {
+      throw new RangeError(
+        `WorkerRuntime.remoteBranch targetTick (${rawTargetTick}) outside replayable range [${minTick}, ${this.maxRecordedTick}]`,
+      );
+    }
+
+    const t0 = this.scheduler.now();
+    const plan = this.timeline.branchAt(rawTargetTick, nextBranchId);
+    const ticksReplayed = this.restoreAndReplayHeadless(
+      plan.baseSnapshot,
+      plan.replayToTick,
+      true,
+    );
+    this.sim.setBranchId?.(plan.branchId);
+
+    this.maxRecordedTick = rawTargetTick;
+    this.lastSeekTicks = ticksReplayed;
+    this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
+    if (pause !== undefined) {
+      this.paused = pause;
+    }
+    this.syncLocalLoop();
+    this.lastPackedWorldVersion = -1;
+    this.emitFrame();
   }
 
   private handleSeek(rawTargetTick: number, pause: boolean): void {
@@ -577,6 +809,7 @@ export class WorkerRuntime<
   }
 
   private handleBranch(rawTargetTick: number, pause: boolean): void {
+    this.assertLocalClockForMutation('branch');
     const targetTick = this.clampTick(rawTargetTick);
     const t0 = this.scheduler.now();
 
@@ -586,6 +819,7 @@ export class WorkerRuntime<
       plan.replayToTick,
       true,
     );
+    this.sim.setBranchId?.(plan.branchId);
 
     this.maxRecordedTick = targetTick;
     this.lastSeekTicks = ticksReplayed;
@@ -594,6 +828,35 @@ export class WorkerRuntime<
     this.syncLocalLoop();
     this.lastPackedWorldVersion = -1;
     this.emitFrame();
+  }
+
+  private handleExportState(requestId: number, includeCommands: boolean): void {
+    if (!Number.isInteger(requestId) || requestId < 0) {
+      throw new RangeError(`WorkerRuntime.exportState invalid requestId: ${requestId}`);
+    }
+    this.sim.setBranchId?.(this.timeline.branchId);
+    const rawBytes = this.sim.serialize();
+    const ownedBytes =
+      rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength
+        ? rawBytes
+        : rawBytes.slice();
+    const hashes = this.sim.hash();
+
+    this.transport.postMessage(
+      {
+        type: 'exportedState',
+        sessionId: this.sessionId,
+        requestId,
+        tick: this.currentTick,
+        branchId: this.timeline.branchId,
+        minReplayableTick: this.timeline.minReplayableTick,
+        maxRecordedTick: this.maxRecordedTick,
+        hashes,
+        snapshot: ownedBytes,
+        ...(includeCommands ? { commands: this.timeline.getAllCommands() } : {}),
+      },
+      [ownedBytes.buffer],
+    );
   }
 
   private handleRecycle(sessionId: number, buf: ArrayBuffer): void {
@@ -618,6 +881,7 @@ export class WorkerRuntime<
   ): number {
     if (baseSnapshot !== null) {
       this.sim.deserialize(baseSnapshot.bytes);
+      this.sim.setBranchId?.(this.timeline.branchId);
       this.currentTick = baseSnapshot.tick;
       return this.replayHeadlessRange(
         baseSnapshot.tick + 1,
@@ -626,10 +890,16 @@ export class WorkerRuntime<
       );
     }
 
+    if (this.timeline.minReplayableTick > 0) {
+      throw new Error(
+        `WorkerRuntime missing floor snapshot at minReplayableTick=${this.timeline.minReplayableTick}`,
+      );
+    }
     if (this.config === null) {
       throw new Error('WorkerRuntime missing config for genesis restore');
     }
     this.sim.init(this.seed, this.config);
+    this.sim.setBranchId?.(this.timeline.branchId);
     this.currentTick = 0;
     return this.replayHeadlessRange(1, targetTick, saveMissingSnapshots);
   }
@@ -790,10 +1060,14 @@ export class WorkerRuntime<
   }
 
   private clampTick(tick: number): number {
-    if (!Number.isFinite(tick) || tick <= 0) {
-      return 0;
+    const minTick = this.timeline.minReplayableTick;
+    if (!Number.isFinite(tick)) {
+      return minTick;
     }
     const floored = Math.floor(tick);
+    if (floored <= minTick) {
+      return minTick;
+    }
     return floored > this.maxRecordedTick ? this.maxRecordedTick : floored;
   }
 }
@@ -806,7 +1080,7 @@ export interface DedicatedWorkerScopeLike<
   THud = undefined,
 > {
   postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud>,
+    message: WorkerToHostMessage<TWorldDelta, THud, TCmd>,
     transfer?: Transferable[],
   ): void;
   addEventListener(

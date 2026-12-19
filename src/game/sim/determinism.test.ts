@@ -5,26 +5,40 @@ import { UNIT_STRIDE_BYTES, UNIT_STRIDE_I32 } from '../../engine/sim/types.ts';
 import {
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  CMD_CLEAR_UNITS,
+  CMD_PLACE_BUILDING,
+  CMD_REMOVE_BUILDING,
+  CMD_SPAWN_SWARM,
   LARGE_CONFIG,
+  MAP_LAYOUT_OPEN,
   PRESET_STRESS,
+  RULE_FLAG_ALLOW_DEBUG_COMMANDS,
+  RULE_FLAG_NONE,
   STANDARD_CONFIG,
   STRESS_CONFIG,
   UNIT_KIND_BREAKER,
   UNIT_KIND_SWARMER,
   createClearUnitsCmd,
+  createCompetitiveConfig,
   createPlaceBuildingCmd,
   createPlaceWallCmd,
   createRemoveWallCmd,
   createSpawnSwarmCmd,
   getPresetConfig,
+  isCommandAllowedInConfig,
 } from './config.ts';
 
-const SNAPSHOT_SCALAR_COUNT = 54 as const;
+const SNAPSHOT_SCALAR_COUNT = 56 as const;
 const SNAPSHOT_PRNG_SCALAR_INDEX = 45 as const;
 
 function getSnapshotOffsets(bytes: Uint8Array): {
   readonly scalarBase: number;
+  readonly tilesBase: number;
   readonly buildingsBase: number;
+  readonly unitsBase: number;
+  readonly portalsBase: number;
+  readonly activeUnits: number;
+  readonly portalCount: number;
 } {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const versionLen = view.getUint16(6, true);
@@ -32,15 +46,32 @@ function getSnapshotOffsets(bytes: Uint8Array): {
   const scalarBase = 8 + versionPaddedLen;
   const width = view.getInt32(scalarBase + 5 * 4, true);
   const height = view.getInt32(scalarBase + 6 * 4, true);
-  const worldBase = scalarBase + SNAPSHOT_SCALAR_COUNT * 4;
+  const turretCount = view.getUint32(scalarBase + 43 * 4, true);
+  const activeUnits = view.getUint32(scalarBase + 44 * 4, true);
+  const portalCount = view.getUint32(scalarBase + 53 * 4, true);
+  const mapSize = width * height;
+  const tilesBase = scalarBase + SNAPSHOT_SCALAR_COUNT * 4;
+  const buildingsBase = tilesBase + mapSize;
+  const unitsBase = tilesBase + mapSize * 8 + turretCount;
+  const portalsBase = unitsBase + activeUnits * 32;
   return {
     scalarBase,
-    buildingsBase: worldBase + width * height,
+    tilesBase,
+    buildingsBase,
+    unitsBase,
+    portalsBase,
+    activeUnits,
+    portalCount,
   };
 }
 import type { SwarmCommand, SwarmSimConfig } from './config.ts';
 import { removeUnitSwap } from './state.ts';
-import { SwarmSim, createSwarmSim } from './swarmSim.ts';
+import {
+  SNAPSHOT_FORMAT_VERSION,
+  SwarmSim,
+  createSwarmSim,
+  inspectSnapshotHeader,
+} from './swarmSim.ts';
 
 function buildCommandSchedule(config: SwarmSimConfig): SwarmCommand[] {
   const cx = config.width >> 1;
@@ -511,5 +542,167 @@ describe('SwarmSim Day-1 determinism gate', () => {
     expect(stdSim.getState().height).toBe(STANDARD_CONFIG.height);
     expect(stdSim.getState().maxUnits).toBe(STANDARD_CONFIG.maxUnits);
     expect(firstDivergingSubsystem(stdSim.hash(), stdHash)).toBeNull();
+  });
+
+  it('enforces createCompetitiveConfig debug-command blocking, unsigned >>> 0 command factories, and full 25-field config + seed hashing', () => {
+    expect(STANDARD_CONFIG.rulesFlags).toBe(RULE_FLAG_ALLOW_DEBUG_COMMANDS);
+    expect(LARGE_CONFIG.rulesFlags).toBe(RULE_FLAG_ALLOW_DEBUG_COMMANDS);
+    expect(STRESS_CONFIG.rulesFlags).toBe(RULE_FLAG_ALLOW_DEBUG_COMMANDS);
+    expect(STANDARD_CONFIG.playerCount).toBe(1);
+
+    const compCfg = createCompetitiveConfig(STANDARD_CONFIG, 4);
+    expect(compCfg.rulesFlags).toBe(RULE_FLAG_NONE);
+    expect(compCfg.playerCount).toBe(4);
+    expect(() => createCompetitiveConfig(STANDARD_CONFIG, 0)).toThrow(RangeError);
+    expect(() => createCompetitiveConfig(STANDARD_CONFIG, 9)).toThrow(RangeError);
+
+    expect(isCommandAllowedInConfig(STANDARD_CONFIG, CMD_SPAWN_SWARM)).toBe(true);
+    expect(isCommandAllowedInConfig(STANDARD_CONFIG, CMD_CLEAR_UNITS)).toBe(true);
+    expect(isCommandAllowedInConfig(compCfg, CMD_PLACE_BUILDING)).toBe(true);
+    expect(isCommandAllowedInConfig(compCfg, CMD_REMOVE_BUILDING)).toBe(true);
+    expect(isCommandAllowedInConfig(compCfg, CMD_SPAWN_SWARM)).toBe(false);
+    expect(isCommandAllowedInConfig(compCfg, CMD_CLEAR_UNITS)).toBe(false);
+
+    // Command factories normalize high-bit unsigned tick/seq/playerId via >>> 0
+    const highBitCmd = createPlaceWallCmd(0x80000005, 0xffffffff, 2, 10, 12);
+    expect(highBitCmd.tick).toBe(0x80000005);
+    expect(highBitCmd.seq).toBe(0xffffffff);
+    expect(highBitCmd.playerId).toBe(2);
+
+    // Competitive SwarmSim.step() rejects injected debug spawn/clear commands while allowing builds
+    const sim = createSwarmSim();
+    sim.init(0x7711, compCfg);
+    const cx = compCfg.width >> 1;
+    const cy = compCfg.height >> 1;
+    sim.step(1, [
+      createPlaceWallCmd(1, 0, 1, cx + 4, cy),
+      createSpawnSwarmCmd(1, 1, 1, 200, -1, -1, UNIT_KIND_SWARMER),
+    ]);
+    expect(sim.getState().wallsBuilt).toBe(1);
+    expect(sim.getActiveUnits()).toBe(0);
+
+    // Every single SwarmSimConfig field + seed must alter SwarmSim.hash().root
+    const baseSim = createSwarmSim();
+    baseSim.init(101, STANDARD_CONFIG);
+    const baseRoot = baseSim.hash().root;
+
+    const diffSeedSim = createSwarmSim();
+    diffSeedSim.init(102, STANDARD_CONFIG);
+    expect(diffSeedSim.hash().root).not.toBe(baseRoot);
+
+    const singleFieldVariants: readonly SwarmSimConfig[] = [
+      { ...STANDARD_CONFIG, width: 84 },
+      { ...STANDARD_CONFIG, height: 84 },
+      { ...STANDARD_CONFIG, maxUnits: 4096 },
+      { ...STANDARD_CONFIG, presetId: 7 },
+      { ...STANDARD_CONFIG, coreHalfExtent: 2 },
+      { ...STANDARD_CONFIG, startingCredits: 501 },
+      { ...STANDARD_CONFIG, wallBuildCost: 11 },
+      { ...STANDARD_CONFIG, wallRefundCredits: 6 },
+      { ...STANDARD_CONFIG, wallMaxHp: 121 },
+      { ...STANDARD_CONFIG, coreMaxHp: 5001 },
+      { ...STANDARD_CONFIG, passiveIncomePerSec: 5 },
+      { ...STANDARD_CONFIG, unitSpeedQ10: 155 },
+      { ...STANDARD_CONFIG, unitMaxHp: 41 },
+      { ...STANDARD_CONFIG, unitAttackDamage: 13 },
+      { ...STANDARD_CONFIG, unitAttackCooldownTicks: 11 },
+      { ...STANDARD_CONFIG, steeringKeepQ10: 700 },
+      { ...STANDARD_CONFIG, separationRadiusQ10: 700 },
+      { ...STANDARD_CONFIG, separationWeightQ10: 400 },
+      { ...STANDARD_CONFIG, separationMaxNeighbors: 5 },
+      { ...STANDARD_CONFIG, unitCollisionRadiusQ10: 200 },
+      { ...STANDARD_CONFIG, initialSwarmCount: 1 },
+      { ...STANDARD_CONFIG, waveDirectorEnabled: false },
+      { ...STANDARD_CONFIG, mapLayoutId: MAP_LAYOUT_OPEN },
+      { ...STANDARD_CONFIG, rulesFlags: RULE_FLAG_NONE },
+      { ...STANDARD_CONFIG, playerCount: 2 },
+    ];
+    expect(singleFieldVariants.length).toBe(25);
+    for (const variant of singleFieldVariants) {
+      const s = createSwarmSim();
+      s.init(101, variant);
+      expect(s.hash().root).not.toBe(baseRoot);
+    }
+  });
+
+  it('validates Snapshot v6 headers via 0-sim inspectSnapshotHeader and rejects 0-HP zombie units, invalid IDs, bad Core bounds/HP, and bad portalFrontMask without mutating state', () => {
+    const srcSim = createSwarmSim();
+    const comp4 = createCompetitiveConfig(STANDARD_CONFIG, 4);
+    srcSim.init(0x3060, comp4);
+    // Advance past Wave 2 Burst 1 (tick 600) so live units & portals exist in competitive mode
+    for (let t = 1; t <= 605; t++) {
+      srcSim.step(t, []);
+    }
+    expect(srcSim.getActiveUnits()).toBeGreaterThan(0);
+    const validSnap = srcSim.serialize();
+
+    const header = inspectSnapshotHeader(validSnap);
+    expect(header.formatVersion).toBe(SNAPSHOT_FORMAT_VERSION);
+    expect(header.formatVersion).toBe(6);
+    expect(header.seed).toBe(0x3060);
+    expect(header.tick).toBe(605);
+    expect(header.config).toEqual(comp4);
+    expect(header.expectedByteLength).toBe(validSnap.byteLength);
+    expect(header.activeUnits).toBe(srcSim.getActiveUnits());
+    expect(header.portalCount).toBeGreaterThan(0);
+
+    // Prepare target sim whose state must remain completely untouched across every failed deserialize()
+    const targetSim = createSwarmSim();
+    targetSim.init(0x9988, STANDARD_CONFIG);
+    targetSim.step(1, [createSpawnSwarmCmd(1, 1, 1, 12)]);
+    const hashBefore = targetSim.hash();
+    const tickBefore = targetSim.getTick();
+
+    const offsets = getSnapshotOffsets(validSnap);
+    const assertRejectedWithoutMutation = (mutator: (buf: Uint8Array, view: DataView) => void): void => {
+      const copy = validSnap.slice();
+      const view = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
+      mutator(copy, view);
+      expect(() => targetSim.deserialize(copy)).toThrow();
+      expect(targetSim.hash()).toEqual(hashBefore);
+      expect(targetSim.getTick()).toBe(tickBefore);
+    };
+
+    // 1. 0-HP untargetable zombie unit (hp[0] = 0 while activeUnits > 0)
+    assertRejectedWithoutMutation((_buf, view) => {
+      const hpOff = offsets.unitsBase + offsets.activeUnits * 24;
+      view.setUint16(hpOff, 0, true);
+    });
+
+    // 2. Out-of-bounds coreTileX (scalar index 27)
+    assertRejectedWithoutMutation((_buf, view) => {
+      view.setInt32(offsets.scalarBase + 27 * 4, 0, true);
+    });
+
+    // 3. Invalid coreHp > coreMaxHp (scalar index 29)
+    assertRejectedWithoutMutation((_buf, view) => {
+      view.setInt32(offsets.scalarBase + 29 * 4, comp4.coreMaxHp + 1, true);
+    });
+
+    // 4. Invalid tile ID (255)
+    assertRejectedWithoutMutation((buf) => {
+      buf[offsets.tilesBase] = 255;
+    });
+
+    // 5. Invalid building ID (250)
+    assertRejectedWithoutMutation((buf) => {
+      buf[offsets.buildingsBase] = 250;
+    });
+
+    // 6. Invalid unit kind ID (99)
+    assertRejectedWithoutMutation((buf) => {
+      const kindOff = offsets.unitsBase + offsets.activeUnits * 28;
+      buf[kindOff] = 99;
+    });
+
+    // 7. Invalid portalFrontMask (0 and unknown bit 0x80)
+    assertRejectedWithoutMutation((buf) => {
+      const maskOff = offsets.portalsBase + offsets.portalCount * 8;
+      buf[maskOff] = 0;
+    });
+    assertRejectedWithoutMutation((buf) => {
+      const maskOff = offsets.portalsBase + offsets.portalCount * 8;
+      buf[maskOff] = 0x80;
+    });
   });
 });

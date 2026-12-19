@@ -238,6 +238,16 @@ export const UNIT_FLAG_NONE = 0 as const;
 export const UNIT_FLAG_ATTACKING = 1 as const;
 export const UNIT_FLAG_BLOCKED = 2 as const;
 export const UNIT_FLAG_SLOWED = 4 as const;
+export const KNOWN_UNIT_FLAGS_MASK =
+  UNIT_FLAG_ATTACKING | UNIT_FLAG_BLOCKED | UNIT_FLAG_SLOWED;
+
+export const RULE_FLAG_NONE = 0 as const;
+export const RULE_FLAG_ALLOW_DEBUG_COMMANDS = 1 as const;
+export const KNOWN_RULE_FLAGS_MASK = RULE_FLAG_ALLOW_DEBUG_COMMANDS;
+
+export const SYSTEM_PLAYER_ID = 0 as const;
+export const MIN_PLAYER_COUNT = 1 as const;
+export const MAX_PLAYER_COUNT = 8 as const;
 
 export const FX_KIND_PULSE = 0 as const;
 export const FX_KIND_GATLING = 1 as const;
@@ -1438,6 +1448,10 @@ export interface SwarmSimConfig extends BaseSimConfig {
   readonly waveDirectorEnabled: boolean;
   /** Pluggable deterministic map layout identifier (0 = Canyon, 1 = Open Basin). */
   readonly mapLayoutId: MapLayoutId;
+  /** Unsigned 32-bit match rule bitmask (e.g. `RULE_FLAG_ALLOW_DEBUG_COMMANDS` vs `RULE_FLAG_NONE`). */
+  readonly rulesFlags: number;
+  /** Fixed match-start co-op player count (`1..8`; slot `0` is reserved for system commands). */
+  readonly playerCount: number;
 }
 
 export interface SwarmCommand extends BaseSimCommand {
@@ -1629,6 +1643,8 @@ const SHARED_SANDBOX_DEFAULTS = {
   initialSwarmCount: 0,
   waveDirectorEnabled: true,
   mapLayoutId: MAP_LAYOUT_CANYON,
+  rulesFlags: RULE_FLAG_ALLOW_DEBUG_COMMANDS,
+  playerCount: 1,
 } as const;
 
 export const STANDARD_CONFIG: SwarmSimConfig = Object.freeze({
@@ -1699,28 +1715,104 @@ export function getPresetConfig(presetId: number): SwarmSimConfig {
   return PRESET_DEF_BY_ID[presetId]?.config ?? STANDARD_CONFIG;
 }
 
+export interface CompetitiveConfigOptions {
+  readonly playerCount?: number;
+  readonly mapLayoutId?: MapLayoutId;
+}
+
+/**
+ * Derive an authoritative competitive/co-op config with debug/cheat opcodes disabled
+ * (`rulesFlags = RULE_FLAG_NONE`) and validated `playerCount` (`1..8`).
+ */
+export function createCompetitiveConfig(
+  base: SwarmSimConfig = STANDARD_CONFIG,
+  optionsOrPlayerCount?: number | CompetitiveConfigOptions,
+): SwarmSimConfig {
+  const playerCount =
+    typeof optionsOrPlayerCount === 'number'
+      ? optionsOrPlayerCount
+      : (optionsOrPlayerCount?.playerCount ?? base.playerCount);
+  const mapLayoutId =
+    typeof optionsOrPlayerCount === 'object' &&
+    optionsOrPlayerCount !== null &&
+    optionsOrPlayerCount.mapLayoutId !== undefined
+      ? optionsOrPlayerCount.mapLayoutId
+      : base.mapLayoutId;
+  const competitive: SwarmSimConfig = Object.freeze({
+    ...base,
+    mapLayoutId,
+    rulesFlags: RULE_FLAG_NONE,
+    playerCount,
+  });
+  validateSwarmConfig(competitive);
+  return competitive;
+}
+
+/**
+ * Check whether a command opcode (or full command struct) is permitted under `config.rulesFlags`
+ * and valid unsigned tick/seq/player-slot bounds (`playerId` in `0..8`).
+ */
+export function isCommandAllowedInConfig(
+  config: SwarmSimConfig,
+  commandOrKind: BaseSimCommand | number,
+): boolean {
+  let kind: number;
+  if (typeof commandOrKind === 'number') {
+    kind = commandOrKind;
+  } else {
+    if (
+      !Number.isInteger(commandOrKind.playerId) ||
+      commandOrKind.playerId < SYSTEM_PLAYER_ID ||
+      commandOrKind.playerId > MAX_PLAYER_COUNT
+    ) {
+      return false;
+    }
+    if (
+      !Number.isInteger(commandOrKind.tick) ||
+      commandOrKind.tick < 0 ||
+      commandOrKind.tick > 0xffffffff ||
+      !Number.isInteger(commandOrKind.seq) ||
+      commandOrKind.seq < 0 ||
+      commandOrKind.seq > 0xffffffff
+    ) {
+      return false;
+    }
+    kind = commandOrKind.kind;
+  }
+
+  switch (kind) {
+    case CMD_PLACE_BUILDING:
+    case CMD_REMOVE_BUILDING:
+      return true;
+    case CMD_SPAWN_SWARM:
+    case CMD_CLEAR_UNITS:
+      return (config.rulesFlags & RULE_FLAG_ALLOW_DEBUG_COMMANDS) !== 0;
+    default:
+      return false;
+  }
+}
+
+function assertIntInRange(value: number, min: number, max: number, label: string): void {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`Invalid ${label}: ${value}`);
+  }
+}
+
 export function validateSwarmConfig(config: SwarmSimConfig): void {
-  if (
-    !Number.isInteger(config.width) ||
-    config.width < SIM_TUNING.minMapDimension ||
-    config.width > SIM_TUNING.maxMapDimension
-  ) {
-    throw new RangeError(`Invalid map width: ${config.width}`);
-  }
-  if (
-    !Number.isInteger(config.height) ||
-    config.height < SIM_TUNING.minMapDimension ||
-    config.height > SIM_TUNING.maxMapDimension
-  ) {
-    throw new RangeError(`Invalid map height: ${config.height}`);
-  }
-  if (
-    !Number.isInteger(config.maxUnits) ||
-    config.maxUnits < 1 ||
-    config.maxUnits > SIM_TUNING.maxAllowedUnits
-  ) {
-    throw new RangeError(`Invalid maxUnits: ${config.maxUnits}`);
-  }
+  assertIntInRange(
+    config.width,
+    SIM_TUNING.minMapDimension,
+    SIM_TUNING.maxMapDimension,
+    'map width',
+  );
+  assertIntInRange(
+    config.height,
+    SIM_TUNING.minMapDimension,
+    SIM_TUNING.maxMapDimension,
+    'map height',
+  );
+  assertIntInRange(config.maxUnits, 1, SIM_TUNING.maxAllowedUnits, 'maxUnits');
+  assertIntInRange(config.presetId, -0x80000000, 0x7fffffff, 'presetId');
   if (
     !Number.isInteger(config.coreHalfExtent) ||
     config.coreHalfExtent < 0 ||
@@ -1729,21 +1821,41 @@ export function validateSwarmConfig(config: SwarmSimConfig): void {
   ) {
     throw new RangeError(`Invalid coreHalfExtent: ${config.coreHalfExtent}`);
   }
-  if (
-    !Number.isInteger(config.steeringKeepQ10) ||
-    config.steeringKeepQ10 < 0 ||
-    config.steeringKeepQ10 > Q10_SCALE
-  ) {
-    throw new RangeError(`Invalid steeringKeepQ10: ${config.steeringKeepQ10}`);
-  }
-  if (!Number.isInteger(config.unitSpeedQ10) || config.unitSpeedQ10 <= 0) {
-    throw new RangeError(`Invalid unitSpeedQ10: ${config.unitSpeedQ10}`);
-  }
-  if (!Number.isInteger(config.initialSwarmCount) || config.initialSwarmCount < 0) {
-    throw new RangeError(`Invalid initialSwarmCount: ${config.initialSwarmCount}`);
-  }
+  assertIntInRange(config.startingCredits, 0, 0x7fffffff, 'startingCredits');
+  assertIntInRange(config.wallBuildCost, 0, 0x7fffffff, 'wallBuildCost');
+  assertIntInRange(config.wallRefundCredits, 0, 0x7fffffff, 'wallRefundCredits');
+  assertIntInRange(config.wallMaxHp, 1, 0xffff, 'wallMaxHp');
+  assertIntInRange(config.coreMaxHp, 1, 0x7fffffff, 'coreMaxHp');
+  assertIntInRange(config.passiveIncomePerSec, 0, 0x7fffffff, 'passiveIncomePerSec');
+  assertIntInRange(config.unitSpeedQ10, 1, 0x7fffffff, 'unitSpeedQ10');
+  assertIntInRange(config.unitMaxHp, 1, 0xffff, 'unitMaxHp');
+  assertIntInRange(config.unitAttackDamage, 0, 0x7fffffff, 'unitAttackDamage');
+  assertIntInRange(
+    config.unitAttackCooldownTicks,
+    0,
+    0xff,
+    'unitAttackCooldownTicks',
+  );
+  assertIntInRange(config.steeringKeepQ10, 0, Q10_SCALE, 'steeringKeepQ10');
+  assertIntInRange(config.separationRadiusQ10, 0, 0x7fffffff, 'separationRadiusQ10');
+  assertIntInRange(config.separationWeightQ10, 0, 0x7fffffff, 'separationWeightQ10');
+  assertIntInRange(
+    config.separationMaxNeighbors,
+    0,
+    0x7fffffff,
+    'separationMaxNeighbors',
+  );
+  assertIntInRange(
+    config.unitCollisionRadiusQ10,
+    0,
+    (Q10_SCALE >> 1) - 1,
+    'unitCollisionRadiusQ10',
+  );
+  assertIntInRange(config.initialSwarmCount, 0, 0x7fffffff, 'initialSwarmCount');
   if (typeof config.waveDirectorEnabled !== 'boolean') {
-    throw new RangeError(`Invalid waveDirectorEnabled: ${String(config.waveDirectorEnabled)}`);
+    throw new RangeError(
+      `Invalid waveDirectorEnabled: ${String(config.waveDirectorEnabled)}`,
+    );
   }
   if (
     config.mapLayoutId !== MAP_LAYOUT_CANYON &&
@@ -1751,6 +1863,20 @@ export function validateSwarmConfig(config: SwarmSimConfig): void {
   ) {
     throw new RangeError(`Invalid mapLayoutId: ${String(config.mapLayoutId)}`);
   }
+  if (
+    !Number.isInteger(config.rulesFlags) ||
+    config.rulesFlags < 0 ||
+    config.rulesFlags > 0xffffffff ||
+    (config.rulesFlags & ~KNOWN_RULE_FLAGS_MASK) !== 0
+  ) {
+    throw new RangeError(`Invalid rulesFlags: ${config.rulesFlags}`);
+  }
+  assertIntInRange(
+    config.playerCount,
+    MIN_PLAYER_COUNT,
+    MAX_PLAYER_COUNT,
+    'playerCount',
+  );
 }
 
 export function createPlaceBuildingCmd(
@@ -1762,9 +1888,9 @@ export function createPlaceBuildingCmd(
   buildingId: PlaceableBuildingId,
 ): SwarmCommand {
   return {
-    tick: tick | 0,
-    seq: seq | 0,
-    playerId: playerId | 0,
+    tick: tick >>> 0,
+    seq: seq >>> 0,
+    playerId: playerId >>> 0,
     kind: CMD_PLACE_BUILDING,
     tileX: tileX | 0,
     tileY: tileY | 0,
@@ -1781,9 +1907,9 @@ export function createRemoveBuildingCmd(
   tileY: number,
 ): SwarmCommand {
   return {
-    tick: tick | 0,
-    seq: seq | 0,
-    playerId: playerId | 0,
+    tick: tick >>> 0,
+    seq: seq >>> 0,
+    playerId: playerId >>> 0,
     kind: CMD_REMOVE_BUILDING,
     tileX: tileX | 0,
     tileY: tileY | 0,
@@ -1822,9 +1948,9 @@ export function createSpawnSwarmCmd(
   unitKind: number = UNIT_KIND_SWARMER,
 ): SwarmCommand {
   return {
-    tick: tick | 0,
-    seq: seq | 0,
-    playerId: playerId | 0,
+    tick: tick >>> 0,
+    seq: seq >>> 0,
+    playerId: playerId >>> 0,
     kind: CMD_SPAWN_SWARM,
     tileX: tileX | 0,
     tileY: tileY | 0,
@@ -1839,9 +1965,9 @@ export function createClearUnitsCmd(
   playerId: number,
 ): SwarmCommand {
   return {
-    tick: tick | 0,
-    seq: seq | 0,
-    playerId: playerId | 0,
+    tick: tick >>> 0,
+    seq: seq >>> 0,
+    playerId: playerId >>> 0,
     kind: CMD_CLEAR_UNITS,
     tileX: -1,
     tileY: -1,

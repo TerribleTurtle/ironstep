@@ -38,6 +38,8 @@ interface TestCommand extends BaseSimCommand {
 
 interface TestWorldDelta {
   readonly worldVersion: number;
+  readonly terrainVersion: number;
+  readonly terrainLoaded: boolean;
   readonly wallCount: number;
 }
 
@@ -47,26 +49,44 @@ const CMD_PLACE_WALL = 2 as const;
 class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWorldDelta> {
   public readonly simVersion = '0.1.0-test';
   public packCalls = 0;
+  public initCalls = 0;
   public stepCalls = 0;
   public serializeCalls = 0;
   public deserializeCalls = 0;
 
   private seed = 0;
   private tick = 0;
+  private branchId = 0;
   private accumulator = 0;
   private wallCount = 0;
   private worldVersion = 1;
+  private terrainVersion = 1;
   private activeUnits = 0;
   private stride = 1;
 
   public init(seed: number, config: TestConfig): void {
+    this.initCalls++;
     this.seed = seed >>> 0;
     this.tick = 0;
+    this.branchId = 0;
     this.accumulator = (seed & 0xff) | 0;
     this.wallCount = 0;
     this.worldVersion = 1;
+    this.terrainVersion = ((this.terrainVersion + 1) >>> 0) || 1;
     this.activeUnits = Math.min(config.maxUnits, 4);
     this.stride = config.stride;
+  }
+
+  public getTick(): number {
+    return this.tick;
+  }
+
+  public getBranchId(): number {
+    return this.branchId;
+  }
+
+  public setBranchId(branchId: number): void {
+    this.branchId = branchId >>> 0;
   }
 
   public step(tick: number, commands: readonly TestCommand[]): void {
@@ -96,7 +116,7 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
 
   public serialize(): Uint8Array {
     this.serializeCalls++;
-    const out = new Uint8Array(28);
+    const out = new Uint8Array(36);
     const view = new DataView(out.buffer);
     view.setUint32(0, this.seed, true);
     view.setUint32(4, this.tick, true);
@@ -105,6 +125,8 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
     view.setUint32(16, this.worldVersion, true);
     view.setUint32(20, this.activeUnits, true);
     view.setInt32(24, this.stride, true);
+    view.setUint32(28, this.terrainVersion, true);
+    view.setUint32(32, this.branchId, true);
     return out;
   }
 
@@ -118,11 +140,14 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
     this.worldVersion = view.getUint32(16, true);
     this.activeUnits = view.getUint32(20, true);
     this.stride = view.getInt32(24, true);
+    this.terrainVersion = view.getUint32(28, true);
+    this.branchId = view.getUint32(32, true);
   }
 
   public packRenderFrame(
     unitBuf: ArrayBuffer,
     lastWorldVersion: number,
+    lastTerrainVersion?: number,
   ): PackedFrameMeta<TestWorldDelta> {
     this.packCalls++;
     const required = this.activeUnits * UNIT_STRIDE_BYTES;
@@ -140,16 +165,27 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
       view[base + 5] = 40 | (40 << 16);
     }
 
+    const worldDirty = lastWorldVersion !== this.worldVersion;
+    const terrainDirty =
+      lastTerrainVersion !== undefined
+        ? lastTerrainVersion !== this.terrainVersion
+        : worldDirty;
     const worldDelta: TestWorldDelta | null =
-      lastWorldVersion !== this.worldVersion
-        ? { worldVersion: this.worldVersion, wallCount: this.wallCount }
+      worldDirty || terrainDirty
+        ? {
+            worldVersion: this.worldVersion,
+            terrainVersion: this.terrainVersion,
+            terrainLoaded: terrainDirty,
+            wallCount: this.wallCount,
+          }
         : null;
 
     return {
       tick: this.tick,
-      branchId: 0,
+      branchId: this.branchId,
       activeUnits: this.activeUnits,
       worldVersion: this.worldVersion,
+      terrainVersion: this.terrainVersion,
       worldDelta,
       hashes: this.hash(),
     };
@@ -231,8 +267,9 @@ class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWo
   public terminated = false;
   public recycledBuffers: ArrayBuffer[] = [];
   public hostToWorkerTransfers: Transferable[][] = [];
+  public workerToHostTransfers: Transferable[][] = [];
   public onmessage:
-    | ((event: MessageEvent<WorkerToHostMessage<TestWorldDelta>>) => void)
+    | ((event: MessageEvent<WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>>) => void)
     | null = null;
   public onerror: ((event: ErrorEvent) => void) | null = null;
   private readonly runtime: WorkerRuntime<TestConfig, TestCommand, TestWorldDelta>;
@@ -241,11 +278,17 @@ class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWo
     sim: DeterministicMockSim,
     scheduler: FakeScheduler,
     snapshotIntervalTicks = 20,
+    maxSnapshots = 128,
   ) {
-    const transport: WorkerTransport<TestWorldDelta> = {
-      postMessage: (message) => {
+    const transport: WorkerTransport<TestWorldDelta, undefined, TestCommand> = {
+      postMessage: (message, transfer) => {
         if (this.terminated) return;
-        const event = new MessageEvent<WorkerToHostMessage<TestWorldDelta>>('message', {
+        if (transfer !== undefined && transfer.length > 0) {
+          this.workerToHostTransfers.push(transfer.slice());
+        }
+        const event = new MessageEvent<
+          WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>
+        >('message', {
           data: message,
         });
         this.onmessage?.(event);
@@ -254,6 +297,7 @@ class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWo
     this.runtime = new WorkerRuntime(sim, transport, {
       scheduler,
       snapshotIntervalTicks,
+      maxSnapshots,
     });
   }
 
@@ -814,5 +858,241 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
     expect(runtime.getTelemetry().tick).toBe(70);
     expect(runtime.getTelemetry().lastSeekTicks).toBe(20);
     expect(allFrames[allFrames.length - 1]?.hashes).toEqual(framesByTick.get(70)?.hashes);
+  });
+});
+
+describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and exportState', () => {
+  it('hydrates late-join peer via initFromSnapshot + 1-pack catchupTicks, pins minReplayableTick against ring eviction, and matches tick-0 oracle', () => {
+    const cfg = createConfig(8);
+    const seed = 9901;
+
+    // Build authoritative peer snapshot at tick 120 + catch-up commands through tick 165
+    const authoritySim = new DeterministicMockSim();
+    authoritySim.init(seed, cfg);
+    authoritySim.setBranchId(3);
+    for (let t = 1; t <= 120; t++) {
+      const cmds: TestCommand[] = [];
+      if (t === 35) cmds.push(createCmd(35, CMD_ADD_VALUE, 77));
+      if (t === 90) cmds.push(createCmd(90, CMD_PLACE_WALL, 6));
+      authoritySim.step(t, cmds);
+    }
+    const snap120Bytes = authoritySim.serialize();
+    const snap120Root = authoritySim.hash().root;
+
+    for (let t = 121; t <= 165; t++) {
+      const cmds: TestCommand[] = [];
+      if (t === 130) cmds.push(createCmd(130, CMD_ADD_VALUE, 45));
+      if (t === 155) cmds.push(createCmd(155, CMD_PLACE_WALL, 2));
+      authoritySim.step(t, cmds);
+    }
+    const expectedAt165 = authoritySim.hash();
+
+    // Late-join peer with small ring (maxSnapshots = 2, interval = 15) to exercise floor pinning
+    const peerSim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const worker = new PairedInMemoryWorker(peerSim, scheduler, 15, 2);
+    const frames: Array<PackedFrameMeta<TestWorldDelta>> = [];
+    const errors: string[] = [];
+
+    const host = new WorkerHost(worker, {
+      now: () => scheduler.now(),
+      onFrame(frame) {
+        frames.push(frame.meta);
+      },
+      onError(msg) {
+        errors.push(msg);
+      },
+    });
+
+    // First run a normal local session so terrainVersion/worldVersion caches were populated
+    host.init(111, cfg, { clockMode: 'local', paused: true });
+    expect(frames.length).toBe(1);
+    expect(peerSim.initCalls).toBe(1);
+
+    const packBeforeHydrate = peerSim.packCalls;
+    const initCallsBeforeHydrate = peerSim.initCalls;
+    host.initFromSnapshot(seed, cfg, {
+      snapshotTick: 120,
+      snapshot: snap120Bytes,
+      expectedRootHash: snap120Root,
+      branchId: 3,
+      catchupTicks: [
+        { tick: 130, commands: [createCmd(130, CMD_ADD_VALUE, 45)] },
+        { tick: 155, commands: [createCmd(155, CMD_PLACE_WALL, 2)] },
+        { tick: 165, commands: [] },
+      ],
+      clockMode: 'remote',
+    });
+
+    expect(errors).toEqual([]);
+    // Must fast-forward 121..165 headlessly and emit EXACTLY 1 frame with full terrain + world delta!
+    expect(peerSim.packCalls - packBeforeHydrate).toBe(1);
+    expect(peerSim.initCalls).toBe(initCallsBeforeHydrate);
+    expect(scheduler.activeTimerCount()).toBe(0);
+
+    const hydratedFrame = frames[frames.length - 1];
+    expect(hydratedFrame?.tick).toBe(165);
+    expect(hydratedFrame?.branchId).toBe(3);
+    expect(hydratedFrame?.hashes).toEqual(expectedAt165);
+    expect(hydratedFrame?.worldDelta).not.toBeNull();
+    expect(hydratedFrame?.worldDelta?.terrainLoaded).toBe(true);
+    expect(hydratedFrame?.worldDelta?.wallCount).toBe(8);
+
+    const tel = host.getTelemetry();
+    expect(tel?.minReplayableTick).toBe(120);
+    expect(tel?.maxRecordedTick).toBe(165);
+    expect(tel?.branchId).toBe(3);
+    expect(tel?.lastSeekTicks).toBe(45);
+
+    // Seeking below minReplayableTick (e.g. tick 10) clamps safely to 120 and NEVER calls sim.init()
+    host.seek(10, true);
+    expect(peerSim.initCalls).toBe(initCallsBeforeHydrate);
+    expect(host.getTelemetry()?.tick).toBe(120);
+    expect(frames[frames.length - 1]?.hashes.root).toBe(snap120Root);
+  });
+
+  it('rejects tampered expectedRootHash in initFromSnapshot loudly without emitting frames or staying active', () => {
+    const cfg = createConfig(8);
+    const srcSim = new DeterministicMockSim();
+    srcSim.init(5050, cfg);
+    srcSim.step(1, [createCmd(1, CMD_PLACE_WALL, 3)]);
+    const snapBytes = srcSim.serialize();
+    const validRoot = srcSim.hash().root;
+
+    const peerSim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const worker = new PairedInMemoryWorker(peerSim, scheduler);
+    const frames: Array<PackedFrameMeta<TestWorldDelta>> = [];
+    const errors: string[] = [];
+
+    const host = new WorkerHost(worker, {
+      now: () => scheduler.now(),
+      onFrame(frame) {
+        frames.push(frame.meta);
+      },
+      onError(msg) {
+        errors.push(msg);
+      },
+    });
+
+    // Establish session 1 first, then fail session 2 hydration with tampered hash
+    host.init(1, cfg, { clockMode: 'local', paused: true });
+    expect(frames.length).toBe(1);
+
+    host.initFromSnapshot(5050, cfg, {
+      snapshotTick: 1,
+      snapshot: snapBytes,
+      expectedRootHash: (validRoot ^ 0xdeadbeef) >>> 0,
+      branchId: 1,
+    });
+
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toMatch(/hash mismatch/i);
+    expect(frames.length).toBe(1);
+
+    // Remote ticks sent to failed session 2 must be ignored cleanly
+    host.pushRemoteTick(1, 2, []);
+    expect(frames.length).toBe(1);
+  });
+
+  it('blocks local enqueue, enqueueBatch, and branch loudly in remote mode while supporting pushRemoteBranch and zero-copy exportState', async () => {
+    const cfg = createConfig(8);
+    const peerSim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const worker = new PairedInMemoryWorker(peerSim, scheduler, 20);
+    const errors: string[] = [];
+
+    const host = new WorkerHost(worker, {
+      now: () => scheduler.now(),
+      onError(msg) {
+        errors.push(msg);
+      },
+    });
+
+    host.init(8080, cfg, { clockMode: 'remote', paused: false });
+    host.pushRemoteCatchup(0, [
+      { tick: 10, commands: [createCmd(10, CMD_ADD_VALUE, 30)] },
+      { tick: 30, commands: [createCmd(30, CMD_PLACE_WALL, 5)] },
+      { tick: 40, commands: [] },
+    ]);
+    expect(host.getTelemetry()?.tick).toBe(40);
+    expect(errors).toEqual([]);
+
+    // Local mutation calls in remote mode must fail loudly without mutating tick or branchId
+    host.enqueue(createCmd(41, CMD_PLACE_WALL, 1));
+    host.enqueueBatch([createCmd(41, CMD_ADD_VALUE, 99)]);
+    host.branch(20, false);
+    host.stepOnce();
+
+    expect(errors.length).toBe(4);
+    expect(errors[0]).toMatch(/remote/i);
+    expect(errors[1]).toMatch(/remote/i);
+    expect(errors[2]).toMatch(/remote/i);
+    expect(errors[3]).toMatch(/remote/i);
+    expect(host.getTelemetry()?.tick).toBe(40);
+    expect(host.getTelemetry()?.maxRecordedTick).toBe(40);
+    expect(host.getTelemetry()?.branchId).toBe(0);
+
+    // Scrubbing backward in remote mode (40 -> 12) and then receiving overlapping remoteCatchup
+    // must NOT duplicate already-recorded commands in (12, 40] and must fast-restore via snapshots
+    host.seek(12, true);
+    expect(host.getTelemetry()?.tick).toBe(12);
+    expect(host.getTelemetry()?.maxRecordedTick).toBe(40);
+    const deserializeBeforeResume = peerSim.deserializeCalls;
+    host.pushRemoteCatchup(0, [
+      { tick: 30, commands: [createCmd(30, CMD_PLACE_WALL, 5)] },
+      { tick: 42, commands: [createCmd(42, CMD_ADD_VALUE, 11)] },
+    ]);
+    expect(peerSim.deserializeCalls).toBeGreaterThan(deserializeBeforeResume);
+    expect(host.getTelemetry()?.tick).toBe(42);
+    expect(host.getTelemetry()?.maxRecordedTick).toBe(42);
+    expect(host.getFrontFrame()?.meta.worldDelta?.wallCount).toBe(5);
+
+    // Server-authoritative pushRemoteBranch rewinds to tick 25 with branchId=4 in 1 pack
+    const packBeforeBranch = peerSim.packCalls;
+    host.pushRemoteBranch(4, 25);
+    expect(peerSim.packCalls - packBeforeBranch).toBe(1);
+    expect(host.getTelemetry()?.tick).toBe(25);
+    expect(host.getTelemetry()?.maxRecordedTick).toBe(25);
+    expect(host.getTelemetry()?.branchId).toBe(4);
+
+    // Stale/duplicate remoteBranch (branchId <= 4) is silently ignored
+    host.pushRemoteBranch(4, 15);
+    host.pushRemoteBranch(2, 15);
+    expect(host.getTelemetry()?.tick).toBe(25);
+    expect(host.getTelemetry()?.branchId).toBe(4);
+
+    // Advance on branch 4 and export zero-copy state + commands
+    host.pushRemoteTick(4, 28, [createCmd(28, CMD_PLACE_WALL, 7)]);
+    const transfersBeforeExport = worker.workerToHostTransfers.length;
+    const exported = await host.exportState({ includeCommands: true });
+
+    expect(exported.tick).toBe(28);
+    expect(exported.branchId).toBe(4);
+    expect(exported.minReplayableTick).toBe(0);
+    expect(exported.maxRecordedTick).toBe(28);
+    expect(exported.commands?.map((c) => c.tick)).toEqual([10, 28]);
+
+    // Verify snapshot ArrayBuffer was transferred zero-copy from Worker to Host
+    const latestTransfer =
+      worker.workerToHostTransfers[worker.workerToHostTransfers.length - 1];
+    expect(worker.workerToHostTransfers.length).toBeGreaterThan(transfersBeforeExport);
+    expect(latestTransfer?.[0]).toBe(exported.snapshot.buffer);
+
+    // Verify exported snapshot matches clean tick-0 oracle replay
+    const restored = new DeterministicMockSim();
+    restored.deserialize(exported.snapshot);
+    expect(restored.getBranchId()).toBe(4);
+    expect(restored.hash()).toEqual(exported.hashes);
+
+    const oracle = new DeterministicMockSim();
+    oracle.init(8080, cfg);
+    for (let t = 1; t <= 28; t++) {
+      const cmds: TestCommand[] = [];
+      if (t === 10) cmds.push(createCmd(10, CMD_ADD_VALUE, 30));
+      if (t === 28) cmds.push(createCmd(28, CMD_PLACE_WALL, 7));
+      oracle.step(t, cmds);
+    }
+    expect(exported.hashes).toEqual(oracle.hash());
   });
 });

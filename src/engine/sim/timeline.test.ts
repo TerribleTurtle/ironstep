@@ -80,6 +80,99 @@ describe('timeline.ts command log, snapshot ring buffer, and branchId rewind', (
     expect(sorted.map((c) => c.delta)).toEqual([40, 30, 20, 10]);
   });
 
+  it('compares high-bit unsigned 32-bit tick, seq, and playerId values without signed subtraction overflow', () => {
+    const cmds: TestCmd[] = [
+      { tick: 0xffffffff, seq: 1, playerId: 1, kind: 1, delta: 50 },
+      { tick: 0x80000000, seq: 0xffffffff, playerId: 2, kind: 1, delta: 40 },
+      { tick: 0x80000000, seq: 0xffffffff, playerId: 1, kind: 1, delta: 30 },
+      { tick: 0x80000000, seq: 0, playerId: 8, kind: 1, delta: 20 },
+      { tick: 1, seq: 0x80000001, playerId: 1, kind: 1, delta: 10 },
+      { tick: 1, seq: 2, playerId: 1, kind: 1, delta: 5 },
+    ];
+
+    const timeline = new Timeline<TestCmd>({ maxSnapshots: 4 });
+    timeline.recordCommands(cmds);
+
+    expect(timeline.getAllCommands().map((c) => c.delta)).toEqual([5, 10, 20, 30, 40, 50]);
+    expect(compareCommands(cmds[5]!, cmds[4]!)).toBe(-1);
+    expect(compareCommands(cmds[4]!, cmds[5]!)).toBe(1);
+    expect(compareCommands(cmds[2]!, cmds[2]!)).toBe(0);
+    expect(timeline.getCommandsForTick(0x80000000).map((c) => c.delta)).toEqual([20, 30, 40]);
+  });
+
+  it('hydrates from a late-join floor snapshot, pins minReplayableTick against eviction, and supports explicit nextBranchId', () => {
+    const timeline = new Timeline<TestCmd>({ maxSnapshots: 2 });
+    const sim = new ToyDeterministicSim();
+    sim.init(4242);
+
+    for (let t = 1; t <= 300; t++) {
+      sim.step(t, t === 120 ? [{ tick: 120, seq: 0, playerId: 1, kind: 1, delta: 19 }] : []);
+    }
+    const snap300Bytes = sim.serialize();
+    const snap300Hash = sim.hash();
+
+    // Hydrate late-joining timeline at tick 300 on branch 4
+    timeline.hydrateFromSnapshot(300, snap300Bytes, snap300Hash, 4);
+    expect(timeline.minReplayableTick).toBe(300);
+    expect(timeline.branchId).toBe(4);
+    expect(timeline.getSnapshotCount()).toBe(1);
+    expect(timeline.listSnapshotTicks()).toEqual([300]);
+    expect(() => timeline.saveSnapshot(299, snap300Bytes, snap300Hash)).toThrow(RangeError);
+
+    // Advance 301..360 saving snapshots at 320, 340, 360 -> ring evicts 320, but floor 300 stays pinned!
+    expect(
+      timeline.acceptCommand(4, { tick: 315, seq: 0, playerId: 2, kind: 1, delta: 33 }),
+    ).toBe(true);
+    expect(
+      timeline.acceptCommand(4, { tick: 350, seq: 0, playerId: 1, kind: 1, delta: -11 }),
+    ).toBe(true);
+    for (let t = 301; t <= 360; t++) {
+      sim.step(t, timeline.getCommandsForTick(t));
+      if (t % 20 === 0) {
+        timeline.saveSnapshot(t, sim.serialize(), sim.hash());
+      }
+    }
+    expect(timeline.listSnapshotTicks()).toEqual([300, 340, 360]);
+    expect(timeline.findNearestSnapshot(299)).toBeNull();
+    expect(timeline.findNearestSnapshot(310)?.tick).toBe(300);
+
+    // Branching below minReplayableTick must fail loudly without mutating branchId or commands
+    expect(() => timeline.branchAt(299)).toThrow(RangeError);
+    expect(() => timeline.branchAt(0, 7)).toThrow(RangeError);
+    expect(timeline.branchId).toBe(4);
+    expect(timeline.getAllCommands().map((c) => c.tick)).toEqual([315, 350]);
+
+    // Server-authoritative branchAt(330, 9) adopts explicit branchId=9 and replays from pinned 300 floor
+    const plan = timeline.branchAt(330, 9);
+    expect(plan.branchId).toBe(9);
+    expect(timeline.branchId).toBe(9);
+    expect(plan.baseSnapshot?.tick).toBe(300);
+    expect(plan.replayFromTick).toBe(301);
+    expect(plan.replayToTick).toBe(330);
+    expect(timeline.listSnapshotTicks()).toEqual([300]);
+
+    sim.deserialize(plan.baseSnapshot!.bytes);
+    for (let t = plan.replayFromTick; t <= plan.replayToTick; t++) {
+      sim.step(t, timeline.getCommandsForTick(t));
+    }
+
+    // Verify exact hash parity against uninterrupted tick-0 oracle up to 330
+    const oracle = new ToyDeterministicSim();
+    oracle.init(4242);
+    for (let t = 1; t <= 330; t++) {
+      const cmds: TestCmd[] = [];
+      if (t === 120) cmds.push({ tick: 120, seq: 0, playerId: 1, kind: 1, delta: 19 });
+      if (t === 315) cmds.push({ tick: 315, seq: 0, playerId: 2, kind: 1, delta: 33 });
+      oracle.step(t, cmds);
+    }
+    expect(sim.hash()).toEqual(oracle.hash());
+
+    // clear() resets minReplayableTick back to 0
+    timeline.clear(0);
+    expect(timeline.minReplayableTick).toBe(0);
+    expect(timeline.getSnapshotCount()).toBe(0);
+  });
+
   it('evicts oldest ring snapshots while pinning tick-0 genesis snapshot', () => {
     const timeline = new Timeline<TestCmd>({ maxSnapshots: 3 });
     const dummyHashes = combineSubsystemHashes({

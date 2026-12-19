@@ -299,6 +299,7 @@ export class DevHud {
   private isScrubbing = false;
   private devDrawerOpen = false;
   private lastKnownTick = 0;
+  private lastKnownMinTick = 0;
   private lastKnownMaxTick = 0;
   private dismissedOutcome: MatchStatus = MATCH_STATUS_ACTIVE;
   private lastSnapshot: DevHudSnapshot | null = null;
@@ -845,11 +846,13 @@ export class DevHud {
 
     const tel = snapshot.telemetry;
     const tick = tel?.tick ?? 0;
+    const minTick = tel?.minReplayableTick ?? 0;
     const maxTick = tel?.maxRecordedTick ?? 0;
     const paused = tel?.paused ?? false;
     const isRewound = tick < maxTick;
 
     this.lastKnownTick = tick;
+    this.lastKnownMinTick = minTick;
     this.lastKnownMaxTick = maxTick;
 
     setTextIfChanged(this.backendPill, snapshot.backendName);
@@ -1023,6 +1026,7 @@ export class DevHud {
   private updateDevDrawer(snapshot: DevHudSnapshot): void {
     const tel = snapshot.telemetry;
     const tick = tel?.tick ?? 0;
+    const minTick = tel?.minReplayableTick ?? 0;
     const maxTick = tel?.maxRecordedTick ?? 0;
     const branchId = tel?.branchId ?? 0;
     const isRewound = tick < maxTick;
@@ -1053,12 +1057,29 @@ export class DevHud {
       );
     }
 
-    const maxStr = String(maxTick);
-    if (this.scrubber.max !== maxStr) {
-      this.scrubber.max = maxStr;
+    const effectiveMax = maxTick >= minTick ? maxTick : minTick;
+    const minStr = String(minTick);
+    const maxStr = String(effectiveMax);
+    const prevMin = Number.parseInt(this.scrubber.min || '0', 10) || 0;
+    if (minTick <= prevMin) {
+      if (this.scrubber.min !== minStr) {
+        this.scrubber.min = minStr;
+      }
+      if (this.scrubber.max !== maxStr) {
+        this.scrubber.max = maxStr;
+      }
+    } else {
+      if (this.scrubber.max !== maxStr) {
+        this.scrubber.max = maxStr;
+      }
+      if (this.scrubber.min !== minStr) {
+        this.scrubber.min = minStr;
+      }
     }
     if (!this.isScrubbing) {
-      const tickStr = String(tick);
+      const clampedVal =
+        tick < minTick ? minTick : tick > effectiveMax ? effectiveMax : tick;
+      const tickStr = String(clampedVal);
       if (this.scrubber.value !== tickStr) {
         this.scrubber.value = tickStr;
       }
@@ -1066,13 +1087,13 @@ export class DevHud {
     setAttrIfChanged(
       this.scrubber,
       'aria-valuetext',
-      `Tick ${tick} of ${maxTick}, Branch ${branchId}`,
+      `Tick ${tick} of ${effectiveMax}, Branch ${branchId}`,
     );
     this.syncSliderCssVars();
 
     setTextIfChanged(
       this.timelineReadout,
-      `Tick ${tick} / ${maxTick} · Branch #${branchId} · Seed ${snapshot.seed}`,
+      `Tick ${tick} / ${effectiveMax} · Branch #${branchId} · Seed ${snapshot.seed}`,
     );
     if (tel !== null) {
       const seekSummary =
@@ -1085,7 +1106,11 @@ export class DevHud {
       );
     }
 
-    const branchDisabled = maxTick === 0;
+    const isRemote = tel?.clockMode === 'remote';
+    if (this.stepBtn.disabled !== isRemote) {
+      this.stepBtn.disabled = isRemote;
+    }
+    const branchDisabled = effectiveMax === 0 || isRemote;
     if (this.branchHereBtn.disabled !== branchDisabled) {
       this.branchHereBtn.disabled = branchDisabled;
     }
@@ -1141,7 +1166,9 @@ export class DevHud {
     this.matchPeakIncomeVal.textContent = `+${snapshot.peakIncomePerSec}/s`;
     this.matchLostVal.textContent = `${snapshot.buildingsDestroyed} / ${snapshot.pylonsLost}`;
     this.matchSeedVal.textContent = String(snapshot.seed);
-    this.rewindRetryBtn.hidden = displayTick === 0;
+    this.rewindRetryBtn.hidden =
+      displayTick <= this.lastKnownMinTick ||
+      snapshot.telemetry?.clockMode === 'remote';
 
     // Emphasize New Seed on Victory and Retry Same Seed on Defeat
     this.retrySameSeedBtn.classList.toggle('pf-btn-accent', !isVictory);
@@ -1280,7 +1307,7 @@ export class DevHud {
       } else if (action === 'rewind-retry') {
         this.dismissedOutcome = MATCH_STATUS_ACTIVE;
         const targetTick = Math.max(
-          0,
+          this.lastKnownMinTick,
           this.lastKnownTick - HUD_CONFIG.rewindRetryOffsetTicks,
         );
         this.callbacks.onRewindRetry(targetTick);

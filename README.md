@@ -39,16 +39,16 @@ npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0, 1.5, 
 src/
 ├── engine/
 │   ├── sim/        # 100% pure deterministic core (Q10 fixed-point, PRNG, FNV-1a hashes,
-│   │               # breachable octile flow fields, 0-GC spatial grid, branching timeline)
-│   └── runtime/    # Web Worker runtime (local/remote 20 Hz clocks, 3-buffer Transferable
-│                   # ArrayBuffer recycling, 100x rewind seeking) & main-thread WorkerHost
+│   │               # breachable octile flow fields, 0-GC spatial grid, floor-pinned timeline)
+│   └── runtime/    # Web Worker runtime (local/remote 20 Hz clocks, initFromSnapshot catch-up,
+│                   # remoteBranch, zero-copy exportState, 3-buffer ring, 100x rewind) & WorkerHost
 ├── game/
 │   ├── audio/      # Zero-asset procedural Web Audio synth (SFX_CONFIG, SoundEngine with
 │   │               # DynamicsCompressorNode headroom, voice priority cap, forward-tick gating)
 │   ├── sim/        # Data-driven TILE_DEFS / PRESET_DEFS / BUILDING_DEFS / TURRET_DEFS /
 │   │               # UNIT_DEFS / WAVE_PHASE_DEFS registries, pluggable canyon/open mapGen.ts,
-│   │               # shared placement.ts oracle, SoA state, BFS Relay Pylon power & tiered ore,
-│   │               # rough-terrain slow, priority-budgeted combat FX, 5-min waves, Snapshot v5
+│   │               # shared placement.ts oracle, codec.ts (100-byte LE config & LEB128/ZigZag
+│   │               # varint command streams), SoA state, BFS Relay Pylon power, Snapshot v6
 │   ├── render/     # PixiJS v8 renderer (3 pre-allocated ParticleContainers sharing 1 atlas,
 │   │               # exhaustive TILE_THEMES / BUILDING_THEMES / FX_THEMES, pulsing portals,
 │   │               # threat chevrons, hover ghosts + power-link previews, FX ring pool, shake)
@@ -64,8 +64,8 @@ src/
 - **Strict module boundary:** `src/engine/` never imports `src/game/` or `pixi.js` (enforced by ESLint and automated tests).
 - **Deterministic fixed-point simulation:** 20 Hz (`50 ms`) integer Q10 (`1,024` sub-units/tile) SoA buffers with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
 - **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring (`24 bytes/unit`, packing `prevX, prevY, currX, currY, kindAndFlags, hp`) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
-- **Data-driven arena, combat juice & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second directional wave forecasts and flow-path threat chevrons, priority-budgeted combat FX (kill pops, breach sparks, Core-hit vignette, `"RELAY SEVERED!"` alerts, `trauma^2` camera shake), zero-asset procedural Web Audio synth SFX gated on live forward ticks, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), a 7-metric "One More Run" scorecard (`Retry Same Seed` / `New Seed` / `Rewind 15s & Retry` / `Continue Sandbox`), and exact `0->6000` Snapshot v5 round-trip parity.
-- **Fast rewind and branching:** Periodic binary snapshots (with atomic pre-validation before state mutation) plus canonical command logs enable 100x+ rewind seeking without packing intermediate render frames, incrementing `branchId` on fork to drop stale commands cleanly.
+- **Data-driven arena, combat juice & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second directional wave forecasts and flow-path threat chevrons, priority-budgeted combat FX (kill pops, breach sparks, Core-hit vignette, `"RELAY SEVERED!"` alerts, `trauma^2` camera shake), zero-asset procedural Web Audio synth SFX gated on live forward ticks, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), a 7-metric "One More Run" scorecard (`Retry Same Seed` / `New Seed` / `Rewind 15s & Retry` / `Continue Sandbox`), and exact `0->6000` Snapshot v6 round-trip parity.
+- **Fast rewind, late-join floor pinning & compact wire codecs:** Periodic Snapshot v6 checkpoints (hashing `seed` plus all 25 `SwarmSimConfig` fields, zero-allocation header inspection, and atomic ID/HP pre-validation before state mutation) plus pinned `minReplayableTick` floor snapshots and bounded LEB128/ZigZag varint command streams (`< 20 KB` for 2,000 commands, with `rulesFlags` blocking debug commands in competitive configurations) enable 100x+ rewind seeking and single-pack remote catch-up without intermediate render-frame packs.
 
 ## Roadmap
 
@@ -79,4 +79,6 @@ src/
   - [x] Shared placement oracle (`dist = 12` vs `13` parity), structural `portalPaths` deltas, pulsing portal beacons, flow-path threat chevrons, off-screen arrows, hover ghosts + live power-link previews, directional wave forecast HUD, and invalid-placement badge (Wave 2.2b)
   - [x] Priority-budgeted combat FX, ring-cursor FX pool, `trauma^2` camera shake, zero-asset procedural Web Audio synth (`M` mute + `Shake` toggles), and 7-metric "One More Run" scorecard (Wave 2.2c)
 - [ ] **Milestone 3:** Cloudflare Workers + SQLite Durable Objects command-relay co-op multiplayer with clean hibernation and disconnect Safe-Spots
+  - [x] Pre-relay hardening: Snapshot v6 (`25`-field config + seed hashing, 0-sim `inspectSnapshotHeader`, atomic Core/ID/zombie-HP pre-validation), 100-byte LE config & bounded LEB128/ZigZag varint command codecs (`< 20 KB` per 2,000 commands, competitive `rulesFlags`), pinned `minReplayableTick` floor snapshots, and `WorkerRuntime`/`WorkerHost` remote snapshot hydration & zero-copy `exportState` (Wave 3.0)
+  - [ ] Hybrid active-metronome `RoomDO`, SQLite command ledger, WebSocket hibernation, headless rejoin catch-up, and truncate-on-rewind branching (Wave 3.1)
 - [ ] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles
