@@ -1,4 +1,6 @@
 import { WorkerHost } from './engine/runtime/workerHost.ts';
+import { AUDIO_ENGINE_CONFIG } from './game/audio/sfxConfig.ts';
+import { SoundEngine } from './game/audio/soundEngine.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
 import type { PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
@@ -80,6 +82,38 @@ function isEditableKeyTarget(target: EventTarget | null): boolean {
   );
 }
 
+interface PfAudioProbe {
+  readonly triggerProbeCue: () => boolean;
+  readonly samplePeak: () => number;
+  readonly isMuted: () => boolean;
+  readonly getState: () => string;
+}
+
+declare global {
+  interface Window {
+    __pfAudioProbe?: PfAudioProbe;
+  }
+}
+
+function readPersistedShakeEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(AUDIO_ENGINE_CONFIG.shakeStorageKey) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function writePersistedShakeEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(
+      AUDIO_ENGINE_CONFIG.shakeStorageKey,
+      enabled ? '1' : '0',
+    );
+  } catch {
+    // Ignore restricted storage cleanly
+  }
+}
+
 interface AppRuntimeHandle {
   dispose(): void;
 }
@@ -110,6 +144,21 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let lastRafMs = performance.now();
   let fpsEma: number = APP_CONFIG.initialFpsEma;
   let hudRef: DevHud | null = null;
+  let shakeEnabled = readPersistedShakeEnabled();
+
+  const soundEngine = new SoundEngine();
+  window.__pfAudioProbe = {
+    triggerProbeCue: () => soundEngine.play('core_hit'),
+    samplePeak: () => soundEngine.sampleOutputPeak(),
+    isMuted: () => soundEngine.isMuted(),
+    getState: () => soundEngine.getBackendState(),
+  };
+
+  const onFirstUserGesture = (): void => {
+    soundEngine.unlock();
+  };
+  window.addEventListener('pointerdown', onFirstUserGesture, { capture: true });
+  window.addEventListener('keydown', onFirstUserGesture, { capture: true });
 
   const worker = new Worker(new URL('./game/worker.ts', import.meta.url), {
     type: 'module',
@@ -140,6 +189,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
           host.setPaused(true);
         }
       }
+      soundEngine.processSimFrame(
+        frame.meta.tick,
+        frame.meta.fxEvents,
+        hudData?.nextBurstIndex ?? -1,
+        hudData?.matchStatus ?? MATCH_STATUS_ACTIVE,
+      );
     },
     onError(message) {
       hudRef?.showError(message);
@@ -171,6 +226,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
             )
           : createRemoveBuildingCmd(0, 0, APP_CONFIG.localPlayerId, tileX, tileY);
       host.enqueue(cmd);
+      soundEngine.play(tool === 'place' ? 'place' : 'erase');
     },
     onTogglePause() {
       if (hudRef?.isMatchDialogOpen() === true) {
@@ -182,7 +238,25 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     onPlacementFeedback(feedback) {
       hudRef?.setPlacementFeedback(feedback);
     },
+    onPlacementRejected() {
+      soundEngine.play('invalid');
+    },
+    onRelaySevered() {
+      hudRef?.triggerRelaySeveredAlert();
+    },
   });
+  renderer.setShakeEnabled(shakeEnabled);
+
+  const computeNextSeed = (): number => {
+    const nextSeed =
+      (Math.imul(
+        currentSeed ^ APP_CONFIG.seedStepXor,
+        APP_CONFIG.seedStepMul,
+      ) +
+        APP_CONFIG.seedStepAdd) >>>
+      0;
+    return nextSeed || 1;
+  };
 
   const startSession = (presetId: number, seed: number): void => {
     currentPresetId = presetId;
@@ -194,6 +268,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     pendingSeekTick = null;
     pendingWorldDelta = null;
 
+    soundEngine.resetSession();
     hud.showError(null);
     hud.setPlacementFeedback(null);
     hud.resetMatchOverlay();
@@ -206,6 +281,15 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       const paused = host.getTelemetry()?.paused ?? false;
       host.setPaused(!paused);
     },
+    onToggleMute() {
+      soundEngine.unlock();
+      soundEngine.toggleMute();
+    },
+    onToggleShake() {
+      shakeEnabled = !shakeEnabled;
+      writePersistedShakeEnabled(shakeEnabled);
+      renderer.setShakeEnabled(shakeEnabled);
+    },
     onStepOnce() {
       host.stepOnce();
     },
@@ -215,17 +299,13 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       }
     },
     onResetMap() {
-      const nextSeed =
-        (Math.imul(
-          currentSeed ^ APP_CONFIG.seedStepXor,
-          APP_CONFIG.seedStepMul,
-        ) +
-          APP_CONFIG.seedStepAdd) >>>
-        0;
-      startSession(currentPresetId, nextSeed || 1);
+      startSession(currentPresetId, computeNextSeed());
     },
     onRestartMatch() {
       startSession(currentPresetId, currentSeed);
+    },
+    onNewSeedMatch() {
+      startSession(currentPresetId, computeNextSeed());
     },
     onRewindRetry(targetTick) {
       pendingSeekTick = null;
@@ -263,14 +343,21 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
 
   const onWindowKeyDown = (event: KeyboardEvent): void => {
     if (
-      event.code === 'Backquote' &&
-      !event.repeat &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      !isEditableKeyTarget(event.target) &&
-      !hud.isMatchDialogOpen()
+      event.repeat ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      isEditableKeyTarget(event.target)
     ) {
+      return;
+    }
+    if (event.code === 'KeyM') {
+      event.preventDefault();
+      soundEngine.unlock();
+      soundEngine.toggleMute();
+      return;
+    }
+    if (event.code === 'Backquote' && !hud.isMatchDialogOpen()) {
       event.preventDefault();
       hud.toggleDevDrawer();
     }
@@ -280,6 +367,10 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   await renderer.init();
   if (disposed) {
     window.removeEventListener('keydown', onWindowKeyDown);
+    window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
+    window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
+    delete window.__pfAudioProbe;
+    soundEngine.dispose();
     renderer.dispose();
     hud.dispose();
     host.dispose();
@@ -353,8 +444,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       poweredBuildings: latestHud.poweredBuildings,
       drainingBuildings: latestHud.drainingBuildings,
       unpoweredBuildings: latestHud.unpoweredBuildings,
+      buildingsDestroyed: latestHud.buildingsDestroyed,
       wallsBuilt: latestHud.wallsBuilt,
       wallsDestroyed: latestHud.wallsDestroyed,
+      peakIncomePerSec: latestHud.peakIncomePerSec,
+      coreDamageTaken: latestHud.coreDamageTaken,
+      pylonsLost: latestHud.pylonsLost,
       totalKilled: latestHud.totalKilled,
       wave: latestHud.wave,
       waveCount: latestHud.waveCount,
@@ -364,6 +459,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       nextWaveTick: latestHud.nextWaveTick,
       nextBurstTick: latestHud.nextBurstTick,
       nextBurstIndex: latestHud.nextBurstIndex,
+      muted: soundEngine.isMuted(),
+      shakeEnabled,
       rootHash: latestRootHash,
       telemetry: host.getTelemetry(),
     });
@@ -378,10 +475,14 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (disposed) return;
       disposed = true;
       window.removeEventListener('keydown', onWindowKeyDown);
+      window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
+      window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
+      delete window.__pfAudioProbe;
       if (rafId !== 0) {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      soundEngine.dispose();
       hud.dispose();
       renderer.dispose();
       host.dispose();

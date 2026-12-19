@@ -244,13 +244,25 @@ export const FX_KIND_GATLING = 1 as const;
 export const FX_KIND_MORTAR = 2 as const;
 export const FX_KIND_LASER = 3 as const;
 export const FX_KIND_ARC = 4 as const;
+export const FX_KIND_KILL_POP = 5 as const;
+export const FX_KIND_BUILDING_HIT = 6 as const;
+export const FX_KIND_BUILDING_DESTROYED = 7 as const;
+export const FX_KIND_CORE_HIT = 8 as const;
+export const FX_KIND_PYLON_SEVERED = 9 as const;
+export const FX_KIND_WAVE_BURST = 10 as const;
 
 export type FxKindId =
   | typeof FX_KIND_PULSE
   | typeof FX_KIND_GATLING
   | typeof FX_KIND_MORTAR
   | typeof FX_KIND_LASER
-  | typeof FX_KIND_ARC;
+  | typeof FX_KIND_ARC
+  | typeof FX_KIND_KILL_POP
+  | typeof FX_KIND_BUILDING_HIT
+  | typeof FX_KIND_BUILDING_DESTROYED
+  | typeof FX_KIND_CORE_HIT
+  | typeof FX_KIND_PYLON_SEVERED
+  | typeof FX_KIND_WAVE_BURST;
 
 export const FX_KIND_IDS = [
   FX_KIND_PULSE,
@@ -258,6 +270,12 @@ export const FX_KIND_IDS = [
   FX_KIND_MORTAR,
   FX_KIND_LASER,
   FX_KIND_ARC,
+  FX_KIND_KILL_POP,
+  FX_KIND_BUILDING_HIT,
+  FX_KIND_BUILDING_DESTROYED,
+  FX_KIND_CORE_HIT,
+  FX_KIND_PYLON_SEVERED,
+  FX_KIND_WAVE_BURST,
 ] as const satisfies readonly FxKindId[];
 
 export const CMD_PLACE_BUILDING = 1 as const;
@@ -817,6 +835,25 @@ export const COMBAT_TUNING = {
   minMeleeDamage: 1,
   /** Maximum transient FX events emitted per tick (caps render side-channel). */
   maxFxEventsPerTick: 256,
+  /** Reserved FX slots per tick guaranteed for critical alerts (CORE_HIT/PYLON_SEVERED/WAVE_BURST). */
+  reservedCriticalFxSlots: 32,
+  /** Per-tick FX emit cap for turret shots (pulse/gatling/mortar/laser/arc). */
+  maxTurretFxPerTick: 160,
+  /** Per-tick FX emit cap for enemy death pops. */
+  maxKillPopFxPerTick: 24,
+  /** Per-tick FX emit cap for melee building hit sparks (prevents starving turrets/alerts). */
+  maxBuildingHitFxPerTick: 16,
+  /** Per-tick FX emit cap for non-pylon building destruction shockwaves. */
+  maxBuildingDestroyedFxPerTick: 12,
+  /** Per-tick FX emit cap for critical alerts (CORE_HIT/PYLON_SEVERED/WAVE_BURST). */
+  maxCriticalFxPerTick: 32,
+  /** Transient visual lifetimes in 20 Hz ticks for combat juice FX events. */
+  killPopFxDurationTicks: 5,
+  buildingHitFxDurationTicks: 4,
+  buildingDestroyedFxDurationTicks: 8,
+  coreHitFxDurationTicks: 10,
+  pylonSeveredFxDurationTicks: 10,
+  waveBurstFxDurationTicks: 12,
   /** Pre-allocated scratch buffer capacity for AoE splash spatial queries. */
   maxSplashScratch: 64,
   /** Pre-allocated visited-ID scratch buffer capacity for Arc chain lightning. */

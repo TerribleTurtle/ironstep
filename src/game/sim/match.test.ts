@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { firstDivergingSubsystem, hashesEqual } from '../../engine/sim/hash.ts';
-import { UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
+import { FX_STRIDE_I32, UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
 import {
+  BUILDING_EXTRACTOR,
   BUILDING_PYLON,
   BUILDING_TURRET_ARC,
   BUILDING_TURRET_GATLING,
@@ -9,6 +10,14 @@ import {
   BUILDING_TURRET_MORTAR,
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  COMBAT_TUNING,
+  FX_KIND_BUILDING_DESTROYED,
+  FX_KIND_BUILDING_HIT,
+  FX_KIND_CORE_HIT,
+  FX_KIND_KILL_POP,
+  FX_KIND_PULSE,
+  FX_KIND_PYLON_SEVERED,
+  FX_KIND_WAVE_BURST,
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
@@ -16,6 +25,7 @@ import {
   SPAWN_FRONT_EDGES,
   STANDARD_CONFIG,
   TILE_OPEN,
+  TILE_ORE_RICH,
   UNIT_KIND_BREAKER,
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
@@ -31,7 +41,7 @@ import {
   getWavePhaseForTick,
 } from './config.ts';
 import type { PlaceableBuildingId, SwarmCommand, SwarmSimConfig } from './config.ts';
-import { rebuildTopology } from './state.ts';
+import { pushFxEvent, rebuildTopology, resetTickFx } from './state.ts';
 import { SwarmSim, createSwarmSim } from './swarmSim.ts';
 
 interface DefensePlacement {
@@ -421,5 +431,133 @@ describe('Wave 2.1c declarative 5-minute Wave Director & match loop', () => {
       MATCH_FIXTURES.matchStatusScalarIndex * MATCH_FIXTURES.scalarByteStride;
     view.setUint32(matchStatusOffset, MATCH_FIXTURES.corruptMatchStatus, true);
     expect(() => new SwarmSim().deserialize(badStatus)).toThrow(/matchStatus/i);
+  });
+
+  it('enforces priority-budgeted combat FX and wires v5 scorecard metrics (peakIncomePerSec, coreDamageTaken, pylonsLost)', () => {
+    const sim = createSwarmSim();
+    const config: SwarmSimConfig = {
+      ...STANDARD_CONFIG,
+      startingCredits: 2000,
+      coreMaxHp: 200,
+      waveDirectorEnabled: true,
+    };
+    sim.init(0x22c001, config);
+    clearCoreRing(sim);
+    const st = sim.getState();
+    const cx = st.coreTileX;
+    const cy = st.coreTileY;
+
+    // 1. Priority FX budgeting: flooding BUILDING_HIT and turret shots never starves reserved critical alerts
+    resetTickFx(st);
+    for (let i = 0; i < COMBAT_TUNING.maxFxEventsPerTick * 2; i++) {
+      pushFxEvent(st, FX_KIND_BUILDING_HIT, 0, 0, 0, 0, 0);
+    }
+    expect(st.fxBuildingHitCount).toBe(COMBAT_TUNING.maxBuildingHitFxPerTick);
+
+    for (let i = 0; i < COMBAT_TUNING.maxFxEventsPerTick * 2; i++) {
+      pushFxEvent(st, FX_KIND_PULSE, 0, 0, 0, 0, 0);
+    }
+    expect(st.fxTurretCount).toBe(COMBAT_TUNING.maxTurretFxPerTick);
+
+    for (let i = 0; i < 64; i++) {
+      pushFxEvent(st, FX_KIND_KILL_POP, 0, 0, 0, 0, 0);
+      pushFxEvent(st, FX_KIND_BUILDING_DESTROYED, 0, 0, 0, 0, 0);
+    }
+    expect(st.fxKillPopCount).toBe(COMBAT_TUNING.maxKillPopFxPerTick);
+    expect(st.fxBuildingDestroyedCount).toBe(COMBAT_TUNING.maxBuildingDestroyedFxPerTick);
+    expect(st.fxCount).toBeLessThanOrEqual(
+      COMBAT_TUNING.maxFxEventsPerTick - COMBAT_TUNING.reservedCriticalFxSlots,
+    );
+
+    // Critical alerts still fit cleanly inside reserved slots even when non-critical categories are saturated
+    expect(pushFxEvent(st, FX_KIND_CORE_HIT, 1, 2, 3, 4, 5)).toBe(true);
+    expect(pushFxEvent(st, FX_KIND_PYLON_SEVERED, 1, 2, 3, 4, 5)).toBe(true);
+    expect(pushFxEvent(st, FX_KIND_WAVE_BURST, 1, 2, 3, 4, 5)).toBe(true);
+    expect(st.fxCriticalCount).toBe(3);
+
+    // 2. peakIncomePerSec retains historical high-water mark even after Extractor removal
+    const oreX = cx + 4;
+    const oreY = cy;
+    st.tiles[oreY * st.width + oreX] = TILE_ORE_RICH;
+    rebuildTopology(st);
+
+    sim.step(1, [
+      createPlaceBuildingCmd(1, 1, MATCH_FIXTURES.playerId, oreX, oreY, BUILDING_EXTRACTOR),
+    ]);
+    const expectedPeak = config.passiveIncomePerSec + 10;
+    expect(st.incomePerSec).toBe(expectedPeak);
+    expect(st.peakIncomePerSec).toBe(expectedPeak);
+
+    sim.step(2, [createRemoveBuildingCmd(2, 1, MATCH_FIXTURES.playerId, oreX, oreY)]);
+    expect(st.incomePerSec).toBe(config.passiveIncomePerSec);
+    expect(st.peakIncomePerSec).toBe(expectedPeak);
+
+    // 3. Player-erased pylon does NOT increment pylonsLost; enemy-destroyed pylon DOES + emits FX_KIND_PYLON_SEVERED
+    const pylonX = cx + 5;
+    const pylonY = cy;
+    sim.step(3, [
+      createPlaceBuildingCmd(3, 1, MATCH_FIXTURES.playerId, pylonX, pylonY, BUILDING_PYLON),
+    ]);
+    sim.step(4, [createRemoveBuildingCmd(4, 1, MATCH_FIXTURES.playerId, pylonX, pylonY)]);
+    expect(st.pylonsLost).toBe(0);
+
+    sim.step(5, [
+      createPlaceBuildingCmd(5, 1, MATCH_FIXTURES.playerId, pylonX, pylonY, BUILDING_PYLON),
+      createPlaceBuildingCmd(5, 2, MATCH_FIXTURES.playerId, cx - 4, cy, BUILDING_TURRET_LASER),
+      createSpawnSwarmCmd(5, 3, MATCH_FIXTURES.playerId, 30, pylonX + 1, pylonY, UNIT_KIND_RUNNER),
+      createSpawnSwarmCmd(5, 4, MATCH_FIXTURES.playerId, 10, cx - 6, cy, UNIT_KIND_SWARMER),
+    ]);
+
+    let sawKillPop = false;
+    let sawPylonSevered = false;
+    let sawCoreHit = false;
+    const renderBuf = new ArrayBuffer(config.maxUnits * UNIT_STRIDE_BYTES);
+
+    for (let t = 6; t <= 220; t++) {
+      sim.step(t, []);
+      const meta = sim.packRenderFrame(renderBuf, 0);
+      const fx = meta.fxEvents;
+      if (fx !== null && fx !== undefined) {
+        for (let off = 0; off + FX_STRIDE_I32 <= fx.length; off += FX_STRIDE_I32) {
+          const k = fx[off];
+          if (k === FX_KIND_KILL_POP) sawKillPop = true;
+          if (k === FX_KIND_PYLON_SEVERED) sawPylonSevered = true;
+          if (k === FX_KIND_CORE_HIT) sawCoreHit = true;
+        }
+      }
+      if (st.matchStatus === MATCH_STATUS_DEFEAT) break;
+    }
+
+    expect(sawKillPop).toBe(true);
+    expect(sawPylonSevered).toBe(true);
+    expect(sawCoreHit).toBe(true);
+    expect(st.pylonsLost).toBeGreaterThanOrEqual(1);
+    expect(st.coreDamageTaken).toBe(config.coreMaxHp);
+
+    // 4. Snapshot v5 round-trip preserves all 3 scorecard metrics identically
+    const snap = sim.serialize();
+    const restored = new SwarmSim();
+    restored.deserialize(snap);
+    expect(firstDivergingSubsystem(sim.hash(), restored.hash())).toBeNull();
+    expect(restored.getState().peakIncomePerSec).toBe(expectedPeak);
+    expect(restored.getState().pylonsLost).toBe(st.pylonsLost);
+    expect(restored.getState().coreDamageTaken).toBe(config.coreMaxHp);
+
+    // 5. Wave burst emits FX_KIND_WAVE_BURST at triggerTick 600
+    const burstSim = createSwarmSim();
+    burstSim.init(0x22c002, STANDARD_CONFIG);
+    const firstBurstTick = WAVE_SPAWN_BURSTS[0]?.triggerTick ?? 600;
+    let sawWaveBurst = false;
+    for (let t = 1; t <= firstBurstTick; t++) {
+      burstSim.step(t, []);
+    }
+    const burstMeta = burstSim.packRenderFrame(renderBuf, 0);
+    const bFx = burstMeta.fxEvents;
+    if (bFx !== null && bFx !== undefined) {
+      for (let off = 0; off + FX_STRIDE_I32 <= bFx.length; off += FX_STRIDE_I32) {
+        if (bFx[off] === FX_KIND_WAVE_BURST) sawWaveBurst = true;
+      }
+    }
+    expect(sawWaveBurst).toBe(true);
   });
 });

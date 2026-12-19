@@ -31,7 +31,9 @@ import {
 } from '../sim/config.ts';
 import {
   TILE_PX,
+  allocateFxRingSlot,
   computeOffscreenEdgeArrow,
+  computeTraumaShakeOffset,
   createArchetypeAtlasTextures,
   createMultiArchetypeParticleContainers,
   createPreallocatedParticleContainer,
@@ -42,6 +44,7 @@ import {
   BUILDING_THEMES,
   CURSOR_THEME,
   FX_THEMES,
+  JUICE_THEME,
   RENDER_TIMING,
   TELEGRAPH_THEME,
   TILE_THEMES,
@@ -382,5 +385,37 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(hexColorToNumber('#38bdf8')).toBe(0x38bdf8);
     expect(CURSOR_THEME.placeUnpoweredColor).toBe(0xf59e0b);
     expect(TELEGRAPH_THEME.activeRingColor).toBe(0xf43f5e);
+  });
+
+  it('allocates saturated FX slots via a circular ring cursor and computes trauma^2 shake cleanly', () => {
+    const validRenderKinds = new Set(['bolt', 'beam', 'arc', 'mortar', 'ring', 'burst']);
+    for (const fxId of FX_KIND_IDS) {
+      expect(validRenderKinds.has(FX_THEMES[fxId].renderKind)).toBe(true);
+    }
+
+    // Linear fill up to capacity, then circular round-robin eviction (never stuck on slot 0)
+    let active = 0;
+    let cursor = 0;
+    const cap = 4;
+    const slots: number[] = [];
+    for (let i = 0; i < 10; i++) {
+      const alloc = allocateFxRingSlot(active, cursor, cap);
+      slots.push(alloc.slot);
+      active = alloc.nextActiveCount;
+      cursor = alloc.nextRingCursor;
+    }
+    expect(slots).toEqual([0, 1, 2, 3, 0, 1, 2, 3, 0, 1]);
+    expect(active).toBe(cap);
+
+    // Trauma shake respects enabled=false (reduced-motion / toggle) and quadratic trauma^2 scaling
+    expect(computeTraumaShakeOffset(1.0, 123, false)).toEqual({ dx: 0, dy: 0 });
+    expect(computeTraumaShakeOffset(0, 123, true)).toEqual({ dx: 0, dy: 0 });
+
+    const half = computeTraumaShakeOffset(0.5, 417, true, JUICE_THEME.maxShakeOffsetPx);
+    const full = computeTraumaShakeOffset(1.0, 417, true, JUICE_THEME.maxShakeOffsetPx);
+    expect(full.dx).toBeCloseTo(half.dx * 4, 5);
+    expect(full.dy).toBeCloseTo(half.dy * 4, 5);
+    expect(Math.abs(full.dx)).toBeLessThanOrEqual(JUICE_THEME.maxShakeOffsetPx);
+    expect(Math.abs(full.dy)).toBeLessThanOrEqual(JUICE_THEME.maxShakeOffsetPx);
   });
 });

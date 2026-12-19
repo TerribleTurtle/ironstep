@@ -688,23 +688,75 @@
         display: block;
       }
 
-      /* --- Native Victory / Defeat Modal Dialog --- */
+      .pf-relay-alert {
+        pointer-events: none;
+        display: none;
+        align-self: center;
+        padding: 5px 14px;
+        border-radius: 999px;
+        background: rgba(69, 26, 3, 0.94);
+        border: 1px solid rgba(245, 158, 11, 0.82);
+        color: #fef3c7;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+        user-select: none;
+      }
+
+      .pf-relay-alert[data-visible='true'] {
+        display: inline-flex;
+        align-items: center;
+      }
+
+      .pf-btn-mute[aria-pressed='true'] {
+        background: rgba(244, 63, 94, 0.2);
+        border-color: rgba(244, 63, 94, 0.65);
+        color: #ffe4e6;
+        box-shadow: inset 0 0 0 1px rgba(244, 63, 94, 0.45);
+      }
+
+      /* --- Native Victory / Defeat Modal Dialog (top-layer @starting-style transition) --- */
       .pf-match-dialog {
         pointer-events: auto;
         padding: 24px 28px;
-        max-inline-size: min(460px, calc(100vw - 32px));
+        max-inline-size: min(520px, calc(100vw - 32px));
         inline-size: 100%;
         border-radius: 14px;
         border: 1px solid var(--panel-border);
-        background: rgba(11, 17, 29, 0.96);
+        background: rgba(11, 17, 29, 0.97);
         color: var(--text-primary);
         box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+        opacity: 0;
+        transition-property: opacity, transform, display, overlay;
+        transition-duration: 220ms;
+        transition-timing-function: var(--ease-out);
+        transition-behavior: allow-discrete;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .pf-match-dialog {
+          transform: translateY(8px) scale(0.96);
+        }
       }
 
       .pf-match-dialog[open] {
         display: flex;
         flex-direction: column;
         gap: 14px;
+        opacity: 1;
+
+        @starting-style {
+          opacity: 0;
+        }
+
+        @media (prefers-reduced-motion: no-preference) {
+          transform: translateY(0) scale(1);
+
+          @starting-style {
+            transform: translateY(8px) scale(0.96);
+          }
+        }
       }
 
       .pf-match-dialog:modal {
@@ -712,10 +764,29 @@
       }
 
       .pf-match-dialog::backdrop {
-        background: rgba(4, 8, 16, 0.72);
-        backdrop-filter: blur(4px);
+        background-color: rgba(4, 8, 16, 0);
         overflow: hidden;
         overscroll-behavior: contain;
+        transition-property: background-color, display, overlay;
+        transition-duration: 220ms;
+        transition-timing-function: var(--ease-out);
+        transition-behavior: allow-discrete;
+      }
+
+      .pf-match-dialog[open]::backdrop {
+        background-color: rgba(4, 8, 16, 0.72);
+        backdrop-filter: blur(4px);
+
+        @starting-style {
+          background-color: rgba(4, 8, 16, 0);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .pf-match-dialog,
+        .pf-match-dialog::backdrop {
+          transition-duration: 90ms;
+        }
       }
 
       .pf-match-dialog[data-outcome='victory'] {
@@ -757,6 +828,10 @@
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 10px 16px;
+      }
+
+      .pf-match-stat-wide {
+        grid-column: 1 / -1;
       }
 
       .pf-match-stat {
@@ -835,7 +910,8 @@
         }
 
         .pf-wave-countdown[data-urgent='true'],
-        .pf-placement-badge {
+        .pf-placement-badge,
+        .pf-relay-alert {
           background: Canvas;
           color: CanvasText;
           border: 2px solid Highlight;

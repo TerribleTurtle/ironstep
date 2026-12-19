@@ -5,14 +5,14 @@
  * Connects to headless Chrome/Edge over standard Chrome DevTools Protocol (CDP)
  * using only Node built-ins (no extra npm dependencies) and verifies pixel-truth
  * invariants across DPR 1.0, 1.5, and 2.0, zoom, pan, dynamic resize, and rewind:
- *   1. Zero console errors, uncaught page exceptions, or >=400 network responses
- *   2. Core visibly centered at viewport center on startup across DPRs
- *   3. Wave 1 Calm 5:00 timer HUD, 8-button build hotbar & toggleable Dev telemetry drawer
+ *   1. Zero console errors, uncaught page exceptions, >=400 network responses, or Chrome Audits issues
+ *   2. Core visibly centered at viewport center & Spawn Portal beacons rendered on startup across DPRs
+ *   3. Wave 1 Calm 5:00 timer + directional forecast HUD, 8-button hotbar, Mute/Shake/Dev toggles & Web Audio peak probe
  *   4. All 3 enemy archetypes visibly rendered on canvas (catches ParticleContainer upload bugs)
- *   5. Left-click places a wall and right-click erases it at the EXACT clicked CSS coordinate
+ *   5. Left-click places a wall, right-click erases it at the EXACT clicked CSS coordinate, and invalid/power previews match
  *   6. Relay Pylon BFS power-link HUD/pixels, wheel-zoom cursor anchoring, WASD pan & resize
  *   7. Rewind scrubber visually removes placed walls and Branch Here bumps branchId
- *   8. Live turret fire/kills + emerald FX, followed by Core breach -> Defeat modal -> Play Again
+ *   8. Live turret fire/kills + emerald FX, Core breach -> 7-metric Defeat scorecard, modal Tab focus-trap, Retry Same Seed / New Seed & JSHeapUsedSize stability
  *
  * Usage:
  *   npm run test:browser
@@ -530,6 +530,35 @@ async function readHud(cdp) {
       const dialogOpen = dialog instanceof HTMLDialogElement ? dialog.open : false;
       const dialogOutcome = dialog?.getAttribute('data-outcome') ?? '';
       const dialogTitle = document.getElementById('pf-match-title')?.textContent?.trim() ?? '';
+      const dialogStats = {};
+      if (dialog) {
+        for (const stat of dialog.querySelectorAll('.pf-match-stat')) {
+          const dt = stat.querySelector('dt')?.textContent?.trim() ?? '';
+          const dd = stat.querySelector('dd')?.textContent?.trim() ?? '';
+          if (dt) dialogStats[dt] = dd;
+        }
+      }
+      const dialogButtons = dialog
+        ? Array.from(dialog.querySelectorAll('.pf-match-actions button')).map(
+            (b) => (b.textContent ?? '').trim(),
+          )
+        : [];
+      const activeEl = document.activeElement;
+      const activeInDialog =
+        dialog instanceof HTMLDialogElement && activeEl !== null ? dialog.contains(activeEl) : false;
+      const activeEscapedToPage =
+        activeEl !== null &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement &&
+        !activeInDialog;
+      const activeText = activeEl instanceof HTMLElement ? (activeEl.textContent ?? '').trim() : '';
+      const muteBtn = document.querySelector('button.pf-btn-mute');
+      const shakeBtn = document.querySelector('button.pf-btn-shake');
+      const mutePressed = muteBtn?.getAttribute('aria-pressed') === 'true';
+      const shakePressed = shakeBtn?.getAttribute('aria-pressed') === 'true';
+      const timelineText = document.querySelector('.pf-timeline-title .pf-metric-value')?.textContent ?? '';
+      const seedMatch = /Seed\\s+(\\d+)/.exec(timelineText);
+      const devSeed = seedMatch ? seedMatch[1] : '';
       const hasMainLandmark = document.querySelectorAll('main').length === 1;
       const pauseBtn = Array.from(document.querySelectorAll('button')).find(b => {
         const txt = (b.textContent ?? '').trim();
@@ -561,6 +590,14 @@ async function readHud(cdp) {
         dialogOpen,
         dialogOutcome,
         dialogTitle,
+        dialogStats,
+        dialogButtons,
+        activeInDialog,
+        activeEscapedToPage,
+        activeText,
+        mutePressed,
+        shakePressed,
+        devSeed,
         hasMainLandmark,
         pauseHasAriaPressed,
       };
@@ -611,6 +648,48 @@ async function waitForDevTick(cdp, minTick) {
 async function capturePng(cdp) {
   const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
   return decodePng(Buffer.from(data, 'base64'));
+}
+
+async function readJsHeapUsedBytes(cdp) {
+  try {
+    await cdp.send('HeapProfiler.collectGarbage');
+  } catch {
+    // HeapProfiler may be unavailable; continue with Performance.getMetrics
+  }
+  const { metrics } = await cdp.send('Performance.getMetrics');
+  const entry = (metrics ?? []).find((m) => m.name === 'JSHeapUsedSize');
+  return typeof entry?.value === 'number' ? entry.value : 0;
+}
+
+async function pressKey(cdp, key, code, windowsVirtualKeyCode) {
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key,
+    code,
+    windowsVirtualKeyCode,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key,
+    code,
+    windowsVirtualKeyCode,
+  });
+}
+
+async function clickSelectorTrusted(cdp, selector) {
+  const rect = await evalJs(
+    cdp,
+    `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+    })()`,
+  );
+  if (!rect) {
+    throw new Error(`Element "${selector}" not found for trusted click`);
+  }
+  await mouseClick(cdp, rect.x, rect.y, 'left');
 }
 
 async function clickButtonByPrefix(cdp, prefix) {
@@ -797,6 +876,104 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   check(
     !initialHud.pauseHasAriaPressed,
     'Expected dynamic Pause/Play button not to combine changing label with aria-pressed',
+  );
+  check(
+    !initialHud.mutePressed && initialHud.shakePressed,
+    `Expected default Mute=false & Shake=true toggles on startup, got mute=${initialHud.mutePressed} shake=${initialHud.shakePressed}`,
+  );
+
+  // 1c. Verify Mute (M hotkey + button + localStorage), Shake toggle & Web Audio digital signal probe
+  await clickSelectorTrusted(cdp, 'button.pf-btn-shake');
+  await waitFrames(cdp, 2);
+  const shakeOffHud = await readHud(cdp);
+  check(
+    !shakeOffHud.shakePressed,
+    'Expected Shake button aria-pressed="false" after clicking Shake toggle',
+  );
+  await clickSelectorTrusted(cdp, 'button.pf-btn-shake');
+  await waitFrames(cdp, 2);
+  const shakeOnHud = await readHud(cdp);
+  check(
+    shakeOnHud.shakePressed,
+    'Expected Shake button aria-pressed="true" after re-enabling Shake toggle',
+  );
+
+  // Probe digital audio signal after real user gesture (clicking Shake above unlocked AudioContext)
+  const audioProbe = await evalJs(
+    cdp,
+    `(async () => {
+      const probe = window.__pfAudioProbe;
+      if (!probe) return { available: false };
+      const triggered1 = probe.triggerProbeCue();
+      await new Promise(r => setTimeout(r, 45));
+      let peakUnmuted = 0;
+      for (let i = 0; i < 6; i++) {
+        peakUnmuted = Math.max(peakUnmuted, probe.samplePeak());
+        await new Promise(r => setTimeout(r, 12));
+      }
+      return {
+        available: true,
+        state: probe.getState(),
+        triggered1,
+        peakUnmuted,
+      };
+    })()`,
+  );
+  check(
+    audioProbe.available && audioProbe.state === 'running',
+    `Expected Web Audio AudioContext running after user gesture [dpr=${dpr}], got ${JSON.stringify(audioProbe)}`,
+  );
+  check(
+    audioProbe.triggered1 && audioProbe.peakUnmuted > 0.001,
+    `Expected unmuted Web Audio digital signal peak > 0.001 [dpr=${dpr}], got ${JSON.stringify(audioProbe)}`,
+  );
+
+  // Press M hotkey to mute -> aria-pressed="true", localStorage persisted, digital peak === 0
+  await pressKey(cdp, 'm', 'KeyM', 77);
+  await waitFrames(cdp, 2);
+  const mutedHud = await readHud(cdp);
+  const mutedCheck = await evalJs(
+    cdp,
+    `(async () => {
+      await new Promise(r => setTimeout(r, 110));
+      const probe = window.__pfAudioProbe;
+      const blocked = probe ? probe.triggerProbeCue() : false;
+      const peakMuted = probe ? probe.samplePeak() : -1;
+      const stored = window.localStorage.getItem('pylonfall.audio.muted');
+      return { blocked, peakMuted, stored };
+    })()`,
+  );
+  check(
+    mutedHud.mutePressed && mutedCheck.stored === '1',
+    `Expected M hotkey to set Mute aria-pressed="true" and persist localStorage="1", got pressed=${mutedHud.mutePressed} stored="${mutedCheck.stored}"`,
+  );
+  check(
+    !mutedCheck.blocked && mutedCheck.peakMuted <= 0.0005,
+    `Expected muted Web Audio digital silence (<=0.0005) [dpr=${dpr}], got ${JSON.stringify(mutedCheck)}`,
+  );
+
+  // Unmute via Mute button -> aria-pressed="false" and signal restores > 0.001
+  await clickButtonByPrefix(cdp, 'Mute');
+  await waitFrames(cdp, 2);
+  const unmutedCheck = await evalJs(
+    cdp,
+    `(async () => {
+      await new Promise(r => setTimeout(r, 40));
+      const probe = window.__pfAudioProbe;
+      const triggered2 = probe ? probe.triggerProbeCue() : false;
+      await new Promise(r => setTimeout(r, 35));
+      let peakRestored = 0;
+      for (let i = 0; i < 6; i++) {
+        peakRestored = Math.max(peakRestored, probe ? probe.samplePeak() : 0);
+        await new Promise(r => setTimeout(r, 12));
+      }
+      return { triggered2, peakRestored };
+    })()`,
+  );
+  const unmutedHud = await readHud(cdp);
+  check(
+    !unmutedHud.mutePressed && unmutedCheck.triggered2 && unmutedCheck.peakRestored > 0.001,
+    `Expected unmuting via Mute button to restore audio peak > 0.001 [dpr=${dpr}], got pressed=${unmutedHud.mutePressed} check=${JSON.stringify(unmutedCheck)}`,
   );
 
   await clickButtonByPrefix(cdp, 'Dev');
@@ -1342,7 +1519,8 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       `Expected visible turret/bolt emerald pixels near combat frontline, found ${maxPulseFxPx}`,
     );
 
-    // 5c. Live Defeat overlay flow: overwhelm Core -> native <dialog> opens -> Play Again resets cleanly
+    // 5c. Live Defeat overlay scorecard, native modal Tab focus-trap, Retry Same Seed, New Seed & JSHeapUsedSize check
+    const heapBeforeDefeat = await readJsHeapUsedBytes(cdp);
     await mouseClick(cdp, pulsePt.x, pulsePt.y, 'right');
     await mouseClick(cdp, mortarPt.x, mortarPt.y, 'right');
     await clickButtonByPrefix(cdp, '+5k');
@@ -1360,14 +1538,95 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       `Expected Defeat modal dialog after Core breach (open=${defeatHud.dialogOpen}, outcome="${defeatHud.dialogOutcome}", title="${defeatHud.dialogTitle}", state="${defeatHud.state}")`,
     );
     if (defeatHud.dialogOpen) {
-      await clickButtonByPrefix(cdp, 'Play Again');
+      const expectedStats = [
+        'Time Survived',
+        'Wave Reached',
+        'Core HP Left',
+        'Enemies Defeated',
+        'Peak Income/s',
+        'Buildings / Pylons Lost',
+        'Map Seed',
+      ];
+      for (const statLabel of expectedStats) {
+        const val = defeatHud.dialogStats[statLabel] ?? '';
+        check(
+          val.length > 0 && val !== '—',
+          `Expected Defeat scorecard stat "${statLabel}" populated, got "${val}"`,
+        );
+      }
+      const expectedButtons = [
+        'Retry Same Seed',
+        'New Seed',
+        'Rewind 15s & Retry',
+        'Continue Sandbox',
+      ];
+      check(
+        expectedButtons.every((lbl) => defeatHud.dialogButtons.includes(lbl)),
+        `Expected all 4 scorecard action buttons ${JSON.stringify(expectedButtons)}, got ${JSON.stringify(defeatHud.dialogButtons)}`,
+      );
+      check(
+        defeatHud.activeInDialog && defeatHud.activeText === 'Retry Same Seed',
+        `Expected Defeat modal autofocus on "Retry Same Seed", got inDialog=${defeatHud.activeInDialog} active="${defeatHud.activeText}"`,
+      );
+
+      // Verify native modal Tab focus-trap: page behind <dialog:modal> stays strictly inert
+      // (focus never escapes to background HUD controls) and cycles across all 4 modal buttons
+      const seenFocusedButtons = new Set([defeatHud.activeText]);
+      let focusEscapedToPage = false;
+      for (let tabStep = 0; tabStep < 8; tabStep++) {
+        await pressKey(cdp, 'Tab', 'Tab', 9);
+        await waitFrames(cdp, 1);
+        const tabHud = await readHud(cdp);
+        if (tabHud.activeEscapedToPage) {
+          focusEscapedToPage = true;
+          break;
+        }
+        if (tabHud.activeInDialog && tabHud.activeText) {
+          seenFocusedButtons.add(tabHud.activeText);
+        }
+      }
+      check(
+        !focusEscapedToPage && seenFocusedButtons.size >= 4,
+        `Expected modal Tab focus-trap to keep background inert and visit all 4 dialog buttons, escapedToPage=${focusEscapedToPage} visited=${JSON.stringify([...seenFocusedButtons])}`,
+      );
+
+      const originalSeed = defeatHud.dialogStats['Map Seed'] ?? '';
+
+      // Click Retry Same Seed -> closes modal, restarts Wave 1 LIVE with the exact same seed
+      await clickButtonByPrefix(cdp, 'Retry Same Seed');
       await waitForSimReady(cdp, 2);
+      await setDevDrawer(cdp, true);
       const restartedHud = await readHud(cdp);
+      await setDevDrawer(cdp, false);
       check(
         !restartedHud.dialogOpen &&
           restartedHud.state === 'LIVE' &&
           restartedHud.waveBadge.includes('WAVE 1/5'),
-        `Expected Play Again to close Defeat dialog and restart Wave 1 LIVE (open=${restartedHud.dialogOpen}, state="${restartedHud.state}", wave="${restartedHud.waveBadge}")`,
+        `Expected Retry Same Seed to close Defeat dialog and restart Wave 1 LIVE (open=${restartedHud.dialogOpen}, state="${restartedHud.state}", wave="${restartedHud.waveBadge}")`,
+      );
+      check(
+        originalSeed.length > 0 && restartedHud.devSeed === originalSeed,
+        `Expected Retry Same Seed to preserve seed "${originalSeed}", got "${restartedHud.devSeed}"`,
+      );
+
+      // Verify New Seed action changes seed cleanly
+      await setDevDrawer(cdp, true);
+      await clickButtonByPrefix(cdp, 'New Seed');
+      await waitForSimReady(cdp, 2);
+      const newSeedHud = await readHud(cdp);
+      await setDevDrawer(cdp, false);
+      check(
+        newSeedHud.devSeed.length > 0 && newSeedHud.devSeed !== originalSeed,
+        `Expected New Seed to generate a fresh seed differing from "${originalSeed}", got "${newSeedHud.devSeed}"`,
+      );
+
+      // Verify JSHeapUsedSize does not regress unboundedly across full match restart cycles
+      const heapAfterRestart = await readJsHeapUsedBytes(cdp);
+      const heapDeltaMb = (heapAfterRestart - heapBeforeDefeat) / (1024 * 1024);
+      const heapTotalMb = heapAfterRestart / (1024 * 1024);
+      check(
+        heapAfterRestart > 0 && heapDeltaMb <= 40 && heapTotalMb <= 220,
+        `Expected bounded JSHeapUsedSize across restarts (before=${(heapBeforeDefeat / (1024 * 1024)).toFixed(1)}MB, after=${heapTotalMb.toFixed(1)}MB, delta=${heapDeltaMb.toFixed(1)}MB)`,
       );
     }
   }
@@ -1441,6 +1700,7 @@ async function main() {
   const consoleErrors = [];
   const pageExceptions = [];
   const failedResponses = [];
+  const auditIssues = [];
 
   try {
     chrome = await startHeadlessChrome();
@@ -1450,6 +1710,20 @@ async function main() {
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
+    await cdp.send('Performance.enable');
+    await cdp.send('Audits.enable');
+    try {
+      await cdp.send('HeapProfiler.enable');
+    } catch {
+      // Optional in restricted CDP builds
+    }
+
+    cdp.on('Audits.issueAdded', (params) => {
+      const issue = params.issue;
+      if (issue) {
+        auditIssues.push(`${issue.code ?? 'UnknownIssue'}: ${JSON.stringify(issue.details ?? {})}`);
+      }
+    });
 
     cdp.on('Runtime.consoleAPICalled', (params) => {
       if (params.type === 'error') {
@@ -1538,13 +1812,17 @@ async function main() {
       console.error(`[FAIL] Failed HTTP responses (${failedResponses.length}):`, failedResponses);
       totalFailures += failedResponses.length;
     }
+    if (auditIssues.length > 0) {
+      console.error(`[FAIL] Chrome Audits issues (${auditIssues.length}):`, auditIssues);
+      totalFailures += auditIssues.length;
+    }
 
     if (totalFailures > 0) {
       console.error(`\nBrowser verification FAILED with ${totalFailures} issue(s).`);
       process.exitCode = 1;
     } else {
       console.log(
-        '\nBrowser verification PASSED (0 console errors, 0 failed requests, pixel-aligned across DPR 1.0/1.5/2.0, zoom, pan, resize, rewind).',
+        '\nBrowser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, audio/shake/modal Tab trap/JSHeapUsedSize verified across DPR 1.0/1.5/2.0).',
       );
     }
   } finally {

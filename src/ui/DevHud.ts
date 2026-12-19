@@ -3,7 +3,7 @@ import type {
   PaintToolMode,
   PlacementFeedbackState,
 } from '../game/render/pixiRenderer.ts';
-import { BUILDING_THEMES } from '../game/render/theme.ts';
+import { BUILDING_THEMES, JUICE_THEME } from '../game/render/theme.ts';
 import {
   BUILDING_DEFS,
   MATCH_CONFIG,
@@ -37,10 +37,13 @@ const HUD_CONFIG = {
 
 export interface DevHudCallbacks {
   readonly onTogglePause: () => void;
+  readonly onToggleMute: () => void;
+  readonly onToggleShake: () => void;
   readonly onStepOnce: () => void;
   readonly onSelectPreset: (presetId: number) => void;
   readonly onResetMap: () => void;
   readonly onRestartMatch: () => void;
+  readonly onNewSeedMatch: () => void;
   readonly onRewindRetry: (targetTick: number) => void;
   readonly onSpawnUnits: (count: number) => void;
   readonly onClearUnits: () => void;
@@ -67,8 +70,12 @@ export interface DevHudSnapshot {
   readonly poweredBuildings: number;
   readonly drainingBuildings: number;
   readonly unpoweredBuildings: number;
+  readonly buildingsDestroyed: number;
   readonly wallsBuilt: number;
   readonly wallsDestroyed: number;
+  readonly peakIncomePerSec: number;
+  readonly coreDamageTaken: number;
+  readonly pylonsLost: number;
   readonly totalKilled: number;
   readonly wave: number;
   readonly waveCount: number;
@@ -78,6 +85,8 @@ export interface DevHudSnapshot {
   readonly nextWaveTick: number;
   readonly nextBurstTick: number;
   readonly nextBurstIndex: number;
+  readonly muted: boolean;
+  readonly shakeEnabled: boolean;
   readonly rootHash: number;
   readonly telemetry: WorkerTelemetry | null;
 }
@@ -228,8 +237,11 @@ export class DevHud {
   private readonly waveCountdownVal: HTMLSpanElement;
   private readonly waveProgressFill: HTMLDivElement;
   private readonly placementBadge: HTMLDivElement;
+  private readonly relayAlertBanner: HTMLDivElement;
   private readonly errorBanner: HTMLDivElement;
 
+  private readonly muteBtn: HTMLButtonElement;
+  private readonly shakeBtn: HTMLButtonElement;
   private readonly devToggleBtn: HTMLButtonElement;
   private readonly devDrawer: HTMLElement;
 
@@ -275,8 +287,13 @@ export class DevHud {
   private readonly matchSubtitleEl: HTMLParagraphElement;
   private readonly matchTimeVal: HTMLElement;
   private readonly matchWaveVal: HTMLElement;
+  private readonly matchCoreHpVal: HTMLElement;
   private readonly matchKillsVal: HTMLElement;
+  private readonly matchPeakIncomeVal: HTMLElement;
+  private readonly matchLostVal: HTMLElement;
   private readonly matchSeedVal: HTMLElement;
+  private readonly retrySameSeedBtn: HTMLButtonElement;
+  private readonly newSeedDialogBtn: HTMLButtonElement;
   private readonly rewindRetryBtn: HTMLButtonElement;
 
   private isScrubbing = false;
@@ -293,8 +310,11 @@ export class DevHud {
   private prevHotbarBuildingId: PlaceableBuildingId | null = null;
   private prevHotbarCredits = -1;
   private prevPaused: boolean | null = null;
+  private prevMuted: boolean | null = null;
+  private prevShakeEnabled: boolean | null = null;
   private lastPlacementPulseSeq = 0;
   private placementPulseTimerId: number | null = null;
+  private relayAlertTimerId: number | null = null;
   private disposed = false;
 
   public constructor(hostElement: HTMLElement, callbacks: DevHudCallbacks) {
@@ -367,6 +387,14 @@ export class DevHud {
 
     const topActions = createEl('div', 'pf-btn-group pf-top-actions');
     this.pauseBtn = createButton('Pause (Space)', 'pf-btn-accent', 'Pause / Resume (Space)');
+    this.muteBtn = createButton('Mute', 'pf-btn-mute', 'Toggle procedural audio mute (M)');
+    this.muteBtn.setAttribute('aria-pressed', 'false');
+    this.shakeBtn = createButton(
+      'Shake',
+      'pf-btn-shake',
+      'Toggle combat camera shake (auto-disabled under reduced motion)',
+    );
+    this.shakeBtn.setAttribute('aria-pressed', 'true');
     this.devToggleBtn = createButton(
       'Dev',
       'pf-dev-toggle',
@@ -374,12 +402,18 @@ export class DevHud {
     );
     this.devToggleBtn.setAttribute('aria-expanded', 'false');
     this.devToggleBtn.setAttribute('aria-controls', 'pf-dev-drawer');
-    topActions.append(this.pauseBtn, this.devToggleBtn);
+    topActions.append(this.pauseBtn, this.muteBtn, this.shakeBtn, this.devToggleBtn);
 
     primaryRow.append(identityGroup, waveCluster, primaryMetrics, topActions);
 
     this.errorBanner = createEl('div', 'pf-error-banner');
     this.errorBanner.setAttribute('role', 'alert');
+
+    this.relayAlertBanner = createEl('div', 'pf-relay-alert', 'RELAY SEVERED!');
+    this.relayAlertBanner.setAttribute('role', 'status');
+    this.relayAlertBanner.setAttribute('aria-live', 'polite');
+    this.relayAlertBanner.setAttribute('aria-atomic', 'true');
+    this.relayAlertBanner.dataset['visible'] = 'false';
 
     topBar.append(primaryRow, this.errorBanner);
 
@@ -505,7 +539,7 @@ export class DevHud {
     timelineWrap.append(timelineHeader, scrubberRow);
 
     this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap);
-    topStack.append(topBar, this.devDrawer);
+    topStack.append(topBar, this.devDrawer, this.relayAlertBanner);
 
     // --- Bottom stack: non-blocking placement reason badge + accessible Build Hotbar ---
     const bottomStack = createEl('div', 'pf-bottom-stack');
@@ -616,6 +650,7 @@ export class DevHud {
     appendHintSegment('1–8', 'Build');
     appendHintSegment('X / RMB', 'Erase');
     appendHintSegment('Space', 'Pause');
+    appendHintSegment('M', 'Mute');
     appendHintSegment('`', 'Dev', true);
 
     hotbarDock.append(toolbar, hint);
@@ -636,21 +671,49 @@ export class DevHud {
     const statsList = createEl('dl', 'pf-match-stats');
     const timeStat = createStatPair('Time Survived');
     const waveStat = createStatPair('Wave Reached');
+    const coreHpStat = createStatPair('Core HP Left');
     const killsStat = createStatPair('Enemies Defeated');
+    const peakIncomeStat = createStatPair('Peak Income/s');
+    const lostStat = createStatPair('Buildings / Pylons Lost');
     const seedStat = createStatPair('Map Seed');
+    seedStat.row.classList.add('pf-match-stat-wide');
+
     this.matchTimeVal = timeStat.value;
     this.matchWaveVal = waveStat.value;
+    this.matchCoreHpVal = coreHpStat.value;
     this.matchKillsVal = killsStat.value;
+    this.matchPeakIncomeVal = peakIncomeStat.value;
+    this.matchLostVal = lostStat.value;
     this.matchSeedVal = seedStat.value;
-    statsList.append(timeStat.row, waveStat.row, killsStat.row, seedStat.row);
+    statsList.append(
+      timeStat.row,
+      waveStat.row,
+      coreHpStat.row,
+      killsStat.row,
+      peakIncomeStat.row,
+      lostStat.row,
+      seedStat.row,
+    );
 
     const actionsForm = createEl('form', 'pf-match-actions');
     actionsForm.method = 'dialog';
 
-    const playAgainBtn = createEl('button', 'pf-btn pf-btn-accent pf-match-btn', 'Play Again');
-    playAgainBtn.type = 'submit';
-    playAgainBtn.value = 'play-again';
-    playAgainBtn.autofocus = true;
+    this.retrySameSeedBtn = createEl(
+      'button',
+      'pf-btn pf-btn-accent pf-match-btn',
+      'Retry Same Seed',
+    );
+    this.retrySameSeedBtn.type = 'submit';
+    this.retrySameSeedBtn.value = 'retry-seed';
+    this.retrySameSeedBtn.autofocus = true;
+
+    this.newSeedDialogBtn = createEl(
+      'button',
+      'pf-btn pf-match-btn',
+      'New Seed',
+    );
+    this.newSeedDialogBtn.type = 'submit';
+    this.newSeedDialogBtn.value = 'new-seed';
 
     this.rewindRetryBtn = createEl(
       'button',
@@ -664,7 +727,12 @@ export class DevHud {
     continueBtn.type = 'submit';
     continueBtn.value = 'continue';
 
-    actionsForm.append(playAgainBtn, this.rewindRetryBtn, continueBtn);
+    actionsForm.append(
+      this.retrySameSeedBtn,
+      this.newSeedDialogBtn,
+      this.rewindRetryBtn,
+      continueBtn,
+    );
     this.matchDialog.append(
       this.matchTitleEl,
       this.matchSubtitleEl,
@@ -704,6 +772,30 @@ export class DevHud {
     if (this.matchDialog.open) {
       this.matchDialog.close();
     }
+    this.clearRelaySeveredAlert();
+  }
+
+  public triggerRelaySeveredAlert(): void {
+    if (this.disposed) return;
+    if (this.relayAlertTimerId !== null) {
+      window.clearTimeout(this.relayAlertTimerId);
+      this.relayAlertTimerId = null;
+    }
+    setDataIfChanged(this.relayAlertBanner, 'visible', 'true');
+    this.relayAlertTimerId = window.setTimeout(() => {
+      this.relayAlertTimerId = null;
+      if (!this.disposed) {
+        setDataIfChanged(this.relayAlertBanner, 'visible', 'false');
+      }
+    }, JUICE_THEME.pylonAlertDurationMs);
+  }
+
+  public clearRelaySeveredAlert(): void {
+    if (this.relayAlertTimerId !== null) {
+      window.clearTimeout(this.relayAlertTimerId);
+      this.relayAlertTimerId = null;
+    }
+    setDataIfChanged(this.relayAlertBanner, 'visible', 'false');
   }
 
   public showError(message: string | null): void {
@@ -873,6 +965,26 @@ export class DevHud {
       setDataIfChanged(this.pauseBtn, 'paused', paused ? 'true' : 'false');
     }
 
+    if (snapshot.muted !== this.prevMuted) {
+      this.prevMuted = snapshot.muted;
+      setAttrIfChanged(this.muteBtn, 'aria-pressed', snapshot.muted ? 'true' : 'false');
+      this.muteBtn.title = snapshot.muted
+        ? 'Unmute procedural audio (M)'
+        : 'Mute procedural audio (M)';
+    }
+
+    if (snapshot.shakeEnabled !== this.prevShakeEnabled) {
+      this.prevShakeEnabled = snapshot.shakeEnabled;
+      setAttrIfChanged(
+        this.shakeBtn,
+        'aria-pressed',
+        snapshot.shakeEnabled ? 'true' : 'false',
+      );
+      this.shakeBtn.title = snapshot.shakeEnabled
+        ? 'Disable combat camera shake'
+        : 'Enable combat camera shake';
+    }
+
     if (
       snapshot.activeTool !== this.prevHotbarTool ||
       snapshot.selectedBuildingId !== this.prevHotbarBuildingId ||
@@ -990,6 +1102,10 @@ export class DevHud {
       window.clearTimeout(this.placementPulseTimerId);
       this.placementPulseTimerId = null;
     }
+    if (this.relayAlertTimerId !== null) {
+      window.clearTimeout(this.relayAlertTimerId);
+      this.relayAlertTimerId = null;
+    }
     if (this.matchDialog.open) {
       this.matchDialog.close();
     }
@@ -1016,17 +1132,28 @@ export class DevHud {
     this.matchTitleEl.textContent = isVictory ? 'VICTORY' : 'DEFEAT';
     this.matchSubtitleEl.textContent = isVictory
       ? `Core held for ${formatMatchClock(durationTicks)} — all ${snapshot.waveCount} waves survived.`
-      : `Core breached during Wave ${snapshot.wave} (${phaseLabel}). Rewind to salvage your defense or start fresh.`;
+      : `Core breached during Wave ${snapshot.wave} (${phaseLabel}). Retry this canyon seed or rewind 15s to fortify the choke.`;
 
     this.matchTimeVal.textContent = `${formatMatchClock(displayTick)} / ${formatMatchClock(durationTicks)}`;
     this.matchWaveVal.textContent = `${snapshot.wave} / ${snapshot.waveCount} (${phaseLabel})`;
+    this.matchCoreHpVal.textContent = `${snapshot.coreHp}/${snapshot.coreMaxHp} (-${snapshot.coreDamageTaken} dmg)`;
     this.matchKillsVal.textContent = String(snapshot.totalKilled);
+    this.matchPeakIncomeVal.textContent = `+${snapshot.peakIncomePerSec}/s`;
+    this.matchLostVal.textContent = `${snapshot.buildingsDestroyed} / ${snapshot.pylonsLost}`;
     this.matchSeedVal.textContent = String(snapshot.seed);
     this.rewindRetryBtn.hidden = displayTick === 0;
+
+    // Emphasize New Seed on Victory and Retry Same Seed on Defeat
+    this.retrySameSeedBtn.classList.toggle('pf-btn-accent', !isVictory);
+    this.newSeedDialogBtn.classList.toggle('pf-btn-accent', isVictory);
+    this.retrySameSeedBtn.autofocus = !isVictory;
+    this.newSeedDialogBtn.autofocus = isVictory;
 
     if (!this.matchDialog.open && this.dismissedOutcome !== status) {
       this.matchDialog.returnValue = '';
       this.matchDialog.showModal();
+      const primaryBtn = isVictory ? this.newSeedDialogBtn : this.retrySameSeedBtn;
+      primaryBtn.focus();
     }
   }
 
@@ -1054,6 +1181,8 @@ export class DevHud {
 
   private bindEvents(): void {
     this.pauseBtn.addEventListener('click', () => this.callbacks.onTogglePause());
+    this.muteBtn.addEventListener('click', () => this.callbacks.onToggleMute());
+    this.shakeBtn.addEventListener('click', () => this.callbacks.onToggleShake());
     this.devToggleBtn.addEventListener('click', () => this.toggleDevDrawer());
     this.stepBtn.addEventListener('click', () => this.callbacks.onStepOnce());
     for (let i = 0; i < this.presetButtons.length; i++) {
@@ -1142,9 +1271,12 @@ export class DevHud {
       const action = this.matchDialog.returnValue;
       this.matchDialog.returnValue = '';
 
-      if (action === 'play-again') {
+      if (action === 'retry-seed') {
         this.dismissedOutcome = MATCH_STATUS_ACTIVE;
         this.callbacks.onRestartMatch();
+      } else if (action === 'new-seed') {
+        this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+        this.callbacks.onNewSeedMatch();
       } else if (action === 'rewind-retry') {
         this.dismissedOutcome = MATCH_STATUS_ACTIVE;
         const targetTick = Math.max(

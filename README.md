@@ -27,9 +27,11 @@ npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0, 1.5, 
   - `4` Pulse · `5` Gatling · `6` Mortar (AoE splash) · `7` Laser (armor-piercing) · `8` Arc (chain slow)
 - **Erase buildings:** Right-click / Right-drag, `Alt` + Left-drag, or `X`
 - **Pause / Play:** `Space`
+- **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
+- **Toggle camera shake:** Click **Shake** in the top bar (auto-disabled under `prefers-reduced-motion`)
 - **Center camera on Core:** `C`
 - **Developer telemetry, sandbox spawners & rewind scrubber:** Press `` ` `` (Backquote) or click **Dev** to expand FPS/sim/hash metrics, **Step +1**, map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), swarm spawners (`+1k`/`+5k`/`+10k`), and the timeline scrubber (**Branch Here** forks a new branch)
-- **Victory / Defeat overlay:** Hold the Core for `5:00` (`6,000` ticks) to win, or use **Play Again**, **Rewind 15s & Retry**, or **Continue Sandbox** when a match ends
+- **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`) and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, or **Continue Sandbox**
 
 ## Architecture
 
@@ -41,18 +43,20 @@ src/
 │   └── runtime/    # Web Worker runtime (local/remote 20 Hz clocks, 3-buffer Transferable
 │                   # ArrayBuffer recycling, 100x rewind seeking) & main-thread WorkerHost
 ├── game/
+│   ├── audio/      # Zero-asset procedural Web Audio synth (SFX_CONFIG, SoundEngine with
+│   │               # DynamicsCompressorNode headroom, voice priority cap, forward-tick gating)
 │   ├── sim/        # Data-driven TILE_DEFS / PRESET_DEFS / BUILDING_DEFS / TURRET_DEFS /
 │   │               # UNIT_DEFS / WAVE_PHASE_DEFS registries, pluggable canyon/open mapGen.ts,
 │   │               # shared placement.ts oracle, SoA state, BFS Relay Pylon power & tiered ore,
-│   │               # rough-terrain slow, portal-aware 5-min wave director, portalPaths, Snapshot v5
+│   │               # rough-terrain slow, priority-budgeted combat FX, 5-min waves, Snapshot v5
 │   ├── render/     # PixiJS v8 renderer (3 pre-allocated ParticleContainers sharing 1 atlas,
-│   │               # exhaustive TILE_THEMES / BUILDING_THEMES, pulsing portal beacons, threat
-│   │               # chevrons, off-screen edge arrows, hover ghosts + power-link previews, FX)
+│   │               # exhaustive TILE_THEMES / BUILDING_THEMES / FX_THEMES, pulsing portals,
+│   │               # threat chevrons, hover ghosts + power-link previews, FX ring pool, shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
-│   └── DevHud.ts   # Accessible build hotbar, directional wave forecast HUD, non-blocking
-│                   # placement reason badge, toggleable Dev drawer, and Victory/Defeat modal
-└── main.ts         # App lifecycle, coalesceWorldDelta, RAF interpolation & Vite HMR cleanup
+│   └── DevHud.ts   # Accessible build hotbar, directional wave forecast HUD, placement & relay
+│                   # alert badges, Mute/Shake/Dev toggles, and 7-metric Victory/Defeat scorecard
+└── main.ts         # App lifecycle, coalesceWorldDelta, audio unlock, RAF loop & HMR cleanup
 ```
 
 ### Core Guarantees
@@ -60,19 +64,19 @@ src/
 - **Strict module boundary:** `src/engine/` never imports `src/game/` or `pixi.js` (enforced by ESLint and automated tests).
 - **Deterministic fixed-point simulation:** 20 Hz (`50 ms`) integer Q10 (`1,024` sub-units/tile) SoA buffers with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
 - **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring (`24 bytes/unit`, packing `prevX, prevY, currX, currY, kindAndFlags, hp`) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
-- **Data-driven arena, telegraphing & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second directional wave forecasts and flow-path threat chevrons, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), and exact `0->6000` Snapshot v5 round-trip parity.
+- **Data-driven arena, combat juice & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second directional wave forecasts and flow-path threat chevrons, priority-budgeted combat FX (kill pops, breach sparks, Core-hit vignette, `"RELAY SEVERED!"` alerts, `trauma^2` camera shake), zero-asset procedural Web Audio synth SFX gated on live forward ticks, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), a 7-metric "One More Run" scorecard (`Retry Same Seed` / `New Seed` / `Rewind 15s & Retry` / `Continue Sandbox`), and exact `0->6000` Snapshot v5 round-trip parity.
 - **Fast rewind and branching:** Periodic binary snapshots (with atomic pre-validation before state mutation) plus canonical command logs enable 100x+ rewind seeking without packing intermediate render frames, incrementing `branchId` on fork to drop stale commands cleanly.
 
 ## Roadmap
 
 - [x] **Milestone 1:** Offline deterministic core, breachable flow-field sandbox, Web Worker render bridge, PixiJS v8 renderer, HiDPI pixel-truth browser gate, and local rewind/branch scrubber
-- [ ] **Milestone 2:** 5-minute solo defense loop
+- [x] **Milestone 2:** 5-minute solo defense loop
   - [x] Building registry, split render bridge, BFS Relay Pylon power, capacitor drain, and Ore Extractor income
   - [x] Exhaustive turret & enemy registries (5 turrets, 3 enemy archetypes), 0-GC combat, Runner pylon flanking, and 3-container shared-atlas FX renderer
   - [x] 5-minute declarative wave director (6,000 ticks), accessible build hotbar, toggleable dev telemetry, victory/defeat flow, and `0->6000` full-match snapshot parity gate
   - [x] Pre-overhaul hardening: atomic snapshot pre-validation, seek-preview batch forking, O(1) snapshot count, property-based corpus tests, PixiJS v8 teardown & draw optimizations, WCAG/forced-colors HUD polish, and hardened CDP browser gate
   - [x] Sculpted `80×80` canyon arena, pluggable map layouts (`canyon`/`open`), exhaustive `TILE_DEFS` & `TILE_THEMES`, tiered ore (`+6/+10/s`), cliff-to-cliff rough-terrain slow, portal-aware spawning, and Snapshot v5 parity (Wave 2.2a)
   - [x] Shared placement oracle (`dist = 12` vs `13` parity), structural `portalPaths` deltas, pulsing portal beacons, flow-path threat chevrons, off-screen arrows, hover ghosts + live power-link previews, directional wave forecast HUD, and invalid-placement badge (Wave 2.2b)
-  - [ ] Combat FX, trauma camera shake, procedural Web Audio synth SFX, and post-match scorecard (Wave 2.2c)
+  - [x] Priority-budgeted combat FX, ring-cursor FX pool, `trauma^2` camera shake, zero-asset procedural Web Audio synth (`M` mute + `Shake` toggles), and 7-metric "One More Run" scorecard (Wave 2.2c)
 - [ ] **Milestone 3:** Cloudflare Workers + SQLite Durable Objects command-relay co-op multiplayer with clean hibernation and disconnect Safe-Spots
 - [ ] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles

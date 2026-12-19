@@ -10,10 +10,16 @@ import {
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
   FX_KIND_ARC,
+  FX_KIND_BUILDING_DESTROYED,
+  FX_KIND_BUILDING_HIT,
+  FX_KIND_CORE_HIT,
   FX_KIND_GATLING,
+  FX_KIND_KILL_POP,
   FX_KIND_LASER,
   FX_KIND_MORTAR,
   FX_KIND_PULSE,
+  FX_KIND_PYLON_SEVERED,
+  FX_KIND_WAVE_BURST,
   TILE_CLIFF,
   TILE_OPEN,
   TILE_ORE,
@@ -543,8 +549,11 @@ export function getBuildingTheme(id: number): BuildingTheme {
   return BUILDING_THEME_BY_ID[id] ?? BUILDING_THEMES[BUILDING_NONE];
 }
 
+export type FxRenderKind = 'bolt' | 'beam' | 'arc' | 'mortar' | 'ring' | 'burst';
+
 export interface FxStyleTheme {
   readonly id: FxKindId;
+  readonly renderKind: FxRenderKind;
   readonly primaryColor: number;
   readonly coreColor: number;
   readonly lineWidth: number;
@@ -558,6 +567,7 @@ export interface FxStyleTheme {
 export const FX_THEMES = {
   [FX_KIND_PULSE]: {
     id: FX_KIND_PULSE,
+    renderKind: 'bolt',
     primaryColor: 0x34d399,
     coreColor: 0xecfdf5,
     lineWidth: 2.2,
@@ -569,6 +579,7 @@ export const FX_THEMES = {
   },
   [FX_KIND_GATLING]: {
     id: FX_KIND_GATLING,
+    renderKind: 'bolt',
     primaryColor: 0xfacc15,
     coreColor: 0xfefce8,
     lineWidth: 1.5,
@@ -580,6 +591,7 @@ export const FX_THEMES = {
   },
   [FX_KIND_MORTAR]: {
     id: FX_KIND_MORTAR,
+    renderKind: 'mortar',
     primaryColor: 0xfb923c,
     coreColor: 0xfef08a,
     lineWidth: 2.4,
@@ -591,6 +603,7 @@ export const FX_THEMES = {
   },
   [FX_KIND_LASER]: {
     id: FX_KIND_LASER,
+    renderKind: 'beam',
     primaryColor: 0xf43f5e,
     coreColor: 0xfff1f2,
     lineWidth: 3.8,
@@ -602,6 +615,7 @@ export const FX_THEMES = {
   },
   [FX_KIND_ARC]: {
     id: FX_KIND_ARC,
+    renderKind: 'arc',
     primaryColor: 0x22d3ee,
     coreColor: 0xe0f2fe,
     lineWidth: 2.2,
@@ -611,6 +625,78 @@ export const FX_THEMES = {
     durationMs: 300,
     alpha: 0.95,
   },
+  [FX_KIND_KILL_POP]: {
+    id: FX_KIND_KILL_POP,
+    renderKind: 'burst',
+    primaryColor: 0xfb923c,
+    coreColor: 0xfef08a,
+    lineWidth: 1.8,
+    coreWidth: 1.2,
+    headRadius: 2.2,
+    impactRadius: 11,
+    durationMs: 240,
+    alpha: 0.92,
+  },
+  [FX_KIND_BUILDING_HIT]: {
+    id: FX_KIND_BUILDING_HIT,
+    renderKind: 'burst',
+    primaryColor: 0xfbbf24,
+    coreColor: 0xfef3c7,
+    lineWidth: 1.6,
+    coreWidth: 1.0,
+    headRadius: 2.0,
+    impactRadius: 8.5,
+    durationMs: 180,
+    alpha: 0.88,
+  },
+  [FX_KIND_BUILDING_DESTROYED]: {
+    id: FX_KIND_BUILDING_DESTROYED,
+    renderKind: 'burst',
+    primaryColor: 0xf97316,
+    coreColor: 0xfef08a,
+    lineWidth: 2.4,
+    coreWidth: 1.4,
+    headRadius: 3.0,
+    impactRadius: 20,
+    durationMs: 380,
+    alpha: 0.95,
+  },
+  [FX_KIND_CORE_HIT]: {
+    id: FX_KIND_CORE_HIT,
+    renderKind: 'ring',
+    primaryColor: 0xf43f5e,
+    coreColor: 0xffe4e6,
+    lineWidth: 3.2,
+    coreWidth: 1.6,
+    headRadius: 4.0,
+    impactRadius: 36,
+    durationMs: 460,
+    alpha: 0.96,
+  },
+  [FX_KIND_PYLON_SEVERED]: {
+    id: FX_KIND_PYLON_SEVERED,
+    renderKind: 'burst',
+    primaryColor: 0xf59e0b,
+    coreColor: 0xfef3c7,
+    lineWidth: 2.6,
+    coreWidth: 1.4,
+    headRadius: 3.2,
+    impactRadius: 26,
+    durationMs: 460,
+    alpha: 0.96,
+  },
+  [FX_KIND_WAVE_BURST]: {
+    id: FX_KIND_WAVE_BURST,
+    renderKind: 'ring',
+    primaryColor: 0xf43f5e,
+    coreColor: 0xfde047,
+    lineWidth: 2.8,
+    coreWidth: 1.4,
+    headRadius: 4.0,
+    impactRadius: 44,
+    durationMs: 560,
+    alpha: 0.94,
+  },
 } as const satisfies Record<FxKindId, FxStyleTheme>;
 
 const FX_THEME_BY_ID: readonly FxStyleTheme[] = [
@@ -619,7 +705,33 @@ const FX_THEME_BY_ID: readonly FxStyleTheme[] = [
   FX_THEMES[FX_KIND_MORTAR],
   FX_THEMES[FX_KIND_LASER],
   FX_THEMES[FX_KIND_ARC],
+  FX_THEMES[FX_KIND_KILL_POP],
+  FX_THEMES[FX_KIND_BUILDING_HIT],
+  FX_THEMES[FX_KIND_BUILDING_DESTROYED],
+  FX_THEMES[FX_KIND_CORE_HIT],
+  FX_THEMES[FX_KIND_PYLON_SEVERED],
+  FX_THEMES[FX_KIND_WAVE_BURST],
 ];
+
+export const JUICE_THEME = {
+  /** Linear trauma decay rate per second (1.0 -> 0.0 in ~0.6s). */
+  traumaDecayPerSec: 1.65,
+  /** Maximum visual container offset in CSS pixels at trauma = 1.0 (scales by trauma^2). */
+  maxShakeOffsetPx: 11,
+  shakeFreqXRadPerMs: 0.053,
+  shakeFreqYRadPerMs: 0.067,
+  shakeFreqX2RadPerMs: 0.113,
+  shakeFreqY2RadPerMs: 0.097,
+  mortarTrauma: 0.12,
+  buildingDestroyedTrauma: 0.28,
+  pylonSeveredTrauma: 0.30,
+  coreHitTrauma: 0.42,
+  coreVignetteDurationMs: 520,
+  coreVignetteColor: 0xf43f5e,
+  coreVignetteMaxAlpha: 0.38,
+  coreVignetteBorderPx: 36,
+  pylonAlertDurationMs: 2600,
+} as const;
 
 export function getFxTheme(kind: number): FxStyleTheme {
   return FX_THEME_BY_ID[kind] ?? FX_THEMES[FX_KIND_PULSE];

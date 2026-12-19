@@ -5,6 +5,12 @@ import { FX_STRIDE_I32, Q10_SHIFT } from '../../engine/sim/types.ts';
 import {
   BUILDING_NONE,
   COMBAT_TUNING,
+  FX_KIND_BUILDING_DESTROYED,
+  FX_KIND_BUILDING_HIT,
+  FX_KIND_CORE_HIT,
+  FX_KIND_KILL_POP,
+  FX_KIND_PYLON_SEVERED,
+  FX_KIND_WAVE_BURST,
   MAP_GEN_CONFIG,
   MATCH_STATUS_ACTIVE,
   POWER_STATE_DRAINING,
@@ -131,6 +137,11 @@ export interface SwarmState {
   // Transient per-tick visual FX side-channel (never serialized or hashed)
   readonly fxBuffer: Int32Array;
   fxCount: number;
+  fxTurretCount: number;
+  fxKillPopCount: number;
+  fxBuildingHitCount: number;
+  fxBuildingDestroyedCount: number;
+  fxCriticalCount: number;
 }
 
 export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmState {
@@ -234,6 +245,11 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
 
     fxBuffer: new Int32Array(COMBAT_TUNING.maxFxEventsPerTick * FX_STRIDE_I32),
     fxCount: 0,
+    fxTurretCount: 0,
+    fxKillPopCount: 0,
+    fxBuildingHitCount: 0,
+    fxBuildingDestroyedCount: 0,
+    fxCriticalCount: 0,
   };
 }
 
@@ -319,7 +335,21 @@ export function removeUnitSwap(state: SwarmState, idx: number): void {
   state.totalKilled = (state.totalKilled + 1) >>> 0;
 }
 
-/** Record a transient visual FX event into the pre-allocated side-channel buffer. */
+/** Reset all transient per-tick FX side-channel counters (never affects hashes/snapshots). */
+export function resetTickFx(state: SwarmState): void {
+  state.fxCount = 0;
+  state.fxTurretCount = 0;
+  state.fxKillPopCount = 0;
+  state.fxBuildingHitCount = 0;
+  state.fxBuildingDestroyedCount = 0;
+  state.fxCriticalCount = 0;
+}
+
+/**
+ * Record a priority-budgeted transient visual FX event into the pre-allocated side-channel buffer.
+ * Reserves `COMBAT_TUNING.reservedCriticalFxSlots` for critical alerts (CORE_HIT, PYLON_SEVERED,
+ * WAVE_BURST) and caps melee/kill-pop FX per tick so `stepUnits()` never starves turret shots or alerts.
+ */
 export function pushFxEvent(
   state: SwarmState,
   fxKind: number,
@@ -328,11 +358,51 @@ export function pushFxEvent(
   dstX: number,
   dstY: number,
   paramWord: number,
-): void {
+): boolean {
   const idx = state.fxCount;
-  if (idx >= COMBAT_TUNING.maxFxEventsPerTick) {
-    return;
+  const maxTotal = COMBAT_TUNING.maxFxEventsPerTick;
+  if (idx >= maxTotal) {
+    return false;
   }
+
+  const isCritical =
+    fxKind === FX_KIND_CORE_HIT ||
+    fxKind === FX_KIND_PYLON_SEVERED ||
+    fxKind === FX_KIND_WAVE_BURST;
+
+  if (isCritical) {
+    if (state.fxCriticalCount >= COMBAT_TUNING.maxCriticalFxPerTick) {
+      return false;
+    }
+    state.fxCriticalCount++;
+  } else {
+    const nonCriticalLimit = maxTotal - COMBAT_TUNING.reservedCriticalFxSlots;
+    if (idx >= nonCriticalLimit) {
+      return false;
+    }
+    if (fxKind === FX_KIND_KILL_POP) {
+      if (state.fxKillPopCount >= COMBAT_TUNING.maxKillPopFxPerTick) {
+        return false;
+      }
+      state.fxKillPopCount++;
+    } else if (fxKind === FX_KIND_BUILDING_HIT) {
+      if (state.fxBuildingHitCount >= COMBAT_TUNING.maxBuildingHitFxPerTick) {
+        return false;
+      }
+      state.fxBuildingHitCount++;
+    } else if (fxKind === FX_KIND_BUILDING_DESTROYED) {
+      if (state.fxBuildingDestroyedCount >= COMBAT_TUNING.maxBuildingDestroyedFxPerTick) {
+        return false;
+      }
+      state.fxBuildingDestroyedCount++;
+    } else {
+      if (state.fxTurretCount >= COMBAT_TUNING.maxTurretFxPerTick) {
+        return false;
+      }
+      state.fxTurretCount++;
+    }
+  }
+
   const base = idx * FX_STRIDE_I32;
   const buf = state.fxBuffer;
   buf[base] = fxKind | 0;
@@ -342,6 +412,7 @@ export function pushFxEvent(
   buf[base + 4] = dstY | 0;
   buf[base + 5] = paramWord | 0;
   state.fxCount = idx + 1;
+  return true;
 }
 
 function growInt32Array(arr: Int32Array, minCapacity: number): Int32Array {
@@ -400,6 +471,9 @@ export function refreshPowerCounters(state: SwarmState): void {
   state.unpoweredBuildings = unpowered;
   state.activeExtractors = activeExtractors;
   state.incomePerSec = (state.config.passiveIncomePerSec + extraIncome) | 0;
+  if (state.incomePerSec > state.peakIncomePerSec) {
+    state.peakIncomePerSec = state.incomePerSec;
+  }
 }
 
 /**

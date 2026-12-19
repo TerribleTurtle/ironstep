@@ -35,12 +35,19 @@ import type {
 } from '../../engine/sim/types.ts';
 import {
   BUILDING_NONE,
+  BUILDING_PYLON,
   BUILDING_WALL,
   CMD_CLEAR_UNITS,
   CMD_PLACE_BUILDING,
   CMD_REMOVE_BUILDING,
   CMD_SPAWN_SWARM,
   COMBAT_TUNING,
+  FX_KIND_BUILDING_DESTROYED,
+  FX_KIND_BUILDING_HIT,
+  FX_KIND_CORE_HIT,
+  FX_KIND_KILL_POP,
+  FX_KIND_PYLON_SEVERED,
+  FX_KIND_WAVE_BURST,
   MAP_LAYOUT_CANYON,
   MAP_LAYOUT_OPEN,
   MATCH_CONFIG,
@@ -103,6 +110,7 @@ import {
   rebuildTopology,
   refreshPowerCounters,
   removeUnitSwap,
+  resetTickFx,
   spawnUnit,
 } from './state.ts';
 import type { SwarmState } from './state.ts';
@@ -527,6 +535,26 @@ function stepWaveDirector(state: SwarmState): void {
         spawnSwarmBatch(state, -1, -1, group.count, group.unitKind, burst.front);
       }
     }
+
+    // Emit expanding shockwave FX at each spawning portal for this wave burst
+    if (state.portalCount > 0) {
+      const frontMask = SPAWN_FRONT_PORTAL_MASKS[burst.front];
+      const matchCount = countMatchingPortals(state, frontMask);
+      const paramWord = packFxParam(burst.phaseId, COMBAT_TUNING.waveBurstFxDurationTicks);
+      for (let p = 0; p < state.portalCount; p++) {
+        if (matchCount > 0 && ((state.portalFrontMask[p] ?? 0) & frontMask) === 0) {
+          continue;
+        }
+        const px = state.portalCoords[p * 2] ?? -1;
+        const py = state.portalCoords[p * 2 + 1] ?? -1;
+        if (px >= 0 && py >= 0) {
+          const cxQ10 = tileCenterQ10(px);
+          const cyQ10 = tileCenterQ10(py);
+          pushFxEvent(state, FX_KIND_WAVE_BURST, cxQ10, cyQ10, cxQ10, cyQ10, paramWord);
+        }
+      }
+    }
+
     state.nextWaveBurstIndex++;
   }
 }
@@ -873,6 +901,17 @@ function applyTurretHit(state: SwarmState, uid: number, turretDef: TurretDef): b
 
   state.hp[uid] = 0;
   state.credits = (state.credits + unitDef.killBountyCredits) | 0;
+  const deathX = state.currX[uid] ?? 0;
+  const deathY = state.currY[uid] ?? 0;
+  pushFxEvent(
+    state,
+    FX_KIND_KILL_POP,
+    deathX,
+    deathY,
+    deathX,
+    deathY,
+    packFxParam(unitDef.id, COMBAT_TUNING.killPopFxDurationTicks),
+  );
   return true;
 }
 
@@ -1090,7 +1129,7 @@ export class SwarmSim
   public step(tick: number, commands: readonly SwarmCommand[]): void {
     const state = this.getState();
     state.tick = tick >>> 0;
-    state.fxCount = 0;
+    resetTickFx(state);
 
     // 1. Snapshot prevX/prevY for all currently active units (zero allocations)
     const initialCount = state.activeUnits;
@@ -1369,9 +1408,22 @@ export class SwarmSim
           const attackDmg = computeUnitMeleeDamage(baseAttackDmg, unitDef, targetDef);
           const prevHp = buildingHp[blockedBuildingCell] ?? 0;
           const maxHp = buildingMaxHp[blockedBuildingCell] ?? 0;
+          const btx = blockedBuildingCell % width;
+          const bty = Math.trunc(blockedBuildingCell / width);
+          const bCenterX = tileCenterQ10(btx);
+          const bCenterY = tileCenterQ10(bty);
           if (prevHp > attackDmg) {
             const nextHp = prevHp - attackDmg;
             buildingHp[blockedBuildingCell] = nextHp;
+            pushFxEvent(
+              state,
+              FX_KIND_BUILDING_HIT,
+              nextX,
+              nextY,
+              bCenterX,
+              bCenterY,
+              packFxParam(targetId, COMBAT_TUNING.buildingHitFxDurationTicks),
+            );
             if (
               getBuildingDamageTier(prevHp, maxHp) !==
               getBuildingDamageTier(nextHp, maxHp)
@@ -1388,6 +1440,28 @@ export class SwarmSim
             if (targetId === BUILDING_WALL) {
               state.wallsDestroyed = (state.wallsDestroyed + 1) >>> 0;
             }
+            if (targetId === BUILDING_PYLON) {
+              state.pylonsLost = (state.pylonsLost + 1) >>> 0;
+              pushFxEvent(
+                state,
+                FX_KIND_PYLON_SEVERED,
+                bCenterX,
+                bCenterY,
+                bCenterX,
+                bCenterY,
+                packFxParam(targetId, COMBAT_TUNING.pylonSeveredFxDurationTicks),
+              );
+            } else {
+              pushFxEvent(
+                state,
+                FX_KIND_BUILDING_DESTROYED,
+                bCenterX,
+                bCenterY,
+                bCenterX,
+                bCenterY,
+                packFxParam(targetId, COMBAT_TUNING.buildingDestroyedFxDurationTicks),
+              );
+            }
             state.topologyDirty = true;
             state.hasStructuralWorldChange = true;
             state.worldVersion = (state.worldVersion + 1) >>> 0;
@@ -1402,7 +1476,18 @@ export class SwarmSim
             const attackDmg = computeUnitMeleeDamage(baseAttackDmg, unitDef, standingDef);
             const prevCoreHp = state.coreHp;
             const nextCoreHp = prevCoreHp > attackDmg ? prevCoreHp - attackDmg : 0;
+            const actualDmg = prevCoreHp - nextCoreHp;
             state.coreHp = nextCoreHp;
+            state.coreDamageTaken = (state.coreDamageTaken + actualDmg) >>> 0;
+            pushFxEvent(
+              state,
+              FX_KIND_CORE_HIT,
+              nextX,
+              nextY,
+              tileCenterQ10(state.coreTileX),
+              tileCenterQ10(state.coreTileY),
+              packFxParam(actualDmg, COMBAT_TUNING.coreHitFxDurationTicks),
+            );
             if (nextCoreHp === 0) {
               state.topologyDirty = true;
               state.hasStructuralWorldChange = true;
@@ -1893,7 +1978,7 @@ export class SwarmSim
     state.coreDamageTaken = coreDamageTaken;
     state.pylonsLost = pylonsLost;
     state.activeUnits = active;
-    state.fxCount = 0;
+    resetTickFx(state);
     state.prng.setState(s0, s1, s2, s3);
 
     // Restore world layers
