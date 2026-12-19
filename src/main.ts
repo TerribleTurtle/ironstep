@@ -52,6 +52,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let disposed = false;
   let lastRafMs = performance.now();
   let fpsEma = 60;
+  let hudRef: DevHud | null = null;
 
   const worker = new Worker(new URL('./game/worker.ts', import.meta.url), {
     type: 'module',
@@ -70,7 +71,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       }
     },
     onError(message) {
-      hud.showError(message);
+      hudRef?.showError(message);
     },
   });
 
@@ -154,6 +155,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       host.seek(maxTick, false);
     },
   });
+  hudRef = hud;
 
   await renderer.init();
   if (disposed) {
@@ -182,12 +184,18 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
 
     renderer.updateCamera(dtMs * 0.001);
 
-    const frame = host.getFrontFrame();
-    if (frame !== null) {
-      const alpha = host.getInterpolationAlpha(nowMs);
-      renderer.render(frame, alpha);
-    } else {
-      renderer.renderIdle();
+    try {
+      const frame = host.getFrontFrame();
+      if (frame !== null) {
+        const alpha = host.getInterpolationAlpha(nowMs);
+        renderer.render(frame, alpha);
+      } else {
+        renderer.renderIdle();
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Render loop error:', err);
+      hud.showError(`Renderer error: ${message}`);
     }
 
     hud.update({

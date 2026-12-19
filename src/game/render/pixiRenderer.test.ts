@@ -1,0 +1,197 @@
+import { Texture, TextureSource } from 'pixi.js';
+import { describe, expect, it } from 'vitest';
+import {
+  clientToTile,
+  clientToWorld,
+  computeWorldContainerTransform,
+  panCameraByClientDelta,
+  worldToClient,
+  zoomCameraAtClientPoint,
+} from './camera.ts';
+import type { CameraState, ViewportMetrics } from './camera.ts';
+import {
+  TILE_PX,
+  createPreallocatedParticleContainer,
+} from './pixiRenderer.ts';
+
+describe('PixiJS v8 ParticleContainer pool initialization', () => {
+  it('marks _childrenDirty via update() so static vertex/UV/color buffers upload on first render', () => {
+    const { container, pool } = createPreallocatedParticleContainer(
+      Texture.WHITE,
+      256,
+      2048,
+      2048,
+      0.5,
+    );
+
+    expect(pool.length).toBe(256);
+    expect(container.particleChildren.length).toBe(256);
+    expect(container._childrenDirty).toBe(true);
+    expect(container.boundsArea).toBeDefined();
+    expect(container.boundsArea.width).toBe(2048);
+    expect(container.boundsArea.height).toBe(2048);
+
+    // Minimal dynamicProperties: only position is dynamic
+    expect(container._properties['position']?.dynamic).toBe(true);
+    expect(container._properties['rotation']?.dynamic).toBe(false);
+    expect(container._properties['vertex']?.dynamic).toBe(false);
+    expect(container._properties['uvs']?.dynamic).toBe(false);
+    expect(container._properties['color']?.dynamic).toBe(false);
+
+    container.destroy();
+  });
+});
+
+describe('PixiJS v8 HiDPI screen dimensions & camera/pointer projection', () => {
+  it('verifies PixiJS v8 TextureSource width/height are already logical CSS pixels across DPRs', () => {
+    for (const resolution of [1, 1.25, 1.5, 2]) {
+      const source = new TextureSource({
+        width: 1280,
+        height: 720,
+        resolution,
+      });
+      const texture = new Texture({ source });
+
+      // Regression guard: PixiJS v8 `renderer.width` delegates to `view.texture.frame.width`,
+      // which is already divided by `resolution` (unlike PixiJS v7).
+      expect(source.pixelWidth).toBe(Math.round(1280 * resolution));
+      expect(source.pixelHeight).toBe(Math.round(720 * resolution));
+      expect(texture.frame.width).toBeCloseTo(1280, 3);
+      expect(texture.frame.height).toBeCloseTo(720, 3);
+
+      const cam: CameraState = { camX: 1024, camY: 1024, zoom: 0.5 };
+      const transform = computeWorldContainerTransform(
+        cam,
+        texture.frame.width,
+        texture.frame.height,
+      );
+      // World center (camX, camY) must project to exact stage center (640, 360) regardless of DPR
+      expect(cam.camX * transform.scale + transform.x).toBeCloseTo(640, 5);
+      expect(cam.camY * transform.scale + transform.y).toBeCloseTo(360, 5);
+
+      texture.destroy(true);
+    }
+  });
+
+  it('round-trips clientToWorld and worldToClient identically across zooms, pans, offsets, and stretched rects', () => {
+    const cases: Array<{ camera: CameraState; viewport: ViewportMetrics }> = [
+      {
+        camera: { camX: 1024, camY: 1024, zoom: 0.7 },
+        viewport: {
+          screenWidth: 1280,
+          screenHeight: 720,
+          rectLeft: 0,
+          rectTop: 0,
+          rectWidth: 1280,
+          rectHeight: 720,
+        },
+      },
+      {
+        camera: { camX: 412.5, camY: 1580.25, zoom: 2.25 },
+        viewport: {
+          screenWidth: 1280,
+          screenHeight: 720,
+          rectLeft: 24,
+          rectTop: 16,
+          // Simulates fractional/mid-resize CSS rect differing from stage dimensions
+          rectWidth: 1279.5,
+          rectHeight: 718.25,
+        },
+      },
+      {
+        camera: { camX: 1536, camY: 1536, zoom: 0.32 },
+        viewport: {
+          screenWidth: 1024,
+          screenHeight: 640,
+          rectLeft: 0,
+          rectTop: 0,
+          rectWidth: 1280,
+          rectHeight: 720,
+        },
+      },
+    ];
+
+    const tiles: readonly (readonly [number, number])[] = [
+      [0, 0],
+      [63, 64],
+      [64, 64],
+      [100, 27],
+      [127, 127],
+    ];
+
+    for (const { camera, viewport } of cases) {
+      for (const [tx, ty] of tiles) {
+        const worldCenterX = (tx + 0.5) * TILE_PX;
+        const worldCenterY = (ty + 0.5) * TILE_PX;
+        const client = worldToClient(worldCenterX, worldCenterY, camera, viewport);
+        const backWorld = clientToWorld(client.clientX, client.clientY, camera, viewport);
+
+        expect(backWorld.worldX).toBeCloseTo(worldCenterX, 6);
+        expect(backWorld.worldY).toBeCloseTo(worldCenterY, 6);
+
+        const hitTile = clientToTile(
+          client.clientX,
+          client.clientY,
+          camera,
+          viewport,
+          TILE_PX,
+        );
+        expect(hitTile).toEqual({ tx, ty });
+      }
+    }
+  });
+
+  it('keeps the exact world point and tile anchored under the cursor while zooming in and out', () => {
+    const viewport: ViewportMetrics = {
+      screenWidth: 1280,
+      screenHeight: 720,
+      rectLeft: 10,
+      rectTop: 5,
+      rectWidth: 1280,
+      rectHeight: 720,
+    };
+    let cam: CameraState = { camX: 1024, camY: 1024, zoom: 0.55 };
+    const cursorX = 812;
+    const cursorY = 294;
+
+    const beforeWorld = clientToWorld(cursorX, cursorY, cam, viewport);
+    const beforeTile = clientToTile(cursorX, cursorY, cam, viewport, TILE_PX);
+
+    for (const factor of [1.4, 1.5, 0.65, 2.0, 0.5]) {
+      cam = zoomCameraAtClientPoint(cam, cursorX, cursorY, factor, 0.25, 4.0, viewport);
+      const afterWorld = clientToWorld(cursorX, cursorY, cam, viewport);
+      const afterTile = clientToTile(cursorX, cursorY, cam, viewport, TILE_PX);
+
+      expect(afterWorld.worldX).toBeCloseTo(beforeWorld.worldX, 6);
+      expect(afterWorld.worldY).toBeCloseTo(beforeWorld.worldY, 6);
+      expect(afterTile).toEqual(beforeTile);
+    }
+  });
+
+  it('tracks dragged world points accurately during pan even when CSS rect differs from stage size', () => {
+    const viewport: ViewportMetrics = {
+      screenWidth: 1000,
+      screenHeight: 600,
+      rectLeft: 0,
+      rectTop: 0,
+      rectWidth: 1250,
+      rectHeight: 750,
+    };
+    const startCam: CameraState = { camX: 1024, camY: 1024, zoom: 1.25 };
+    const startClient = { x: 400, y: 300 };
+    const dx = 120;
+    const dy = -85;
+
+    const grabbedWorld = clientToWorld(startClient.x, startClient.y, startCam, viewport);
+    const nextCam = panCameraByClientDelta(startCam, dx, dy, viewport);
+    const afterClient = worldToClient(
+      grabbedWorld.worldX,
+      grabbedWorld.worldY,
+      nextCam,
+      viewport,
+    );
+
+    expect(afterClient.clientX).toBeCloseTo(startClient.x + dx, 6);
+    expect(afterClient.clientY).toBeCloseTo(startClient.y + dy, 6);
+  });
+});

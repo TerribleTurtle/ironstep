@@ -1,0 +1,950 @@
+#!/usr/bin/env node
+/**
+ * Objective real-browser visual & interaction verification for Pylon Fall.
+ *
+ * Connects to headless Chrome/Edge over standard Chrome DevTools Protocol (CDP)
+ * using only Node built-ins (no extra npm dependencies) and verifies pixel-truth
+ * invariants across DPR 1.0, 1.5, and 2.0, zoom, pan, dynamic resize, and rewind:
+ *   1. Zero console errors, uncaught page exceptions, or >=400 network responses
+ *   2. Core visibly centered at viewport center on startup across DPRs
+ *   3. Swarm units visibly rendered on canvas (catches ParticleContainer upload bugs)
+ *   4. Left-click places a wall at the EXACT clicked CSS coordinate (catches HiDPI drift)
+ *   5. Right-click erases the wall at the EXACT clicked CSS coordinate
+ *   6. Mouse-wheel zoom keeps the wall anchored directly under the cursor
+ *   7. WASD pan + dynamic viewport resize preserve exact click-to-wall alignment
+ *   8. Rewind scrubber visually removes placed walls and Branch Here bumps branchId
+ *
+ * Usage:
+ *   npm run test:browser
+ *   node scripts/verify-browser.mjs --url http://localhost:4173/
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+// --- Minimal zero-dependency PNG decoder (8-bit RGB / RGBA) ---
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodePng(buffer) {
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10];
+  for (let i = 0; i < 8; i++) {
+    if (buffer[i] !== sig[i]) {
+      throw new Error('Invalid PNG signature');
+    }
+  }
+
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatChunks = [];
+
+  while (offset + 8 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString('ascii', offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd > buffer.length) break;
+
+    if (type === 'IHDR') {
+      width = buffer.readUInt32BE(dataStart);
+      height = buffer.readUInt32BE(dataStart + 4);
+      bitDepth = buffer[dataStart + 8];
+      colorType = buffer[dataStart + 9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(buffer.subarray(dataStart, dataEnd));
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4; // skip CRC
+  }
+
+  if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) {
+    throw new Error(`Unsupported PNG format: bitDepth=${bitDepth}, colorType=${colorType}`);
+  }
+
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = inflateSync(Buffer.concat(idatChunks));
+  const rgba = new Uint8Array(width * height * 4);
+  const prevRow = new Uint8Array(stride);
+  const currRow = new Uint8Array(stride);
+
+  let inPos = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[inPos++];
+    for (let x = 0; x < stride; x++) {
+      const byte = raw[inPos++];
+      const a = x >= bpp ? currRow[x - bpp] : 0;
+      const b = prevRow[x];
+      const c = x >= bpp ? prevRow[x - bpp] : 0;
+      let val = byte;
+      if (filter === 1) val = (byte + a) & 0xff;
+      else if (filter === 2) val = (byte + b) & 0xff;
+      else if (filter === 3) val = (byte + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) val = (byte + paethPredictor(a, b, c)) & 0xff;
+      else if (filter !== 0) throw new Error(`Unsupported PNG filter: ${filter}`);
+      currRow[x] = val;
+    }
+
+    const rowOut = y * width * 4;
+    for (let px = 0; px < width; px++) {
+      const src = px * bpp;
+      const dst = rowOut + px * 4;
+      rgba[dst] = currRow[src];
+      rgba[dst + 1] = currRow[src + 1];
+      rgba[dst + 2] = currRow[src + 2];
+      rgba[dst + 3] = bpp === 4 ? currRow[src + 3] : 255;
+    }
+    prevRow.set(currRow);
+  }
+
+  return { width, height, rgba };
+}
+
+function samplePixel(png, px, py) {
+  const cx = Math.max(0, Math.min(png.width - 1, Math.round(px)));
+  const cy = Math.max(0, Math.min(png.height - 1, Math.round(py)));
+  const idx = (cy * png.width + cx) * 4;
+  return {
+    r: png.rgba[idx],
+    g: png.rgba[idx + 1],
+    b: png.rgba[idx + 2],
+    a: png.rgba[idx + 3],
+  };
+}
+
+// Color predicates matching PixiSwarmRenderer palette
+const isCoreCyan = ({ r, g, b }) => b >= 180 && g >= 130 && r <= 200 && b - r >= 25;
+// Full-HP wall fill (#4d7aa6) & bevel (#7eb2e0); excludes bright sky-blue hover outline (#38bdf8, b>=220)
+const isWallBlue = ({ r, g, b }) =>
+  b >= 115 && b <= 235 && g >= 85 && g <= 190 && r >= 55 && r <= 145 && b - r >= 22;
+const isUnitEmber = ({ r, g, b }) => r >= 185 && g >= 70 && g <= 195 && b <= 75;
+const isOpenTerrain = ({ r, g, b }) => r <= 36 && g <= 46 && b <= 58;
+
+function countPixelsNearCss(png, cssX, cssY, cssW, cssH, radiusCssPx, predicate) {
+  const scaleX = png.width / cssW;
+  const scaleY = png.height / cssH;
+  const centerX = Math.round(cssX * scaleX);
+  const centerY = Math.round(cssY * scaleY);
+  const rx = Math.max(1, Math.round(radiusCssPx * scaleX));
+  const ry = Math.max(1, Math.round(radiusCssPx * scaleY));
+
+  let matches = 0;
+  let total = 0;
+  for (let y = Math.max(0, centerY - ry); y <= Math.min(png.height - 1, centerY + ry); y++) {
+    for (let x = Math.max(0, centerX - rx); x <= Math.min(png.width - 1, centerX + rx); x++) {
+      total++;
+      if (predicate(samplePixel(png, x, y))) {
+        matches++;
+      }
+    }
+  }
+  return { matches, total, centerRgb: samplePixel(png, centerX, centerY) };
+}
+
+function countPixelsInBoxCss(png, x0, y0, x1, y1, cssW, cssH, predicate) {
+  const scaleX = png.width / cssW;
+  const scaleY = png.height / cssH;
+  const px0 = Math.max(0, Math.floor(x0 * scaleX));
+  const py0 = Math.max(0, Math.floor(y0 * scaleY));
+  const px1 = Math.min(png.width - 1, Math.ceil(x1 * scaleX));
+  const py1 = Math.min(png.height - 1, Math.ceil(y1 * scaleY));
+
+  let matches = 0;
+  for (let y = py0; y <= py1; y++) {
+    for (let x = px0; x <= px1; x++) {
+      if (predicate(samplePixel(png, x, y))) {
+        matches++;
+      }
+    }
+  }
+  return matches;
+}
+
+function findOpenTerrainPoint(png, cssW, cssH, candidates) {
+  for (const pt of candidates) {
+    const res = countPixelsNearCss(png, pt.x, pt.y, cssW, cssH, 8, isOpenTerrain);
+    if (res.total > 0 && res.matches / res.total >= 0.92) {
+      return pt;
+    }
+  }
+  return null;
+}
+
+// --- Browser discovery & minimal CDP client ---
+
+function findChromeBinary() {
+  const fromEnv = process.env.CHROME_PATH;
+  if (fromEnv && existsSync(fromEnv)) {
+    return fromEnv;
+  }
+
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const pf = process.env['ProgramFiles'] ?? 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+    const local = process.env['LOCALAPPDATA'] ?? '';
+    candidates.push(
+      path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+    );
+  }
+
+  for (const p of candidates) {
+    if (p && existsSync(p)) return p;
+  }
+  throw new Error(
+    'No Chrome/Chromium/Edge binary found. Set CHROME_PATH to your browser executable.',
+  );
+}
+
+async function getFreePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (addr === null || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to allocate free TCP port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForHttp(url, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return res;
+    } catch {
+      // retry until timeout
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+class CdpSession {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.ws = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+  }
+
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true });
+      this.ws.addEventListener('error', (err) => reject(err), { once: true });
+    });
+    this.ws.addEventListener('message', (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (typeof msg.id === 'number') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+          } else {
+            entry.resolve(msg.result ?? {});
+          }
+        }
+      } else if (typeof msg.method === 'string') {
+        const handlers = this.listeners.get(msg.method);
+        if (handlers) {
+          for (const fn of handlers) fn(msg.params ?? {});
+        }
+      }
+    });
+  }
+
+  on(method, handler) {
+    let set = this.listeners.get(method);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(method, set);
+    }
+    set.add(handler);
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  close() {
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+  }
+}
+
+async function startViteServer() {
+  const port = await getFreePort();
+  const viteBin = path.join(REPO_ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
+  const child = spawn(
+    process.execPath,
+    [viteBin, '--host', '127.0.0.1', '--port', String(port), '--strictPort'],
+    {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  const url = `http://127.0.0.1:${port}/`;
+  try {
+    await waitForHttp(url, 15000);
+  } catch (err) {
+    child.kill();
+    throw err;
+  }
+  return {
+    url,
+    stop() {
+      child.kill();
+    },
+  };
+}
+
+async function startHeadlessChrome() {
+  const chromeBin = findChromeBinary();
+  const debugPort = await getFreePort();
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'pylonfall-cdp-'));
+
+  const child = spawn(
+    chromeBin,
+    [
+      '--headless=new',
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${userDataDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--window-size=1280,720',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  const listUrl = `http://127.0.0.1:${debugPort}/json/list`;
+  const res = await waitForHttp(listUrl, 15000);
+  const targets = await res.json();
+  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+  if (!pageTarget) {
+    child.kill();
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw new Error('Failed to locate CDP page target');
+  }
+
+  return {
+    wsUrl: pageTarget.webSocketDebuggerUrl,
+    stop() {
+      child.kill();
+      try {
+        rmSync(userDataDir, { recursive: true, force: true });
+      } catch {
+        // Windows may hold lock briefly after exit; best-effort cleanup
+      }
+    },
+  };
+}
+
+// --- High-level page helpers ---
+
+async function evalJs(cdp, expression) {
+  const res = await cdp.send('Runtime.evaluate', {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  if (res.exceptionDetails) {
+    const desc =
+      res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'Eval error';
+    throw new Error(desc);
+  }
+  return res.result?.value;
+}
+
+async function waitFrames(cdp, count = 4) {
+  await evalJs(
+    cdp,
+    `(async () => { for (let i = 0; i < ${count}; i++) await new Promise(r => requestAnimationFrame(r)); })()`,
+  );
+}
+
+async function readHud(cdp) {
+  return await evalJs(
+    cdp,
+    `(() => {
+      const map = {};
+      for (const m of document.querySelectorAll('.pf-metric')) {
+        const label = m.querySelector('.pf-metric-label')?.textContent?.trim() ?? '';
+        const val = m.querySelector('.pf-metric-value')?.textContent?.trim() ?? '';
+        map[label] = val;
+      }
+      const pills = Array.from(document.querySelectorAll('.pf-pill')).map(el => el.textContent?.trim() ?? '');
+      const errEl = document.querySelector('.pf-error-banner');
+      const errVisible = errEl?.getAttribute('data-visible') === 'true';
+      const errText = errVisible ? (errEl?.textContent?.trim() ?? '') : '';
+      return {
+        backend: pills[0] ?? '',
+        state: pills[1] ?? '',
+        tick: Number.parseInt(map['TICK'] ?? '0', 10) || 0,
+        branch: map['BRANCH'] ?? '',
+        units: map['UNITS'] ?? '',
+        walls: Number.parseInt((map['WALLS'] ?? '0').split(' ')[0], 10) || 0,
+        fps: Number.parseInt(map['FPS'] ?? '0', 10) || 0,
+        errorBanner: errText,
+      };
+    })()`,
+  );
+}
+
+async function waitForSimReady(cdp, minTick = 4) {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const hud = await readHud(cdp);
+    if (hud.tick >= minTick && hud.backend !== 'INIT' && hud.backend !== '') {
+      await waitFrames(cdp, 3);
+      return hud;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error('Timed out waiting for simulation ticks to start');
+}
+
+async function capturePng(cdp) {
+  const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  return decodePng(Buffer.from(data, 'base64'));
+}
+
+async function clickButtonByPrefix(cdp, prefix) {
+  const clicked = await evalJs(
+    cdp,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find(
+        b => (b.textContent ?? '').trim().startsWith(${JSON.stringify(prefix)})
+      );
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`,
+  );
+  if (!clicked) {
+    throw new Error(`HUD button starting with "${prefix}" not found`);
+  }
+}
+
+async function ensurePaused(cdp) {
+  const hud = await readHud(cdp);
+  if (hud.state === 'LIVE') {
+    await clickButtonByPrefix(cdp, 'Pause');
+    await waitFrames(cdp, 3);
+  }
+}
+
+async function stepTicks(cdp, count = 2) {
+  const before = (await readHud(cdp)).tick;
+  for (let i = 0; i < count; i++) {
+    await clickButtonByPrefix(cdp, 'Step +1');
+    const target = before + i + 1;
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const now = (await readHud(cdp)).tick;
+      if (now >= target) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  await waitFrames(cdp, 3);
+}
+
+async function mouseClick(cdp, x, y, button = 'left') {
+  const buttons = button === 'right' ? 2 : 1;
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x,
+    y,
+    button: 'none',
+    buttons: 0,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x,
+    y,
+    button,
+    buttons,
+    clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x,
+    y,
+    button,
+    buttons: 0,
+    clickCount: 1,
+  });
+}
+
+async function mouseWheelZoom(cdp, x, y, deltaY) {
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x,
+    y,
+    button: 'none',
+    buttons: 0,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel',
+    x,
+    y,
+    deltaX: 0,
+    deltaY,
+  });
+  await waitFrames(cdp, 4);
+}
+
+function assert(condition, message) {
+  if (!condition) {
+    throw new Error(`ASSERTION FAILED: ${message}`);
+  }
+}
+
+// --- Scenario Runner ---
+
+async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewind, testResize }) {
+  const failures = [];
+  const check = (cond, msg) => {
+    if (!cond) failures.push(msg);
+  };
+
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: dpr,
+    mobile: false,
+  });
+
+  await cdp.send('Page.navigate', { url });
+  const initialHud = await waitForSimReady(cdp, 6);
+  check(
+    initialHud.errorBanner === '',
+    `Unexpected HUD error banner: ${initialHud.errorBanner}`,
+  );
+
+  // 1. Verify Core is visibly centered at viewport center (width/2, height/2)
+  const startPng = await capturePng(cdp);
+  const coreCenter = countPixelsNearCss(
+    startPng,
+    width * 0.5,
+    height * 0.5,
+    width,
+    height,
+    6,
+    isCoreCyan,
+  );
+  check(
+    coreCenter.matches >= 4,
+    `Core not centered at (${width * 0.5}, ${height * 0.5}) [dpr=${dpr}]: matched ${coreCenter.matches} cyan px (center rgb=${JSON.stringify(coreCenter.centerRgb)})`,
+  );
+
+  // 2. Verify swarm units are visibly rendered (ember/orange pixels on canvas)
+  const unitPx = countPixelsInBoxCss(
+    startPng,
+    40,
+    110,
+    width - 40,
+    height - 120,
+    width,
+    height,
+    isUnitEmber,
+  );
+  check(
+    unitPx >= 100,
+    `Expected >=100 visible unit pixels on canvas [dpr=${dpr}], found ${unitPx}`,
+  );
+
+  // Pause so units don't cover or attack placed walls
+  await ensurePaused(cdp);
+  const pausedPng = await capturePng(cdp);
+
+  // 3. Pick a clean open terrain coordinate and verify click-to-wall pixel alignment
+  const openCandidates = [
+    { x: Math.round(width * 0.58), y: Math.round(height * 0.50) },
+    { x: Math.round(width * 0.42), y: Math.round(height * 0.55) },
+    { x: Math.round(width * 0.56), y: Math.round(height * 0.58) },
+    { x: Math.round(width * 0.45), y: Math.round(height * 0.44) },
+    { x: Math.round(width * 0.62), y: Math.round(height * 0.48) },
+  ];
+  const target = findOpenTerrainPoint(pausedPng, width, height, openCandidates);
+  assert(target !== null, `Could not find open dark terrain point in scenario "${name}"`);
+
+  const wallsBefore = (await readHud(cdp)).walls;
+  await mouseClick(cdp, target.x, target.y, 'left');
+  await stepTicks(cdp, 2);
+
+  const afterPlaceHud = await readHud(cdp);
+  const afterPlacePng = await capturePng(cdp);
+  const placedHere = countPixelsNearCss(
+    afterPlacePng,
+    target.x,
+    target.y,
+    width,
+    height,
+    4,
+    isWallBlue,
+  );
+  check(
+    afterPlaceHud.walls === wallsBefore + 1,
+    `Expected WALLS to increment from ${wallsBefore} to ${wallsBefore + 1}, got ${afterPlaceHud.walls}`,
+  );
+  check(
+    placedHere.matches >= 4,
+    `Wall pixel missing at clicked point (${target.x}, ${target.y}) [dpr=${dpr}]: matched ${placedHere.matches} wall-blue px (center rgb=${JSON.stringify(placedHere.centerRgb)})`,
+  );
+
+  // 4. Right-click at the EXACT same coordinate to erase the wall
+  await mouseClick(cdp, target.x, target.y, 'right');
+  // Move cursor away so hover outline doesn't sit on the erased cell
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: 16,
+    y: 16,
+    button: 'none',
+    buttons: 0,
+  });
+  await stepTicks(cdp, 2);
+  const afterErasePng = await capturePng(cdp);
+  const erasedHere = countPixelsNearCss(
+    afterErasePng,
+    target.x,
+    target.y,
+    width,
+    height,
+    3,
+    isWallBlue,
+  );
+  check(
+    erasedHere.matches === 0,
+    `Expected wall erased at (${target.x}, ${target.y}) [dpr=${dpr}], still found ${erasedHere.matches} wall-blue px`,
+  );
+
+  // 5. Zoom-under-cursor anchor + WASD pan + Rewind/Branch visual truth
+  if (testZoomPanRewind) {
+    // Place wall again at target
+    await mouseClick(cdp, target.x, target.y, 'left');
+    await stepTicks(cdp, 2);
+
+    // Zoom IN directly at (target.x, target.y) — wall must remain under cursor
+    await mouseWheelZoom(cdp, target.x, target.y, -240);
+    await mouseWheelZoom(cdp, target.x, target.y, -240);
+    const zoomedPng = await capturePng(cdp);
+    const zoomedHere = countPixelsNearCss(
+      zoomedPng,
+      target.x,
+      target.y,
+      width,
+      height,
+      5,
+      isWallBlue,
+    );
+    check(
+      zoomedHere.matches >= 8,
+      `After wheel-zoom at (${target.x}, ${target.y}), wall drifted away from cursor (matched ${zoomedHere.matches} wall-blue px)`,
+    );
+
+    // Pan right with KeyD, then click a fresh open spot and verify alignment
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      code: 'KeyD',
+      key: 'd',
+    });
+    await new Promise((r) => setTimeout(r, 220));
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      code: 'KeyD',
+      key: 'd',
+    });
+    await waitFrames(cdp, 4);
+
+    const pannedPng = await capturePng(cdp);
+    const panTarget = findOpenTerrainPoint(pannedPng, width, height, [
+      { x: Math.round(width * 0.52), y: Math.round(height * 0.50) },
+      { x: Math.round(width * 0.60), y: Math.round(height * 0.55) },
+      { x: Math.round(width * 0.45), y: Math.round(height * 0.55) },
+    ]);
+    assert(panTarget !== null, 'Could not find open dark terrain point after WASD pan');
+    await mouseClick(cdp, panTarget.x, panTarget.y, 'left');
+    await stepTicks(cdp, 2);
+    const afterPanPlacePng = await capturePng(cdp);
+    const panPlaced = countPixelsNearCss(
+      afterPanPlacePng,
+      panTarget.x,
+      panTarget.y,
+      width,
+      height,
+      5,
+      isWallBlue,
+    );
+    check(
+      panPlaced.matches >= 8,
+      `After WASD pan, wall pixel missing at (${panTarget.x}, ${panTarget.y}) (matched ${panPlaced.matches} wall-blue px)`,
+    );
+
+    // Rewind to tick 0 -> wall placed after pan must visually vanish!
+    await evalJs(
+      cdp,
+      `(() => {
+        const el = document.getElementById('pf-rewind-scrubber');
+        el.value = '0';
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`,
+    );
+    await waitFrames(cdp, 8);
+    const rewoundHud = await readHud(cdp);
+    const rewoundPng = await capturePng(cdp);
+    const rewoundWall = countPixelsNearCss(
+      rewoundPng,
+      panTarget.x,
+      panTarget.y,
+      width,
+      height,
+      4,
+      isWallBlue,
+    );
+    check(
+      rewoundHud.tick === 0 && rewoundHud.state.includes('REWIND'),
+      `Expected tick 0 REWIND state after scrub, got tick=${rewoundHud.tick} state="${rewoundHud.state}"`,
+    );
+    check(
+      rewoundWall.matches === 0,
+      `Expected placed wall to disappear after rewind to tick 0, found ${rewoundWall.matches} wall-blue px`,
+    );
+
+    // Branch Here -> branchId must increment to #1
+    await clickButtonByPrefix(cdp, 'Branch Here');
+    await waitFrames(cdp, 6);
+    const branchedHud = await readHud(cdp);
+    check(
+      branchedHud.branch === '#1',
+      `Expected BRANCH #1 after Branch Here, got "${branchedHud.branch}"`,
+    );
+  }
+
+  // 6. Dynamic viewport resize without reload -> verify click-to-wall still aligns
+  if (testResize) {
+    const newW = 1280;
+    const newH = 720;
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: newW,
+      height: newH,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+    await evalJs(cdp, `window.dispatchEvent(new Event('resize'));`);
+    await waitFrames(cdp, 8);
+
+    const resizedPng = await capturePng(cdp);
+    const resizeTarget = findOpenTerrainPoint(resizedPng, newW, newH, [
+      { x: Math.round(newW * 0.58), y: Math.round(newH * 0.52) },
+      { x: Math.round(newW * 0.44), y: Math.round(newH * 0.56) },
+      { x: Math.round(newW * 0.62), y: Math.round(newH * 0.46) },
+    ]);
+    assert(resizeTarget !== null, 'Could not find open dark terrain point after dynamic resize');
+
+    await mouseClick(cdp, resizeTarget.x, resizeTarget.y, 'left');
+    await stepTicks(cdp, 2);
+    const afterResizePng = await capturePng(cdp);
+    const resizePlaced = countPixelsNearCss(
+      afterResizePng,
+      resizeTarget.x,
+      resizeTarget.y,
+      newW,
+      newH,
+      4,
+      isWallBlue,
+    );
+    check(
+      resizePlaced.matches >= 4,
+      `After dynamic resize to ${newW}x${newH} [dpr=${dpr}], wall pixel missing at (${resizeTarget.x}, ${resizeTarget.y}) (matched ${resizePlaced.matches} wall-blue px)`,
+    );
+  }
+
+  return {
+    name,
+    backend: initialHud.backend,
+    corePx: coreCenter.matches,
+    unitPx,
+    placedPx: placedHere.matches,
+    failures,
+  };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let externalUrl = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--url' && args[i + 1]) {
+      externalUrl = args[i + 1];
+      i++;
+    }
+  }
+
+  const server = externalUrl ? null : await startViteServer();
+  const url = externalUrl ?? server.url;
+  let chrome = null;
+  let cdp = null;
+
+  const consoleErrors = [];
+  const pageExceptions = [];
+  const failedResponses = [];
+
+  try {
+    chrome = await startHeadlessChrome();
+    cdp = new CdpSession(chrome.wsUrl);
+    await cdp.connect();
+
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+
+    cdp.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') {
+        const text = (params.args ?? [])
+          .map((a) => a.value ?? a.description ?? '')
+          .join(' ');
+        consoleErrors.push(text);
+      }
+    });
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      const desc =
+        params.exceptionDetails?.exception?.description ??
+        params.exceptionDetails?.text ??
+        'Uncaught exception';
+      pageExceptions.push(desc);
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      const status = params.response?.status ?? 0;
+      if (status >= 400) {
+        failedResponses.push(`${status} ${params.response?.url ?? ''}`);
+      }
+    });
+
+    const scenarios = [
+      {
+        name: 'DPR 1.0 (1280x720)',
+        width: 1280,
+        height: 720,
+        dpr: 1,
+        testZoomPanRewind: false,
+        testResize: false,
+      },
+      {
+        name: 'HiDPI DPR 1.5 (1280x720 + zoom/pan/rewind)',
+        width: 1280,
+        height: 720,
+        dpr: 1.5,
+        testZoomPanRewind: true,
+        testResize: false,
+      },
+      {
+        name: 'HiDPI DPR 2.0 (1024x640 -> resize 1280x720)',
+        width: 1024,
+        height: 640,
+        dpr: 2,
+        testZoomPanRewind: false,
+        testResize: true,
+      },
+    ];
+
+    let totalFailures = 0;
+    for (const sc of scenarios) {
+      const result = await runScenario(cdp, url, sc);
+      const status = result.failures.length === 0 ? 'PASS' : 'FAIL';
+      console.log(
+        `[${status}] ${result.name} | backend=${result.backend} | corePx=${result.corePx} | unitPx=${result.unitPx} | placedWallPx=${result.placedPx}`,
+      );
+      for (const f of result.failures) {
+        console.error(`   - ${f}`);
+        totalFailures++;
+      }
+    }
+
+    if (consoleErrors.length > 0) {
+      console.error(`[FAIL] Console errors (${consoleErrors.length}):`, consoleErrors);
+      totalFailures += consoleErrors.length;
+    }
+    if (pageExceptions.length > 0) {
+      console.error(`[FAIL] Uncaught exceptions (${pageExceptions.length}):`, pageExceptions);
+      totalFailures += pageExceptions.length;
+    }
+    if (failedResponses.length > 0) {
+      console.error(`[FAIL] Failed HTTP responses (${failedResponses.length}):`, failedResponses);
+      totalFailures += failedResponses.length;
+    }
+
+    if (totalFailures > 0) {
+      console.error(`\nBrowser verification FAILED with ${totalFailures} issue(s).`);
+      process.exitCode = 1;
+    } else {
+      console.log(
+        '\nBrowser verification PASSED (0 console errors, 0 failed requests, pixel-aligned across DPR 1.0/1.5/2.0, zoom, pan, resize, rewind).',
+      );
+    }
+  } finally {
+    cdp?.close();
+    chrome?.stop();
+    server?.stop();
+  }
+}
+
+await main();

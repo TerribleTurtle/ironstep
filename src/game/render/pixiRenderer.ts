@@ -26,6 +26,13 @@ import {
   TILE_ROUGH,
 } from '../sim/config.ts';
 import type { SwarmWorldDelta } from '../sim/config.ts';
+import {
+  clientToTile as projectClientToTile,
+  computeWorldContainerTransform,
+  panCameraByClientDelta,
+  zoomCameraAtClientPoint,
+} from './camera.ts';
+import type { CameraState, ViewportMetrics } from './camera.ts';
 
 export const TILE_PX = 16 as const;
 const OFF_SCREEN_COORD = -1_000_000 as const;
@@ -133,7 +140,56 @@ function createOffscreenCanvas(width: number, height: number): HTMLCanvasElement
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, width);
   canvas.height = Math.max(1, height);
+  // WebGPU's GPUQueue.copyExternalImageToTexture rejects any <canvas> that has no
+  // initialized rendering context, so acquire the 2D context up front.
+  const ctx = canvas.getContext('2d');
+  if (ctx !== null) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
   return canvas;
+}
+
+/**
+ * Create a PixiJS v8 ParticleContainer backed by a pre-allocated Particle pool.
+ * Explicitly calls container.update() because passing `particles` to the v8
+ * constructor leaves `_childrenDirty === false`, which skips uploading the static
+ * vertex/UV/color buffer and causes zero particles to render.
+ */
+export function createPreallocatedParticleContainer(
+  texture: Texture,
+  capacity: number,
+  worldPxW: number,
+  worldPxH: number,
+  unitScale: number,
+): { readonly container: ParticleContainer; readonly pool: Particle[] } {
+  const safeCapacity = Math.max(1, capacity | 0);
+  const pool: Particle[] = new Array<Particle>(safeCapacity);
+  for (let i = 0; i < safeCapacity; i++) {
+    pool[i] = new Particle({
+      texture,
+      x: OFF_SCREEN_COORD,
+      y: OFF_SCREEN_COORD,
+      anchorX: 0.5,
+      anchorY: 0.5,
+      scaleX: unitScale,
+      scaleY: unitScale,
+    });
+  }
+
+  const container = new ParticleContainer({
+    texture,
+    particles: pool,
+    boundsArea: new Rectangle(0, 0, worldPxW, worldPxH),
+    dynamicProperties: {
+      position: true,
+      rotation: false,
+      vertex: false,
+      uvs: false,
+      color: false,
+    },
+  });
+  container.update();
+  return { container, pool };
 }
 
 /**
@@ -189,6 +245,10 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
   private activeTool: PaintToolMode = 'place';
   private hoverTileX = -1;
   private hoverTileY = -1;
+  private lastPointerClientX = 0;
+  private lastPointerClientY = 0;
+  private hasPointerInCanvas = false;
+  private resizeObserver: ResizeObserver | null = null;
 
   private readonly heldKeys = new Set<string>();
   private readonly touchPointers = new Map<number, ActivePointer>();
@@ -336,11 +396,22 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     this.camX = worldW * 0.5;
     this.camY = worldH * 0.5;
 
-    const viewW = Math.max(320, this.hostElement.clientWidth || window.innerWidth);
-    const viewH = Math.max(240, this.hostElement.clientHeight || window.innerHeight);
+    const viewW = Math.max(
+      320,
+      this.initialized
+        ? this.app.screen.width
+        : this.hostElement.clientWidth || window.innerWidth,
+    );
+    const viewH = Math.max(
+      240,
+      this.initialized
+        ? this.app.screen.height
+        : this.hostElement.clientHeight || window.innerHeight,
+    );
     const fitZoom = Math.min(viewW / worldW, viewH / worldH) * 0.92;
     this.zoom = Math.max(MIN_ZOOM, Math.min(1.1, fitZoom));
     this.applyCameraTransform();
+    this.refreshHoverFromLastPointer();
   }
 
   public updateCamera(dtSec: number): void {
@@ -359,6 +430,9 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       this.camX += moveX * step;
       this.camY += moveY * step;
       this.clampCamera();
+      this.applyCameraTransform();
+      this.refreshHoverFromLastPointer();
+      return;
     }
 
     this.applyCameraTransform();
@@ -474,32 +548,14 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       this.particleContainer = null;
     }
 
-    const pool: Particle[] = new Array<Particle>(capacity);
-    const unitScale = (TILE_PX * 0.44) / 32;
-    for (let i = 0; i < capacity; i++) {
-      pool[i] = new Particle({
-        texture: this.swarmerTexture,
-        x: OFF_SCREEN_COORD,
-        y: OFF_SCREEN_COORD,
-        anchorX: 0.5,
-        anchorY: 0.5,
-        scaleX: unitScale,
-        scaleY: unitScale,
-      });
-    }
-
-    const container = new ParticleContainer({
-      texture: this.swarmerTexture,
-      particles: pool,
-      boundsArea: new Rectangle(0, 0, worldPxW, worldPxH),
-      dynamicProperties: {
-        position: true,
-        rotation: false,
-        vertex: false,
-        uvs: false,
-        color: false,
-      },
-    });
+    const unitScale = (TILE_PX * 0.78) / 32;
+    const { container, pool } = createPreallocatedParticleContainer(
+      this.swarmerTexture,
+      capacity,
+      worldPxW,
+      worldPxH,
+      unitScale,
+    );
 
     this.particleContainer = container;
     this.particlePool = pool;
@@ -720,26 +776,83 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     this.camY = Math.max(-margin, Math.min(worldH + margin, this.camY));
   }
 
+  private getCameraState(): CameraState {
+    return {
+      camX: this.camX,
+      camY: this.camY,
+      zoom: this.zoom,
+    };
+  }
+
+  private getViewportMetrics(): ViewportMetrics {
+    const rect = this.app.canvas.getBoundingClientRect();
+    return {
+      screenWidth: this.app.screen.width,
+      screenHeight: this.app.screen.height,
+      rectLeft: rect.left,
+      rectTop: rect.top,
+      rectWidth: rect.width,
+      rectHeight: rect.height,
+    };
+  }
+
+  private syncViewportSize(): void {
+    if (!this.initialized || this.disposed) return;
+    const targetW = Math.max(1, this.hostElement.clientWidth || window.innerWidth);
+    const targetH = Math.max(1, this.hostElement.clientHeight || window.innerHeight);
+    const targetRes = Math.min(window.devicePixelRatio || 1, 2);
+    if (
+      Math.round(this.app.screen.width) !== targetW ||
+      Math.round(this.app.screen.height) !== targetH ||
+      this.app.renderer.resolution !== targetRes
+    ) {
+      this.app.renderer.resize(targetW, targetH, targetRes);
+      this.app.canvas.style.width = '100%';
+      this.app.canvas.style.height = '100%';
+    }
+    this.applyCameraTransform();
+    this.refreshHoverFromLastPointer();
+  }
+
   private applyCameraTransform(): void {
-    const viewW = this.app.renderer.width / this.app.renderer.resolution;
-    const viewH = this.app.renderer.height / this.app.renderer.resolution;
-    this.worldContainer.scale.set(this.zoom);
-    this.worldContainer.position.set(
-      viewW * 0.5 - this.camX * this.zoom,
-      viewH * 0.5 - this.camY * this.zoom,
+    // PixiJS v8 `app.screen.width/height` are already logical CSS pixels (never divide by resolution).
+    const transform = computeWorldContainerTransform(
+      this.getCameraState(),
+      this.app.screen.width,
+      this.app.screen.height,
     );
+    this.worldContainer.scale.set(transform.scale);
+    this.worldContainer.position.set(transform.x, transform.y);
   }
 
   private clientToTile(clientX: number, clientY: number): { tx: number; ty: number } {
-    const rect = this.app.canvas.getBoundingClientRect();
-    const localX = clientX - rect.left;
-    const localY = clientY - rect.top;
-    const worldX = this.camX + (localX - rect.width * 0.5) / this.zoom;
-    const worldY = this.camY + (localY - rect.height * 0.5) / this.zoom;
-    return {
-      tx: Math.floor(worldX / TILE_PX),
-      ty: Math.floor(worldY / TILE_PX),
-    };
+    return projectClientToTile(
+      clientX,
+      clientY,
+      this.getCameraState(),
+      this.getViewportMetrics(),
+      TILE_PX,
+    );
+  }
+
+  private updateHoverTile(tx: number, ty: number): void {
+    if (tx !== this.hoverTileX || ty !== this.hoverTileY) {
+      this.hoverTileX = tx;
+      this.hoverTileY = ty;
+      this.redrawHoverCursor();
+      this.callbacks.onHoverTileChange?.(tx, ty);
+    }
+  }
+
+  private refreshHoverFromLastPointer(): void {
+    if (!this.initialized || !this.hasPointerInCanvas) {
+      return;
+    }
+    const { tx, ty } = this.clientToTile(
+      this.lastPointerClientX,
+      this.lastPointerClientY,
+    );
+    this.updateHoverTile(tx, ty);
   }
 
   private zoomAtClientPoint(
@@ -747,20 +860,22 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     clientY: number,
     factor: number,
   ): void {
-    const rect = this.app.canvas.getBoundingClientRect();
-    const localX = clientX - rect.left;
-    const localY = clientY - rect.top;
-    const worldBeforeX = this.camX + (localX - rect.width * 0.5) / this.zoom;
-    const worldBeforeY = this.camY + (localY - rect.height * 0.5) / this.zoom;
-
-    const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * factor));
-    if (nextZoom === this.zoom) return;
-    this.zoom = nextZoom;
-
-    this.camX = worldBeforeX - (localX - rect.width * 0.5) / this.zoom;
-    this.camY = worldBeforeY - (localY - rect.height * 0.5) / this.zoom;
+    const next = zoomCameraAtClientPoint(
+      this.getCameraState(),
+      clientX,
+      clientY,
+      factor,
+      MIN_ZOOM,
+      MAX_ZOOM,
+      this.getViewportMetrics(),
+    );
+    if (next.zoom === this.zoom) return;
+    this.camX = next.camX;
+    this.camY = next.camY;
+    this.zoom = next.zoom;
     this.clampCamera();
     this.applyCameraTransform();
+    this.refreshHoverFromLastPointer();
   }
 
   private emitTileStroke(tool: PaintToolMode, toTx: number, toTy: number): void {
@@ -850,8 +965,15 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     event.preventDefault();
   };
 
+  private readonly onWindowResize = (): void => {
+    this.syncViewportSize();
+  };
+
   private readonly onWheel = (event: WheelEvent): void => {
     event.preventDefault();
+    this.lastPointerClientX = event.clientX;
+    this.lastPointerClientY = event.clientY;
+    this.hasPointerInCanvas = true;
     // Trackpad pinch gestures report ctrlKey=true with smaller deltaY values.
     const sensitivity = event.ctrlKey ? 0.012 : 0.0014;
     const clampedDelta = Math.max(-240, Math.min(240, event.deltaY));
@@ -861,6 +983,9 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
 
   private readonly onPointerDown = (event: PointerEvent): void => {
     this.app.canvas.setPointerCapture(event.pointerId);
+    this.lastPointerClientX = event.clientX;
+    this.lastPointerClientY = event.clientY;
+    this.hasPointerInCanvas = true;
 
     if (event.pointerType === 'touch') {
       this.touchPointers.set(event.pointerId, {
@@ -889,6 +1014,7 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       this.lastPaintTileX = -1;
       this.lastPaintTileY = -1;
       const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
+      this.updateHoverTile(tx, ty);
       this.emitTileStroke('remove', tx, ty);
       return;
     }
@@ -900,11 +1026,16 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       this.lastPaintTileX = -1;
       this.lastPaintTileY = -1;
       const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
+      this.updateHoverTile(tx, ty);
       this.emitTileStroke(tool, tx, ty);
     }
   };
 
   private readonly onPointerMove = (event: PointerEvent): void => {
+    this.lastPointerClientX = event.clientX;
+    this.lastPointerClientY = event.clientY;
+    this.hasPointerInCanvas = true;
+
     if (event.pointerType === 'touch' && this.touchPointers.has(event.pointerId)) {
       this.touchPointers.set(event.pointerId, {
         x: event.clientX,
@@ -917,12 +1048,7 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     }
 
     const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-    if (tx !== this.hoverTileX || ty !== this.hoverTileY) {
-      this.hoverTileX = tx;
-      this.hoverTileY = ty;
-      this.redrawHoverCursor();
-      this.callbacks.onHoverTileChange?.(tx, ty);
-    }
+    this.updateHoverTile(tx, ty);
 
     if (event.pointerId !== this.activeDragPointerId) {
       return;
@@ -933,10 +1059,17 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       const dy = event.clientY - this.lastPanClientY;
       this.lastPanClientX = event.clientX;
       this.lastPanClientY = event.clientY;
-      this.camX -= dx / this.zoom;
-      this.camY -= dy / this.zoom;
+      const next = panCameraByClientDelta(
+        this.getCameraState(),
+        dx,
+        dy,
+        this.getViewportMetrics(),
+      );
+      this.camX = next.camX;
+      this.camY = next.camY;
       this.clampCamera();
       this.applyCameraTransform();
+      this.refreshHoverFromLastPointer();
       return;
     }
 
@@ -967,6 +1100,7 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
   };
 
   private readonly onPointerLeave = (): void => {
+    this.hasPointerInCanvas = false;
     if (this.dragMode === 'none') {
       this.hoverTileX = -1;
       this.hoverTileY = -1;
@@ -997,8 +1131,14 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     if (this.prevPinchDistance > 0 && dist > 0) {
       const panDx = midX - this.prevPinchMidX;
       const panDy = midY - this.prevPinchMidY;
-      this.camX -= panDx / this.zoom;
-      this.camY -= panDy / this.zoom;
+      const next = panCameraByClientDelta(
+        this.getCameraState(),
+        panDx,
+        panDy,
+        this.getViewportMetrics(),
+      );
+      this.camX = next.camX;
+      this.camY = next.camY;
       this.clampCamera();
       this.zoomAtClientPoint(midX, midY, dist / this.prevPinchDistance);
     }
@@ -1013,6 +1153,13 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('resize', this.onWindowResize);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.syncViewportSize();
+      });
+      this.resizeObserver.observe(this.hostElement);
+    }
     canvas.addEventListener('contextmenu', this.onContextMenu);
     canvas.addEventListener('wheel', this.onWheel, { passive: false });
     canvas.addEventListener('pointerdown', this.onPointerDown);
@@ -1026,6 +1173,11 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
+    window.removeEventListener('resize', this.onWindowResize);
+    if (this.resizeObserver !== null) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
     if (!this.initialized) return;
     const canvas = this.app.canvas;
     canvas.removeEventListener('contextmenu', this.onContextMenu);
