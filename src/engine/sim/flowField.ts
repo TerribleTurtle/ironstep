@@ -73,11 +73,13 @@ export class FlowField {
   }
 
   public fillCost(cost: number): void {
-    this.costField.fill(cost & 0xff);
+    const byte = cost & 0xff;
+    this.costField.fill(byte === 0 ? COST_OPEN : byte);
   }
 
   public setCost(x: number, y: number, cost: number): void {
-    this.costField[this.cellIndex(x, y)] = cost & 0xff;
+    const byte = cost & 0xff;
+    this.costField[this.cellIndex(x, y)] = byte === 0 ? COST_OPEN : byte;
   }
 
   public getCost(x: number, y: number): number {
@@ -169,10 +171,11 @@ export class FlowField {
         }
 
         const nCell = ny * width + nx;
-        const tileCost = costField[nCell] ?? COST_IMPASSABLE;
-        if (tileCost === COST_IMPASSABLE) {
+        const rawTileCost = costField[nCell] ?? COST_IMPASSABLE;
+        if (rawTileCost === COST_IMPASSABLE) {
           continue;
         }
+        const tileCost = rawTileCost === 0 ? COST_OPEN : rawTileCost;
 
         // Corner-cutting guard: diagonal movement requires both orthogonal flanks unobstructed.
         if (dir >= 4) {

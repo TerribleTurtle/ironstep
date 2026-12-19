@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { DIR8_DX, DIR8_DY, DIR_NONE } from './fixed.ts';
+import { DIR8_DX, DIR8_DY, DIR8_STEP_COST, DIR_NONE } from './fixed.ts';
 import {
+  CORNER_BLOCK_COST,
   COST_BUILDING,
   COST_IMPASSABLE,
   COST_OPEN,
@@ -9,6 +10,26 @@ import {
   FlowField,
   INTEGRATION_UNREACHABLE,
 } from './flowField.ts';
+import { Prng } from './prng.ts';
+
+const PBT_FLOW_CORPUS = [
+  { seed: 101, width: 6, height: 6, goals: 1 },
+  { seed: 202, width: 9, height: 7, goals: 2 },
+  { seed: 303, width: 12, height: 10, goals: 3 },
+  { seed: 404, width: 15, height: 15, goals: 4 },
+  { seed: 505, width: 1, height: 12, goals: 1 },
+  { seed: 606, width: 12, height: 1, goals: 2 },
+] as const;
+
+const PBT_COST_PALETTE = [
+  0,
+  COST_OPEN,
+  COST_OPEN,
+  COST_ROUGH,
+  COST_BUILDING,
+  COST_WALL,
+  COST_IMPASSABLE,
+] as const;
 
 function traceToGoal(
   field: FlowField,
@@ -187,5 +208,122 @@ describe('flowField.ts breachable octile Dijkstra flow field', () => {
     // 259 walls * 30 * 10 = 77,700 (> 65,535!)
     expect(field.getIntegration(259, 0)).toBe(259 * COST_WALL * 10);
     expect(field.getDirection(259, 0)).toBe(3); // West
+  });
+
+  it('clamps zero tile costs to COST_OPEN in setCost, fillCost, and compute', () => {
+    const field = new FlowField(5, 3);
+    field.fillCost(0);
+    expect(field.getCost(0, 0)).toBe(COST_OPEN);
+
+    field.setCost(2, 1, 0);
+    expect(field.getCost(2, 1)).toBe(COST_OPEN);
+
+    // Direct typed-array zero mutation must still produce strictly monotonic integration and valid flowDir
+    field.costField[field.cellIndex(3, 1)] = 0;
+    field.costField[field.cellIndex(4, 1)] = 0;
+    field.compute([field.cellIndex(0, 1)]);
+
+    expect(field.getIntegration(3, 1)).toBe(30);
+    expect(field.getIntegration(4, 1)).toBe(40);
+    expect(field.getDirection(3, 1)).toBe(3); // West
+    expect(field.getDirection(4, 1)).toBe(3); // West
+    expect(traceToGoal(field, 4, 1).reached).toBe(true);
+  });
+
+  it('satisfies algebraic optimality, strict descent, corner-guard, and goal-permutation properties across a deterministic PBT corpus', () => {
+    for (const trial of PBT_FLOW_CORPUS) {
+      const rng = new Prng(trial.seed);
+      const a = new FlowField(trial.width, trial.height);
+      const b = new FlowField(trial.width, trial.height);
+
+      for (let i = 0; i < a.size; i++) {
+        const rawCost = PBT_COST_PALETTE[rng.nextInt(PBT_COST_PALETTE.length)] ?? COST_OPEN;
+        // Write directly to also exercise raw 0-cost defense inside compute()
+        a.costField[i] = rawCost;
+        b.costField[i] = rawCost;
+      }
+
+      const goals: number[] = [];
+      for (let g = 0; g < trial.goals; g++) {
+        const cell = rng.nextInt(a.size);
+        a.costField[cell] = COST_OPEN;
+        b.costField[cell] = COST_OPEN;
+        goals.push(cell);
+      }
+
+      // Permuted + duplicated goal order must produce identical integration, flowDir, and hash
+      const reversedWithDup = [...goals].reverse();
+      const firstGoal = goals[0];
+      if (firstGoal !== undefined) {
+        reversedWithDup.push(firstGoal);
+      }
+      a.compute(goals);
+      b.compute(reversedWithDup);
+      expect(a.integrationField).toEqual(b.integrationField);
+      expect(a.flowDir).toEqual(b.flowDir);
+      expect(a.hash()).toBe(b.hash());
+
+      // Check every cell for Bellman relaxation optimality, strict descent, corner-cutting, and cycle-freedom
+      for (let y = 0; y < a.height; y++) {
+        for (let x = 0; x < a.width; x++) {
+          const cell = y * a.width + x;
+          const cost = a.costField[cell] ?? COST_IMPASSABLE;
+          const curInt = a.integrationField[cell] ?? INTEGRATION_UNREACHABLE;
+          const dir = a.flowDir[cell] ?? DIR_NONE;
+
+          if (cost === COST_IMPASSABLE) {
+            expect(curInt).toBe(INTEGRATION_UNREACHABLE);
+            expect(dir).toBe(DIR_NONE);
+            continue;
+          }
+
+          if (curInt === 0) {
+            expect(dir).toBe(DIR_NONE);
+          } else if (curInt < INTEGRATION_UNREACHABLE) {
+            // Reachable non-goal cell must have a valid direction to a strictly lower neighbor
+            expect(dir).toBeGreaterThanOrEqual(0);
+            expect(dir).toBeLessThanOrEqual(7);
+            const nx = x + (DIR8_DX[dir] ?? 0);
+            const ny = y + (DIR8_DY[dir] ?? 0);
+            expect(a.inBounds(nx, ny)).toBe(true);
+            expect(a.getIntegration(nx, ny)).toBeLessThan(curInt);
+
+            if (dir >= 4) {
+              expect(a.costField[y * a.width + nx] ?? COST_IMPASSABLE).toBeLessThan(
+                CORNER_BLOCK_COST,
+              );
+              expect(a.costField[ny * a.width + x] ?? COST_IMPASSABLE).toBeLessThan(
+                CORNER_BLOCK_COST,
+              );
+            }
+
+            // Tracing flowDir must terminate at a goal within a.size steps (cycle-free)
+            expect(traceToGoal(a, x, y, a.size + 1).reached).toBe(true);
+          } else {
+            expect(dir).toBe(DIR_NONE);
+          }
+
+          // Bellman optimality: no valid outgoing edge from a reachable cell can relax a neighbor
+          if (curInt < INTEGRATION_UNREACHABLE) {
+            for (let d = 0; d < 8; d++) {
+              const nx = x + (DIR8_DX[d] ?? 0);
+              const ny = y + (DIR8_DY[d] ?? 0);
+              if (!a.inBounds(nx, ny)) continue;
+              const nCell = ny * a.width + nx;
+              const rawNCost = a.costField[nCell] ?? COST_IMPASSABLE;
+              if (rawNCost === COST_IMPASSABLE) continue;
+              if (d >= 4) {
+                const fx = a.costField[y * a.width + nx] ?? COST_IMPASSABLE;
+                const fy = a.costField[ny * a.width + x] ?? COST_IMPASSABLE;
+                if (fx >= CORNER_BLOCK_COST || fy >= CORNER_BLOCK_COST) continue;
+              }
+              const effCost = rawNCost === 0 ? COST_OPEN : rawNCost;
+              const expectedMax = curInt + effCost * (DIR8_STEP_COST[d] ?? 10);
+              expect(a.integrationField[nCell]).toBeLessThanOrEqual(expectedMax);
+            }
+          }
+        }
+      }
+    }
   });
 });

@@ -692,4 +692,127 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
     });
     expect(runtime.getTelemetry().tick).toBe(60);
   });
+
+  it('forks once on enqueueBatch during seek-preview without dropping commands 2..N for explicit branchId', () => {
+    const sim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const frames: Array<PackedFrameMeta<TestWorldDelta>> = [];
+
+    const runtime = new WorkerRuntime(
+      sim,
+      {
+        postMessage(message) {
+          if (message.type === 'frame') {
+            frames.push(message.meta);
+            runtime.handleMessage({
+              type: 'recycle',
+              sessionId: message.sessionId,
+              buf: message.unitBuf,
+            });
+          }
+        },
+      },
+      { scheduler, snapshotIntervalTicks: 25 },
+    );
+
+    runtime.handleMessage({
+      type: 'init',
+      sessionId: 1,
+      seed: 17,
+      config: createConfig(8),
+      clockMode: 'local',
+      paused: false,
+    });
+    scheduler.advanceBy(60 * SIM_TICK_MS);
+
+    // Seek back to tick 30 while still on branchId=0
+    runtime.handleMessage({ type: 'seek', sessionId: 1, targetTick: 30, pause: true });
+    expect(runtime.getTelemetry().branchId).toBe(0);
+    expect(runtime.getTelemetry().maxRecordedTick).toBe(60);
+
+    // Stale branchId batch must be ignored without forking
+    runtime.handleMessage({
+      type: 'enqueueBatch',
+      sessionId: 1,
+      branchId: 99,
+      commands: [createCmd(0, CMD_PLACE_WALL, 10)],
+    });
+    expect(runtime.getTelemetry().branchId).toBe(0);
+    expect(runtime.getTelemetry().maxRecordedTick).toBe(60);
+
+    // Valid branchId=0 batch with 3 commands must fork ONCE (branchId -> 1) and record ALL 3 commands
+    runtime.handleMessage({
+      type: 'enqueueBatch',
+      sessionId: 1,
+      branchId: 0,
+      commands: [
+        createCmd(0, CMD_PLACE_WALL, 2),
+        createCmd(0, CMD_PLACE_WALL, 3),
+        createCmd(0, CMD_PLACE_WALL, 5),
+      ],
+    });
+    expect(runtime.getTelemetry().branchId).toBe(1);
+    expect(runtime.getTelemetry().maxRecordedTick).toBe(30);
+
+    runtime.handleMessage({ type: 'stepOnce', sessionId: 1 });
+    expect(runtime.getTelemetry().tick).toBe(31);
+    const latestFrame = frames[frames.length - 1];
+    expect(latestFrame?.worldDelta?.wallCount).toBe(10);
+  });
+
+  it('advances forward seek directly from currentTick when nearest snapshot equals currentTick', () => {
+    const sim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const framesByTick = new Map<number, PackedFrameMeta<TestWorldDelta>>();
+    const allFrames: Array<PackedFrameMeta<TestWorldDelta>> = [];
+
+    const runtime = new WorkerRuntime(
+      sim,
+      {
+        postMessage(message) {
+          if (message.type === 'frame') {
+            framesByTick.set(message.meta.tick, message.meta);
+            allFrames.push(message.meta);
+            runtime.handleMessage({
+              type: 'recycle',
+              sessionId: message.sessionId,
+              buf: message.unitBuf,
+            });
+          }
+        },
+      },
+      { scheduler, snapshotIntervalTicks: 50 },
+    );
+
+    runtime.handleMessage({
+      type: 'init',
+      sessionId: 1,
+      seed: 314,
+      config: createConfig(8),
+      clockMode: 'local',
+      paused: false,
+    });
+    runtime.handleMessage({
+      type: 'enqueue',
+      sessionId: 1,
+      command: createCmd(62, CMD_PLACE_WALL, 4),
+    });
+
+    // Snapshots saved at ticks 0, 50, 100
+    scheduler.advanceBy(100 * SIM_TICK_MS);
+    expect(runtime.getTelemetry().snapshotCount).toBe(3);
+
+    // Seek backward to exact snapshot boundary tick 50
+    runtime.handleMessage({ type: 'seek', sessionId: 1, targetTick: 50, pause: true });
+    expect(runtime.getTelemetry().tick).toBe(50);
+
+    // Seek forward from 50 -> 70: nearest snapshot <= 70 is tick 50 (=== currentTick),
+    // so runtime must step forward 20 ticks without calling deserialize() again.
+    const deserializeBefore = sim.deserializeCalls;
+    runtime.handleMessage({ type: 'seek', sessionId: 1, targetTick: 70, pause: true });
+    expect(sim.deserializeCalls).toBe(deserializeBefore);
+    expect(runtime.getTelemetry().tick).toBe(70);
+    expect(runtime.getTelemetry().lastSeekTicks).toBe(20);
+    expect(allFrames[allFrames.length - 1]?.hashes).toEqual(framesByTick.get(70)?.hashes);
+  });
 });

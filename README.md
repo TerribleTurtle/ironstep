@@ -59,14 +59,16 @@ src/
 - **Deterministic fixed-point simulation:** 20 Hz (`50 ms`) integer Q10 (`1,024` sub-units/tile) SoA buffers with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
 - **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring (`24 bytes/unit`, packing `prevX, prevY, currX, currY, kindAndFlags, hp`) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
 - **Data-driven combat, logistics & 5-minute match loop:** BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), a declarative 6,000-tick wave schedule (`Calm -> Scout -> Armored -> Two-Front Probe -> Climax`), and exact `0->6000` binary snapshot round-trip parity.
-- **Fast rewind and branching:** Periodic binary snapshots plus canonical command logs enable 100x+ rewind seeking without packing intermediate render frames, incrementing `branchId` on fork to drop stale commands cleanly.
+- **Fast rewind and branching:** Periodic binary snapshots (with atomic pre-validation before state mutation) plus canonical command logs enable 100x+ rewind seeking without packing intermediate render frames, incrementing `branchId` on fork to drop stale commands cleanly.
 
 ## Roadmap
 
 - [x] **Milestone 1:** Offline deterministic core, breachable flow-field sandbox, Web Worker render bridge, PixiJS v8 renderer, HiDPI pixel-truth browser gate, and local rewind/branch scrubber
-- [x] **Milestone 2:** 5-minute solo defense loop
+- [ ] **Milestone 2:** 5-minute solo defense loop
   - [x] Building registry, split render bridge, BFS Relay Pylon power, capacitor drain, and Ore Extractor income
   - [x] Exhaustive turret & enemy registries (5 turrets, 3 enemy archetypes), 0-GC combat, Runner pylon flanking, and 3-container shared-atlas FX renderer
   - [x] 5-minute declarative wave director (6,000 ticks), accessible build hotbar, toggleable dev telemetry, victory/defeat flow, and `0->6000` full-match snapshot parity gate
+  - [x] Pre-overhaul hardening: atomic snapshot pre-validation, seek-preview batch forking, O(1) snapshot count, property-based corpus tests, PixiJS v8 teardown & draw optimizations, WCAG/forced-colors HUD polish, and hardened CDP browser gate
+  - [ ] Map & game-feel overhaul (Wave 2.2): sculpted 80×80 canyon arena, tiered ore & rough-terrain slow, visible spawn portals with directional wave telegraphing, pre-click placement/power previews, combat FX & procedural Web Audio, and post-match scorecard
 - [ ] **Milestone 3:** Cloudflare Workers + SQLite Durable Objects command-relay co-op multiplayer with clean hibernation and disconnect Safe-Spots
 - [ ] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles

@@ -3,6 +3,7 @@ import { firstDivergingSubsystem, hashesEqual } from '../../engine/sim/hash.ts';
 import { Timeline } from '../../engine/sim/timeline.ts';
 import { UNIT_STRIDE_BYTES, UNIT_STRIDE_I32 } from '../../engine/sim/types.ts';
 import {
+  BUILDING_TURRET_PULSE,
   BUILDING_WALL,
   PRESET_STRESS,
   STANDARD_CONFIG,
@@ -10,11 +11,32 @@ import {
   UNIT_KIND_BREAKER,
   UNIT_KIND_SWARMER,
   createClearUnitsCmd,
+  createPlaceBuildingCmd,
   createPlaceWallCmd,
   createRemoveWallCmd,
   createSpawnSwarmCmd,
   getPresetConfig,
 } from './config.ts';
+
+const SNAPSHOT_SCALAR_COUNT = 49 as const;
+const SNAPSHOT_PRNG_SCALAR_INDEX = 45 as const;
+
+function getSnapshotOffsets(bytes: Uint8Array): {
+  readonly scalarBase: number;
+  readonly buildingsBase: number;
+} {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const versionLen = view.getUint16(6, true);
+  const versionPaddedLen = (versionLen + 3) & ~3;
+  const scalarBase = 8 + versionPaddedLen;
+  const width = view.getInt32(scalarBase + 5 * 4, true);
+  const height = view.getInt32(scalarBase + 6 * 4, true);
+  const worldBase = scalarBase + SNAPSHOT_SCALAR_COUNT * 4;
+  return {
+    scalarBase,
+    buildingsBase: worldBase + width * height,
+  };
+}
 import type { SwarmCommand, SwarmSimConfig } from './config.ts';
 import { removeUnitSwap } from './state.ts';
 import { SwarmSim, createSwarmSim } from './swarmSim.ts';
@@ -400,5 +422,93 @@ describe('SwarmSim Day-1 determinism gate', () => {
     // Truncated payload
     const truncated = bytes.slice(0, bytes.byteLength - 10);
     expect(() => new SwarmSim().deserialize(truncated)).toThrow(/length/i);
+  });
+
+  it('pre-validates all-zero PRNG and mismatched turret counts in deserialize() without mutating prior state', () => {
+    // Prepare a snapshot containing a live Pulse turret
+    const srcSim = createSwarmSim();
+    srcSim.init(0x1234, STANDARD_CONFIG);
+    const cx = STANDARD_CONFIG.width >> 1;
+    const cy = STANDARD_CONFIG.height >> 1;
+    const turretX = cx + 4;
+    const turretY = cy;
+    srcSim.step(1, [
+      createPlaceBuildingCmd(1, 1, 1, turretX, turretY, BUILDING_TURRET_PULSE),
+    ]);
+    srcSim.step(2, []);
+    expect(srcSim.getState().turretCount).toBe(1);
+    const validSnap = srcSim.serialize();
+
+    // Target sim holds distinct state that must remain untouched if deserialize() fails
+    const existingSim = createSwarmSim();
+    existingSim.init(0x55aa, STANDARD_CONFIG);
+    existingSim.step(1, [createSpawnSwarmCmd(1, 1, 1, 25, cx - 6, cy, UNIT_KIND_SWARMER)]);
+    existingSim.step(2, []);
+    const hashBefore = existingSim.hash();
+    const tickBefore = existingSim.getTick();
+    const unitsBefore = existingSim.getActiveUnits();
+
+    const { scalarBase, buildingsBase } = getSnapshotOffsets(validSnap);
+
+    // 1. Corrupt all 4 PRNG words to 0 -> must reject with RangeError and preserve existingSim
+    const zeroPrngSnap = validSnap.slice();
+    const prngView = new DataView(
+      zeroPrngSnap.buffer,
+      zeroPrngSnap.byteOffset,
+      zeroPrngSnap.byteLength,
+    );
+    for (let i = 0; i < 4; i++) {
+      prngView.setUint32(scalarBase + (SNAPSHOT_PRNG_SCALAR_INDEX + i) * 4, 0, true);
+    }
+    expect(() => existingSim.deserialize(zeroPrngSnap)).toThrow(RangeError);
+    expect(existingSim.hash()).toEqual(hashBefore);
+    expect(existingSim.getTick()).toBe(tickBefore);
+    expect(existingSim.getActiveUnits()).toBe(unitsBefore);
+
+    // 2. Corrupt the turret tile in buildings payload to a Wall without changing byteLength
+    //    -> pre-validation catches turretCount mismatch BEFORE mutating existingSim
+    const badTurretSnap = validSnap.slice();
+    const turretCell = turretY * STANDARD_CONFIG.width + turretX;
+    expect(badTurretSnap[buildingsBase + turretCell]).toBe(BUILDING_TURRET_PULSE);
+    badTurretSnap[buildingsBase + turretCell] = BUILDING_WALL;
+    expect(() => existingSim.deserialize(badTurretSnap)).toThrow(/turretCount mismatch/i);
+    expect(existingSim.hash()).toEqual(hashBefore);
+    expect(existingSim.getTick()).toBe(tickBefore);
+    expect(existingSim.getActiveUnits()).toBe(unitsBefore);
+  });
+
+  it('restores cross-dimension snapshots cleanly in both directions (128x128 <-> 192x192)', () => {
+    const stdSim = createSwarmSim();
+    stdSim.init(0xa11ce, STANDARD_CONFIG);
+    stdSim.step(1, [createSpawnSwarmCmd(1, 1, 1, 80, -1, -1, UNIT_KIND_SWARMER)]);
+    stdSim.step(2, []);
+    const stdSnap = stdSim.serialize();
+    const stdHash = stdSim.hash();
+
+    const stressSim = createSwarmSim();
+    stressSim.init(0xb0b, STRESS_CONFIG);
+    stressSim.step(1, [createSpawnSwarmCmd(1, 1, 1, 120, -1, -1, UNIT_KIND_BREAKER)]);
+    stressSim.step(2, []);
+    const stressSnap = stressSim.serialize();
+    const stressHash = stressSim.hash();
+
+    // Deserialize 192x192 snapshot into an existing 128x128 sim instance
+    stdSim.deserialize(stressSnap);
+    expect(stdSim.getState().width).toBe(STRESS_CONFIG.width);
+    expect(stdSim.getState().height).toBe(STRESS_CONFIG.height);
+    expect(stdSim.getState().maxUnits).toBe(STRESS_CONFIG.maxUnits);
+    expect(firstDivergingSubsystem(stdSim.hash(), stressHash)).toBeNull();
+
+    // Step both forward to verify derived flow/spatial/power buffers resized cleanly
+    stdSim.step(3, []);
+    stressSim.step(3, []);
+    expect(firstDivergingSubsystem(stdSim.hash(), stressSim.hash())).toBeNull();
+
+    // Deserialize 128x128 snapshot back into the 192x192 sim instance
+    stdSim.deserialize(stdSnap);
+    expect(stdSim.getState().width).toBe(STANDARD_CONFIG.width);
+    expect(stdSim.getState().height).toBe(STANDARD_CONFIG.height);
+    expect(stdSim.getState().maxUnits).toBe(STANDARD_CONFIG.maxUnits);
+    expect(firstDivergingSubsystem(stdSim.hash(), stdHash)).toBeNull();
   });
 });

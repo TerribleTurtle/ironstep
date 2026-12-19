@@ -84,6 +84,24 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+function setTextIfChanged(el: HTMLElement, next: string): void {
+  if (el.textContent !== next) {
+    el.textContent = next;
+  }
+}
+
+function setAttrIfChanged(el: Element, name: string, next: string): void {
+  if (el.getAttribute(name) !== next) {
+    el.setAttribute(name, next);
+  }
+}
+
+function setDataIfChanged(el: HTMLElement, key: string, next: string): void {
+  if (el.dataset[key] !== next) {
+    el.dataset[key] = next;
+  }
+}
+
 function createMetric(label: string): { root: HTMLSpanElement; value: HTMLSpanElement } {
   const root = createEl('span', 'pf-metric');
   const labelEl = createEl('span', 'pf-metric-label', label);
@@ -254,6 +272,15 @@ export class DevHud {
   private lastKnownTick = 0;
   private lastKnownMaxTick = 0;
   private dismissedOutcome: MatchStatus = MATCH_STATUS_ACTIVE;
+  private lastSnapshot: DevHudSnapshot | null = null;
+  private prevWaveProgressTransform = '';
+  private prevSliderMin = '';
+  private prevSliderMax = '';
+  private prevSliderVal = '';
+  private prevHotbarTool: PaintToolMode | null = null;
+  private prevHotbarBuildingId: PlaceableBuildingId | null = null;
+  private prevHotbarCredits = -1;
+  private prevPaused: boolean | null = null;
   private disposed = false;
 
   public constructor(hostElement: HTMLElement, callbacks: DevHudCallbacks) {
@@ -613,6 +640,9 @@ export class DevHud {
     this.devDrawerOpen = open;
     this.devDrawer.dataset['open'] = open ? 'true' : 'false';
     this.devToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open && this.lastSnapshot !== null) {
+      this.updateDevDrawer(this.lastSnapshot);
+    }
   }
 
   public toggleDevDrawer(): void {
@@ -642,36 +672,41 @@ export class DevHud {
 
   public update(snapshot: DevHudSnapshot): void {
     if (this.disposed) return;
+    this.lastSnapshot = snapshot;
 
     const tel = snapshot.telemetry;
     const tick = tel?.tick ?? 0;
     const maxTick = tel?.maxRecordedTick ?? 0;
-    const branchId = tel?.branchId ?? 0;
     const paused = tel?.paused ?? false;
     const isRewound = tick < maxTick;
 
     this.lastKnownTick = tick;
     this.lastKnownMaxTick = maxTick;
 
-    this.backendPill.textContent = snapshot.backendName;
-    if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
-      this.statePill.textContent = 'VICTORY';
-      this.statePill.dataset['state'] = 'victory';
-    } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
-      this.statePill.textContent = 'DEFEAT';
-      this.statePill.dataset['state'] = 'defeat';
-    } else if (isRewound) {
-      this.statePill.textContent = paused ? 'REWIND · PAUSED' : 'REPLAY';
-      this.statePill.dataset['state'] = 'rewind';
-    } else if (paused) {
-      this.statePill.textContent = 'PAUSED';
-      this.statePill.dataset['state'] = 'paused';
-    } else {
-      this.statePill.textContent = 'LIVE';
-      this.statePill.dataset['state'] = 'live';
-    }
+    setTextIfChanged(this.backendPill, snapshot.backendName);
 
-    // Wave badge, match clock, countdown & progress bar
+    let stateText: string;
+    let stateKey: string;
+    if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
+      stateText = 'VICTORY';
+      stateKey = 'victory';
+    } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
+      stateText = 'DEFEAT';
+      stateKey = 'defeat';
+    } else if (isRewound) {
+      stateText = paused ? 'REWIND · PAUSED' : 'REPLAY';
+      stateKey = 'rewind';
+    } else if (paused) {
+      stateText = 'PAUSED';
+      stateKey = 'paused';
+    } else {
+      stateText = 'LIVE';
+      stateKey = 'live';
+    }
+    setTextIfChanged(this.statePill, stateText);
+    setDataIfChanged(this.statePill, 'state', stateKey);
+
+    // Wave badge, match clock, countdown & compositor-only scaleX progress bar
     const phaseDef = getWavePhaseById(snapshot.wave);
     const durationTicks = Math.max(1, snapshot.matchDurationTicks);
     const displayTick =
@@ -679,27 +714,36 @@ export class DevHud {
         ? snapshot.matchEndTick
         : tick;
     const clampedTick = displayTick > durationTicks ? durationTicks : displayTick;
-    const progressPct = Math.min(
-      HUD_CONFIG.progressScalePct,
-      Math.max(0, (clampedTick / durationTicks) * HUD_CONFIG.progressScalePct),
+    const progressRatio = Math.min(1, Math.max(0, clampedTick / durationTicks));
+    const progressTransform = `scaleX(${progressRatio.toFixed(3)})`;
+
+    setTextIfChanged(
+      this.waveBadge,
+      `WAVE ${phaseDef.id}/${snapshot.waveCount} · ${phaseDef.label.toUpperCase()}`,
     );
+    setDataIfChanged(this.waveBadge, 'phase', phaseDef.key);
+    setTextIfChanged(
+      this.waveTimerVal,
+      `${formatMatchClock(clampedTick)} / ${formatMatchClock(durationTicks)}`,
+    );
+    if (progressTransform !== this.prevWaveProgressTransform) {
+      this.waveProgressFill.style.transform = progressTransform;
+      this.prevWaveProgressTransform = progressTransform;
+    }
 
-    this.waveBadge.textContent = `WAVE ${phaseDef.id}/${snapshot.waveCount} · ${phaseDef.label.toUpperCase()}`;
-    this.waveBadge.dataset['phase'] = phaseDef.key;
-    this.waveTimerVal.textContent = `${formatMatchClock(clampedTick)} / ${formatMatchClock(durationTicks)}`;
-    this.waveProgressFill.style.width = `${progressPct.toFixed(1)}%`;
-
+    let countdownText: string;
     if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
-      this.waveCountdownVal.textContent = 'Core Held!';
+      countdownText = 'Core Held!';
     } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
-      this.waveCountdownVal.textContent = 'Core Breached';
+      countdownText = 'Core Breached';
     } else if (snapshot.nextWaveTick > tick && phaseDef.id < snapshot.waveCount) {
       const nextPhase = getWavePhaseForTick(snapshot.nextWaveTick);
-      this.waveCountdownVal.textContent = `${nextPhase.label} in ${formatMatchClock(snapshot.nextWaveTick - tick)}`;
+      countdownText = `${nextPhase.label} in ${formatMatchClock(snapshot.nextWaveTick - tick)}`;
     } else {
       const remaining = Math.max(0, durationTicks - tick);
-      this.waveCountdownVal.textContent = `Hold ${formatMatchClock(remaining)}`;
+      countdownText = `Hold ${formatMatchClock(remaining)}`;
     }
+    setTextIfChanged(this.waveCountdownVal, countdownText);
 
     const totalPowerNodes =
       snapshot.poweredBuildings +
@@ -712,47 +756,100 @@ export class DevHud {
           ? ` (${snapshot.unpoweredBuildings} off)`
           : '';
 
-    this.fpsVal.textContent = `${Math.round(snapshot.fps)}`;
-    this.simMsVal.textContent =
-      tel !== null ? `${tel.simEmaMs.toFixed(1)} ms` : '0.0 ms';
-    this.tickVal.textContent = `${tick}`;
-    this.branchVal.textContent = `#${branchId}`;
-    this.unitsVal.textContent = `${tel?.activeUnits ?? 0} / ${snapshot.maxUnits}`;
-    this.creditsVal.textContent = `${snapshot.credits} (+${snapshot.incomePerSec}/s)`;
-    this.powerVal.textContent = `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`;
-    this.coreVal.textContent = `${snapshot.coreHp}/${snapshot.coreMaxHp}`;
+    setTextIfChanged(this.unitsVal, `${tel?.activeUnits ?? 0} / ${snapshot.maxUnits}`);
+    setTextIfChanged(
+      this.creditsVal,
+      `${snapshot.credits} (+${snapshot.incomePerSec}/s)`,
+    );
+    setTextIfChanged(
+      this.powerVal,
+      `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`,
+    );
+    setTextIfChanged(this.coreVal, `${snapshot.coreHp}/${snapshot.coreMaxHp}`);
     const coreCritical =
       snapshot.coreMaxHp > 0 &&
       snapshot.coreHp * HUD_CONFIG.progressScalePct <=
         snapshot.coreMaxHp * HUD_CONFIG.coreCriticalPct;
-    this.coreVal.dataset['critical'] = coreCritical ? 'true' : 'false';
-    this.wallsVal.textContent = `${snapshot.wallsBuilt} (-${snapshot.wallsDestroyed})`;
-    this.killsVal.textContent = `${snapshot.totalKilled}`;
-    this.hashVal.textContent = `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`;
+    setDataIfChanged(this.coreVal, 'critical', coreCritical ? 'true' : 'false');
+    setTextIfChanged(this.killsVal, `${snapshot.totalKilled}`);
 
-    this.pauseBtn.textContent = paused ? 'Play (Space)' : 'Pause (Space)';
-    this.pauseBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+    // Dynamic action button label ("Pause" <-> "Play") without contradictory aria-pressed
+    if (paused !== this.prevPaused) {
+      this.prevPaused = paused;
+      this.pauseBtn.textContent = paused ? 'Play (Space)' : 'Pause (Space)';
+      this.pauseBtn.title = paused
+        ? 'Resume simulation (Space)'
+        : 'Pause simulation (Space)';
+      setDataIfChanged(this.pauseBtn, 'paused', paused ? 'true' : 'false');
+    }
 
-    this.stdPresetBtn.setAttribute(
+    if (
+      snapshot.activeTool !== this.prevHotbarTool ||
+      snapshot.selectedBuildingId !== this.prevHotbarBuildingId ||
+      snapshot.credits !== this.prevHotbarCredits
+    ) {
+      this.prevHotbarTool = snapshot.activeTool;
+      this.prevHotbarBuildingId = snapshot.selectedBuildingId;
+      this.prevHotbarCredits = snapshot.credits;
+      for (let i = 0; i < this.buildingButtons.length; i++) {
+        const entry = this.buildingButtons[i];
+        if (entry === undefined) continue;
+        const pressed =
+          snapshot.activeTool === 'place' &&
+          snapshot.selectedBuildingId === entry.id;
+        setAttrIfChanged(entry.btn, 'aria-pressed', pressed ? 'true' : 'false');
+        setDataIfChanged(
+          entry.btn,
+          'affordable',
+          snapshot.credits >= entry.cost ? 'true' : 'false',
+        );
+      }
+      setAttrIfChanged(
+        this.eraseToolBtn,
+        'aria-pressed',
+        snapshot.activeTool === 'remove' ? 'true' : 'false',
+      );
+    }
+
+    if (this.devDrawerOpen) {
+      this.updateDevDrawer(snapshot);
+    }
+
+    this.syncMatchOverlay(snapshot, phaseDef.label, clampedTick, durationTicks);
+  }
+
+  private updateDevDrawer(snapshot: DevHudSnapshot): void {
+    const tel = snapshot.telemetry;
+    const tick = tel?.tick ?? 0;
+    const maxTick = tel?.maxRecordedTick ?? 0;
+    const branchId = tel?.branchId ?? 0;
+    const isRewound = tick < maxTick;
+
+    setTextIfChanged(this.fpsVal, `${Math.round(snapshot.fps)}`);
+    setTextIfChanged(
+      this.simMsVal,
+      tel !== null ? `${tel.simEmaMs.toFixed(1)} ms` : '0.0 ms',
+    );
+    setTextIfChanged(this.tickVal, `${tick}`);
+    setTextIfChanged(this.branchVal, `#${branchId}`);
+    setTextIfChanged(
+      this.wallsVal,
+      `${snapshot.wallsBuilt} (-${snapshot.wallsDestroyed})`,
+    );
+    setTextIfChanged(
+      this.hashVal,
+      `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`,
+    );
+
+    setAttrIfChanged(
+      this.stdPresetBtn,
       'aria-pressed',
       snapshot.presetId === PRESET_STANDARD ? 'true' : 'false',
     );
-    this.stressPresetBtn.setAttribute(
+    setAttrIfChanged(
+      this.stressPresetBtn,
       'aria-pressed',
       snapshot.presetId === PRESET_STRESS ? 'true' : 'false',
-    );
-    for (let i = 0; i < this.buildingButtons.length; i++) {
-      const entry = this.buildingButtons[i];
-      if (entry === undefined) continue;
-      const pressed =
-        snapshot.activeTool === 'place' &&
-        snapshot.selectedBuildingId === entry.id;
-      entry.btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
-      entry.btn.dataset['affordable'] = snapshot.credits >= entry.cost ? 'true' : 'false';
-    }
-    this.eraseToolBtn.setAttribute(
-      'aria-pressed',
-      snapshot.activeTool === 'remove' ? 'true' : 'false',
     );
 
     const maxStr = String(maxTick);
@@ -765,25 +862,36 @@ export class DevHud {
         this.scrubber.value = tickStr;
       }
     }
-    this.scrubber.setAttribute(
+    setAttrIfChanged(
+      this.scrubber,
       'aria-valuetext',
       `Tick ${tick} of ${maxTick}, Branch ${branchId}`,
     );
     this.syncSliderCssVars();
 
-    this.timelineReadout.textContent = `Tick ${tick} / ${maxTick} · Branch #${branchId} · Seed ${snapshot.seed}`;
+    setTextIfChanged(
+      this.timelineReadout,
+      `Tick ${tick} / ${maxTick} · Branch #${branchId} · Seed ${snapshot.seed}`,
+    );
     if (tel !== null) {
       const seekSummary =
         tel.lastSeekTicks > 0
           ? ` · Last seek: ${tel.lastSeekTicks}t in ${tel.lastSeekMs.toFixed(1)} ms`
           : '';
-      this.seekInfoReadout.textContent = `Snapshots: ${tel.snapshotCount} · Pool free: ${tel.freeBufferCount}/3${seekSummary}`;
+      setTextIfChanged(
+        this.seekInfoReadout,
+        `Snapshots: ${tel.snapshotCount} · Pool free: ${tel.freeBufferCount}/3${seekSummary}`,
+      );
     }
 
-    this.branchHereBtn.disabled = maxTick === 0;
-    this.jumpLiveBtn.disabled = !isRewound;
-
-    this.syncMatchOverlay(snapshot, phaseDef.label, clampedTick, durationTicks);
+    const branchDisabled = maxTick === 0;
+    if (this.branchHereBtn.disabled !== branchDisabled) {
+      this.branchHereBtn.disabled = branchDisabled;
+    }
+    const jumpDisabled = !isRewound;
+    if (this.jumpLiveBtn.disabled !== jumpDisabled) {
+      this.jumpLiveBtn.disabled = jumpDisabled;
+    }
   }
 
   public dispose(): void {
@@ -834,9 +942,21 @@ export class DevHud {
     const rawMax = Number.parseInt(this.scrubber.max || '0', 10) || 0;
     const max = rawMax > min ? rawMax : min + 1;
     const val = Number.parseInt(this.scrubber.value || '0', 10) || 0;
-    this.scrubber.style.setProperty('--attr-min', String(min));
-    this.scrubber.style.setProperty('--attr-max', String(max));
-    this.scrubber.style.setProperty('--control-value', String(val));
+    const minStr = String(min);
+    const maxStr = String(max);
+    const valStr = String(val);
+    if (minStr !== this.prevSliderMin) {
+      this.scrubber.style.setProperty('--attr-min', minStr);
+      this.prevSliderMin = minStr;
+    }
+    if (maxStr !== this.prevSliderMax) {
+      this.scrubber.style.setProperty('--attr-max', maxStr);
+      this.prevSliderMax = maxStr;
+    }
+    if (valStr !== this.prevSliderVal) {
+      this.scrubber.style.setProperty('--control-value', valStr);
+      this.prevSliderVal = valStr;
+    }
   }
 
   private bindEvents(): void {
@@ -869,13 +989,32 @@ export class DevHud {
     this.eraseToolBtn.addEventListener('click', () => this.callbacks.onSelectTool('remove'));
     this.centerBtn.addEventListener('click', () => this.callbacks.onCenterCamera());
 
-    this.scrubber.addEventListener('pointerdown', () => {
-      this.isScrubbing = true;
-    });
-    this.scrubber.addEventListener('pointerup', () => {
+    const releaseScrubberCapture = (pointerId: number): void => {
       this.isScrubbing = false;
+      if (
+        typeof this.scrubber.hasPointerCapture === 'function' &&
+        this.scrubber.hasPointerCapture(pointerId)
+      ) {
+        this.scrubber.releasePointerCapture(pointerId);
+      }
+    };
+    this.scrubber.addEventListener('pointerdown', (event) => {
+      this.isScrubbing = true;
+      if (typeof this.scrubber.setPointerCapture === 'function') {
+        try {
+          this.scrubber.setPointerCapture(event.pointerId);
+        } catch {
+          // Synthetic pointer events without an active pointer cannot be captured
+        }
+      }
     });
-    this.scrubber.addEventListener('pointercancel', () => {
+    this.scrubber.addEventListener('pointerup', (event) => {
+      releaseScrubberCapture(event.pointerId);
+    });
+    this.scrubber.addEventListener('pointercancel', (event) => {
+      releaseScrubberCapture(event.pointerId);
+    });
+    this.scrubber.addEventListener('lostpointercapture', () => {
       this.isScrubbing = false;
     });
     this.scrubber.addEventListener('change', () => {

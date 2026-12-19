@@ -1767,6 +1767,12 @@ export class SwarmSim
       );
     }
 
+    if (((s0 | s1 | s2 | s3) >>> 0) === 0) {
+      throw new RangeError(
+        'SwarmSim.deserialize: all-zero PRNG state is invalid for xoshiro128**',
+      );
+    }
+
     const expectedTotalBytes =
       headerBytes +
       mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL +
@@ -1775,6 +1781,21 @@ export class SwarmSim
     if (bytes.byteLength !== expectedTotalBytes) {
       throw new Error(
         `SwarmSim.deserialize: payload length mismatch (${bytes.byteLength} !== ${expectedTotalBytes})`,
+      );
+    }
+
+    // Pre-validate turret count from the serialized buildings layer before mutating this.state
+    const buildingsOff = off + mapSize;
+    let countedTurrets = 0;
+    for (let cell = 0; cell < mapSize; cell++) {
+      const b = bytes[buildingsOff + cell] ?? BUILDING_NONE;
+      if (b !== BUILDING_NONE && getBuildingDef(b).isTurret) {
+        countedTurrets++;
+      }
+    }
+    if (countedTurrets !== serializedTurretCount) {
+      throw new Error(
+        `SwarmSim.deserialize: turretCount mismatch (${countedTurrets} !== ${serializedTurretCount})`,
       );
     }
 

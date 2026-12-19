@@ -116,11 +116,13 @@ export function signInt(value: number): number {
 
 /**
  * Exact integer floor square root via Newton-Raphson for non-negative integers
- * up to 2^52 (covers squared Q10 distances across 1024x1024 maps).
+ * up to Number.MAX_SAFE_INTEGER (2^53 - 1, covering squared Q10 distances across 1024x1024 maps).
  */
 export function isqrt(n: number): number {
-  if (n < 0 || !Number.isFinite(n)) {
-    throw new RangeError('isqrt requires a finite non-negative integer');
+  if (n < 0 || !Number.isFinite(n) || n > Number.MAX_SAFE_INTEGER) {
+    throw new RangeError(
+      'isqrt requires a finite non-negative integer <= Number.MAX_SAFE_INTEGER',
+    );
   }
   const value = Math.floor(n);
   if (value === 0) return 0;

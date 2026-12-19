@@ -274,20 +274,59 @@ async function waitForHttp(url, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
+const DEFAULT_CDP_TIMEOUT_MS = 15000;
+
 class CdpSession {
-  constructor(wsUrl) {
+  constructor(wsUrl, defaultTimeoutMs = DEFAULT_CDP_TIMEOUT_MS) {
     this.wsUrl = wsUrl;
+    this.defaultTimeoutMs = defaultTimeoutMs;
     this.ws = null;
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
   }
 
+  rejectAllPending(reason) {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
   async connect() {
     this.ws = new WebSocket(this.wsUrl);
     await new Promise((resolve, reject) => {
-      this.ws.addEventListener('open', resolve, { once: true });
-      this.ws.addEventListener('error', (err) => reject(err), { once: true });
+      const connectTimer = setTimeout(() => {
+        reject(new Error(`Timed out connecting to CDP WebSocket: ${this.wsUrl}`));
+      }, this.defaultTimeoutMs);
+      this.ws.addEventListener(
+        'open',
+        () => {
+          clearTimeout(connectTimer);
+          resolve();
+        },
+        { once: true },
+      );
+      this.ws.addEventListener(
+        'error',
+        (err) => {
+          clearTimeout(connectTimer);
+          reject(err);
+        },
+        { once: true },
+      );
+    });
+    this.ws.addEventListener('close', (event) => {
+      this.rejectAllPending(
+        new Error(
+          `CDP WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || 'none'})`,
+        ),
+      );
+    });
+    this.ws.addEventListener('error', () => {
+      this.rejectAllPending(new Error('CDP WebSocket encountered a transport error'));
     });
     this.ws.addEventListener('message', (event) => {
       const msg = JSON.parse(String(event.data));
@@ -295,6 +334,7 @@ class CdpSession {
         const entry = this.pending.get(msg.id);
         if (entry) {
           this.pending.delete(msg.id);
+          clearTimeout(entry.timer);
           if (msg.error) {
             entry.reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
           } else {
@@ -319,15 +359,29 @@ class CdpSession {
     set.add(handler);
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = this.defaultTimeoutMs) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`CDP WebSocket not open for ${method}`));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP RPC timeout after ${timeoutMs}ms: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
   close() {
+    this.rejectAllPending(new Error('CDP session closed'));
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -384,26 +438,32 @@ async function startHeadlessChrome() {
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
-  const listUrl = `http://127.0.0.1:${debugPort}/json/list`;
-  const res = await waitForHttp(listUrl, 15000);
-  const targets = await res.json();
-  const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-  if (!pageTarget) {
+  const cleanupChrome = () => {
     child.kill();
-    rmSync(userDataDir, { recursive: true, force: true });
-    throw new Error('Failed to locate CDP page target');
+    try {
+      rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // Windows may hold lock briefly after exit; best-effort cleanup
+    }
+  };
+
+  let pageTarget;
+  try {
+    const listUrl = `http://127.0.0.1:${debugPort}/json/list`;
+    const res = await waitForHttp(listUrl, 15000);
+    const targets = await res.json();
+    pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) ?? null;
+    if (!pageTarget) {
+      throw new Error('Failed to locate CDP page target');
+    }
+  } catch (err) {
+    cleanupChrome();
+    throw err;
   }
 
   return {
     wsUrl: pageTarget.webSocketDebuggerUrl,
-    stop() {
-      child.kill();
-      try {
-        rmSync(userDataDir, { recursive: true, force: true });
-      } catch {
-        // Windows may hold lock briefly after exit; best-effort cleanup
-      }
-    },
+    stop: cleanupChrome,
   };
 }
 
@@ -454,6 +514,12 @@ async function readHud(cdp) {
       const dialogOpen = dialog instanceof HTMLDialogElement ? dialog.open : false;
       const dialogOutcome = dialog?.getAttribute('data-outcome') ?? '';
       const dialogTitle = document.getElementById('pf-match-title')?.textContent?.trim() ?? '';
+      const hasMainLandmark = document.querySelectorAll('main').length === 1;
+      const pauseBtn = Array.from(document.querySelectorAll('button')).find(b => {
+        const txt = (b.textContent ?? '').trim();
+        return txt.startsWith('Pause') || txt.startsWith('Play (');
+      });
+      const pauseHasAriaPressed = pauseBtn ? pauseBtn.hasAttribute('aria-pressed') : false;
       return {
         backend: pills[0] ?? '',
         state: pills[1] ?? '',
@@ -474,22 +540,51 @@ async function readHud(cdp) {
         dialogOpen,
         dialogOutcome,
         dialogTitle,
+        hasMainLandmark,
+        pauseHasAriaPressed,
       };
     })()`,
   );
+}
+
+async function setDevDrawer(cdp, wantOpen) {
+  const hud = await readHud(cdp);
+  if (hud.devDrawerOpen !== wantOpen) {
+    await clickButtonByPrefix(cdp, 'Dev');
+    await waitFrames(cdp, 2);
+  }
 }
 
 async function waitForSimReady(cdp, minTick = 4) {
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     const hud = await readHud(cdp);
-    if (hud.tick >= minTick && hud.backend !== 'INIT' && hud.backend !== '') {
-      await waitFrames(cdp, 3);
+    const devReady = !hud.devDrawerOpen || hud.tick >= minTick;
+    if (
+      hud.backend !== 'INIT' &&
+      hud.backend !== '' &&
+      hud.credits > 0 &&
+      hud.units !== '—' &&
+      devReady
+    ) {
+      await waitFrames(cdp, 4);
       return hud;
     }
     await new Promise((r) => setTimeout(r, 80));
   }
   throw new Error('Timed out waiting for simulation ticks to start');
+}
+
+async function waitForDevTick(cdp, minTick) {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    const hud = await readHud(cdp);
+    if (hud.tick >= minTick) {
+      return hud;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  throw new Error(`Timed out waiting for Dev HUD tick >= ${minTick}`);
 }
 
 async function capturePng(cdp) {
@@ -523,6 +618,10 @@ async function ensurePaused(cdp) {
 }
 
 async function stepTicks(cdp, count = 2) {
+  const wasOpen = (await readHud(cdp)).devDrawerOpen;
+  if (!wasOpen) {
+    await setDevDrawer(cdp, true);
+  }
   const before = (await readHud(cdp)).tick;
   for (let i = 0; i < count; i++) {
     await clickButtonByPrefix(cdp, 'Step +1');
@@ -533,6 +632,9 @@ async function stepTicks(cdp, count = 2) {
       if (now >= target) break;
       await new Promise((r) => setTimeout(r, 25));
     }
+  }
+  if (!wasOpen) {
+    await setDevDrawer(cdp, false);
   }
   await waitFrames(cdp, 3);
 }
@@ -647,10 +749,18 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     !initialHud.dialogOpen,
     'Expected Victory/Defeat modal dialog closed during active match',
   );
+  check(
+    initialHud.hasMainLandmark,
+    'Expected exactly one <main> landmark in document',
+  );
+  check(
+    !initialHud.pauseHasAriaPressed,
+    'Expected dynamic Pause/Play button not to combine changing label with aria-pressed',
+  );
 
   await clickButtonByPrefix(cdp, 'Dev');
   await waitFrames(cdp, 2);
-  const devOpenHud = await readHud(cdp);
+  const devOpenHud = await waitForDevTick(cdp, 6);
   check(
     devOpenHud.devDrawerOpen && devOpenHud.devDrawerHeight > 40,
     `Expected Dev telemetry drawer visible after clicking Dev toggle (open=${devOpenHud.devDrawerOpen}, h=${devOpenHud.devDrawerHeight})`,
@@ -719,17 +829,16 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
 
   // 2b. Verify live passive credits tick up while LIVE without any building edit
   const creditsBeforeLive = initialHud.credits;
-  const targetLiveTick = initialHud.tick + 25;
   const liveDeadline = Date.now() + 6000;
   let afterLiveHud = initialHud;
   while (Date.now() < liveDeadline) {
     afterLiveHud = await readHud(cdp);
-    if (afterLiveHud.tick >= targetLiveTick) break;
+    if (afterLiveHud.credits > creditsBeforeLive) break;
     await new Promise((r) => setTimeout(r, 80));
   }
   check(
     afterLiveHud.credits > creditsBeforeLive,
-    `Expected live passive CREDITS to increase while LIVE (tick ${initialHud.tick}->${afterLiveHud.tick}), stayed at ${creditsBeforeLive}->${afterLiveHud.credits}`,
+    `Expected live passive CREDITS to increase while LIVE, stayed at ${creditsBeforeLive}->${afterLiveHud.credits}`,
   );
 
   // Pause so units don't cover or attack placed walls
@@ -747,11 +856,15 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   const target = findOpenTerrainPoint(pausedPng, width, height, openCandidates);
   assert(target !== null, `Could not find open dark terrain point in scenario "${name}"`);
 
+  await setDevDrawer(cdp, true);
   const wallsBefore = (await readHud(cdp)).walls;
+  await setDevDrawer(cdp, false);
   await mouseClick(cdp, target.x, target.y, 'left');
   await stepTicks(cdp, 2);
 
+  await setDevDrawer(cdp, true);
   const afterPlaceHud = await readHud(cdp);
+  await setDevDrawer(cdp, false);
   const afterPlacePng = await capturePng(cdp);
   const placedHere = countPixelsNearCss(
     afterPlacePng,
@@ -901,6 +1014,7 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     );
 
     // Rewind to tick 0 -> wall placed after pan must visually vanish!
+    await setDevDrawer(cdp, true);
     await evalJs(
       cdp,
       `(() => {
@@ -912,6 +1026,7 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     );
     await waitFrames(cdp, 8);
     const rewoundHud = await readHud(cdp);
+    await setDevDrawer(cdp, false);
     const rewoundPng = await capturePng(cdp);
     const rewoundWall = countPixelsNearCss(
       rewoundPng,
@@ -932,9 +1047,11 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     );
 
     // Branch Here -> branchId must increment to #1
+    await setDevDrawer(cdp, true);
     await clickButtonByPrefix(cdp, 'Branch Here');
     await waitFrames(cdp, 6);
     const branchedHud = await readHud(cdp);
+    await setDevDrawer(cdp, false);
     check(
       branchedHud.branch === '#1',
       `Expected BRANCH #1 after Branch Here, got "${branchedHud.branch}"`,
@@ -1157,11 +1274,24 @@ async function main() {
         'Uncaught exception';
       pageExceptions.push(desc);
     });
+    const requestUrls = new Map();
+    cdp.on('Network.requestWillBeSent', (params) => {
+      if (typeof params.requestId === 'string') {
+        requestUrls.set(params.requestId, params.request?.url ?? '');
+      }
+    });
     cdp.on('Network.responseReceived', (params) => {
       const status = params.response?.status ?? 0;
       if (status >= 400) {
         failedResponses.push(`${status} ${params.response?.url ?? ''}`);
       }
+    });
+    cdp.on('Network.loadingFailed', (params) => {
+      if (params.canceled === true) {
+        return;
+      }
+      const reqUrl = requestUrls.get(params.requestId) ?? params.requestId ?? 'unknown';
+      failedResponses.push(`${params.errorText ?? 'loadingFailed'} ${reqUrl}`);
     });
 
     const scenarios = [

@@ -202,6 +202,11 @@ export class Timeline<TCmd extends BaseSimCommand> {
     return null;
   }
 
+  /** Return the total number of stored snapshots (pinned genesis + ring buffer) in O(1). */
+  public getSnapshotCount(): number {
+    return this.ringSnapshots.length + (this.genesisSnapshot !== null ? 1 : 0);
+  }
+
   /** List all available snapshot ticks in strictly ascending order. */
   public listSnapshotTicks(): number[] {
     const ticks: number[] = [];

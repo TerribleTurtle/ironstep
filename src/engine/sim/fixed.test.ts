@@ -135,6 +135,7 @@ describe('fixed.ts Q10 fixed-point math', () => {
       2_199_023_255_552, // 2 * (1024 * 1024)^2
       2_199_023_255_551,
       4_503_599_627_370_495, // 2^52 - 1
+      Number.MAX_SAFE_INTEGER,
     ];
     for (const n of largeCases) {
       const r = isqrt(n);
@@ -143,6 +144,12 @@ describe('fixed.ts Q10 fixed-point math', () => {
       expect(bigR * bigR <= bigN).toBe(true);
       expect((bigR + 1n) * (bigR + 1n) > bigN).toBe(true);
     }
+
+    // Rejects non-finite and > Number.MAX_SAFE_INTEGER inputs loudly
+    expect(() => isqrt(Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError);
+    expect(() => isqrt(Number.MAX_VALUE)).toThrow(RangeError);
+    expect(() => isqrt(Number.POSITIVE_INFINITY)).toThrow(RangeError);
+    expect(() => isqrt(Number.NaN)).toThrow(RangeError);
   });
 
   it('provides accurate distance, vector scaling, clamping, and lerp helpers', () => {

@@ -4,6 +4,16 @@ import { distSq } from './fixed.ts';
 import { Prng } from './prng.ts';
 import { SpatialGrid } from './spatialGrid.ts';
 
+const PBT_GRID_CORPUS = [
+  { seed: 11, width: 1, height: 1, count: 0, queries: 4 },
+  { seed: 22, width: 1, height: 1, count: 12, queries: 8 },
+  { seed: 33, width: 5, height: 7, count: 60, queries: 20 },
+  { seed: 44, width: 16, height: 16, count: 140, queries: 25 },
+  { seed: 55, width: 24, height: 9, count: 90, queries: 20 },
+] as const;
+
+const PBT_QUERY_RADII = [0, 128, 512, 1024, 2400] as const;
+
 function bruteQueryRadius(
   centerX: number,
   centerY: number,
@@ -182,5 +192,73 @@ describe('spatialGrid.ts 0-GC counting-sort uniform spatial grid', () => {
     const out = new Int32Array(16);
     expect(grid.queryRadius(4 * Q10_SCALE, 4 * Q10_SCALE, 2 * Q10_SCALE, posX, posY, out)).toBe(0);
     expect(grid.findNearest(4 * Q10_SCALE, 4 * Q10_SCALE, 2 * Q10_SCALE, posX, posY)).toBe(-1);
+  });
+
+  it('satisfies brute-force oracle equivalence, rebuild idempotence, and pair anti-symmetry across a deterministic PBT corpus', () => {
+    for (const trial of PBT_GRID_CORPUS) {
+      const rng = new Prng(trial.seed);
+      const maxCap = Math.max(8, trial.count);
+      const grid = new SpatialGrid(trial.width, trial.height, maxCap);
+      const posX = new Int32Array(maxCap);
+      const posY = new Int32Array(maxCap);
+
+      for (let i = 0; i < trial.count; i++) {
+        // Mix interior, out-of-bounds clamped, and intentionally stacked coordinates
+        if (i > 0 && rng.chance(1, 6)) {
+          posX[i] = posX[i - 1] ?? 0;
+          posY[i] = posY[i - 1] ?? 0;
+        } else {
+          posX[i] = rng.nextRange(-Q10_SCALE, (trial.width + 1) * Q10_SCALE);
+          posY[i] = rng.nextRange(-Q10_SCALE, (trial.height + 1) * Q10_SCALE);
+        }
+      }
+
+      grid.rebuild(posX, posY, trial.count);
+      const outA = new Int32Array(maxCap);
+      const outB = new Int32Array(maxCap);
+
+      for (let q = 0; q < trial.queries; q++) {
+        const cx = rng.nextRange(-512, trial.width * Q10_SCALE + 512);
+        const cy = rng.nextRange(-512, trial.height * Q10_SCALE + 512);
+        const radius = PBT_QUERY_RADII[q % PBT_QUERY_RADII.length] ?? 1024;
+        const exclude = trial.count > 0 && q % 3 === 0 ? rng.nextInt(trial.count) : -1;
+
+        const countA = grid.queryRadius(cx, cy, radius, posX, posY, outA, outA.length, exclude);
+        const actualSorted = Array.from(outA.subarray(0, countA)).sort((a, b) => a - b);
+        const expectedSorted = bruteQueryRadius(
+          cx,
+          cy,
+          radius,
+          posX,
+          posY,
+          trial.count,
+          exclude,
+        );
+        expect(actualSorted).toEqual(expectedSorted);
+
+        // Nearest-neighbor oracle check (exact distance & lowest-unit-index tie-break)
+        const nearest = grid.findNearest(cx, cy, radius, posX, posY, exclude);
+        const expectedNearest = bruteFindNearest(
+          cx,
+          cy,
+          radius,
+          posX,
+          posY,
+          trial.count,
+          exclude,
+        );
+        expect(nearest).toBe(expectedNearest);
+
+        // Rebuild idempotence check on first query of each trial
+        if (q === 0) {
+          grid.rebuild(posX, posY, trial.count);
+          const countB = grid.queryRadius(cx, cy, radius, posX, posY, outB, outB.length, exclude);
+          expect(countB).toBe(countA);
+          expect(Array.from(outB.subarray(0, countB))).toEqual(
+            Array.from(outA.subarray(0, countA)),
+          );
+        }
+      }
+    }
   });
 });

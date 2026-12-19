@@ -258,7 +258,7 @@ export class WorkerRuntime<
       activeUnits: this.activeUnits,
       simMs: this.lastSimMs,
       simEmaMs: this.simEmaMs,
-      snapshotCount: this.timeline.listSnapshotTicks().length,
+      snapshotCount: this.timeline.getSnapshotCount(),
       freeBufferCount: this.freeBuffers.length,
       droppedFrameCount: this.droppedFrameCount,
       lastSeekTicks: this.lastSeekTicks,
@@ -290,12 +290,7 @@ export class WorkerRuntime<
 
         case 'enqueueBatch':
           if (!this.isActiveSession(message.sessionId)) return;
-          for (let i = 0; i < message.commands.length; i++) {
-            const cmd = message.commands[i];
-            if (cmd !== undefined) {
-              this.handleEnqueue(cmd, message.branchId);
-            }
-          }
+          this.handleEnqueueBatch(message.commands, message.branchId);
           return;
 
         case 'setPaused':
@@ -429,6 +424,48 @@ export class WorkerRuntime<
       this.lastPackedWorldVersion = -1;
     }
 
+    this.recordLocalCommand(command);
+  }
+
+  private handleEnqueueBatch(
+    commands: readonly TCmd[],
+    packetBranchId?: number,
+  ): void {
+    if (
+      packetBranchId !== undefined &&
+      !this.timeline.isCurrentBranch(packetBranchId)
+    ) {
+      return;
+    }
+
+    let hasDefinedCommand = false;
+    for (let i = 0; i < commands.length; i++) {
+      if (commands[i] !== undefined) {
+        hasDefinedCommand = true;
+        break;
+      }
+    }
+    if (!hasDefinedCommand) {
+      return;
+    }
+
+    // Validate and fork once before recording the batch so commands 2..N are not dropped
+    // after branchAt() increments timeline.branchId.
+    if (this.currentTick < this.maxRecordedTick) {
+      this.timeline.branchAt(this.currentTick);
+      this.maxRecordedTick = this.currentTick;
+      this.lastPackedWorldVersion = -1;
+    }
+
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i];
+      if (cmd !== undefined) {
+        this.recordLocalCommand(cmd);
+      }
+    }
+  }
+
+  private recordLocalCommand(command: TCmd): void {
     const scheduledTick =
       command.tick > this.currentTick ? command.tick : this.currentTick + 1;
     const seq = this.nextLocalSeq;
@@ -520,7 +557,7 @@ export class WorkerRuntime<
       const nearest = this.timeline.findNearestSnapshot(targetTick);
       const canAdvanceFromCurrent =
         targetTick > this.currentTick &&
-        (nearest === null || nearest.tick < this.currentTick);
+        (nearest === null || nearest.tick <= this.currentTick);
 
       if (canAdvanceFromCurrent) {
         ticksReplayed = this.replayHeadlessRange(this.currentTick + 1, targetTick, false);

@@ -564,6 +564,7 @@ export class PixiSwarmRenderer
   private readonly fxSpawnMsPool = new Float64Array(FX_RENDER_CONFIG.maxActiveFx);
   private readonly fxDurationMsPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
   private fxActiveCount = 0;
+  private fxHasGeometry = false;
   private lastFxTick = -1;
 
   // Pre-allocated slowed-unit halo marker coordinates [x0, y0, x1, y1, ...]
@@ -621,6 +622,8 @@ export class PixiSwarmRenderer
     this.callbacks = options;
     this.app = new Application();
     this.worldContainer = new Container();
+    this.worldContainer.eventMode = 'none';
+    this.worldContainer.interactiveChildren = false;
 
     const hotkeys = new Map<string, PlaceableBuildingId>();
     for (let i = 0; i < PLACEABLE_BUILDING_IDS.length; i++) {
@@ -684,30 +687,41 @@ export class PixiSwarmRenderer
       return;
     }
 
-    const commonInit = {
+    const initWidth = Math.max(
+      CAMERA_THEME.minViewportWidth,
+      this.hostElement.clientWidth || window.innerWidth,
+    );
+    const initHeight = Math.max(
+      CAMERA_THEME.minViewportHeight,
+      this.hostElement.clientHeight || window.innerHeight,
+    );
+
+    await this.app.init({
+      width: initWidth,
+      height: initHeight,
       background: CAMERA_THEME.backgroundHex,
       antialias: false,
       autoStart: false,
       autoDensity: true,
       resolution: Math.min(window.devicePixelRatio || 1, CAMERA_THEME.maxDevicePixelRatio),
-      resizeTo: this.hostElement,
-      powerPreference: 'high-performance' as const,
-    };
-
-    try {
-      await this.app.init({
-        ...commonInit,
-        preference: ['webgpu', 'webgl'],
-      });
-    } catch {
-      await this.app.init(commonInit);
-    }
+      preference: 'webgpu',
+      powerPreference: 'high-performance',
+      eventMode: 'none',
+      eventFeatures: {
+        move: false,
+        globalMove: false,
+        click: false,
+        wheel: false,
+      },
+    });
 
     if (this.disposed) {
-      this.app.destroy({ removeView: true });
+      this.app.destroy({ removeView: true, releaseGlobalResources: true });
       return;
     }
 
+    this.app.stage.eventMode = 'none';
+    this.app.stage.interactiveChildren = false;
     this.app.canvas.style.display = 'block';
     this.app.canvas.style.width = '100%';
     this.app.canvas.style.height = '100%';
@@ -716,8 +730,8 @@ export class PixiSwarmRenderer
     this.app.stage.addChild(this.worldContainer);
 
     this.bindInputListeners();
-    this.centerOnCore();
     this.initialized = true;
+    this.centerOnCore();
   }
 
   public getBackendName(): string {
@@ -772,6 +786,10 @@ export class PixiSwarmRenderer
     this.fxActiveCount = 0;
     this.lastFxTick = -1;
     this.slowMarkerCount = 0;
+    if (this.fxHasGeometry) {
+      this.fxGraphics.clear();
+      this.fxHasGeometry = false;
+    }
     this.hasAutoCentered = false;
   }
 
@@ -822,10 +840,7 @@ export class PixiSwarmRenderer
       this.clampCamera();
       this.applyCameraTransform();
       this.refreshHoverFromLastPointer();
-      return;
     }
-
-    this.applyCameraTransform();
   }
 
   public render(
@@ -939,20 +954,22 @@ export class PixiSwarmRenderer
           }
         }
       }
+      const container = this.archetypeContainers[k];
+      if (container !== undefined) {
+        container.visible = nextCount > 0;
+      }
       this.lastArchetypeCounts[k] = nextCount;
     }
 
     // 4. Redraw transient projectile/beam/splash/arc FX & slow halos
     this.renderFxLayer(nowMs);
 
-    this.applyCameraTransform();
     this.app.renderer.render(this.app.stage);
   }
 
   /** Render current stage even before the first simulation frame arrives. */
   public renderIdle(): void {
     if (!this.initialized || this.disposed) return;
-    this.applyCameraTransform();
     this.app.renderer.render(this.app.stage);
   }
 
@@ -979,6 +996,7 @@ export class PixiSwarmRenderer
     this.cursorGraphics.destroy();
     this.terrainSprite.destroy();
     this.buildingsSprite.destroy();
+    this.worldContainer.destroy();
     this.terrainTexture.destroy(true);
     this.buildingsTexture.destroy(true);
     for (let i = 0; i < this.archetypeTextures.length; i++) {
@@ -987,7 +1005,7 @@ export class PixiSwarmRenderer
     this.atlasSource.destroy();
 
     if (this.initialized) {
-      this.app.destroy({ removeView: true });
+      this.app.destroy({ removeView: true, releaseGlobalResources: true });
       this.initialized = false;
     }
   }
@@ -1029,11 +1047,20 @@ export class PixiSwarmRenderer
   }
 
   private renderFxLayer(nowMs: number): void {
+    const slowCount = this.slowMarkerCount;
+    if (slowCount === 0 && this.fxActiveCount === 0) {
+      if (this.fxHasGeometry) {
+        this.fxGraphics.clear();
+        this.fxHasGeometry = false;
+      }
+      return;
+    }
+
     const g = this.fxGraphics;
     g.clear();
+    let drewAny = false;
 
     // Draw subtle slow rings around slowed enemies (Arc turret feedback)
-    const slowCount = this.slowMarkerCount;
     if (slowCount > 0) {
       const coords = this.slowMarkerCoords;
       const r = FX_RENDER_CONFIG.slowHaloRadiusPx;
@@ -1046,9 +1073,11 @@ export class PixiSwarmRenderer
         color: FX_RENDER_CONFIG.slowHaloColor,
         alpha: FX_RENDER_CONFIG.slowHaloAlpha,
       });
+      drewAny = true;
     }
 
     if (this.fxActiveCount === 0) {
+      this.fxHasGeometry = drewAny;
       return;
     }
 
@@ -1178,8 +1207,11 @@ export class PixiSwarmRenderer
         }
       }
 
+      drewAny = true;
       i++;
     }
+
+    this.fxHasGeometry = drewAny;
   }
 
   private rebuildParticlePools(
@@ -1213,6 +1245,7 @@ export class PixiSwarmRenderer
     for (let i = 0; i < containers.length; i++) {
       const c = containers[i];
       if (c !== undefined) {
+        c.visible = false;
         this.worldContainer.addChildAt(c, fxIndex + i);
       }
     }
@@ -1917,7 +1950,12 @@ export class PixiSwarmRenderer
       this.camX = next.camX;
       this.camY = next.camY;
       this.clampCamera();
+      const prevZoom = this.zoom;
       this.zoomAtClientPoint(midX, midY, dist / this.prevPinchDistance);
+      if (this.zoom === prevZoom) {
+        this.applyCameraTransform();
+        this.refreshHoverFromLastPointer();
+      }
     }
 
     this.prevPinchDistance = dist;

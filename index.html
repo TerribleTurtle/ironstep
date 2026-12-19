@@ -13,8 +13,8 @@
       :root {
         color-scheme: dark;
         --bg: #0b0f17;
-        --panel-bg: rgba(13, 19, 30, 0.88);
-        --panel-border: rgba(148, 163, 184, 0.22);
+        --panel-bg: rgba(11, 17, 29, 0.94);
+        --panel-border: rgba(148, 163, 184, 0.24);
         --text-primary: #f1f5f9;
         --text-muted: #94a3b8;
         --accent: #38bdf8;
@@ -89,7 +89,6 @@
         background: var(--panel-bg);
         border: 1px solid var(--panel-border);
         border-radius: 10px;
-        backdrop-filter: blur(10px);
         box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
       }
 
@@ -230,7 +229,9 @@
 
       .pf-wave-progress-fill {
         block-size: 100%;
-        inline-size: 0%;
+        inline-size: 100%;
+        transform-origin: left center;
+        transform: scaleX(0);
         border-radius: 999px;
         background: linear-gradient(90deg, var(--accent), var(--warn), var(--danger));
       }
@@ -325,8 +326,12 @@
 
       @media (pointer: coarse) {
         .pf-btn {
-          min-inline-size: 40px;
-          min-block-size: 38px;
+          min-inline-size: 44px;
+          min-block-size: 44px;
+        }
+
+        .pf-scrubber {
+          block-size: 44px;
         }
       }
 
@@ -341,7 +346,8 @@
       }
 
       .pf-btn[aria-pressed='true'],
-      .pf-dev-toggle[aria-expanded='true'] {
+      .pf-dev-toggle[aria-expanded='true'],
+      .pf-btn-accent[data-paused='true'] {
         background: rgba(14, 165, 233, 0.28);
         border-color: var(--accent);
         color: #e0f2fe;
@@ -416,7 +422,7 @@
         --slider-thumb-size: 16px;
         --slider-track-radius: 999px;
         --slider-thumb-radius: 50%;
-        --slider-track-color: #334155;
+        --slider-track-color: #64748b;
         --slider-fill-color: #38bdf8;
         --slider-thumb-color: #f8fafc;
         --attr-min: 0;
@@ -522,7 +528,13 @@
       }
 
       .pf-hotbar-btn[data-affordable='false'] {
-        opacity: 0.58;
+        opacity: 1;
+        border-color: rgba(244, 63, 94, 0.48);
+        border-style: dashed;
+      }
+
+      .pf-hotbar-btn[data-affordable='false'] .pf-hotbar-cost {
+        color: #fda4af;
       }
 
       .pf-hotbar-swatch {
@@ -672,16 +684,61 @@
       }
 
       @media (forced-colors: active) {
+        .pf-panel,
+        .pf-match-dialog {
+          background: Canvas;
+          color: CanvasText;
+          border: 2px solid CanvasText;
+        }
+
         .pf-btn[aria-pressed='true'],
-        .pf-dev-toggle[aria-expanded='true'] {
+        .pf-dev-toggle[aria-expanded='true'],
+        .pf-btn-accent[data-paused='true'] {
           border-color: Highlight;
+          outline: 2px solid Highlight;
+          outline-offset: -2px;
           color: ButtonText;
+        }
+
+        .pf-btn:focus-visible,
+        .pf-scrubber:focus-visible {
+          outline: 2px solid Highlight;
+          outline-offset: 2px;
+        }
+
+        .pf-hotbar-btn[data-affordable='false'] {
+          border-style: dashed;
+        }
+
+        .pf-hotbar-swatch {
+          forced-color-adjust: none;
+          border-color: CanvasText;
+        }
+
+        .pf-wave-progress {
+          border: 1px solid CanvasText;
+        }
+
+        .pf-wave-progress-fill {
+          forced-color-adjust: none;
+          background: Highlight;
+        }
+
+        .pf-scrubber::-webkit-slider-runnable-track,
+        .pf-scrubber::-moz-range-track {
+          border: 1px solid ButtonText;
+        }
+
+        .pf-scrubber::-webkit-slider-thumb,
+        .pf-scrubber::-moz-range-thumb {
+          border: 2px solid Highlight;
+          background: ButtonFace;
         }
       }
     </style>
   </head>
   <body>
-    <div id="app"></div>
+    <main id="app"></main>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
