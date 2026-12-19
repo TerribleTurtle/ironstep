@@ -1,0 +1,1574 @@
+import { SIM_TICK_MS } from '../../engine/sim/types.ts';
+import type { SubsystemHashes } from '../../engine/sim/types.ts';
+import { readSwarmConfigLE } from '../sim/codec.ts';
+import {
+  CMD_PLACE_BUILDING,
+  CMD_REMOVE_BUILDING,
+  MATCH_STATUS_ACTIVE,
+  PRESET_STANDARD,
+  createPlaceBuildingCmd,
+  createRemoveBuildingCmd,
+  getPresetConfig,
+} from '../sim/config.ts';
+import type {
+  MatchStatus,
+  PlaceableBuildingId,
+  SwarmCommand,
+  SwarmSimConfig,
+} from '../sim/config.ts';
+import {
+  NET_TUNING,
+  buildClientWsProtocols,
+  coerceBinaryPayload,
+  decodeCatchupBundle,
+  decodeServerWsFrame,
+  encodeClientCommandsFrame,
+  encodeClientContinueSandboxFrame,
+  encodeClientHeartbeatFrame,
+  encodeClientPauseFrame,
+  encodeClientRewindVoteFrame,
+  encodeClientSnapshotUploadFrame,
+  expandCatchupTickEntries,
+  hexToBytes,
+  isValidRoomId,
+  parseJoinRoomResponse,
+  toUint8Array,
+} from './protocol.ts';
+import type {
+  CatchupTickEntry,
+  DesyncSubsystemName,
+  JoinRoomRequest,
+  RoomBugBundle,
+  RoomCatchupBundle,
+  RoomRole,
+  RoomSafeSpotRecord,
+  ServerDesyncAlertPayload,
+  ServerRewindProposalPayload,
+} from './protocol.ts';
+
+export type BlueprintToolMode = 'place' | 'remove';
+
+export interface PendingBlueprint {
+  readonly tileX: number;
+  readonly tileY: number;
+  readonly tool: BlueprintToolMode;
+  readonly buildingId: PlaceableBuildingId;
+  readonly createdTick: number;
+  readonly expiresAtTick: number;
+}
+
+export interface RoomSimTelemetryView {
+  readonly sessionId: number;
+  readonly tick: number;
+  readonly minReplayableTick: number;
+  readonly maxRecordedTick: number;
+  readonly branchId: number;
+  readonly paused: boolean;
+  readonly clockMode: 'local' | 'remote';
+}
+
+export interface RoomSimExportView {
+  readonly sessionId: number;
+  readonly requestId: number;
+  readonly tick: number;
+  readonly branchId: number;
+  readonly minReplayableTick: number;
+  readonly maxRecordedTick: number;
+  readonly hashes: SubsystemHashes;
+  readonly snapshot: Uint8Array;
+  readonly commands?: readonly SwarmCommand[];
+}
+
+/**
+ * Structural subset of `WorkerHost` used by `RoomClient`, keeping `src/game/net/`
+ * free of DOM/WebWorker global dependencies so both browser builds and `workerd`
+ * multi-client Vitest suites run the exact same production `RoomClient`.
+ */
+export interface RoomSimHost {
+  init(
+    seed: number,
+    config: SwarmSimConfig,
+    options?: { readonly clockMode?: 'local' | 'remote'; readonly paused?: boolean },
+  ): number;
+  initFromSnapshot(
+    seed: number,
+    config: SwarmSimConfig,
+    options: {
+      readonly snapshotTick: number;
+      readonly snapshot: Uint8Array;
+      readonly expectedRootHash: number;
+      readonly branchId?: number;
+      readonly catchupTicks?: readonly CatchupTickEntry[];
+      readonly clockMode?: 'local' | 'remote';
+      readonly paused?: boolean;
+      readonly transferSnapshot?: boolean;
+    },
+  ): number;
+  setPaused(paused: boolean): void;
+  pushRemoteTick(
+    branchId: number,
+    tick: number,
+    commands: readonly SwarmCommand[],
+  ): void;
+  pushRemoteCatchup(branchId: number, ticks: readonly CatchupTickEntry[]): void;
+  pushRemoteBranch(branchId: number, targetTick: number, pause?: boolean): void;
+  exportState(options?: { readonly includeCommands?: boolean }): Promise<RoomSimExportView>;
+  getTelemetry(): RoomSimTelemetryView | null;
+}
+
+export interface RoomSocketHandlers {
+  readonly onOpen: () => void;
+  readonly onMessage: (data: ArrayBuffer | Uint8Array | string) => void;
+  readonly onClose: (code: number, reason: string) => void;
+  readonly onError: (message: string) => void;
+}
+
+export interface RoomSocketConnection {
+  send(data: Uint8Array | string): void;
+  close(code?: number, reason?: string): void;
+}
+
+export type OpenRoomSocketFn = (
+  wsUrl: string,
+  protocols: readonly string[],
+  handlers: RoomSocketHandlers,
+) => RoomSocketConnection | Promise<RoomSocketConnection>;
+
+export type RoomFetchFn = (
+  input: string,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export type RoomConnectionPhase =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'error';
+
+export interface RoomClientState {
+  readonly phase: RoomConnectionPhase;
+  readonly roomId: string | null;
+  readonly slot: number;
+  readonly role: RoomRole | null;
+  readonly playerUid: string | null;
+  readonly connectedPlayerCount: number;
+  readonly connectedMask: number;
+  readonly uploaderSlot: number;
+  readonly seed: number;
+  readonly config: SwarmSimConfig;
+  readonly branchId: number;
+  readonly serverTick: number;
+  readonly appliedTick: number;
+  readonly paused: boolean;
+  readonly matchStatus: MatchStatus;
+  readonly usedSnapshotFallback: boolean;
+  readonly hydratedSnapshotTick: number | null;
+  readonly latestSafeSpots: readonly RoomSafeSpotRecord[];
+  readonly rewindProposal: ServerRewindProposalPayload | null;
+  readonly desyncAlert: ServerDesyncAlertPayload | null;
+  readonly lastError: string | null;
+}
+
+export interface ClientDiagnosticBugBundle {
+  readonly exportedAtIso: string;
+  readonly clientSlot: number;
+  readonly clientTick: number;
+  readonly clientBranchId: number;
+  readonly clientHashes: SubsystemHashes | null;
+  readonly desyncSubsystem: DesyncSubsystemName | null;
+  readonly serverBundle: RoomBugBundle;
+}
+
+export interface RoomClientOptions {
+  readonly baseOrigin?: string;
+  readonly fetchFn?: RoomFetchFn;
+  readonly openSocketFn?: OpenRoomSocketFn;
+  readonly jitterBufferTicks?: number;
+  readonly heartbeatIntervalTicks?: number;
+  readonly snapshotUploadIntervalTicks?: number;
+  readonly autoUploadSnapshots?: boolean;
+  readonly readStoredToken?: (roomId: string) => string | null;
+  readonly writeStoredToken?: (roomId: string, token: string) => void;
+  readonly onStateChange?: (state: RoomClientState) => void;
+  readonly onPendingBlueprintsChange?: (
+    blueprints: readonly PendingBlueprint[],
+  ) => void;
+  readonly onSessionConfig?: (seed: number, config: SwarmSimConfig) => void;
+  readonly onError?: (message: string) => void;
+}
+
+interface PendingHydrationGate {
+  readonly expectedSessionId: number;
+  settled: boolean;
+  readonly resolve: () => void;
+  readonly reject: (err: Error) => void;
+}
+
+function countBits(mask: number): number {
+  let m = mask >>> 0;
+  let c = 0;
+  while (m !== 0) {
+    c += m & 1;
+    m >>>= 1;
+  }
+  return c;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseRoomBugBundleChecked(raw: unknown): RoomBugBundle {
+  if (!isPlainRecord(raw)) {
+    throw new TypeError('Invalid RoomBugBundle response');
+  }
+  const roomId = typeof raw['roomId'] === 'string' ? raw['roomId'] : '';
+  const simVersion = typeof raw['simVersion'] === 'string' ? raw['simVersion'] : '';
+  const seed = typeof raw['seed'] === 'number' ? raw['seed'] >>> 0 : 0;
+  const configHex = typeof raw['configHex'] === 'string' ? raw['configHex'] : '';
+  const branchId = typeof raw['branchId'] === 'number' ? raw['branchId'] >>> 0 : 0;
+  const currentTick =
+    typeof raw['currentTick'] === 'number' ? raw['currentTick'] >>> 0 : 0;
+  const replayStreamHex =
+    typeof raw['replayStreamHex'] === 'string' ? raw['replayStreamHex'] : '';
+
+  let desync: RoomBugBundle['desync'] = null;
+  const rawDesync = raw['desync'];
+  if (isPlainRecord(rawDesync)) {
+    const sub = rawDesync['subsystem'];
+    const hA = rawDesync['hashesA'];
+    const hB = rawDesync['hashesB'];
+    if (
+      (sub === 'units' ||
+        sub === 'buildings' ||
+        sub === 'economy' ||
+        sub === 'rng' ||
+        sub === 'flow' ||
+        sub === 'root') &&
+      isPlainRecord(hA) &&
+      isPlainRecord(hB)
+    ) {
+      desync = {
+        branchId:
+          typeof rawDesync['branchId'] === 'number'
+            ? rawDesync['branchId'] >>> 0
+            : 0,
+        tick: typeof rawDesync['tick'] === 'number' ? rawDesync['tick'] >>> 0 : 0,
+        slotA: typeof rawDesync['slotA'] === 'number' ? rawDesync['slotA'] : 0,
+        slotB: typeof rawDesync['slotB'] === 'number' ? rawDesync['slotB'] : 0,
+        subsystem: sub,
+        hashesA: {
+          units: typeof hA['units'] === 'number' ? hA['units'] >>> 0 : 0,
+          buildings: typeof hA['buildings'] === 'number' ? hA['buildings'] >>> 0 : 0,
+          economy: typeof hA['economy'] === 'number' ? hA['economy'] >>> 0 : 0,
+          rng: typeof hA['rng'] === 'number' ? hA['rng'] >>> 0 : 0,
+          flow: typeof hA['flow'] === 'number' ? hA['flow'] >>> 0 : 0,
+          root: typeof hA['root'] === 'number' ? hA['root'] >>> 0 : 0,
+        },
+        hashesB: {
+          units: typeof hB['units'] === 'number' ? hB['units'] >>> 0 : 0,
+          buildings: typeof hB['buildings'] === 'number' ? hB['buildings'] >>> 0 : 0,
+          economy: typeof hB['economy'] === 'number' ? hB['economy'] >>> 0 : 0,
+          rng: typeof hB['rng'] === 'number' ? hB['rng'] >>> 0 : 0,
+          flow: typeof hB['flow'] === 'number' ? hB['flow'] >>> 0 : 0,
+          root: typeof hB['root'] === 'number' ? hB['root'] >>> 0 : 0,
+        },
+      };
+    }
+  }
+
+  const safeSpots: RoomSafeSpotRecord[] = [];
+  if (Array.isArray(raw['safeSpots'])) {
+    for (let i = 0; i < raw['safeSpots'].length; i++) {
+      const item: unknown = raw['safeSpots'][i];
+      if (!isPlainRecord(item)) continue;
+      if (
+        typeof item['id'] === 'number' &&
+        typeof item['branchId'] === 'number' &&
+        typeof item['tick'] === 'number' &&
+        typeof item['reason'] === 'string' &&
+        typeof item['createdAt'] === 'number'
+      ) {
+        safeSpots.push({
+          id: item['id'] >>> 0,
+          branchId: item['branchId'] >>> 0,
+          tick: item['tick'] >>> 0,
+          reason: item['reason'],
+          createdAt: item['createdAt'],
+        });
+      }
+    }
+  }
+
+  return {
+    roomId,
+    simVersion,
+    seed,
+    configHex,
+    branchId,
+    currentTick,
+    replayStreamHex,
+    desync,
+    safeSpots,
+  };
+}
+
+function defaultOpenBrowserSocket(
+  wsUrl: string,
+  protocols: readonly string[],
+  handlers: RoomSocketHandlers,
+): Promise<RoomSocketConnection> {
+  return new Promise<RoomSocketConnection>((resolve, reject) => {
+    const ws = new WebSocket(wsUrl, [...protocols]);
+    ws.binaryType = 'arraybuffer';
+    let opened = false;
+    let settled = false;
+    let inboundChain = Promise.resolve();
+
+    const connection: RoomSocketConnection = {
+      send(data) {
+        if (ws.readyState !== 1) {
+          return;
+        }
+        if (typeof data === 'string') {
+          ws.send(data);
+        } else if (data.buffer instanceof ArrayBuffer) {
+          ws.send(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+        } else {
+          ws.send(new Uint8Array(data));
+        }
+      },
+      close(code, reason) {
+        try {
+          if (code !== undefined) {
+            ws.close(code, reason);
+          } else {
+            ws.close();
+          }
+        } catch {
+          // Ignore close on already-closed socket
+        }
+      },
+    };
+
+    ws.addEventListener('message', (event: MessageEvent) => {
+      const payload: unknown = event.data;
+      if (typeof payload === 'string') {
+        handlers.onMessage(payload);
+        return;
+      }
+      const binary = coerceBinaryPayload(payload);
+      if (binary !== null) {
+        handlers.onMessage(binary);
+      } else if (typeof Blob !== 'undefined' && payload instanceof Blob) {
+        inboundChain = inboundChain.then(async () => {
+          const buf = await payload.arrayBuffer();
+          handlers.onMessage(new Uint8Array(buf));
+        });
+      }
+    });
+
+    ws.addEventListener('open', () => {
+      if (settled) return;
+      settled = true;
+      opened = true;
+      handlers.onOpen();
+      resolve(connection);
+    });
+
+    ws.addEventListener('close', (event: CloseEvent) => {
+      const code = typeof event.code === 'number' ? event.code : 1006;
+      const reason = typeof event.reason === 'string' ? event.reason : '';
+      if (!opened) {
+        if (!settled) {
+          settled = true;
+          const detail = reason.length > 0 ? `: ${reason}` : '';
+          reject(
+            new Error(
+              `Room WebSocket handshake closed before open (code ${code}${detail})`,
+            ),
+          );
+        }
+        return;
+      }
+      handlers.onClose(code, reason);
+    });
+
+    ws.addEventListener('error', () => {
+      if (!opened) {
+        if (!settled) {
+          settled = true;
+          reject(new Error('Room WebSocket handshake failed'));
+        }
+        return;
+      }
+      handlers.onError('Room WebSocket transport error');
+    });
+  });
+}
+
+function resolveDefaultOrigin(): string {
+  const g: unknown = globalThis;
+  if (isPlainRecord(g) && isPlainRecord(g['location'])) {
+    const origin = g['location']['origin'];
+    if (typeof origin === 'string' && origin.length > 0) {
+      return origin;
+    }
+  }
+  return 'http://example.com';
+}
+
+function toWebSocketOrigin(httpOrigin: string): string {
+  if (httpOrigin.startsWith('https://')) {
+    return `wss://${httpOrigin.slice('https://'.length)}`;
+  }
+  if (httpOrigin.startsWith('http://')) {
+    return `ws://${httpOrigin.slice('http://'.length)}`;
+  }
+  return httpOrigin;
+}
+
+/**
+ * Client-side multiplayer room coordinator binding `RoomDO` WebSockets & catch-up HTTP
+ * routes to `WorkerHost` (`initFromSnapshot`, `pushRemoteTick`, `pushRemoteCatchup`,
+ * `pushRemoteBranch`, and `exportState`), a 2-tick playback jitter buffer, and
+ * render-only pending blueprint ghosts.
+ */
+export class RoomClient {
+  private readonly host: RoomSimHost;
+  private readonly baseOrigin: string;
+  private readonly fetchFn: RoomFetchFn;
+  private readonly openSocketFn: OpenRoomSocketFn;
+  private readonly jitterBufferTicks: number;
+  private readonly heartbeatIntervalTicks: number;
+  private readonly snapshotUploadIntervalTicks: number;
+  private readonly autoUploadSnapshots: boolean;
+  private readonly readStoredToken: ((roomId: string) => string | null) | undefined;
+  private readonly writeStoredToken:
+    | ((roomId: string, token: string) => void)
+    | undefined;
+  private readonly onStateChange: ((state: RoomClientState) => void) | undefined;
+  private readonly onPendingBlueprintsChange:
+    | ((blueprints: readonly PendingBlueprint[]) => void)
+    | undefined;
+  private readonly onSessionConfig:
+    | ((seed: number, config: SwarmSimConfig) => void)
+    | undefined;
+  private readonly onError: ((message: string) => void) | undefined;
+
+  private phase: RoomConnectionPhase = 'disconnected';
+  private roomId: string | null = null;
+  private sessionToken: string | null = null;
+  private slot = 0;
+  private role: RoomRole | null = null;
+  private playerUid: string | null = null;
+  private connectedMask = 0;
+  private uploaderSlot = 0;
+  private seed = 1337;
+  private config: SwarmSimConfig = getPresetConfig(PRESET_STANDARD);
+  private branchId = 0;
+  private serverTick = 0;
+  private appliedTick = 0;
+  private paused = false;
+  private matchStatus: MatchStatus = MATCH_STATUS_ACTIVE;
+  private usedSnapshotFallback = false;
+  private hydratedSnapshotTick: number | null = null;
+  private latestSafeSpots: RoomSafeSpotRecord[] = [];
+  private rewindProposal: ServerRewindProposalPayload | null = null;
+  private desyncAlert: ServerDesyncAlertPayload | null = null;
+  private lastError: string | null = null;
+
+  private socket: RoomSocketConnection | null = null;
+  private hydrating = false;
+  private hydrationGate: PendingHydrationGate | null = null;
+  private preHydrationFrames: Uint8Array[] = [];
+  private jitterQueue: CatchupTickEntry[] = [];
+  private jitterTimer: ReturnType<typeof setTimeout> | null = null;
+  private jitterCushionPrimed = false;
+
+  private pendingBlueprints: PendingBlueprint[] = [];
+  private lastHeartbeatTick = -1;
+  private lastReportedMatchStatus: MatchStatus = MATCH_STATUS_ACTIVE;
+  private lastUploadedSnapshotTick = -1;
+  private uploadInFlight = false;
+  private latestHashes: SubsystemHashes | null = null;
+  private connectionEpoch = 0;
+  private disposed = false;
+
+  public constructor(host: RoomSimHost, options: RoomClientOptions = {}) {
+    this.host = host;
+    this.baseOrigin = options.baseOrigin ?? resolveDefaultOrigin();
+    this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
+    this.openSocketFn = options.openSocketFn ?? defaultOpenBrowserSocket;
+    this.jitterBufferTicks = Math.max(
+      0,
+      options.jitterBufferTicks ?? NET_TUNING.jitterBufferTicks,
+    );
+    this.heartbeatIntervalTicks = Math.max(
+      1,
+      options.heartbeatIntervalTicks ?? NET_TUNING.heartbeatIntervalTicks,
+    );
+    this.snapshotUploadIntervalTicks = Math.max(
+      1,
+      options.snapshotUploadIntervalTicks ?? NET_TUNING.snapshotUploadIntervalTicks,
+    );
+    this.autoUploadSnapshots = options.autoUploadSnapshots ?? true;
+    this.readStoredToken = options.readStoredToken;
+    this.writeStoredToken = options.writeStoredToken;
+    this.onStateChange = options.onStateChange;
+    this.onPendingBlueprintsChange = options.onPendingBlueprintsChange;
+    this.onSessionConfig = options.onSessionConfig;
+    this.onError = options.onError;
+  }
+
+  public isConnected(): boolean {
+    return this.phase === 'connected' && this.socket !== null;
+  }
+
+  public isActiveOrConnecting(): boolean {
+    return this.phase === 'connecting' || this.phase === 'connected';
+  }
+
+  public getSessionToken(): string | null {
+    return this.sessionToken;
+  }
+
+  public getPendingBlueprints(): readonly PendingBlueprint[] {
+    return this.pendingBlueprints;
+  }
+
+  public getState(): RoomClientState {
+    return {
+      phase: this.phase,
+      roomId: this.roomId,
+      slot: this.slot,
+      role: this.role,
+      playerUid: this.playerUid,
+      connectedPlayerCount: countBits(this.connectedMask),
+      connectedMask: this.connectedMask,
+      uploaderSlot: this.uploaderSlot,
+      seed: this.seed,
+      config: this.config,
+      branchId: this.branchId,
+      serverTick: this.serverTick,
+      appliedTick: this.appliedTick,
+      paused: this.paused,
+      matchStatus: this.matchStatus,
+      usedSnapshotFallback: this.usedSnapshotFallback,
+      hydratedSnapshotTick: this.hydratedSnapshotTick,
+      latestSafeSpots: this.latestSafeSpots,
+      rewindProposal: this.rewindProposal,
+      desyncAlert: this.desyncAlert,
+      lastError: this.lastError,
+    };
+  }
+
+  public async connect(
+    rawRoomId: string,
+    joinOptions: JoinRoomRequest = {},
+  ): Promise<RoomClientState> {
+    if (this.disposed) {
+      throw new Error('RoomClient has already been disposed');
+    }
+    const roomId = rawRoomId.trim();
+    if (!isValidRoomId(roomId)) {
+      throw new Error(
+        `Invalid room code "${roomId}" (use 3..32 letters, numbers, "-" or "_")`,
+      );
+    }
+
+    this.disconnectInternal(false);
+    const epoch = ++this.connectionEpoch;
+
+    this.phase = 'connecting';
+    this.roomId = roomId;
+    this.lastError = null;
+    this.usedSnapshotFallback = false;
+    this.hydratedSnapshotTick = null;
+    this.rewindProposal = null;
+    this.desyncAlert = null;
+    this.emitState();
+
+    try {
+      const storedToken =
+        joinOptions.sessionToken ?? this.readStoredToken?.(roomId) ?? undefined;
+      const joinPayload: JoinRoomRequest = {
+        ...joinOptions,
+        ...(storedToken !== undefined ? { sessionToken: storedToken } : {}),
+      };
+
+      const joinRes = await this.fetchFn(
+        `${this.baseOrigin}/api/rooms/${encodeURIComponent(roomId)}/join`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(joinPayload),
+        },
+      );
+      if (!joinRes.ok) {
+        const errText = await joinRes.text();
+        throw new Error(`Failed to join room "${roomId}" (${joinRes.status}): ${errText}`);
+      }
+      if (epoch !== this.connectionEpoch) {
+        return this.getState();
+      }
+
+      const joined = parseJoinRoomResponse(await joinRes.json());
+      const decodedConfig = readSwarmConfigLE(hexToBytes(joined.configHex));
+
+      this.sessionToken = joined.sessionToken;
+      this.slot = joined.slot;
+      this.role = joined.role;
+      this.playerUid = joined.playerUid;
+      this.seed = joined.seed;
+      this.config = decodedConfig;
+      this.branchId = joined.branchId;
+      this.serverTick = joined.currentTick;
+      this.paused = joined.paused;
+      this.matchStatus = joined.matchStatus;
+      this.writeStoredToken?.(roomId, joined.sessionToken);
+
+      this.hydrating = true;
+      this.preHydrationFrames = [];
+
+      // Open authenticated WebSocket before or alongside catch-up so zero live ticks slip past
+      const wsOrigin = toWebSocketOrigin(this.baseOrigin);
+      const wsUrl = `${wsOrigin}/api/rooms/${encodeURIComponent(roomId)}/ws`;
+      const protocols = buildClientWsProtocols(joined.sessionToken);
+
+      const socket = await this.openSocketFn(wsUrl, protocols, {
+        onOpen: () => {
+          // Wait until hydration completes before transitioning phase -> connected
+        },
+        onMessage: (data) => {
+          if (epoch !== this.connectionEpoch) return;
+          this.handleRawSocketMessage(data);
+        },
+        onClose: (_code, reason) => {
+          if (epoch !== this.connectionEpoch) return;
+          this.clearJitterTimer();
+          this.socket = null;
+          if (this.phase !== 'disconnected') {
+            this.phase = 'disconnected';
+            if (reason.length > 0 && reason !== 'Client left room') {
+              this.lastError = `Disconnected: ${reason}`;
+            }
+            this.clearPendingBlueprints();
+            this.emitState();
+          }
+        },
+        onError: (msg) => {
+          if (epoch !== this.connectionEpoch) return;
+          this.reportError(msg);
+        },
+      });
+
+      if (epoch !== this.connectionEpoch) {
+        socket.close(1000, 'Superseded');
+        return this.getState();
+      }
+      this.socket = socket;
+
+      // Download catch-up bundle (nearest Snapshot v6 + delta tick_commands) and hydrate WorkerHost
+      const catchupBundle = await this.fetchCatchupBundle(roomId, false);
+      if (epoch !== this.connectionEpoch) {
+        return this.getState();
+      }
+
+      await this.hydrateWorkerFromBundle(roomId, catchupBundle, epoch);
+      if (epoch !== this.connectionEpoch) {
+        return this.getState();
+      }
+
+      this.hydrating = false;
+      this.phase = 'connected';
+
+      // Replay any WebSocket frames that arrived while Snapshot v6 hydration was in progress
+      const buffered = this.preHydrationFrames;
+      this.preHydrationFrames = [];
+      for (let i = 0; i < buffered.length; i++) {
+        const raw = buffered[i];
+        if (raw !== undefined) {
+          this.processDecodedServerFrame(raw);
+        }
+      }
+
+      this.emitState();
+      return this.getState();
+    } catch (err: unknown) {
+      this.hydrating = false;
+      this.preHydrationFrames = [];
+      const message = err instanceof Error ? err.message : String(err);
+      if (epoch === this.connectionEpoch) {
+        this.socket?.close(1000, 'Connect failed');
+        this.socket = null;
+        this.phase = 'error';
+        this.lastError = message;
+        this.emitState();
+        this.onError?.(message);
+      }
+      throw err;
+    }
+  }
+
+  public disconnect(): void {
+    this.disconnectInternal(true);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.disconnectInternal(false);
+  }
+
+  /**
+   * Forwarded by main thread whenever `WorkerHost.onFrame` delivers a simulation frame.
+   * Settles snapshot hydration gates, drives periodic hash heartbeats, prunes expired
+   * pending blueprint ghosts, and triggers designated peer Snapshot v6 uploads.
+   */
+  public notifySimFrame(
+    sessionId: number,
+    tick: number,
+    branchId: number,
+    hashes: SubsystemHashes,
+    matchStatus: MatchStatus,
+  ): void {
+    if (this.disposed) return;
+
+    if (
+      this.hydrationGate !== null &&
+      !this.hydrationGate.settled &&
+      sessionId === this.hydrationGate.expectedSessionId
+    ) {
+      this.hydrationGate.settled = true;
+      const gate = this.hydrationGate;
+      this.hydrationGate = null;
+      gate.resolve();
+    }
+
+    if (this.phase !== 'connected' && !this.hydrating) {
+      return;
+    }
+    if ((branchId >>> 0) !== this.branchId) {
+      return;
+    }
+
+    this.appliedTick = tick >>> 0;
+    this.latestHashes = hashes;
+    this.matchStatus = matchStatus;
+    this.pruneExpiredBlueprints(this.appliedTick);
+
+    if (this.socket === null || this.slot < 1 || this.role === 'spectator') {
+      return;
+    }
+
+    const statusTransitioned =
+      matchStatus !== this.lastReportedMatchStatus &&
+      matchStatus !== MATCH_STATUS_ACTIVE;
+    const dueForPeriodicHeartbeat =
+      this.appliedTick > 0 &&
+      this.appliedTick !== this.lastHeartbeatTick &&
+      (this.appliedTick % this.heartbeatIntervalTicks === 0 ||
+        this.appliedTick % this.snapshotUploadIntervalTicks === 0);
+
+    if (statusTransitioned || dueForPeriodicHeartbeat) {
+      this.lastHeartbeatTick = this.appliedTick;
+      this.lastReportedMatchStatus = matchStatus;
+      this.socket.send(
+        encodeClientHeartbeatFrame({
+          branchId: this.branchId,
+          tick: this.appliedTick,
+          matchStatus,
+          hashes,
+        }),
+      );
+    } else if (matchStatus === MATCH_STATUS_ACTIVE) {
+      this.lastReportedMatchStatus = MATCH_STATUS_ACTIVE;
+    }
+
+    if (
+      this.autoUploadSnapshots &&
+      this.slot === this.uploaderSlot &&
+      this.appliedTick > 0 &&
+      this.appliedTick !== this.lastUploadedSnapshotTick &&
+      this.appliedTick % this.snapshotUploadIntervalTicks === 0 &&
+      !this.uploadInFlight
+    ) {
+      void this.uploadSnapshotNow();
+    }
+  }
+
+  /**
+   * Forwarded by main thread whenever `WorkerHost.onError` fires.
+   * Rejects an active `initFromSnapshot` hydration gate so `RoomClient` can
+   * automatically fall back to trustless tick-0 `tick_commands` replay.
+   */
+  public notifySimError(message: string): boolean {
+    if (this.hydrationGate !== null && !this.hydrationGate.settled) {
+      this.hydrationGate.settled = true;
+      const gate = this.hydrationGate;
+      this.hydrationGate = null;
+      gate.reject(new Error(message));
+      return true;
+    }
+    return false;
+  }
+
+  public sendTileAction(
+    tool: BlueprintToolMode,
+    tileX: number,
+    tileY: number,
+    buildingId: PlaceableBuildingId,
+  ): boolean {
+    if (!this.isConnected() || this.slot < 1 || this.role === 'spectator') {
+      return false;
+    }
+
+    const cmd =
+      tool === 'place'
+        ? createPlaceBuildingCmd(0, 0, this.slot, tileX, tileY, buildingId)
+        : createRemoveBuildingCmd(0, 0, this.slot, tileX, tileY);
+
+    this.recordPendingBlueprint({
+      tileX,
+      tileY,
+      tool,
+      buildingId,
+      createdTick: this.appliedTick,
+      expiresAtTick: this.appliedTick + NET_TUNING.pendingBlueprintTtlTicks,
+    });
+
+    this.sendCommands([cmd]);
+    return true;
+  }
+
+  public sendCommands(commands: readonly SwarmCommand[]): boolean {
+    if (
+      !this.isConnected() ||
+      this.socket === null ||
+      this.slot < 1 ||
+      this.role === 'spectator' ||
+      commands.length === 0
+    ) {
+      return false;
+    }
+
+    const normalized = commands.map((cmd, idx) => ({
+      ...cmd,
+      tick: 0,
+      seq: idx >>> 0,
+      playerId: this.slot,
+    }));
+    const bytes = encodeClientCommandsFrame(
+      {
+        branchId: this.branchId,
+        tick: 0,
+        commands: normalized,
+      },
+      this.config,
+    );
+    this.socket.send(bytes);
+    return true;
+  }
+
+  public sendPause(paused: boolean): void {
+    if (!this.isConnected() || this.socket === null || this.slot < 1) {
+      return;
+    }
+    this.socket.send(encodeClientPauseFrame(this.branchId, paused));
+  }
+
+  public sendContinueSandbox(): void {
+    if (!this.isConnected() || this.socket === null || this.slot < 1) {
+      return;
+    }
+    this.socket.send(encodeClientContinueSandboxFrame(this.branchId));
+  }
+
+  public requestRewind(targetTick: number, pause?: boolean): void {
+    if (!this.isConnected() || this.socket === null || this.slot < 1) {
+      return;
+    }
+    const clamped = Math.max(0, Math.min(this.serverTick, Math.trunc(targetTick)));
+    this.socket.send(encodeClientRewindVoteFrame(this.branchId, clamped, pause));
+  }
+
+  public approvePendingRewind(): void {
+    if (this.rewindProposal === null) return;
+    this.requestRewind(this.rewindProposal.targetTick, this.rewindProposal.pause);
+  }
+
+  /**
+   * Export live Snapshot v6 bytes from `WorkerHost.exportState()` and upload
+   * to `RoomDO` for `inspectSnapshotHeader` validation and SQLite persistence.
+   */
+  public async uploadSnapshotNow(): Promise<boolean> {
+    if (
+      !this.isConnected() ||
+      this.socket === null ||
+      this.slot < 1 ||
+      this.role === 'spectator' ||
+      this.uploadInFlight
+    ) {
+      return false;
+    }
+
+    this.uploadInFlight = true;
+    try {
+      const exported = await this.host.exportState();
+      if (
+        this.disposed ||
+        !this.isConnected() ||
+        this.socket === null ||
+        (exported.branchId >>> 0) !== this.branchId
+      ) {
+        return false;
+      }
+
+      // Send matching heartbeat right before snapshot upload so RoomDO always has local hash truth
+      this.socket.send(
+        encodeClientHeartbeatFrame({
+          branchId: exported.branchId,
+          tick: exported.tick,
+          matchStatus: this.matchStatus,
+          hashes: exported.hashes,
+        }),
+      );
+
+      this.socket.send(
+        encodeClientSnapshotUploadFrame({
+          branchId: exported.branchId,
+          tick: exported.tick,
+          rootHash: exported.hashes.root,
+          stateBlob: exported.snapshot,
+        }),
+      );
+      this.lastUploadedSnapshotTick = exported.tick;
+      return true;
+    } finally {
+      this.uploadInFlight = false;
+    }
+  }
+
+  /**
+   * Build a complete desync/repro diagnostic bundle combining `RoomDO`'s `0..T`
+   * canonical command stream & diverging peer `SubsystemHashes` with local `WorkerHost.exportState()`.
+   */
+  public async exportDesyncBugBundle(): Promise<ClientDiagnosticBugBundle> {
+    if (this.roomId === null) {
+      throw new Error('Not connected to a room');
+    }
+    const res = await this.fetchFn(
+      `${this.baseOrigin}/api/rooms/${encodeURIComponent(this.roomId)}/bug-bundle`,
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to fetch room bug bundle (${res.status})`);
+    }
+    const serverBundle = parseRoomBugBundleChecked(await res.json());
+
+    let localHashes = this.latestHashes;
+    let localTick = this.appliedTick;
+    let localBranch = this.branchId;
+    try {
+      const exported = await this.host.exportState();
+      localHashes = exported.hashes;
+      localTick = exported.tick;
+      localBranch = exported.branchId;
+    } catch {
+      // Fall back to latest observed frame telemetry if Worker is mid-reset
+    }
+
+    return {
+      exportedAtIso: new Date().toISOString(),
+      clientSlot: this.slot,
+      clientTick: localTick,
+      clientBranchId: localBranch,
+      clientHashes: localHashes,
+      desyncSubsystem:
+        this.desyncAlert?.subsystem ?? serverBundle.desync?.subsystem ?? null,
+      serverBundle,
+    };
+  }
+
+  // --- Internal Hydration, Jitter Buffer & Frame Handlers ---
+
+  private async fetchCatchupBundle(
+    roomId: string,
+    ignoreSnapshots: boolean,
+    fromTick?: number,
+  ): Promise<RoomCatchupBundle> {
+    const url = new URL(
+      `${this.baseOrigin}/api/rooms/${encodeURIComponent(roomId)}/catchup`,
+    );
+    if (ignoreSnapshots) {
+      url.searchParams.set('ignoreSnapshots', '1');
+    }
+    if (fromTick !== undefined) {
+      url.searchParams.set('fromTick', String(fromTick));
+    }
+    const res = await this.fetchFn(url.toString());
+    if (!res.ok) {
+      throw new Error(`Failed to fetch catch-up bundle (${res.status})`);
+    }
+    const buf = await res.arrayBuffer();
+    return decodeCatchupBundle(new Uint8Array(buf));
+  }
+
+  private async hydrateWorkerFromBundle(
+    roomId: string,
+    bundle: RoomCatchupBundle,
+    epoch: number,
+  ): Promise<void> {
+    this.seed = bundle.seed;
+    this.config = bundle.config;
+    this.branchId = bundle.branchId;
+    this.serverTick = bundle.currentTick;
+    this.paused = bundle.paused;
+    this.matchStatus = bundle.matchStatus;
+    this.latestSafeSpots = [...bundle.safeSpots];
+    this.lastHeartbeatTick = -1;
+    this.lastUploadedSnapshotTick = -1;
+    this.lastReportedMatchStatus = bundle.matchStatus;
+    this.clearJitterQueue();
+    this.clearPendingBlueprints();
+
+    this.onSessionConfig?.(bundle.seed, bundle.config);
+
+    if (bundle.snapshot !== null) {
+      const snap = bundle.snapshot;
+      const catchupTicks = expandCatchupTickEntries(bundle, snap.tick);
+      try {
+        await this.runGatedHydration(() =>
+          this.host.initFromSnapshot(bundle.seed, bundle.config, {
+            snapshotTick: snap.tick,
+            snapshot: snap.stateBlob,
+            expectedRootHash: snap.rootHash,
+            branchId: bundle.branchId,
+            catchupTicks,
+            clockMode: 'remote',
+            paused: bundle.paused,
+          }),
+        );
+        this.hydratedSnapshotTick = snap.tick;
+        this.appliedTick = bundle.currentTick;
+        return;
+      } catch {
+        // Peer snapshot failed expectedRootHash or deserialize validation ->
+        // automatically fall back to trustless tick-0 command stream replay!
+        if (epoch !== this.connectionEpoch) return;
+        this.usedSnapshotFallback = true;
+        const fallbackBundle = await this.fetchCatchupBundle(roomId, true);
+        if (epoch !== this.connectionEpoch) return;
+        await this.hydrateFromTickZero(fallbackBundle);
+        return;
+      }
+    }
+
+    await this.hydrateFromTickZero(bundle);
+  }
+
+  private async hydrateFromTickZero(bundle: RoomCatchupBundle): Promise<void> {
+    await this.runGatedHydration(() =>
+      this.host.init(bundle.seed, bundle.config, {
+        clockMode: 'remote',
+        paused: bundle.paused,
+      }),
+    );
+    if (bundle.branchId > 0) {
+      this.host.pushRemoteBranch(bundle.branchId, 0, bundle.paused);
+    }
+    if (bundle.currentTick > 0) {
+      const entries = expandCatchupTickEntries(bundle, 0);
+      this.host.pushRemoteCatchup(bundle.branchId, entries);
+    }
+    this.hydratedSnapshotTick = null;
+    this.appliedTick = bundle.currentTick;
+  }
+
+  private runGatedHydration(startSessionFn: () => number): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const outcome: {
+        state: 'pending' | 'resolved' | 'rejected';
+        error: Error | null;
+      } = {
+        state: 'pending',
+        error: null,
+      };
+      let gateRef: PendingHydrationGate | null = null;
+
+      const prevSession = this.host.getTelemetry()?.sessionId ?? 0;
+      const predictedSession = ((prevSession + 1) >>> 0) || 1;
+      const activeGate: PendingHydrationGate = {
+        expectedSessionId: predictedSession,
+        settled: false,
+        resolve: () => {
+          if (gateRef !== null) {
+            resolve();
+          } else {
+            outcome.state = 'resolved';
+          }
+        },
+        reject: (err) => {
+          if (gateRef !== null) {
+            reject(err);
+          } else {
+            outcome.state = 'rejected';
+            outcome.error = err;
+          }
+        },
+      };
+      this.hydrationGate = activeGate;
+
+      let actualSessionId: number;
+      try {
+        actualSessionId = startSessionFn();
+      } catch (err: unknown) {
+        this.hydrationGate = null;
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      if (activeGate.settled) {
+        this.hydrationGate = null;
+        if (outcome.state === 'resolved') {
+          resolve();
+        } else if (outcome.error !== null) {
+          reject(outcome.error);
+        }
+        return;
+      }
+
+      gateRef = {
+        expectedSessionId: actualSessionId,
+        settled: false,
+        resolve,
+        reject,
+      };
+      this.hydrationGate = gateRef;
+    });
+  }
+
+  private handleRawSocketMessage(data: ArrayBuffer | Uint8Array | string): void {
+    if (typeof data === 'string') {
+      return;
+    }
+    const bytes = toUint8Array(data);
+    if (this.hydrating) {
+      this.preHydrationFrames.push(bytes);
+      return;
+    }
+    this.processDecodedServerFrame(bytes);
+  }
+
+  private processDecodedServerFrame(bytes: Uint8Array): void {
+    let frame;
+    try {
+      frame = decodeServerWsFrame(bytes, this.config);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.reportError(`Invalid server frame: ${msg}`);
+      return;
+    }
+
+    switch (frame.type) {
+      case 'welcome': {
+        this.slot = frame.slot;
+        this.role = frame.role;
+        this.paused = frame.paused;
+        this.matchStatus = frame.matchStatus;
+        this.connectedMask = frame.connectedMask;
+        this.uploaderSlot = frame.uploaderSlot;
+        this.branchId = frame.branchId;
+        if (frame.currentTick > this.serverTick) {
+          this.serverTick = frame.currentTick;
+        }
+        this.host.setPaused(frame.paused);
+        this.emitState();
+        return;
+      }
+
+      case 'tick': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        if (frame.tick > this.serverTick) {
+          this.serverTick = frame.tick;
+        }
+        this.enqueueJitterTick(frame.tick, frame.commands);
+        return;
+      }
+
+      case 'pauseState': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        this.paused = frame.paused;
+        this.matchStatus = frame.matchStatus;
+        if (frame.currentTick > this.serverTick) {
+          this.serverTick = frame.currentTick;
+        }
+        if (frame.paused) {
+          // Drain buffered ticks immediately so all paused peers settle on exact currentTick
+          this.flushAllJitterTicks();
+        }
+        this.host.setPaused(frame.paused);
+        this.emitState();
+        return;
+      }
+
+      case 'rewindProposal': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        this.rewindProposal = frame;
+        this.emitState();
+        return;
+      }
+
+      case 'remoteBranch': {
+        if (frame.branchId <= this.branchId) {
+          return;
+        }
+        this.applyAuthoritativeRemoteBranch(
+          frame.branchId,
+          frame.targetTick,
+          frame.paused,
+        );
+        return;
+      }
+
+      case 'peerRoster': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        this.connectedMask = frame.connectedMask;
+        this.uploaderSlot = frame.uploaderSlot;
+        if (frame.currentTick > this.serverTick) {
+          this.serverTick = frame.currentTick;
+        }
+        this.emitState();
+        return;
+      }
+
+      case 'safeSpot': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        const spot: RoomSafeSpotRecord = {
+          id: frame.safeSpotId,
+          branchId: frame.branchId,
+          tick: frame.tick,
+          reason: `disconnect:slot-${frame.disconnectedSlot}`,
+          createdAt: Date.now(),
+        };
+        this.latestSafeSpots = [spot, ...this.latestSafeSpots].slice(
+          0,
+          NET_TUNING.maxSafeSpots,
+        );
+        this.emitState();
+        return;
+      }
+
+      case 'desyncAlert': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        this.desyncAlert = frame;
+        this.paused = true;
+        this.flushAllJitterTicks();
+        this.host.setPaused(true);
+        const msg = `Desync detected at tick ${frame.tick} (${frame.subsystem}: slot #${frame.slotA} vs #${frame.slotB})`;
+        this.reportError(msg);
+        return;
+      }
+
+      case 'error': {
+        this.reportError(frame.message);
+        return;
+      }
+
+      case 'hashCheck': {
+        if (
+          frame.branchId !== this.branchId ||
+          this.socket === null ||
+          this.slot < 1 ||
+          this.role === 'spectator' ||
+          this.latestHashes === null ||
+          this.appliedTick !== frame.tick
+        ) {
+          return;
+        }
+        this.lastHeartbeatTick = this.appliedTick;
+        this.lastReportedMatchStatus = this.matchStatus;
+        this.socket.send(
+          encodeClientHeartbeatFrame({
+            branchId: this.branchId,
+            tick: this.appliedTick,
+            matchStatus: this.matchStatus,
+            hashes: this.latestHashes,
+          }),
+        );
+        return;
+      }
+    }
+  }
+
+  private applyAuthoritativeRemoteBranch(
+    nextBranchId: number,
+    targetTick: number,
+    paused: boolean,
+  ): void {
+    this.branchId = nextBranchId;
+    this.serverTick = targetTick;
+    this.paused = paused;
+    this.matchStatus = MATCH_STATUS_ACTIVE;
+    this.rewindProposal = null;
+    this.desyncAlert = null;
+    this.lastHeartbeatTick = -1;
+    this.lastUploadedSnapshotTick = -1;
+    this.lastReportedMatchStatus = MATCH_STATUS_ACTIVE;
+    this.latestSafeSpots = this.latestSafeSpots
+      .filter((spot) => spot.tick <= targetTick)
+      .map((spot) => ({ ...spot, branchId: nextBranchId }));
+    this.clearJitterQueue();
+    this.clearPendingBlueprints();
+
+    const tel = this.host.getTelemetry();
+    const canBranchLocally =
+      tel !== null &&
+      targetTick >= tel.minReplayableTick &&
+      targetTick <= tel.maxRecordedTick;
+
+    if (canBranchLocally) {
+      this.host.pushRemoteBranch(nextBranchId, targetTick, paused);
+      this.appliedTick = targetTick;
+      this.emitState();
+      return;
+    }
+
+    // Late-joining peer rewound prior to its local snapshot floor -> re-hydrate from catch-up endpoint
+    const activeRoom = this.roomId;
+    const epoch = this.connectionEpoch;
+    if (activeRoom !== null) {
+      this.hydrating = true;
+      this.preHydrationFrames = [];
+      void this.fetchCatchupBundle(activeRoom, false)
+        .then(async (bundle) => {
+          if (epoch !== this.connectionEpoch) return;
+          await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
+          if (epoch !== this.connectionEpoch) return;
+          this.hydrating = false;
+          const queued = this.preHydrationFrames;
+          this.preHydrationFrames = [];
+          for (let i = 0; i < queued.length; i++) {
+            const raw = queued[i];
+            if (raw !== undefined) {
+              this.processDecodedServerFrame(raw);
+            }
+          }
+          this.emitState();
+        })
+        .catch((err: unknown) => {
+          this.hydrating = false;
+          const msg = err instanceof Error ? err.message : String(err);
+          this.reportError(`Rewind re-hydration failed: ${msg}`);
+        });
+    }
+  }
+
+  private enqueueJitterTick(
+    tick: number,
+    commands: readonly SwarmCommand[],
+  ): void {
+    const lastQueued = this.jitterQueue[this.jitterQueue.length - 1]?.tick ?? this.appliedTick;
+    if (tick <= lastQueued) {
+      return;
+    }
+    this.jitterQueue.push({ tick, commands });
+
+    if (this.jitterBufferTicks === 0 || this.paused) {
+      this.flushAllJitterTicks();
+      return;
+    }
+
+    if (!this.jitterCushionPrimed) {
+      if (this.jitterQueue.length >= this.jitterBufferTicks) {
+        this.jitterCushionPrimed = true;
+        this.scheduleJitterDrain();
+      }
+      return;
+    }
+
+    // If network burst exceeded cushion + 2 ticks, batch-drain excess immediately
+    if (this.jitterQueue.length > this.jitterBufferTicks + 2) {
+      const drainCount = this.jitterQueue.length - this.jitterBufferTicks;
+      const batch = this.jitterQueue.splice(0, drainCount);
+      for (let i = 0; i < batch.length; i++) {
+        const entry = batch[i];
+        if (entry !== undefined) {
+          this.clearBlueprintsConfirmedByCommands(entry.commands);
+        }
+      }
+      this.host.pushRemoteCatchup(this.branchId, batch);
+    }
+    this.scheduleJitterDrain();
+  }
+
+  private scheduleJitterDrain(): void {
+    if (this.jitterTimer !== null || this.jitterQueue.length === 0) {
+      return;
+    }
+    this.jitterTimer = setTimeout(() => {
+      this.jitterTimer = null;
+      if (this.disposed || this.jitterQueue.length === 0) {
+        this.jitterCushionPrimed = false;
+        return;
+      }
+      const next = this.jitterQueue.shift();
+      if (next !== undefined) {
+        this.clearBlueprintsConfirmedByCommands(next.commands);
+        this.host.pushRemoteTick(this.branchId, next.tick, next.commands);
+      }
+      if (this.jitterQueue.length > 0) {
+        this.scheduleJitterDrain();
+      } else {
+        this.jitterCushionPrimed = false;
+      }
+    }, SIM_TICK_MS);
+  }
+
+  private flushAllJitterTicks(): void {
+    this.clearJitterTimer();
+    this.jitterCushionPrimed = false;
+    if (this.jitterQueue.length === 0) {
+      return;
+    }
+    const batch = this.jitterQueue;
+    this.jitterQueue = [];
+    for (let i = 0; i < batch.length; i++) {
+      const entry = batch[i];
+      if (entry !== undefined) {
+        this.clearBlueprintsConfirmedByCommands(entry.commands);
+      }
+    }
+    if (batch.length === 1 && batch[0] !== undefined) {
+      this.host.pushRemoteTick(this.branchId, batch[0].tick, batch[0].commands);
+    } else {
+      this.host.pushRemoteCatchup(this.branchId, batch);
+    }
+  }
+
+  private clearJitterQueue(): void {
+    this.clearJitterTimer();
+    this.jitterCushionPrimed = false;
+    this.jitterQueue = [];
+  }
+
+  private clearJitterTimer(): void {
+    if (this.jitterTimer !== null) {
+      clearTimeout(this.jitterTimer);
+      this.jitterTimer = null;
+    }
+  }
+
+  private recordPendingBlueprint(bp: PendingBlueprint): void {
+    const filtered = this.pendingBlueprints.filter(
+      (item) => item.tileX !== bp.tileX || item.tileY !== bp.tileY,
+    );
+    filtered.push(bp);
+    this.pendingBlueprints = filtered;
+    this.onPendingBlueprintsChange?.(this.pendingBlueprints);
+  }
+
+  private clearBlueprintsConfirmedByCommands(
+    commands: readonly SwarmCommand[],
+  ): void {
+    if (this.pendingBlueprints.length === 0 || commands.length === 0) {
+      return;
+    }
+    let changed = false;
+    const next = this.pendingBlueprints.filter((bp) => {
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i];
+        if (cmd === undefined) continue;
+        if (
+          (cmd.kind === CMD_PLACE_BUILDING || cmd.kind === CMD_REMOVE_BUILDING) &&
+          cmd.tileX === bp.tileX &&
+          cmd.tileY === bp.tileY
+        ) {
+          changed = true;
+          return false;
+        }
+      }
+      return true;
+    });
+    if (changed) {
+      this.pendingBlueprints = next;
+      this.onPendingBlueprintsChange?.(this.pendingBlueprints);
+    }
+  }
+
+  private pruneExpiredBlueprints(currentTick: number): void {
+    if (this.pendingBlueprints.length === 0) {
+      return;
+    }
+    const next = this.pendingBlueprints.filter(
+      (bp) => currentTick < bp.expiresAtTick,
+    );
+    if (next.length !== this.pendingBlueprints.length) {
+      this.pendingBlueprints = next;
+      this.onPendingBlueprintsChange?.(this.pendingBlueprints);
+    }
+  }
+
+  private clearPendingBlueprints(): void {
+    if (this.pendingBlueprints.length === 0) {
+      return;
+    }
+    this.pendingBlueprints = [];
+    this.onPendingBlueprintsChange?.(this.pendingBlueprints);
+  }
+
+  private reportError(message: string): void {
+    this.lastError = message;
+    this.emitState();
+    this.onError?.(message);
+  }
+
+  private disconnectInternal(emit: boolean): void {
+    this.connectionEpoch++;
+    this.clearJitterQueue();
+    this.hydrating = false;
+    this.preHydrationFrames = [];
+    if (this.hydrationGate !== null && !this.hydrationGate.settled) {
+      this.hydrationGate.settled = true;
+      const gate = this.hydrationGate;
+      this.hydrationGate = null;
+      gate.reject(new Error('RoomClient disconnected during hydration'));
+    }
+    if (this.socket !== null) {
+      const sock = this.socket;
+      this.socket = null;
+      sock.close(1000, 'Client left room');
+    }
+    this.phase = 'disconnected';
+    this.roomId = null;
+    this.slot = 0;
+    this.role = null;
+    this.playerUid = null;
+    this.connectedMask = 0;
+    this.uploaderSlot = 0;
+    this.rewindProposal = null;
+    this.desyncAlert = null;
+    this.clearPendingBlueprints();
+    if (emit) {
+      this.emitState();
+    }
+  }
+
+  private emitState(): void {
+    if (!this.disposed) {
+      this.onStateChange?.(this.getState());
+    }
+  }
+}

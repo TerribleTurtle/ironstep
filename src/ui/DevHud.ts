@@ -1,4 +1,5 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
+import type { RoomClientState } from '../game/net/roomClient.ts';
 import type {
   PaintToolMode,
   PlacementFeedbackState,
@@ -13,6 +14,7 @@ import {
   PLACEABLE_BUILDING_IDS,
   PRESET_DEFS,
   PRESET_DISPLAY_ORDER,
+  RULE_FLAG_ALLOW_DEBUG_COMMANDS,
   TILE_DEFS,
   TILE_ORE,
   TILE_ORE_RICH,
@@ -53,6 +55,11 @@ export interface DevHudCallbacks {
   readonly onSeekTick: (targetTick: number) => void;
   readonly onBranchAtTick: (targetTick: number) => void;
   readonly onJumpLive: () => void;
+  readonly onContinueSandbox?: () => void;
+  readonly onJoinCoopRoom?: (roomId: string) => void;
+  readonly onLeaveCoopRoom?: () => void;
+  readonly onApproveCoopRewind?: () => void;
+  readonly onExportBugBundle?: () => void;
 }
 
 export interface DevHudSnapshot {
@@ -89,6 +96,7 @@ export interface DevHudSnapshot {
   readonly shakeEnabled: boolean;
   readonly rootHash: number;
   readonly telemetry: WorkerTelemetry | null;
+  readonly coopState?: RoomClientState;
 }
 
 function createEl<K extends keyof HTMLElementTagNameMap>(
@@ -243,6 +251,7 @@ export class DevHud {
   private readonly muteBtn: HTMLButtonElement;
   private readonly shakeBtn: HTMLButtonElement;
   private readonly devToggleBtn: HTMLButtonElement;
+  private readonly topApproveRewindBtn: HTMLButtonElement;
   private readonly devDrawer: HTMLElement;
 
   private readonly fpsVal: HTMLSpanElement;
@@ -282,6 +291,14 @@ export class DevHud {
   private readonly branchHereBtn: HTMLButtonElement;
   private readonly jumpLiveBtn: HTMLButtonElement;
 
+  private readonly coopRoomInput: HTMLInputElement;
+  private readonly coopConnectBtn: HTMLButtonElement;
+  private readonly coopStatusReadout: HTMLSpanElement;
+  private readonly coopApproveRewindBtn: HTMLButtonElement;
+  private readonly coopSafeSpotBtn: HTMLButtonElement;
+  private readonly coopBugBundleBtn: HTMLButtonElement;
+  private latestSafeSpotTick = -1;
+
   private readonly matchDialog: HTMLDialogElement;
   private readonly matchTitleEl: HTMLHeadingElement;
   private readonly matchSubtitleEl: HTMLParagraphElement;
@@ -297,6 +314,7 @@ export class DevHud {
   private readonly rewindRetryBtn: HTMLButtonElement;
 
   private isScrubbing = false;
+  private pendingRemoteScrubTick: number | null = null;
   private devDrawerOpen = false;
   private lastKnownTick = 0;
   private lastKnownMinTick = 0;
@@ -403,7 +421,19 @@ export class DevHud {
     );
     this.devToggleBtn.setAttribute('aria-expanded', 'false');
     this.devToggleBtn.setAttribute('aria-controls', 'pf-dev-drawer');
-    topActions.append(this.pauseBtn, this.muteBtn, this.shakeBtn, this.devToggleBtn);
+    this.topApproveRewindBtn = createButton(
+      'Approve Rewind',
+      'pf-btn-warn',
+      'Approve teammate rewind vote',
+    );
+    this.topApproveRewindBtn.hidden = true;
+    topActions.append(
+      this.topApproveRewindBtn,
+      this.pauseBtn,
+      this.muteBtn,
+      this.shakeBtn,
+      this.devToggleBtn,
+    );
 
     primaryRow.append(identityGroup, waveCluster, primaryMetrics, topActions);
 
@@ -539,7 +569,72 @@ export class DevHud {
     scrubberRow.append(this.scrubber, this.branchHereBtn, this.jumpLiveBtn);
     timelineWrap.append(timelineHeader, scrubberRow);
 
-    this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap);
+    const coopWrap = createEl('div', 'pf-timeline-section');
+    const coopRow = createEl('div', 'pf-row');
+    const coopLabel = createEl('label', 'pf-metric-label', 'Co-op Room');
+    coopLabel.htmlFor = 'pf-coop-room-input';
+
+    this.coopRoomInput = createEl('input');
+    this.coopRoomInput.id = 'pf-coop-room-input';
+    this.coopRoomInput.name = 'coopRoom';
+    this.coopRoomInput.type = 'text';
+    this.coopRoomInput.value = 'canyon-1';
+    this.coopRoomInput.maxLength = 32;
+    this.coopRoomInput.autocomplete = 'off';
+    this.coopRoomInput.spellcheck = false;
+    this.coopRoomInput.style.width = '128px';
+    this.coopRoomInput.style.minHeight = '28px';
+    this.coopRoomInput.style.padding = '4px 8px';
+    this.coopRoomInput.style.borderRadius = '6px';
+    this.coopRoomInput.style.border = '1px solid var(--panel-border)';
+    this.coopRoomInput.style.background = 'var(--surface)';
+    this.coopRoomInput.style.color = 'var(--text-primary)';
+    this.coopRoomInput.style.fontFamily = 'inherit';
+    this.coopRoomInput.style.fontSize = '12px';
+
+    this.coopConnectBtn = createButton(
+      'Join Co-op',
+      'pf-btn-accent',
+      'Connect or disconnect from a Cloudflare Durable Object Co-op Relay Room',
+    );
+    this.coopStatusReadout = createEl(
+      'span',
+      'pf-metric-value',
+      'Offline · Local 20Hz Clock',
+    );
+    this.coopApproveRewindBtn = createButton(
+      'Approve Rewind',
+      'pf-btn-warn',
+      'Vote to approve peer rewind proposal',
+    );
+    this.coopApproveRewindBtn.hidden = true;
+
+    this.coopSafeSpotBtn = createButton(
+      'Safe-Spot Rewind',
+      'pf-btn-warn',
+      'Propose rewind to latest teammate disconnect Safe-Spot tick',
+    );
+    this.coopSafeSpotBtn.hidden = true;
+
+    this.coopBugBundleBtn = createButton(
+      'Export Bug Bundle',
+      'pf-btn-danger',
+      'Download 0..T command stream + subsystem hashes diagnostic JSON',
+    );
+    this.coopBugBundleBtn.hidden = true;
+
+    coopRow.append(
+      coopLabel,
+      this.coopRoomInput,
+      this.coopConnectBtn,
+      this.coopStatusReadout,
+      this.coopApproveRewindBtn,
+      this.coopSafeSpotBtn,
+      this.coopBugBundleBtn,
+    );
+    coopWrap.appendChild(coopRow);
+
+    this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap, coopWrap);
     topStack.append(topBar, this.devDrawer, this.relayAlertBanner);
 
     // --- Bottom stack: non-blocking placement reason badge + accessible Build Hotbar ---
@@ -1016,6 +1111,35 @@ export class DevHud {
       );
     }
 
+    const topCoop = snapshot.coopState;
+    const topProposal = topCoop?.rewindProposal ?? null;
+    if (
+      topCoop !== undefined &&
+      topCoop.phase === 'connected' &&
+      topCoop.role !== 'spectator' &&
+      topProposal !== null
+    ) {
+      const localVoted =
+        topCoop.slot >= 1 &&
+        (topProposal.votedMask & (1 << (topCoop.slot - 1))) !== 0;
+      this.topApproveRewindBtn.hidden = false;
+      if (this.topApproveRewindBtn.disabled !== localVoted) {
+        this.topApproveRewindBtn.disabled = localVoted;
+      }
+      setTextIfChanged(
+        this.topApproveRewindBtn,
+        localVoted
+          ? `Rewind Vote (${formatMatchClock(topProposal.targetTick)})`
+          : `Approve Rewind (${formatMatchClock(topProposal.targetTick)})`,
+      );
+      if (!localVoted && this.matchDialog.open) {
+        this.dismissedOutcome = snapshot.matchStatus;
+        this.matchDialog.close();
+      }
+    } else if (!this.topApproveRewindBtn.hidden) {
+      this.topApproveRewindBtn.hidden = true;
+    }
+
     if (this.devDrawerOpen) {
       this.updateDevDrawer(snapshot);
     }
@@ -1057,11 +1181,13 @@ export class DevHud {
       );
     }
 
-    const effectiveMax = maxTick >= minTick ? maxTick : minTick;
-    const minStr = String(minTick);
+    const isRemote = tel?.clockMode === 'remote';
+    const effectiveMin = isRemote ? 0 : minTick;
+    const effectiveMax = maxTick >= effectiveMin ? maxTick : effectiveMin;
+    const minStr = String(effectiveMin);
     const maxStr = String(effectiveMax);
     const prevMin = Number.parseInt(this.scrubber.min || '0', 10) || 0;
-    if (minTick <= prevMin) {
+    if (effectiveMin <= prevMin) {
       if (this.scrubber.min !== minStr) {
         this.scrubber.min = minStr;
       }
@@ -1076,9 +1202,20 @@ export class DevHud {
         this.scrubber.min = minStr;
       }
     }
+    if (!isRemote && this.pendingRemoteScrubTick !== null) {
+      this.pendingRemoteScrubTick = null;
+    }
     if (!this.isScrubbing) {
+      const displayTarget =
+        isRemote && this.pendingRemoteScrubTick !== null
+          ? this.pendingRemoteScrubTick
+          : tick;
       const clampedVal =
-        tick < minTick ? minTick : tick > effectiveMax ? effectiveMax : tick;
+        displayTarget < effectiveMin
+          ? effectiveMin
+          : displayTarget > effectiveMax
+            ? effectiveMax
+            : displayTarget;
       const tickStr = String(clampedVal);
       if (this.scrubber.value !== tickStr) {
         this.scrubber.value = tickStr;
@@ -1106,17 +1243,93 @@ export class DevHud {
       );
     }
 
-    const isRemote = tel?.clockMode === 'remote';
+    const coop = snapshot.coopState;
+    const isCoopConnected = coop?.phase === 'connected';
+    const debugAllowed =
+      !isCoopConnected ||
+      ((coop.config.rulesFlags & RULE_FLAG_ALLOW_DEBUG_COMMANDS) !== 0 &&
+        coop.role !== 'spectator');
+    if (this.spawn1kBtn.disabled === debugAllowed) {
+      this.spawn1kBtn.disabled = !debugAllowed;
+      this.spawn5kBtn.disabled = !debugAllowed;
+      this.spawn10kBtn.disabled = !debugAllowed;
+      this.clearUnitsBtn.disabled = !debugAllowed;
+    }
+
     if (this.stepBtn.disabled !== isRemote) {
       this.stepBtn.disabled = isRemote;
     }
-    const branchDisabled = effectiveMax === 0 || isRemote;
+    const branchDisabled =
+      effectiveMax === 0 || (isRemote && (!isCoopConnected || coop.role === 'spectator'));
     if (this.branchHereBtn.disabled !== branchDisabled) {
       this.branchHereBtn.disabled = branchDisabled;
     }
-    const jumpDisabled = !isRewound;
+    const jumpDisabled = !isRewound && this.pendingRemoteScrubTick === null;
     if (this.jumpLiveBtn.disabled !== jumpDisabled) {
       this.jumpLiveBtn.disabled = jumpDisabled;
+    }
+
+    if (coop !== undefined) {
+      const activeOrConnecting =
+        coop.phase === 'connecting' || coop.phase === 'connected';
+      setTextIfChanged(
+        this.coopConnectBtn,
+        activeOrConnecting ? 'Leave Co-op' : 'Join Co-op',
+      );
+      if (this.coopRoomInput.disabled !== activeOrConnecting) {
+        this.coopRoomInput.disabled = activeOrConnecting;
+      }
+      if (coop.roomId !== null && document.activeElement !== this.coopRoomInput) {
+        if (this.coopRoomInput.value !== coop.roomId) {
+          this.coopRoomInput.value = coop.roomId;
+        }
+      }
+
+      let statusText = 'Offline · Local 20Hz Clock';
+      if (coop.phase === 'connecting') {
+        statusText = `Connecting to "${coop.roomId ?? ''}"…`;
+      } else if (coop.phase === 'connected') {
+        const roleLabel =
+          coop.role === 'spectator'
+            ? 'Spectator'
+            : `Slot #${coop.slot} (${coop.role ?? 'player'})`;
+        statusText = `Room "${coop.roomId ?? ''}" · ${roleLabel} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online`;
+      } else if (coop.phase === 'error') {
+        statusText = coop.lastError ?? 'Co-op connection error';
+      }
+      setTextIfChanged(this.coopStatusReadout, statusText);
+
+      const proposal = coop.rewindProposal;
+      if (proposal !== null && isCoopConnected && coop.role !== 'spectator') {
+        this.coopApproveRewindBtn.hidden = false;
+        setTextIfChanged(
+          this.coopApproveRewindBtn,
+          `Approve Rewind (${formatMatchClock(proposal.targetTick)})`,
+        );
+      } else {
+        this.coopApproveRewindBtn.hidden = true;
+      }
+
+      const safeSpot = coop.latestSafeSpots[0];
+      if (
+        safeSpot !== undefined &&
+        isCoopConnected &&
+        coop.role !== 'spectator' &&
+        safeSpot.tick <= effectiveMax
+      ) {
+        this.latestSafeSpotTick = safeSpot.tick;
+        this.coopSafeSpotBtn.hidden = false;
+        setTextIfChanged(
+          this.coopSafeSpotBtn,
+          `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
+        );
+      } else {
+        this.latestSafeSpotTick = -1;
+        this.coopSafeSpotBtn.hidden = true;
+      }
+
+      this.coopBugBundleBtn.hidden =
+        !isCoopConnected && coop.desyncAlert === null;
     }
   }
 
@@ -1166,9 +1379,13 @@ export class DevHud {
     this.matchPeakIncomeVal.textContent = `+${snapshot.peakIncomePerSec}/s`;
     this.matchLostVal.textContent = `${snapshot.buildingsDestroyed} / ${snapshot.pylonsLost}`;
     this.matchSeedVal.textContent = String(snapshot.seed);
+    const isRemote = snapshot.telemetry?.clockMode === 'remote';
+    const canRemoteRewind =
+      snapshot.coopState?.phase === 'connected' &&
+      snapshot.coopState.role !== 'spectator';
     this.rewindRetryBtn.hidden =
-      displayTick <= this.lastKnownMinTick ||
-      snapshot.telemetry?.clockMode === 'remote';
+      (isRemote ? displayTick <= 0 : displayTick <= this.lastKnownMinTick) ||
+      (isRemote && !canRemoteRewind);
 
     // Emphasize New Seed on Victory and Retry Same Seed on Defeat
     this.retrySameSeedBtn.classList.toggle('pf-btn-accent', !isVictory);
@@ -1270,6 +1487,9 @@ export class DevHud {
       this.syncSliderCssVars();
       const target = Number.parseInt(this.scrubber.value, 10);
       if (Number.isFinite(target)) {
+        if (this.lastSnapshot?.telemetry?.clockMode === 'remote') {
+          this.pendingRemoteScrubTick = target;
+        }
         this.callbacks.onSeekTick(target);
       }
     });
@@ -1277,6 +1497,9 @@ export class DevHud {
       this.syncSliderCssVars();
       const target = Number.parseInt(this.scrubber.value, 10);
       if (Number.isFinite(target)) {
+        if (this.lastSnapshot?.telemetry?.clockMode === 'remote') {
+          this.pendingRemoteScrubTick = target;
+        }
         this.callbacks.onSeekTick(target);
       }
     });
@@ -1284,14 +1507,45 @@ export class DevHud {
     this.branchHereBtn.addEventListener('click', () => {
       const target = Number.parseInt(this.scrubber.value, 10);
       const tick = Number.isFinite(target) ? target : this.lastKnownTick;
+      this.pendingRemoteScrubTick = null;
       this.callbacks.onBranchAtTick(tick);
     });
 
     this.jumpLiveBtn.addEventListener('click', () => {
       this.isScrubbing = false;
+      this.pendingRemoteScrubTick = null;
       if (this.lastKnownTick < this.lastKnownMaxTick) {
         this.callbacks.onJumpLive();
       }
+    });
+
+    this.coopConnectBtn.addEventListener('click', () => {
+      const coop = this.lastSnapshot?.coopState;
+      if (coop?.phase === 'connected' || coop?.phase === 'connecting') {
+        this.callbacks.onLeaveCoopRoom?.();
+      } else {
+        const roomId = this.coopRoomInput.value.trim();
+        if (roomId.length > 0) {
+          this.callbacks.onJoinCoopRoom?.(roomId);
+        }
+      }
+    });
+
+    this.coopApproveRewindBtn.addEventListener('click', () => {
+      this.callbacks.onApproveCoopRewind?.();
+    });
+    this.topApproveRewindBtn.addEventListener('click', () => {
+      this.callbacks.onApproveCoopRewind?.();
+    });
+
+    this.coopSafeSpotBtn.addEventListener('click', () => {
+      if (this.latestSafeSpotTick >= 0) {
+        this.callbacks.onBranchAtTick(this.latestSafeSpotTick);
+      }
+    });
+
+    this.coopBugBundleBtn.addEventListener('click', () => {
+      this.callbacks.onExportBugBundle?.();
     });
 
     this.matchDialog.addEventListener('close', () => {
@@ -1299,19 +1553,33 @@ export class DevHud {
       this.matchDialog.returnValue = '';
 
       if (action === 'retry-seed') {
-        this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+        const isRemote = this.lastSnapshot?.telemetry?.clockMode === 'remote';
+        this.dismissedOutcome = isRemote
+          ? this.matchDialog.dataset['outcome'] === 'victory'
+            ? MATCH_STATUS_VICTORY
+            : MATCH_STATUS_DEFEAT
+          : MATCH_STATUS_ACTIVE;
         this.callbacks.onRestartMatch();
       } else if (action === 'new-seed') {
         this.dismissedOutcome = MATCH_STATUS_ACTIVE;
         this.callbacks.onNewSeedMatch();
       } else if (action === 'rewind-retry') {
-        this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+        const isRemote = this.lastSnapshot?.telemetry?.clockMode === 'remote';
+        this.dismissedOutcome = isRemote
+          ? this.matchDialog.dataset['outcome'] === 'victory'
+            ? MATCH_STATUS_VICTORY
+            : MATCH_STATUS_DEFEAT
+          : MATCH_STATUS_ACTIVE;
+        const minFloor = isRemote ? 0 : this.lastKnownMinTick;
         const targetTick = Math.max(
-          this.lastKnownMinTick,
+          minFloor,
           this.lastKnownTick - HUD_CONFIG.rewindRetryOffsetTicks,
         );
         this.callbacks.onRewindRetry(targetTick);
       } else {
+        if (action === 'continue') {
+          this.callbacks.onContinueSandbox?.();
+        }
         // 'continue' or Escape dismiss: keep modal closed until match resets or rewinds to active
         this.dismissedOutcome =
           this.matchDialog.dataset['outcome'] === 'victory'

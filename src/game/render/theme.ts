@@ -797,6 +797,11 @@ export const CURSOR_THEME = {
   rejectFlashDurationMs: 260,
   rejectFlashExpandPx: 3.5,
   rejectFlashColor: 0xfb7185,
+  pendingPlaceColor: 0x38bdf8,
+  pendingRemoveColor: 0xf87171,
+  pendingGhostAlpha: 0.48,
+  pendingStrokeWidth: 1.4,
+  pendingStrokeAlpha: 0.86,
 } as const;
 
 export const TELEGRAPH_THEME = {

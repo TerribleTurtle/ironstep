@@ -21,6 +21,9 @@ import type {
   RenderFrame,
   RendererModule,
 } from '../../engine/sim/types.ts';
+import type {
+  PendingBlueprint,
+} from '../net/roomClient.ts';
 import {
   BUILDING_DEFS,
   BUILDING_NONE,
@@ -807,6 +810,7 @@ export class PixiSwarmRenderer
   private readonly powerLinksGraphics: Graphics;
   private readonly telegraphGraphics: Graphics;
   private readonly fxGraphics: Graphics;
+  private readonly pendingBlueprintsGraphics: Graphics;
   private readonly cursorGraphics: Graphics;
   private readonly edgeArrowsGraphics: Graphics;
   private readonly vignetteGraphics: Graphics;
@@ -876,6 +880,8 @@ export class PixiSwarmRenderer
   private rejectedFlashTileY = -1;
   private rejectedPulseSeq = 0;
   private lastEmittedFeedbackKey = '';
+  private pendingBlueprints: readonly PendingBlueprint[] = [];
+  private pendingBlueprintsHasGeometry = false;
   private prefersReducedMotion = false;
 
   private terrainUploadCount = 0;
@@ -956,6 +962,7 @@ export class PixiSwarmRenderer
     this.powerLinksGraphics = new Graphics();
     this.telegraphGraphics = new Graphics();
     this.fxGraphics = new Graphics();
+    this.pendingBlueprintsGraphics = new Graphics();
     this.cursorGraphics = new Graphics();
     this.edgeArrowsGraphics = new Graphics();
     this.vignetteGraphics = new Graphics();
@@ -972,6 +979,7 @@ export class PixiSwarmRenderer
     this.worldContainer.addChild(this.powerLinksGraphics);
     this.worldContainer.addChild(this.telegraphGraphics);
     this.worldContainer.addChild(this.fxGraphics);
+    this.worldContainer.addChild(this.pendingBlueprintsGraphics);
     this.worldContainer.addChild(this.cursorGraphics);
 
     this.rebuildParticlePools(
@@ -1096,6 +1104,11 @@ export class PixiSwarmRenderer
     return this.shakeTrauma;
   }
 
+  public setPendingBlueprints(blueprints: readonly PendingBlueprint[]): void {
+    this.pendingBlueprints = blueprints;
+    this.redrawPendingBlueprints();
+  }
+
   public setSessionConfig(config: SwarmSimConfig): void {
     this.simConfig = config;
     this.latestCredits = config.startingCredits;
@@ -1146,6 +1159,11 @@ export class PixiSwarmRenderer
     if (this.vignetteHasGeometry) {
       this.vignetteGraphics.clear();
       this.vignetteHasGeometry = false;
+    }
+    this.pendingBlueprints = [];
+    if (this.pendingBlueprintsHasGeometry) {
+      this.pendingBlueprintsGraphics.clear();
+      this.pendingBlueprintsHasGeometry = false;
     }
     if (this.initialized && this.hadActiveShakeOffset) {
       this.applyCameraTransform(performance.now());
@@ -1402,6 +1420,7 @@ export class PixiSwarmRenderer
     this.powerLinksGraphics.destroy();
     this.telegraphGraphics.destroy();
     this.fxGraphics.destroy();
+    this.pendingBlueprintsGraphics.destroy();
     this.cursorGraphics.destroy();
     this.edgeArrowsGraphics.destroy();
     this.vignetteGraphics.destroy();
@@ -2698,6 +2717,62 @@ export class PixiSwarmRenderer
     if (flashActive) {
       this.drawRejectedFlash(g, nowMs);
     }
+  }
+
+  private redrawPendingBlueprints(): void {
+    const g = this.pendingBlueprintsGraphics;
+    if (this.pendingBlueprints.length === 0) {
+      if (this.pendingBlueprintsHasGeometry) {
+        g.clear();
+        this.pendingBlueprintsHasGeometry = false;
+      }
+      return;
+    }
+
+    g.clear();
+    for (let i = 0; i < this.pendingBlueprints.length; i++) {
+      const bp = this.pendingBlueprints[i];
+      if (bp === undefined) continue;
+      if (
+        bp.tileX < 0 ||
+        bp.tileY < 0 ||
+        bp.tileX >= this.mapWidth ||
+        bp.tileY >= this.mapHeight
+      ) {
+        continue;
+      }
+      const px = bp.tileX * TILE_PX;
+      const py = bp.tileY * TILE_PX;
+      if (bp.tool === 'place') {
+        drawHoverBuildingGhost(
+          g,
+          bp.buildingId,
+          px,
+          py,
+          CURSOR_THEME.pendingPlaceColor,
+          CURSOR_THEME.pendingGhostAlpha,
+        );
+        g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+        g.stroke({
+          width: CURSOR_THEME.pendingStrokeWidth,
+          color: CURSOR_THEME.pendingPlaceColor,
+          alpha: CURSOR_THEME.pendingStrokeAlpha,
+        });
+      } else {
+        const ins = CURSOR_THEME.invalidCrossInsetPx;
+        g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+        g.moveTo(px + ins, py + ins);
+        g.lineTo(px + TILE_PX - ins, py + TILE_PX - ins);
+        g.moveTo(px + TILE_PX - ins, py + ins);
+        g.lineTo(px + ins, py + TILE_PX - ins);
+        g.stroke({
+          width: CURSOR_THEME.pendingStrokeWidth,
+          color: CURSOR_THEME.pendingRemoveColor,
+          alpha: CURSOR_THEME.pendingStrokeAlpha,
+        });
+      }
+    }
+    this.pendingBlueprintsHasGeometry = true;
   }
 
   private drawRejectedFlash(g: Graphics, nowMs: number): void {

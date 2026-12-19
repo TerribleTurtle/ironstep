@@ -25,7 +25,15 @@ const SIM_FORBIDDEN_MATH_PROPS = [
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'coverage/**', '.wrangler/**', '.agents/**'],
+    ignores: [
+      'dist/**',
+      'node_modules/**',
+      'coverage/**',
+      '.cloudflare/**',
+      '.cf/**',
+      '.wrangler/**',
+      '.agents/**',
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -111,6 +119,34 @@ export default tseslint.config(
         {
           selector: 'NewExpression[callee.name="Date"]',
           message: 'Deterministic sim modules must not instantiate Date.',
+        },
+      ],
+    },
+  },
+  {
+    files: ['server/**/*.ts', 'cloudflare.config.ts'],
+    languageOptions: {
+      globals: {
+        ...globals.serviceworker,
+      },
+    },
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                'pixi.js',
+                'pixi.js/*',
+                '**/game/render/**',
+                '**/game/audio/**',
+                '**/ui/**',
+              ],
+              message:
+                'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
+            },
+          ],
         },
       ],
     },

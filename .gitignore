@@ -1,6 +1,10 @@
 node_modules/
 dist/
 coverage/
+.cloudflare/
+.cf/
 .wrangler/
+.dev.vars*
+.env*
 *.local
 .DS_Store

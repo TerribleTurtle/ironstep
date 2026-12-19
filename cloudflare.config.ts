@@ -1,0 +1,45 @@
+import { bindings, defineConfig, defineWorker, exports } from 'cf/config';
+import * as entrypoint from './server/index.ts' with { type: 'cf-worker' };
+
+const workerExports = {
+  RoomDO: exports.durableObject({ storage: 'sqlite' }),
+};
+
+const selfWorkerRef = defineWorker({
+  name: 'pylonfall',
+  compatibilityDate: '2026-12-19',
+  entrypoint,
+  exports: workerExports,
+});
+
+export default defineConfig({
+  worker: {
+    name: 'pylonfall',
+    compatibilityDate: '2026-12-19',
+    entrypoint,
+    assets: {
+      notFoundHandling: 'single-page-application',
+      runWorkerFirst: ['/api/*'],
+    },
+    observability: {
+      enabled: true,
+      redactQueryString: true,
+      logs: {
+        enabled: true,
+        headSamplingRate: 1,
+      },
+      traces: {
+        enabled: true,
+        headSamplingRate: 1,
+      },
+    },
+    exports: workerExports,
+    env: {
+      ASSETS: bindings.assets(),
+      ROOM_DO: bindings.durableObject({
+        worker: selfWorkerRef,
+        exportName: 'RoomDO',
+      }),
+    },
+  },
+});
