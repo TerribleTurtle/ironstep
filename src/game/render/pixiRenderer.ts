@@ -30,10 +30,13 @@ import {
   FX_KIND_LASER,
   FX_KIND_MORTAR,
   FX_KIND_PULSE,
+  MATCH_STATUS_ACTIVE,
   PLACEABLE_BUILDING_IDS,
   POWER_STATE_DRAINING,
   POWER_STATE_UNPOWERED,
+  SPAWN_FRONT_PORTAL_MASKS,
   STANDARD_CONFIG,
+  TELEGRAPH_CONFIG,
   TILE_OPEN,
   UNIT_FLAG_SLOWED,
   UNIT_KIND_BREAKER,
@@ -41,15 +44,23 @@ import {
   UNIT_KIND_IDS,
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
+  WAVE_SPAWN_BURSTS,
   getBuildingDef,
-  getTileDef,
   getTurretDef,
+  isWaveBurstTelegraphed,
 } from '../sim/config.ts';
 import type {
+  MatchStatus,
   PlaceableBuildingId,
   SwarmHudTelemetry,
+  SwarmSimConfig,
   SwarmWorldDelta,
 } from '../sim/config.ts';
+import {
+  evaluateBuildingPlacement,
+  formatPlacementFeedback,
+} from '../sim/placement.ts';
+import type { PlacementEvaluation } from '../sim/placement.ts';
 import {
   clientToTile as projectClientToTile,
   computeWorldContainerTransform,
@@ -64,6 +75,7 @@ import {
   OFF_SCREEN_COORD,
   POWER_OVERLAY_THEME,
   RENDER_TIMING,
+  TELEGRAPH_THEME,
   TERRAIN_FRAME_THEME,
   TILE_PX,
   TILE_THEMES,
@@ -73,12 +85,25 @@ import {
   getFxTheme,
   getTileTheme,
   getUnitArchetypeTheme,
+  hexColorToNumber,
 } from './theme.ts';
 import type { BuildingPalette } from './theme.ts';
 
 export { TILE_PX };
 
 export type PaintToolMode = 'place' | 'remove';
+
+export interface PlacementFeedbackState {
+  readonly tone: 'warn' | 'error';
+  readonly message: string;
+  readonly pulseSeq: number;
+}
+
+export interface OffscreenEdgeArrow {
+  readonly x: number;
+  readonly y: number;
+  readonly angleRad: number;
+}
 
 export interface RendererUploadStats {
   readonly terrainUploadCount: number;
@@ -99,6 +124,7 @@ export interface PixiRendererCallbacks {
   readonly onCenterCamera?: () => void;
   readonly onHoverTileChange?: (tileX: number, tileY: number) => void;
   readonly onSelectionChange?: (tool: PaintToolMode, buildingId: PlaceableBuildingId) => void;
+  readonly onPlacementFeedback?: (feedback: PlacementFeedbackState | null) => void;
 }
 
 export interface PixiRendererOptions extends PixiRendererCallbacks {
@@ -126,6 +152,180 @@ export function shouldUploadBuildingsNow(
     return true;
   }
   return nowMs - lastUploadMs >= minIntervalMs;
+}
+
+/**
+ * Resolve the active portal bitmask (N=1, E=2, S=4, W=8) currently inside the
+ * 15-second pre-burst telegraph lead window, or 0 if no portal is telegraphed.
+ */
+export function resolveTelegraphedPortalMask(
+  nextBurstIndex: number,
+  currentTick: number,
+  matchStatus: MatchStatus,
+): number {
+  if (matchStatus !== MATCH_STATUS_ACTIVE || nextBurstIndex < 0) {
+    return 0;
+  }
+  const burst = WAVE_SPAWN_BURSTS[nextBurstIndex];
+  if (burst === undefined || !isWaveBurstTelegraphed(burst, currentTick)) {
+    return 0;
+  }
+  return SPAWN_FRONT_PORTAL_MASKS[burst.front];
+}
+
+/**
+ * Pure screen-space edge indicator projection for off-screen telegraphed portals.
+ * Returns `null` when the portal lies inside the visible stage bounds; otherwise
+ * returns the inset viewport-edge anchor `(x, y)` and outward heading `angleRad`.
+ */
+export function computeOffscreenEdgeArrow(
+  worldX: number,
+  worldY: number,
+  camera: CameraState,
+  screenWidth: number,
+  screenHeight: number,
+  marginX: number = TELEGRAPH_THEME.edgeArrowMarginX,
+  marginTop: number = TELEGRAPH_THEME.edgeArrowMarginTop,
+  marginBottom: number = TELEGRAPH_THEME.edgeArrowMarginBottom,
+): OffscreenEdgeArrow | null {
+  if (screenWidth <= 0 || screenHeight <= 0) {
+    return null;
+  }
+  const transform = computeWorldContainerTransform(camera, screenWidth, screenHeight);
+  const sx = worldX * transform.scale + transform.x;
+  const sy = worldY * transform.scale + transform.y;
+
+  // On-screen portals show their pulsing rift beacon directly; no edge arrow needed
+  if (sx >= 0 && sx <= screenWidth && sy >= 0 && sy <= screenHeight) {
+    return null;
+  }
+
+  const cx = screenWidth * 0.5;
+  const cy = screenHeight * 0.5;
+  const dx = sx - cx;
+  const dy = sy - cy;
+  if (dx === 0 && dy === 0) {
+    return null;
+  }
+
+  const minX = Math.min(cx - 4, Math.max(8, marginX));
+  const maxX = Math.max(cx + 4, screenWidth - Math.max(8, marginX));
+  const minY = Math.min(cy - 4, Math.max(8, marginTop));
+  const maxY = Math.max(cy + 4, screenHeight - Math.max(8, marginBottom));
+
+  let t = Number.POSITIVE_INFINITY;
+  if (dx > 0) {
+    t = Math.min(t, (maxX - cx) / dx);
+  } else if (dx < 0) {
+    t = Math.min(t, (minX - cx) / dx);
+  }
+  if (dy > 0) {
+    t = Math.min(t, (maxY - cy) / dy);
+  } else if (dy < 0) {
+    t = Math.min(t, (minY - cy) / dy);
+  }
+
+  if (!Number.isFinite(t) || t <= 0) {
+    return null;
+  }
+
+  return {
+    x: Math.max(minX, Math.min(maxX, cx + dx * t)),
+    y: Math.max(minY, Math.min(maxY, cy + dy * t)),
+    angleRad: Math.atan2(dy, dx),
+  };
+}
+
+function drawDashedLine(
+  g: Graphics,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  dashPx: number,
+  gapPx: number,
+): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= 0.5) return;
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const step = Math.max(1, dashPx + gapPx);
+  for (let d = 0; d < dist; d += step) {
+    const end = Math.min(dist, d + dashPx);
+    g.moveTo(x0 + ux * d, y0 + uy * d);
+    g.lineTo(x0 + ux * end, y0 + uy * end);
+  }
+}
+
+function drawHoverBuildingGhost(
+  g: Graphics,
+  buildingId: PlaceableBuildingId,
+  px: number,
+  py: number,
+  tintColor: number | null,
+  alpha: number,
+): void {
+  const theme = getBuildingTheme(buildingId);
+  const fillCol = tintColor ?? hexColorToNumber(theme.healthy.fill);
+  const accentCol = tintColor ?? hexColorToNumber(theme.healthy.accent);
+  const coreCol = tintColor ?? hexColorToNumber(theme.healthy.core);
+
+  switch (theme.shape) {
+    case 'wall': {
+      g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2).fill({ color: fillCol, alpha });
+      g.rect(px + 2, py + 2, TILE_PX - 4, 3).fill({ color: accentCol, alpha });
+      break;
+    }
+    case 'pylon': {
+      g.rect(px + 2, py + 2, TILE_PX - 4, TILE_PX - 4).fill({ color: fillCol, alpha });
+      g.rect(px + 4, py + 4, TILE_PX - 8, TILE_PX - 8).fill({ color: accentCol, alpha });
+      g.rect(px + 6, py + 6, TILE_PX - 12, TILE_PX - 12).fill({ color: coreCol, alpha });
+      break;
+    }
+    case 'extractor': {
+      g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2).fill({ color: fillCol, alpha });
+      g.rect(px + 3, py + 3, TILE_PX - 6, 3).fill({ color: accentCol, alpha });
+      g.rect(px + 3, py + TILE_PX - 6, TILE_PX - 6, 3).fill({ color: accentCol, alpha });
+      g.rect(px + 5, py + 5, TILE_PX - 10, TILE_PX - 10).fill({ color: coreCol, alpha });
+      break;
+    }
+    case 'turret_pulse': {
+      g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2).fill({ color: fillCol, alpha });
+      g.rect(px + 3, py + 3, TILE_PX - 6, TILE_PX - 6).fill({ color: accentCol, alpha });
+      g.rect(px + 6, py + 2, 4, 7).fill({ color: coreCol, alpha });
+      break;
+    }
+    case 'turret_gatling': {
+      g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2).fill({ color: fillCol, alpha });
+      g.rect(px + 3, py + 6, TILE_PX - 6, 7).fill({ color: accentCol, alpha });
+      g.rect(px + 4, py + 1, 3, 7).fill({ color: coreCol, alpha });
+      g.rect(px + 9, py + 1, 3, 7).fill({ color: coreCol, alpha });
+      break;
+    }
+    case 'turret_mortar': {
+      g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2).fill({ color: fillCol, alpha });
+      g.rect(px + 2, py + 2, TILE_PX - 4, TILE_PX - 4).fill({ color: accentCol, alpha });
+      g.rect(px + 5, py + 5, TILE_PX - 10, TILE_PX - 10).fill({ color: coreCol, alpha });
+      break;
+    }
+    case 'turret_laser': {
+      g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2).fill({ color: fillCol, alpha });
+      g.rect(px + 4, py + 4, TILE_PX - 8, TILE_PX - 8).fill({ color: accentCol, alpha });
+      g.rect(px + 6, py + 1, 4, 14).fill({ color: coreCol, alpha });
+      break;
+    }
+    case 'turret_arc': {
+      g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2).fill({ color: fillCol, alpha });
+      g.rect(px + 3, py + 3, 3, 10).fill({ color: accentCol, alpha });
+      g.rect(px + 10, py + 3, 3, 10).fill({ color: accentCol, alpha });
+      g.rect(px + 5, py + 6, 6, 4).fill({ color: coreCol, alpha });
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -543,8 +743,10 @@ export class PixiSwarmRenderer
   private readonly buildingsSprite: Sprite;
 
   private readonly powerLinksGraphics: Graphics;
+  private readonly telegraphGraphics: Graphics;
   private readonly fxGraphics: Graphics;
   private readonly cursorGraphics: Graphics;
+  private readonly edgeArrowsGraphics: Graphics;
 
   private readonly atlasCanvas: HTMLCanvasElement;
   private readonly atlasSource: CanvasSource;
@@ -578,12 +780,30 @@ export class PixiSwarmRenderer
 
   private mapWidth = STANDARD_CONFIG.width;
   private mapHeight = STANDARD_CONFIG.height;
+  private simConfig: SwarmSimConfig = STANDARD_CONFIG;
   private lastAppliedWorldDelta: SwarmWorldDelta | null = null;
   private pendingBuildingsDelta: SwarmWorldDelta | null = null;
   private lastBuildingsUploadMs = -1;
   private lastTerrainVersion = -1;
   private latestTiles: Uint8Array | null = null;
   private latestBuildings: Uint8Array | null = null;
+  private latestBuildingPowerState: Uint8Array | null = null;
+  private latestCoreHp: number = STANDARD_CONFIG.coreMaxHp;
+  private latestCredits: number = STANDARD_CONFIG.startingCredits;
+  private latestPortalCoords: Int32Array = new Int32Array(0);
+  private latestPortalFrontMask: Uint8Array = new Uint8Array(0);
+  private latestPortalPaths: Int32Array | null = null;
+  private latestTick = 0;
+  private latestNextBurstIndex = -1;
+  private latestMatchStatus: MatchStatus = MATCH_STATUS_ACTIVE;
+  private telegraphHasGeometry = false;
+  private edgeArrowsHasGeometry = false;
+  private rejectedFlashUntilMs = 0;
+  private rejectedFlashTileX = -1;
+  private rejectedFlashTileY = -1;
+  private rejectedPulseSeq = 0;
+  private lastEmittedFeedbackKey = '';
+  private prefersReducedMotion = false;
 
   private terrainUploadCount = 0;
   private buildingsUploadCount = 0;
@@ -661,8 +881,10 @@ export class PixiSwarmRenderer
     this.buildingsSprite = new Sprite(this.buildingsTexture);
 
     this.powerLinksGraphics = new Graphics();
+    this.telegraphGraphics = new Graphics();
     this.fxGraphics = new Graphics();
     this.cursorGraphics = new Graphics();
+    this.edgeArrowsGraphics = new Graphics();
 
     this.atlasCanvas = createProceduralUnitAtlasCanvas();
     this.atlasSource = new CanvasSource({
@@ -674,6 +896,7 @@ export class PixiSwarmRenderer
     this.worldContainer.addChild(this.terrainSprite);
     this.worldContainer.addChild(this.buildingsSprite);
     this.worldContainer.addChild(this.powerLinksGraphics);
+    this.worldContainer.addChild(this.telegraphGraphics);
     this.worldContainer.addChild(this.fxGraphics);
     this.worldContainer.addChild(this.cursorGraphics);
 
@@ -730,6 +953,13 @@ export class PixiSwarmRenderer
     this.app.canvas.style.touchAction = 'none';
     this.hostElement.appendChild(this.app.canvas);
     this.app.stage.addChild(this.worldContainer);
+    this.app.stage.addChild(this.edgeArrowsGraphics);
+
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.prefersReducedMotion = window.matchMedia(
+        '(prefers-reduced-motion: reduce)',
+      ).matches;
+    }
 
     this.bindInputListeners();
     this.initialized = true;
@@ -773,6 +1003,13 @@ export class PixiSwarmRenderer
     return this.selectedBuildingId;
   }
 
+  public setSessionConfig(config: SwarmSimConfig): void {
+    this.simConfig = config;
+    this.latestCredits = config.startingCredits;
+    this.latestCoreHp = config.coreMaxHp;
+    this.setSessionLimits(config.maxUnits, config.wallMaxHp);
+  }
+
   public setSessionLimits(maxUnits: number, _wallMaxHp?: number): void {
     if (maxUnits !== this.poolCapacity) {
       this.rebuildParticlePools(
@@ -785,6 +1022,16 @@ export class PixiSwarmRenderer
     this.pendingBuildingsDelta = null;
     this.lastBuildingsUploadMs = -1;
     this.lastTerrainVersion = -1;
+    this.latestBuildingPowerState = null;
+    this.latestPortalCoords = new Int32Array(0);
+    this.latestPortalFrontMask = new Uint8Array(0);
+    this.latestPortalPaths = null;
+    this.latestTick = 0;
+    this.latestNextBurstIndex = -1;
+    this.latestMatchStatus = MATCH_STATUS_ACTIVE;
+    this.rejectedFlashUntilMs = 0;
+    this.rejectedFlashTileX = -1;
+    this.rejectedFlashTileY = -1;
     this.fxActiveCount = 0;
     this.lastFxTick = -1;
     this.slowMarkerCount = 0;
@@ -792,6 +1039,15 @@ export class PixiSwarmRenderer
       this.fxGraphics.clear();
       this.fxHasGeometry = false;
     }
+    if (this.telegraphHasGeometry) {
+      this.telegraphGraphics.clear();
+      this.telegraphHasGeometry = false;
+    }
+    if (this.edgeArrowsHasGeometry) {
+      this.edgeArrowsGraphics.clear();
+      this.edgeArrowsHasGeometry = false;
+    }
+    this.emitPlacementFeedback(null);
     this.hasAutoCentered = false;
   }
 
@@ -857,6 +1113,18 @@ export class PixiSwarmRenderer
     const { meta, unitBuf } = frame;
     const nowMs = performance.now();
 
+    // 0. Track live tick, credits, and directional wave telegraph telemetry from HUD payload
+    this.latestTick = meta.tick;
+    let cursorNeedsRedraw = false;
+    if (meta.hud !== undefined) {
+      if (meta.hud.credits !== this.latestCredits) {
+        this.latestCredits = meta.hud.credits;
+        cursorNeedsRedraw = true;
+      }
+      this.latestNextBurstIndex = meta.hud.nextBurstIndex;
+      this.latestMatchStatus = meta.hud.matchStatus;
+    }
+
     // 1. Apply dirty-versioned terrain (once per map) and dirty/throttled building updates
     if (
       meta.worldDelta !== null &&
@@ -864,6 +1132,7 @@ export class PixiSwarmRenderer
     ) {
       this.applyWorldDelta(meta.worldDelta, nowMs);
       this.lastAppliedWorldDelta = meta.worldDelta;
+      cursorNeedsRedraw = false;
     } else if (
       this.pendingBuildingsDelta !== null &&
       shouldUploadBuildingsNow(false, nowMs, this.lastBuildingsUploadMs)
@@ -871,6 +1140,20 @@ export class PixiSwarmRenderer
       const pending = this.pendingBuildingsDelta;
       this.pendingBuildingsDelta = null;
       this.flushBuildingsUpload(pending, nowMs);
+    }
+
+    if (this.rejectedFlashUntilMs > 0) {
+      cursorNeedsRedraw = true;
+      if (nowMs >= this.rejectedFlashUntilMs) {
+        this.rejectedFlashUntilMs = 0;
+      }
+    }
+    if (cursorNeedsRedraw && (this.hoverTileX >= 0 || this.rejectedFlashTileX >= 0)) {
+      this.redrawHoverCursor(nowMs);
+      if (this.rejectedFlashUntilMs === 0) {
+        this.rejectedFlashTileX = -1;
+        this.rejectedFlashTileY = -1;
+      }
     }
 
     // 2. Ingest per-tick compact projectile/FX events (clear on rewind)
@@ -963,7 +1246,11 @@ export class PixiSwarmRenderer
       this.lastArchetypeCounts[k] = nextCount;
     }
 
-    // 4. Redraw transient projectile/beam/splash/arc FX & slow halos
+    // 4. Redraw pulsing portal beacons, animated flow-path threat chevrons & off-screen arrows
+    this.renderTelegraphLayer(nowMs);
+    this.renderEdgeArrowsLayer(nowMs);
+
+    // 5. Redraw transient projectile/beam/splash/arc FX & slow halos
     this.renderFxLayer(nowMs);
 
     this.app.renderer.render(this.app.stage);
@@ -994,8 +1281,10 @@ export class PixiSwarmRenderer
     this.archetypePools = [];
 
     this.powerLinksGraphics.destroy();
+    this.telegraphGraphics.destroy();
     this.fxGraphics.destroy();
     this.cursorGraphics.destroy();
+    this.edgeArrowsGraphics.destroy();
     this.terrainSprite.destroy();
     this.buildingsSprite.destroy();
     this.worldContainer.destroy();
@@ -1291,6 +1580,17 @@ export class PixiSwarmRenderer
     }
 
     this.latestBuildings = delta.buildings;
+    this.latestBuildingPowerState = delta.buildingPowerState;
+    this.latestCoreHp = delta.coreHp;
+    this.latestPortalCoords = delta.portalCoords;
+    if (delta.portalFrontMask !== undefined) {
+      this.latestPortalFrontMask = delta.portalFrontMask;
+    }
+    if (delta.portalPaths !== undefined && delta.portalPaths !== null) {
+      this.latestPortalPaths = delta.portalPaths;
+    } else if (dimensionsChanged || delta.terrainVersion !== this.lastTerrainVersion) {
+      this.latestPortalPaths = null;
+    }
 
     if (
       shouldUploadBuildingsNow(
@@ -1309,7 +1609,7 @@ export class PixiSwarmRenderer
       this.hasAutoCentered = true;
       this.centerOnCore();
     }
-    this.redrawHoverCursor();
+    this.redrawHoverCursor(nowMs);
   }
 
   private flushBuildingsUpload(delta: SwarmWorldDelta, nowMs: number): void {
@@ -1530,68 +1830,600 @@ export class PixiSwarmRenderer
     this.powerLinksRedrawCount++;
   }
 
-  private redrawHoverCursor(): void {
+  private getPortalMask(portalIdx: number, px: number, py: number): number {
+    if (portalIdx < this.latestPortalFrontMask.length) {
+      return this.latestPortalFrontMask[portalIdx] ?? 0;
+    }
+    // Fallback heuristic if a synthetic delta omitted portalFrontMask
+    const cx = this.mapWidth * 0.5;
+    const cy = this.mapHeight * 0.5;
+    const dx = px - cx;
+    const dy = py - cy;
+    if (Math.abs(dy) >= Math.abs(dx)) {
+      return dy < 0 ? 1 : 4;
+    }
+    return dx > 0 ? 2 : 8;
+  }
+
+  private renderTelegraphLayer(nowMs: number): void {
+    const coords = this.latestPortalCoords;
+    const portalCount = coords.length >> 1;
+    if (portalCount <= 0) {
+      if (this.telegraphHasGeometry) {
+        this.telegraphGraphics.clear();
+        this.telegraphHasGeometry = false;
+      }
+      return;
+    }
+
+    const g = this.telegraphGraphics;
+    g.clear();
+
+    const activeFrontMask = resolveTelegraphedPortalMask(
+      this.latestNextBurstIndex,
+      this.latestTick,
+      this.latestMatchStatus,
+    );
+    const animMs = this.prefersReducedMotion ? 0 : nowMs;
+    const waypointsPerPortal = TELEGRAPH_CONFIG.portalPathWaypoints;
+    const paths = this.latestPortalPaths;
+
+    for (let p = 0; p < portalCount; p++) {
+      const px = coords[p * 2] ?? -1;
+      const py = coords[p * 2 + 1] ?? -1;
+      if (px < 0 || py < 0 || px >= this.mapWidth || py >= this.mapHeight) {
+        continue;
+      }
+      const wx = (px + 0.5) * TILE_PX;
+      const wy = (py + 0.5) * TILE_PX;
+      const portalMask = this.getPortalMask(p, px, py);
+      const isTelegraphed =
+        activeFrontMask !== 0 && (portalMask & activeFrontMask) !== 0;
+
+      if (isTelegraphed) {
+        // Active pre-burst crimson/ember expanding shockwave + rotating rift spokes
+        const cycle = (animMs % TELEGRAPH_THEME.activePulsePeriodMs) /
+          TELEGRAPH_THEME.activePulsePeriodMs;
+        const expandR =
+          TELEGRAPH_THEME.activeOuterRadiusMinPx +
+          (TELEGRAPH_THEME.activeOuterRadiusMaxPx -
+            TELEGRAPH_THEME.activeOuterRadiusMinPx) *
+            cycle;
+        const expandAlpha = (1 - cycle) * 0.72 + 0.14;
+
+        g.circle(wx, wy, expandR);
+        g.stroke({
+          width: 2.2,
+          color: TELEGRAPH_THEME.activeRingColor,
+          alpha: expandAlpha,
+        });
+
+        g.circle(wx, wy, TELEGRAPH_THEME.idleOuterRadiusPx);
+        g.fill({ color: TELEGRAPH_THEME.activeRingColor, alpha: 0.16 });
+        g.stroke({
+          width: 2.0,
+          color: TELEGRAPH_THEME.activeAccentColor,
+          alpha: 0.88,
+        });
+
+        // Rotating 4-spoke threat cross inside portal rift
+        const rot = animMs * TELEGRAPH_THEME.activeRotateSpeedRadPerMs + p * 0.7;
+        for (let s = 0; s < 4; s++) {
+          const a = rot + s * (Math.PI * 0.5);
+          const ca = Math.cos(a);
+          const sa = Math.sin(a);
+          g.moveTo(wx + ca * 7, wy + sa * 7);
+          g.lineTo(wx + ca * 17, wy + sa * 17);
+        }
+        g.stroke({
+          width: 2.0,
+          color: TELEGRAPH_THEME.activeCoreColor,
+          alpha: 0.9,
+        });
+
+        g.circle(wx, wy, 6);
+        g.fill({ color: TELEGRAPH_THEME.activeCoreColor, alpha: 0.82 });
+
+        // Animated flow-path threat chevrons marching from portal into the canyon lane
+        if (paths !== null && paths.length >= (p + 1) * waypointsPerPortal * 2) {
+          this.drawPortalThreatPath(g, paths, p * waypointsPerPortal * 2, waypointsPerPortal, animMs);
+        }
+      } else {
+        // Persistent idle violet rift beacon
+        const pulse = this.prefersReducedMotion
+          ? 0.5
+          : 0.5 + 0.5 * Math.sin(animMs * TELEGRAPH_THEME.idlePulseSpeedRadPerMs + p * 1.4);
+        const outerR = TELEGRAPH_THEME.idleOuterRadiusPx + pulse * 3.5;
+
+        g.circle(wx, wy, outerR);
+        g.fill({ color: TELEGRAPH_THEME.idleRingColor, alpha: 0.08 + pulse * 0.06 });
+        g.stroke({
+          width: 1.5,
+          color: TELEGRAPH_THEME.idleRingColor,
+          alpha: TELEGRAPH_THEME.idleOuterAlpha + pulse * 0.18,
+        });
+
+        // Slowly rotating violet diamond glyph
+        const rot = animMs * TELEGRAPH_THEME.idleRotateSpeedRadPerMs + p * 0.8;
+        const innerR = TELEGRAPH_THEME.idleInnerRadiusPx;
+        for (let s = 0; s < 4; s++) {
+          const a0 = rot + s * (Math.PI * 0.5);
+          const a1 = a0 + Math.PI * 0.5;
+          g.moveTo(wx + Math.cos(a0) * innerR, wy + Math.sin(a0) * innerR);
+          g.lineTo(wx + Math.cos(a1) * innerR, wy + Math.sin(a1) * innerR);
+        }
+        g.stroke({
+          width: 1.4,
+          color: TELEGRAPH_THEME.idleInnerColor,
+          alpha: TELEGRAPH_THEME.idleInnerAlpha,
+        });
+
+        g.circle(wx, wy, 4.5);
+        g.fill({ color: TELEGRAPH_THEME.idleCoreColor, alpha: 0.65 + pulse * 0.2 });
+      }
+    }
+
+    this.telegraphHasGeometry = true;
+  }
+
+  private drawPortalThreatPath(
+    g: Graphics,
+    paths: Int32Array,
+    baseOff: number,
+    maxWaypoints: number,
+    animMs: number,
+  ): void {
+    // Gather valid waypoint count for this portal
+    let count = 0;
+    for (let w = 0; w < maxWaypoints; w++) {
+      const tx = paths[baseOff + w * 2] ?? -1;
+      const ty = paths[baseOff + w * 2 + 1] ?? -1;
+      if (tx < 0 || ty < 0) break;
+      count++;
+    }
+    if (count < 2) return;
+
+    // Subtle dashed threat guide along the canyon lane
+    for (let w = 0; w + 1 < count; w++) {
+      const x0 = ((paths[baseOff + w * 2] ?? 0) + 0.5) * TILE_PX;
+      const y0 = ((paths[baseOff + w * 2 + 1] ?? 0) + 0.5) * TILE_PX;
+      const x1 = ((paths[baseOff + (w + 1) * 2] ?? 0) + 0.5) * TILE_PX;
+      const y1 = ((paths[baseOff + (w + 1) * 2 + 1] ?? 0) + 0.5) * TILE_PX;
+      drawDashedLine(g, x0, y0, x1, y1, 6, 5);
+    }
+    g.stroke({
+      width: TELEGRAPH_THEME.pathGuideWidth,
+      color: TELEGRAPH_THEME.pathGuideColor,
+      alpha: TELEGRAPH_THEME.pathGuideAlpha,
+    });
+
+    // Marching directional chevrons along path segments
+    const segCount = count - 1;
+    const phase =
+      ((animMs * 0.001 * TELEGRAPH_THEME.chevronSpeedCyclesPerSec) % 1 + 1) % 1;
+    const chevrons = TELEGRAPH_THEME.chevronCountPerPortal;
+    const chevSize = TELEGRAPH_THEME.chevronSizePx;
+
+    for (let c = 0; c < chevrons; c++) {
+      const u = ((c + phase) / chevrons) * segCount;
+      const segIdx = Math.min(segCount - 1, Math.floor(u));
+      const frac = u - segIdx;
+
+      const x0 = ((paths[baseOff + segIdx * 2] ?? 0) + 0.5) * TILE_PX;
+      const y0 = ((paths[baseOff + segIdx * 2 + 1] ?? 0) + 0.5) * TILE_PX;
+      const x1 = ((paths[baseOff + (segIdx + 1) * 2] ?? 0) + 0.5) * TILE_PX;
+      const y1 = ((paths[baseOff + (segIdx + 1) * 2 + 1] ?? 0) + 0.5) * TILE_PX;
+
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len = Math.hypot(dx, dy);
+      if (len < 1) continue;
+      const fx = dx / len;
+      const fy = dy / len;
+      const nx = -fy;
+      const ny = fx;
+
+      const cx = x0 + dx * frac;
+      const cy = y0 + dy * frac;
+      const tipX = cx + fx * chevSize;
+      const tipY = cy + fy * chevSize;
+      const wingLX = cx - fx * (chevSize * 0.55) + nx * (chevSize * 0.82);
+      const wingLY = cy - fy * (chevSize * 0.55) + ny * (chevSize * 0.82);
+      const wingRX = cx - fx * (chevSize * 0.55) - nx * (chevSize * 0.82);
+      const wingRY = cy - fy * (chevSize * 0.55) - ny * (chevSize * 0.82);
+
+      const fadeEdge = Math.sin(((c + phase) / chevrons) * Math.PI);
+      const alpha = (0.35 + 0.65 * fadeEdge) * TELEGRAPH_THEME.chevronAlpha;
+
+      g.moveTo(wingLX, wingLY);
+      g.lineTo(tipX, tipY);
+      g.lineTo(wingRX, wingRY);
+      g.stroke({
+        width: TELEGRAPH_THEME.chevronStrokeWidth,
+        color: TELEGRAPH_THEME.chevronColor,
+        alpha,
+      });
+
+      g.moveTo(wingLX + fx * 1.4, wingLY + fy * 1.4);
+      g.lineTo(tipX, tipY);
+      g.lineTo(wingRX + fx * 1.4, wingRY + fy * 1.4);
+      g.stroke({
+        width: 1.0,
+        color: TELEGRAPH_THEME.chevronHighlightColor,
+        alpha: alpha * 0.9,
+      });
+    }
+  }
+
+  private renderEdgeArrowsLayer(nowMs: number): void {
+    const activeFrontMask = resolveTelegraphedPortalMask(
+      this.latestNextBurstIndex,
+      this.latestTick,
+      this.latestMatchStatus,
+    );
+    const coords = this.latestPortalCoords;
+    const portalCount = coords.length >> 1;
+
+    if (activeFrontMask === 0 || portalCount <= 0) {
+      if (this.edgeArrowsHasGeometry) {
+        this.edgeArrowsGraphics.clear();
+        this.edgeArrowsHasGeometry = false;
+      }
+      return;
+    }
+
+    const g = this.edgeArrowsGraphics;
+    g.clear();
+    const screenW = this.app.screen.width;
+    const screenH = this.app.screen.height;
+    const cam = this.getCameraState();
+    const pulse = this.prefersReducedMotion
+      ? 1
+      : 0.72 + 0.28 * Math.sin(nowMs * 0.009);
+    const size = TELEGRAPH_THEME.edgeArrowSizePx;
+    let drewAny = false;
+
+    for (let p = 0; p < portalCount; p++) {
+      const px = coords[p * 2] ?? -1;
+      const py = coords[p * 2 + 1] ?? -1;
+      if (px < 0 || py < 0) continue;
+      const portalMask = this.getPortalMask(p, px, py);
+      if ((portalMask & activeFrontMask) === 0) continue;
+
+      const arrow = computeOffscreenEdgeArrow(
+        (px + 0.5) * TILE_PX,
+        (py + 0.5) * TILE_PX,
+        cam,
+        screenW,
+        screenH,
+      );
+      if (arrow === null) continue;
+
+      const ca = Math.cos(arrow.angleRad);
+      const sa = Math.sin(arrow.angleRad);
+      const nx = -sa;
+      const ny = ca;
+
+      const tipX = arrow.x + ca * size;
+      const tipY = arrow.y + sa * size;
+      const baseLX = arrow.x - ca * (size * 0.7) + nx * (size * 0.78);
+      const baseLY = arrow.y - sa * (size * 0.7) + ny * (size * 0.78);
+      const baseRX = arrow.x - ca * (size * 0.7) - nx * (size * 0.78);
+      const baseRY = arrow.y - sa * (size * 0.7) - ny * (size * 0.78);
+
+      g.poly([tipX, tipY, baseLX, baseLY, baseRX, baseRY], true);
+      g.fill({ color: TELEGRAPH_THEME.edgeArrowFillColor, alpha: 0.9 * pulse });
+      g.stroke({
+        width: 1.8,
+        color: TELEGRAPH_THEME.edgeArrowStrokeColor,
+        alpha: 0.95 * pulse,
+      });
+
+      g.circle(arrow.x, arrow.y, 2.5);
+      g.fill({ color: TELEGRAPH_THEME.edgeArrowCoreColor, alpha: 0.95 * pulse });
+      drewAny = true;
+    }
+
+    this.edgeArrowsHasGeometry = drewAny;
+  }
+
+  private evaluateHoverPlacement(
+    tx: number,
+    ty: number,
+    buildingId: PlaceableBuildingId,
+  ): PlacementEvaluation | null {
+    if (
+      this.latestTiles === null ||
+      this.latestBuildings === null ||
+      this.latestBuildingPowerState === null
+    ) {
+      return null;
+    }
+    return evaluateBuildingPlacement(
+      this.latestTiles,
+      this.latestBuildings,
+      this.latestBuildingPowerState,
+      this.mapWidth,
+      this.mapHeight,
+      this.mapWidth >> 1,
+      this.mapHeight >> 1,
+      this.latestCoreHp,
+      this.latestCredits,
+      this.simConfig,
+      tx,
+      ty,
+      buildingId,
+    );
+  }
+
+  private emitPlacementFeedback(feedback: PlacementFeedbackState | null): void {
+    const key =
+      feedback === null
+        ? ''
+        : `${feedback.tone}|${feedback.message}|${feedback.pulseSeq}`;
+    if (key === this.lastEmittedFeedbackKey) {
+      return;
+    }
+    this.lastEmittedFeedbackKey = key;
+    this.callbacks.onPlacementFeedback?.(feedback);
+  }
+
+  private redrawHoverCursor(nowMs: number = performance.now()): void {
     const g = this.cursorGraphics;
     g.clear();
+
+    const flashActive =
+      this.rejectedFlashUntilMs > nowMs &&
+      this.rejectedFlashTileX >= 0 &&
+      this.rejectedFlashTileY >= 0;
+
     if (
       this.hoverTileX < 0 ||
       this.hoverTileY < 0 ||
       this.hoverTileX >= this.mapWidth ||
       this.hoverTileY >= this.mapHeight
     ) {
+      if (flashActive) {
+        this.drawRejectedFlash(g, nowMs);
+      } else {
+        this.emitPlacementFeedback(null);
+      }
       return;
     }
 
     const cell = this.hoverTileY * this.mapWidth + this.hoverTileX;
-    const tile = this.latestTiles?.[cell] ?? 0;
     const bld = this.latestBuildings?.[cell] ?? BUILDING_NONE;
+    const px = this.hoverTileX * TILE_PX;
+    const py = this.hoverTileY * TILE_PX;
+    const cx = (this.hoverTileX + 0.5) * TILE_PX;
+    const cy = (this.hoverTileY + 0.5) * TILE_PX;
 
     let strokeColor: number;
     if (this.activeTool === 'remove') {
       strokeColor = getBuildingDef(bld).removable
         ? CURSOR_THEME.removeValidColor
         : CURSOR_THEME.removeInvalidColor;
+      this.emitPlacementFeedback(null);
     } else {
       const placeDef = getBuildingDef(this.selectedBuildingId);
-      const tileDef = getTileDef(tile);
-      const invalidTile =
-        !tileDef.buildable ||
-        bld !== BUILDING_NONE ||
-        (placeDef.requiresOreTile && !tileDef.isOre);
-      strokeColor = invalidTile
+      const evaluation = this.evaluateHoverPlacement(
+        this.hoverTileX,
+        this.hoverTileY,
+        this.selectedBuildingId,
+      );
+
+      const isValid = evaluation?.valid ?? true;
+      const isUnpoweredWarn =
+        isValid &&
+        placeDef.requiresPower &&
+        evaluation !== null &&
+        !evaluation.willBePowered;
+
+      strokeColor = !isValid
         ? CURSOR_THEME.placeInvalidColor
-        : CURSOR_THEME.placeValidColor;
+        : isUnpoweredWarn
+          ? CURSOR_THEME.placeUnpoweredColor
+          : CURSOR_THEME.placeValidColor;
 
-      const cx = (this.hoverTileX + 0.5) * TILE_PX;
-      const cy = (this.hoverTileY + 0.5) * TILE_PX;
-
+      // 1. Range circles (relay range + turret weapon range)
       if (placeDef.relayRangeTiles > 0) {
+        const ringColor = !isValid
+          ? CURSOR_THEME.placeInvalidColor
+          : isUnpoweredWarn
+            ? CURSOR_THEME.placeUnpoweredColor
+            : POWER_OVERLAY_THEME.rangeRingColor;
         g.circle(cx, cy, placeDef.relayRangeTiles * TILE_PX);
         g.stroke({
           width: POWER_OVERLAY_THEME.rangeRingWidth,
-          color: POWER_OVERLAY_THEME.rangeRingColor,
+          color: ringColor,
           alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
         });
       }
 
       const turretDef = getTurretDef(placeDef.id);
       if (turretDef !== null) {
+        const ringColor = !isValid
+          ? CURSOR_THEME.placeInvalidColor
+          : isUnpoweredWarn
+            ? CURSOR_THEME.placeUnpoweredColor
+            : POWER_OVERLAY_THEME.turretRangeRingColor;
         g.circle(cx, cy, turretDef.rangeTiles * TILE_PX);
         g.stroke({
           width: POWER_OVERLAY_THEME.turretRangeRingWidth,
-          color: POWER_OVERLAY_THEME.turretRangeRingColor,
+          color: ringColor,
           alpha: POWER_OVERLAY_THEME.turretRangeRingAlpha,
         });
       }
+
+      // 2. Live cyan dashed inbound/outbound power-link preview lines
+      if (evaluation !== null && evaluation.previewLinks.length > 0) {
+        let hasInbound = false;
+        let hasOutbound = false;
+
+        for (let i = 0; i < evaluation.previewLinks.length; i++) {
+          const link = evaluation.previewLinks[i];
+          if (link === undefined || link.direction !== 'inbound') continue;
+          const x0 = (link.fromX + 0.5) * TILE_PX;
+          const y0 = (link.fromY + 0.5) * TILE_PX;
+          const x1 = (link.toX + 0.5) * TILE_PX;
+          const y1 = (link.toY + 0.5) * TILE_PX;
+          drawDashedLine(
+            g,
+            x0,
+            y0,
+            x1,
+            y1,
+            CURSOR_THEME.previewDashPx,
+            CURSOR_THEME.previewGapPx,
+          );
+          hasInbound = true;
+        }
+        if (hasInbound) {
+          g.stroke({
+            width: CURSOR_THEME.previewLinkWidth,
+            color: CURSOR_THEME.previewInboundColor,
+            alpha: isValid
+              ? CURSOR_THEME.previewInboundAlpha
+              : CURSOR_THEME.previewInboundAlpha * 0.55,
+          });
+          for (let i = 0; i < evaluation.previewLinks.length; i++) {
+            const link = evaluation.previewLinks[i];
+            if (link === undefined || link.direction !== 'inbound') continue;
+            g.circle(
+              (link.fromX + 0.5) * TILE_PX,
+              (link.fromY + 0.5) * TILE_PX,
+              CURSOR_THEME.previewNodeRadius,
+            );
+          }
+          g.fill({
+            color: CURSOR_THEME.previewInboundColor,
+            alpha: CURSOR_THEME.previewInboundAlpha,
+          });
+        }
+
+        for (let i = 0; i < evaluation.previewLinks.length; i++) {
+          const link = evaluation.previewLinks[i];
+          if (link === undefined || link.direction !== 'outbound') continue;
+          const x0 = (link.fromX + 0.5) * TILE_PX;
+          const y0 = (link.fromY + 0.5) * TILE_PX;
+          const x1 = (link.toX + 0.5) * TILE_PX;
+          const y1 = (link.toY + 0.5) * TILE_PX;
+          drawDashedLine(
+            g,
+            x0,
+            y0,
+            x1,
+            y1,
+            CURSOR_THEME.previewDashPx,
+            CURSOR_THEME.previewGapPx,
+          );
+          hasOutbound = true;
+        }
+        if (hasOutbound) {
+          g.stroke({
+            width: CURSOR_THEME.previewLinkWidth,
+            color: CURSOR_THEME.previewOutboundColor,
+            alpha: CURSOR_THEME.previewOutboundAlpha,
+          });
+          for (let i = 0; i < evaluation.previewLinks.length; i++) {
+            const link = evaluation.previewLinks[i];
+            if (link === undefined || link.direction !== 'outbound') continue;
+            g.circle(
+              (link.toX + 0.5) * TILE_PX,
+              (link.toY + 0.5) * TILE_PX,
+              CURSOR_THEME.previewWakeRingRadius,
+            );
+          }
+          g.stroke({
+            width: 1.5,
+            color: CURSOR_THEME.previewOutboundColor,
+            alpha: 0.85,
+          });
+        }
+      }
+
+      // 3. Semi-transparent hovered building ghost (never paint over an already-occupied building)
+      const isOccupied = evaluation?.reason === 'occupied';
+      if (!isOccupied) {
+        const ghostTint = !isValid
+          ? CURSOR_THEME.placeInvalidColor
+          : isUnpoweredWarn
+            ? CURSOR_THEME.placeUnpoweredColor
+            : null;
+        const ghostAlpha = !isValid
+          ? CURSOR_THEME.ghostInvalidAlpha
+          : isUnpoweredWarn
+            ? CURSOR_THEME.ghostUnpoweredAlpha
+            : CURSOR_THEME.ghostValidAlpha;
+        drawHoverBuildingGhost(g, this.selectedBuildingId, px, py, ghostTint, ghostAlpha);
+      }
+
+      // 4. Amber unpowered warning ring or invalid X slash
+      if (isUnpoweredWarn) {
+        g.circle(cx, cy, CURSOR_THEME.unpoweredRingRadius);
+        g.stroke({
+          width: CURSOR_THEME.unpoweredRingWidth,
+          color: CURSOR_THEME.placeUnpoweredColor,
+          alpha: CURSOR_THEME.unpoweredRingAlpha,
+        });
+      } else if (!isValid && !isOccupied) {
+        const ins = CURSOR_THEME.invalidCrossInsetPx;
+        g.moveTo(px + ins, py + ins);
+        g.lineTo(px + TILE_PX - ins, py + TILE_PX - ins);
+        g.moveTo(px + TILE_PX - ins, py + ins);
+        g.lineTo(px + ins, py + TILE_PX - ins);
+        g.stroke({
+          width: 1.6,
+          color: CURSOR_THEME.placeInvalidColor,
+          alpha: 0.92,
+        });
+      }
+
+      // 5. Emit live HUD placement feedback pill state
+      if (evaluation !== null) {
+        const display = formatPlacementFeedback(evaluation, this.selectedBuildingId);
+        if (display.tone === 'none') {
+          this.emitPlacementFeedback(null);
+        } else {
+          this.emitPlacementFeedback({
+            tone: display.tone,
+            message: display.message,
+            pulseSeq: this.rejectedPulseSeq,
+          });
+        }
+      }
     }
 
-    const px = this.hoverTileX * TILE_PX;
-    const py = this.hoverTileY * TILE_PX;
     g.rect(px + 0.5, py + 0.5, TILE_PX - 1, TILE_PX - 1);
     g.stroke({
       width: CURSOR_THEME.strokeWidth,
       color: strokeColor,
       alpha: CURSOR_THEME.strokeAlpha,
+    });
+
+    if (flashActive) {
+      this.drawRejectedFlash(g, nowMs);
+    }
+  }
+
+  private drawRejectedFlash(g: Graphics, nowMs: number): void {
+    const remaining = this.rejectedFlashUntilMs - nowMs;
+    if (remaining <= 0) return;
+    const progress =
+      1 - Math.min(1, remaining / CURSOR_THEME.rejectFlashDurationMs);
+    const expand = this.prefersReducedMotion
+      ? 2
+      : 1 + progress * CURSOR_THEME.rejectFlashExpandPx;
+    const fade = Math.max(0.15, 1 - progress);
+    const fx = this.rejectedFlashTileX * TILE_PX;
+    const fy = this.rejectedFlashTileY * TILE_PX;
+
+    g.rect(fx - expand, fy - expand, TILE_PX + expand * 2, TILE_PX + expand * 2);
+    g.fill({ color: CURSOR_THEME.rejectFlashColor, alpha: 0.22 * fade });
+    g.stroke({
+      width: 2.2,
+      color: CURSOR_THEME.rejectFlashColor,
+      alpha: 0.95 * fade,
     });
   }
 
@@ -1708,9 +2540,14 @@ export class PixiSwarmRenderer
     this.refreshHoverFromLastPointer();
   }
 
-  private emitTileStroke(tool: PaintToolMode, toTx: number, toTy: number): void {
+  private emitTileStroke(
+    tool: PaintToolMode,
+    toTx: number,
+    toTy: number,
+    isInitialClick: boolean,
+  ): void {
     if (this.lastPaintTileX === -1 || this.lastPaintTileY === -1) {
-      this.emitSingleTile(tool, toTx, toTy);
+      this.emitSingleTile(tool, toTx, toTy, isInitialClick);
       this.lastPaintTileX = toTx;
       this.lastPaintTileY = toTy;
       return;
@@ -1726,7 +2563,7 @@ export class PixiSwarmRenderer
     let err = dx - dy;
 
     while (true) {
-      this.emitSingleTile(tool, x0, y0);
+      this.emitSingleTile(tool, x0, y0, false);
       if (x0 === toTx && y0 === toTy) break;
       const e2 = err * 2;
       if (e2 > -dy) {
@@ -1743,9 +2580,28 @@ export class PixiSwarmRenderer
     this.lastPaintTileY = toTy;
   }
 
-  private emitSingleTile(tool: PaintToolMode, tx: number, ty: number): void {
+  private emitSingleTile(
+    tool: PaintToolMode,
+    tx: number,
+    ty: number,
+    isInitialClick: boolean,
+  ): void {
     if (tx < 0 || ty < 0 || tx >= this.mapWidth || ty >= this.mapHeight) {
       return;
+    }
+    if (tool === 'place') {
+      const evaluation = this.evaluateHoverPlacement(tx, ty, this.selectedBuildingId);
+      if (evaluation !== null && !evaluation.valid) {
+        if (isInitialClick) {
+          const nowMs = performance.now();
+          this.rejectedFlashUntilMs = nowMs + CURSOR_THEME.rejectFlashDurationMs;
+          this.rejectedFlashTileX = tx;
+          this.rejectedFlashTileY = ty;
+          this.rejectedPulseSeq++;
+          this.redrawHoverCursor(nowMs);
+        }
+        return;
+      }
     }
     this.callbacks.onTileAction?.(tool, tx, ty, this.selectedBuildingId);
   }
@@ -1867,7 +2723,7 @@ export class PixiSwarmRenderer
       this.lastPaintTileY = -1;
       const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
       this.updateHoverTile(tx, ty);
-      this.emitTileStroke('remove', tx, ty);
+      this.emitTileStroke('remove', tx, ty, true);
       return;
     }
 
@@ -1879,7 +2735,7 @@ export class PixiSwarmRenderer
       this.lastPaintTileY = -1;
       const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
       this.updateHoverTile(tx, ty);
-      this.emitTileStroke(tool, tx, ty);
+      this.emitTileStroke(tool, tx, ty, true);
     }
   };
 
@@ -1929,7 +2785,7 @@ export class PixiSwarmRenderer
       (this.dragMode === 'place' || this.dragMode === 'remove') &&
       (tx !== this.lastPaintTileX || ty !== this.lastPaintTileY)
     ) {
-      this.emitTileStroke(this.dragMode, tx, ty);
+      this.emitTileStroke(this.dragMode, tx, ty, false);
     }
   };
 

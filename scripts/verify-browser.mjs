@@ -152,6 +152,12 @@ const isOpenTerrain = ({ r, g, b }) => r <= 36 && g <= 46 && b <= 58;
 const isRoughTerrain = ({ r, g, b }) =>
   r >= 20 && r <= 82 && g >= 35 && g <= 112 && b >= 25 && b <= 92 && g > b && g > r;
 const isBuildableFloor = (px) => isOpenTerrain(px) || isRoughTerrain(px);
+// Spawn Portal pad & idle pulsing violet beacon (#4c1d95 / #a855f7 / #c084fc / #e879f9)
+const isPortalViolet = ({ r, g, b }) =>
+  b >= 130 && r >= 70 && b - g >= 45 && r - g >= 18;
+// Live cyan dashed power-link preview (#38bdf8) between Core/Pylon and hovered building
+const isPowerPreviewCyan = ({ r, g, b }) =>
+  b >= 150 && g >= 115 && r <= 135 && b - r >= 45;
 
 function countPixelsNearCss(png, cssX, cssY, cssW, cssH, radiusCssPx, predicate) {
   const scaleX = png.width / cssW;
@@ -509,6 +515,13 @@ async function readHud(cdp) {
       const errText = errVisible ? (errEl?.textContent?.trim() ?? '') : '';
       const waveBadge = document.querySelector('.pf-wave-badge')?.textContent?.trim() ?? '';
       const waveTimer = document.querySelector('.pf-wave-timer')?.textContent?.trim() ?? '';
+      const waveCountdownEl = document.querySelector('.pf-wave-countdown');
+      const waveForecast = waveCountdownEl?.textContent?.trim() ?? '';
+      const waveForecastUrgent = waveCountdownEl?.getAttribute('data-urgent') === 'true';
+      const placementBadgeEl = document.querySelector('.pf-placement-badge');
+      const placementBadgeVisible = placementBadgeEl?.getAttribute('data-visible') === 'true';
+      const placementBadgeTone = placementBadgeEl?.getAttribute('data-tone') ?? '';
+      const placementBadgeText = placementBadgeEl?.textContent?.trim() ?? '';
       const devDrawer = document.getElementById('pf-dev-drawer');
       const devDrawerOpen = devDrawer?.getAttribute('data-open') === 'true';
       const devDrawerHeight = devDrawer ? Math.round(devDrawer.getBoundingClientRect().height) : 0;
@@ -537,6 +550,11 @@ async function readHud(cdp) {
         errorBanner: errText,
         waveBadge,
         waveTimer,
+        waveForecast,
+        waveForecastUrgent,
+        placementBadgeVisible,
+        placementBadgeTone,
+        placementBadgeText,
         devDrawerOpen,
         devDrawerHeight,
         hotbarCount,
@@ -731,7 +749,21 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Core not centered at (${width * 0.5}, ${height * 0.5}) [dpr=${dpr}]: matched ${coreCenter.matches} cyan px (center rgb=${JSON.stringify(coreCenter.centerRgb)})`,
   );
 
-  // 1b. Verify Wave 1 Calm timer HUD, 8-button Build Hotbar, and toggleable Dev Telemetry drawer
+  // 1b. Verify visible Spawn Portal rift beacons & directional Wave 1 forecast HUD
+  const portalBeaconPx = countPixelsInBoxCss(
+    startPng,
+    24,
+    92,
+    width - 24,
+    height - 104,
+    width,
+    height,
+    isPortalViolet,
+  );
+  check(
+    portalBeaconPx >= 24,
+    `Expected >=24 visible Spawn Portal violet beacon pixels on startup [dpr=${dpr}], found ${portalBeaconPx}`,
+  );
   check(
     initialHud.waveBadge.includes('WAVE 1/5') && initialHud.waveBadge.includes('CALM'),
     `Expected Wave 1/5 Calm badge on startup, got "${initialHud.waveBadge}"`,
@@ -739,6 +771,12 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   check(
     initialHud.waveTimer.includes('/ 5:00'),
     `Expected 5:00 match timer in HUD, got "${initialHud.waveTimer}"`,
+  );
+  check(
+    initialHud.waveForecast.includes('IN ') &&
+      initialHud.waveForecast.includes('NORTH') &&
+      initialHud.waveForecast.includes('32 Swarmers'),
+    `Expected directional Wave 1 forecast HUD ("IN ... · NORTH · 32 Swarmers"), got "${initialHud.waveForecast}"`,
   );
   check(
     initialHud.hotbarCount === 8,
@@ -913,6 +951,114 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected wall erased at (${target.x}, ${target.y}) [dpr=${dpr}], still found ${erasedHere.matches} wall-blue px`,
   );
 
+  // 4b. Pre-click placement clarity: invalid-placement reason badge + live cyan power-link preview + amber unpowered warning
+  await clickButtonByPrefix(cdp, '3: Extractor');
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: target.x,
+    y: target.y,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 3);
+  const invalidHoverHud = await readHud(cdp);
+  check(
+    invalidHoverHud.placementBadgeVisible &&
+      invalidHoverHud.placementBadgeTone === 'error' &&
+      invalidHoverHud.placementBadgeText === 'Needs Ore Vein',
+    `Expected invalid-placement badge "Needs Ore Vein" when hovering Extractor on open ground [dpr=${dpr}], got visible=${invalidHoverHud.placementBadgeVisible} tone="${invalidHoverHud.placementBadgeTone}" text="${invalidHoverHud.placementBadgeText}"`,
+  );
+
+  // Hover a Pulse Turret inside Core 12-tile relay range (~5-6 tiles from Core) -> live cyan dashed power-link preview
+  const poweredTarget = findOpenTerrainPoint(afterErasePng, width, height, [
+    { x: Math.round(width * 0.5 + 48), y: Math.round(height * 0.5) },
+    { x: Math.round(width * 0.5 - 48), y: Math.round(height * 0.5) },
+    { x: Math.round(width * 0.5), y: Math.round(height * 0.5 + 48) },
+    { x: Math.round(width * 0.5), y: Math.round(height * 0.5 - 48) },
+    { x: Math.round(width * 0.5 + 40), y: Math.round(height * 0.5 + 32) },
+    { x: Math.round(width * 0.5 - 40), y: Math.round(height * 0.5 - 32) },
+  ]);
+  assert(
+    poweredTarget !== null,
+    `Could not find open tile inside Core relay range for power-link preview check [dpr=${dpr}]`,
+  );
+  await clickButtonByPrefix(cdp, '4: Pulse');
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: poweredTarget.x,
+    y: poweredTarget.y,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 3);
+  const validPowerHoverHud = await readHud(cdp);
+  const previewPng = await capturePng(cdp);
+  const midLinkX = Math.round((width * 0.5 + poweredTarget.x) * 0.5);
+  const midLinkY = Math.round((height * 0.5 + poweredTarget.y) * 0.5);
+  const previewLinkPx = countPixelsNearCss(
+    previewPng,
+    midLinkX,
+    midLinkY,
+    width,
+    height,
+    10,
+    isPowerPreviewCyan,
+  );
+  check(
+    !validPowerHoverHud.placementBadgeVisible,
+    `Expected no warning badge when hovering powered Pulse Turret inside Core range, got "${validPowerHoverHud.placementBadgeText}"`,
+  );
+  check(
+    previewLinkPx.matches >= 4,
+    `Expected live cyan power-link preview pixels midway between Core and (${poweredTarget.x}, ${poweredTarget.y}) [dpr=${dpr}], matched ${previewLinkPx.matches}`,
+  );
+
+  // Hover Pulse Turret outside Core 12-tile relay range on a buildable canyon tile -> amber unpowered warning badge
+  const farCandidates = [];
+  for (const dx of [150, 170, -150, -170]) {
+    for (const dy of [0, -18, 18, -36, 36, -54, 54]) {
+      farCandidates.push({
+        x: Math.max(40, Math.min(width - 40, Math.round(width * 0.5 + dx))),
+        y: Math.max(120, Math.min(height - 130, Math.round(height * 0.5 + dy))),
+      });
+    }
+  }
+  const farBuildable = findOpenTerrainPoint(
+    afterErasePng,
+    width,
+    height,
+    farCandidates,
+    isBuildableFloor,
+  );
+  if (farBuildable !== null) {
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: farBuildable.x,
+      y: farBuildable.y,
+      button: 'none',
+      buttons: 0,
+    });
+    await waitFrames(cdp, 3);
+    const unpoweredHoverHud = await readHud(cdp);
+    check(
+      unpoweredHoverHud.placementBadgeVisible &&
+        unpoweredHoverHud.placementBadgeTone === 'warn' &&
+        unpoweredHoverHud.placementBadgeText.includes('Out of Power Range'),
+      `Expected amber unpowered warning badge when hovering Pulse outside Core range [dpr=${dpr}], got visible=${unpoweredHoverHud.placementBadgeVisible} tone="${unpoweredHoverHud.placementBadgeTone}" text="${unpoweredHoverHud.placementBadgeText}"`,
+    );
+  }
+
+  // Clear hover cursor & return to Wall tool cleanly for downstream checks
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: 16,
+    y: 16,
+    button: 'none',
+    buttons: 0,
+  });
+  await clickButtonByPrefix(cdp, '1: Wall');
+  await waitFrames(cdp, 2);
+
   // 5. Relay Pylon power-link visual + Zoom-under-cursor anchor + WASD pan + Rewind/Branch visual truth
   if (testZoomPanRewind) {
     // Select Relay Pylon tool and place one inside Core power range (~32 CSS px from center)
@@ -1017,6 +1163,14 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     );
 
     // Rewind to tick 0 -> wall placed after pan must visually vanish!
+    // Move pointer off panTarget (matching a real user dragging the top Dev scrubber) so hover ghost does not sit on the vacated cell
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: 16,
+      y: 16,
+      button: 'none',
+      buttons: 0,
+    });
     await setDevDrawer(cdp, true);
     await evalJs(
       cdp,

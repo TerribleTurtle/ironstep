@@ -43,15 +43,15 @@ src/
 ├── game/
 │   ├── sim/        # Data-driven TILE_DEFS / PRESET_DEFS / BUILDING_DEFS / TURRET_DEFS /
 │   │               # UNIT_DEFS / WAVE_PHASE_DEFS registries, pluggable canyon/open mapGen.ts,
-│   │               # SoA state, BFS Relay Pylon power & tiered ore economy, rough-terrain slow,
-│   │               # portal-aware 5-minute wave director, 0-GC combat, Snapshot v5 parity
+│   │               # shared placement.ts oracle, SoA state, BFS Relay Pylon power & tiered ore,
+│   │               # rough-terrain slow, portal-aware 5-min wave director, portalPaths, Snapshot v5
 │   ├── render/     # PixiJS v8 renderer (3 pre-allocated ParticleContainers sharing 1 atlas,
-│   │               # exhaustive TILE_THEMES / BUILDING_THEMES, compact FX side-channel,
-│   │               # split static terrain & dirty buildings, HiDPI camera)
+│   │               # exhaustive TILE_THEMES / BUILDING_THEMES, pulsing portal beacons, threat
+│   │               # chevrons, off-screen edge arrows, hover ghosts + power-link previews, FX)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
-│   └── DevHud.ts   # Accessible build hotbar, 5:00 wave timer, data-driven preset toggles,
-│                   # toggleable Dev telemetry/rewind drawer, and modal Victory/Defeat overlay
+│   └── DevHud.ts   # Accessible build hotbar, directional wave forecast HUD, non-blocking
+│                   # placement reason badge, toggleable Dev drawer, and Victory/Defeat modal
 └── main.ts         # App lifecycle, coalesceWorldDelta, RAF interpolation & Vite HMR cleanup
 ```
 
@@ -60,7 +60,7 @@ src/
 - **Strict module boundary:** `src/engine/` never imports `src/game/` or `pixi.js` (enforced by ESLint and automated tests).
 - **Deterministic fixed-point simulation:** 20 Hz (`50 ms`) integer Q10 (`1,024` sub-units/tile) SoA buffers with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
 - **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring (`24 bytes/unit`, packing `prevX, prevY, currX, currY, kindAndFlags, hp`) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
-- **Data-driven arena, combat & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), and exact `0->6000` Snapshot v5 round-trip parity.
+- **Data-driven arena, telegraphing & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second directional wave forecasts and flow-path threat chevrons, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), and exact `0->6000` Snapshot v5 round-trip parity.
 - **Fast rewind and branching:** Periodic binary snapshots (with atomic pre-validation before state mutation) plus canonical command logs enable 100x+ rewind seeking without packing intermediate render frames, incrementing `branchId` on fork to drop stale commands cleanly.
 
 ## Roadmap
@@ -72,6 +72,7 @@ src/
   - [x] 5-minute declarative wave director (6,000 ticks), accessible build hotbar, toggleable dev telemetry, victory/defeat flow, and `0->6000` full-match snapshot parity gate
   - [x] Pre-overhaul hardening: atomic snapshot pre-validation, seek-preview batch forking, O(1) snapshot count, property-based corpus tests, PixiJS v8 teardown & draw optimizations, WCAG/forced-colors HUD polish, and hardened CDP browser gate
   - [x] Sculpted `80×80` canyon arena, pluggable map layouts (`canyon`/`open`), exhaustive `TILE_DEFS` & `TILE_THEMES`, tiered ore (`+6/+10/s`), cliff-to-cliff rough-terrain slow, portal-aware spawning, and Snapshot v5 parity (Wave 2.2a)
-  - [ ] Directional wave telegraphing, visible portal beacons & pre-click placement/power previews (Wave 2.2b), followed by combat FX, procedural Web Audio & post-match scorecard (Wave 2.2c)
+  - [x] Shared placement oracle (`dist = 12` vs `13` parity), structural `portalPaths` deltas, pulsing portal beacons, flow-path threat chevrons, off-screen arrows, hover ghosts + live power-link previews, directional wave forecast HUD, and invalid-placement badge (Wave 2.2b)
+  - [ ] Combat FX, trauma camera shake, procedural Web Audio synth SFX, and post-match scorecard (Wave 2.2c)
 - [ ] **Milestone 3:** Cloudflare Workers + SQLite Durable Objects command-relay co-op multiplayer with clean hibernation and disconnect Safe-Spots
 - [ ] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles

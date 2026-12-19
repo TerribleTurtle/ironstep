@@ -2,7 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -25,6 +28,7 @@
         --probe: #d946ef;
         --surface: rgba(30, 41, 59, 0.86);
         --surface-hover: rgba(51, 65, 85, 0.96);
+        --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
         font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
           Roboto, sans-serif;
       }
@@ -42,6 +46,7 @@
         padding: 0;
         width: 100%;
         height: 100%;
+        height: 100dvh;
         overflow: hidden;
         background: var(--bg);
         color: var(--text-primary);
@@ -56,6 +61,7 @@
         position: relative;
         width: 100%;
         height: 100%;
+        height: 100dvh;
         overflow: hidden;
       }
 
@@ -71,7 +77,10 @@
         display: flex;
         flex-direction: column;
         justify-content: space-between;
-        padding: 10px 12px;
+        padding: max(10px, env(safe-area-inset-top, 0px))
+          max(12px, env(safe-area-inset-right, 0px))
+          max(10px, env(safe-area-inset-bottom, 0px))
+          max(12px, env(safe-area-inset-left, 0px));
         gap: 10px;
       }
 
@@ -124,7 +133,7 @@
       }
 
       .pf-pill {
-        font-size: 11px;
+        font-size: 12px;
         font-weight: 600;
         letter-spacing: 0.04em;
         padding: 2px 7px;
@@ -174,7 +183,7 @@
 
       .pf-wave-badge {
         font-family: inherit;
-        font-size: 11px;
+        font-size: 12px;
         font-weight: 700;
         letter-spacing: 0.04em;
         padding: 2px 7px;
@@ -215,8 +224,20 @@
       }
 
       .pf-wave-countdown {
-        font-size: 11px;
-        color: var(--text-muted);
+        font-size: 12px;
+        font-weight: 600;
+        color: #cbd5e1;
+        padding: 1px 7px;
+        border-radius: 6px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(30, 41, 59, 0.72);
+      }
+
+      .pf-wave-countdown[data-urgent='true'] {
+        border-color: rgba(244, 63, 94, 0.72);
+        background: rgba(244, 63, 94, 0.22);
+        color: #ffe4e6;
+        font-weight: 700;
       }
 
       .pf-wave-progress {
@@ -253,7 +274,7 @@
 
       .pf-metric-label {
         color: var(--text-muted);
-        font-size: 11px;
+        font-size: 12px;
         user-select: none;
       }
 
@@ -291,7 +312,7 @@
         background: var(--surface);
         color: var(--text-primary);
         font-family: inherit;
-        font-size: 11px;
+        font-size: 12px;
         font-weight: 600;
         padding: 4px 9px;
         border-radius: 6px;
@@ -301,11 +322,12 @@
 
       @media (prefers-reduced-motion: no-preference) {
         .pf-btn {
-          transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+          transition: background-color 120ms var(--ease-out),
+            border-color 120ms var(--ease-out), opacity 120ms var(--ease-out);
         }
       }
 
-      @media (hover: hover) {
+      @media (hover: hover) and (pointer: fine) {
         .pf-btn:hover:not(:disabled) {
           background: var(--surface-hover);
           border-color: rgba(148, 163, 184, 0.5);
@@ -464,6 +486,14 @@
         );
       }
 
+      :dir(rtl) .pf-scrubber::-webkit-slider-runnable-track {
+        background: linear-gradient(
+          to left,
+          var(--slider-fill-color) var(--slider-progress),
+          var(--slider-track-color) var(--slider-progress)
+        );
+      }
+
       .pf-scrubber::-webkit-slider-thumb {
         -webkit-appearance: none;
         appearance: none;
@@ -503,15 +533,82 @@
         outline-offset: 3px;
       }
 
-      /* --- Bottom Build Hotbar --- */
+      /* --- Bottom Stack: Placement Reason Badge + Build Hotbar --- */
+      .pf-bottom-stack {
+        pointer-events: none;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        align-self: center;
+        max-width: min(1160px, 100%);
+      }
+
+      .pf-placement-badge {
+        pointer-events: none;
+        display: inline-flex;
+        align-items: center;
+        min-block-size: 26px;
+        padding: 4px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        border: 1px solid rgba(244, 63, 94, 0.72);
+        background: rgba(15, 23, 42, 0.94);
+        color: #ffe4e6;
+        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+        opacity: 0;
+        visibility: hidden;
+        user-select: none;
+      }
+
+      .pf-placement-badge[data-visible='true'] {
+        opacity: 1;
+        visibility: visible;
+      }
+
+      .pf-placement-badge[data-tone='warn'] {
+        border-color: rgba(245, 158, 11, 0.78);
+        background: rgba(69, 26, 3, 0.92);
+        color: #fef3c7;
+      }
+
+      .pf-placement-badge[data-tone='error'] {
+        border-color: rgba(244, 63, 94, 0.78);
+        background: rgba(76, 5, 25, 0.92);
+        color: #ffe4e6;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .pf-placement-badge {
+          transition: opacity 120ms var(--ease-out), transform 140ms var(--ease-out);
+        }
+
+        .pf-placement-badge[data-pulse='true'] {
+          animation: pf-badge-bump 240ms var(--ease-out);
+        }
+      }
+
+      @keyframes pf-badge-bump {
+        0% {
+          transform: scale(1);
+        }
+        35% {
+          transform: scale(1.06);
+        }
+        100% {
+          transform: scale(1);
+        }
+      }
+
       .pf-hotbar-dock {
         padding: 8px 12px;
         display: flex;
         flex-direction: column;
         align-items: center;
         gap: 6px;
-        max-width: min(1160px, 100%);
-        align-self: center;
+        max-width: 100%;
       }
 
       .pf-hotbar-toolbar {
@@ -549,7 +646,7 @@
       .pf-hotbar-cost {
         color: var(--text-muted);
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 11px;
+        font-size: 12px;
         font-variant-numeric: tabular-nums;
       }
 
@@ -558,10 +655,23 @@
       }
 
       .pf-hint {
-        font-size: 11px;
+        font-size: 12px;
         color: var(--text-muted);
         user-select: none;
         text-align: center;
+        line-height: 1.5;
+      }
+
+      .pf-kbd {
+        display: inline-block;
+        padding: 0 5px;
+        border-radius: 4px;
+        border: 1px solid rgba(148, 163, 184, 0.36);
+        background: rgba(15, 23, 42, 0.9);
+        color: #e2e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        font-weight: 600;
       }
 
       .pf-error-banner {
@@ -656,7 +766,7 @@
       }
 
       .pf-match-stat-label {
-        font-size: 11px;
+        font-size: 12px;
         color: var(--text-muted);
       }
 
@@ -722,6 +832,19 @@
         .pf-wave-progress-fill {
           forced-color-adjust: none;
           background: Highlight;
+        }
+
+        .pf-wave-countdown[data-urgent='true'],
+        .pf-placement-badge {
+          background: Canvas;
+          color: CanvasText;
+          border: 2px solid Highlight;
+        }
+
+        .pf-kbd {
+          background: ButtonFace;
+          color: ButtonText;
+          border: 1px solid ButtonText;
         }
 
         .pf-scrubber::-webkit-slider-runnable-track,

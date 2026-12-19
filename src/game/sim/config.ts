@@ -730,6 +730,7 @@ export interface UnitDef {
   readonly id: UnitKindId;
   readonly key: 'swarmer' | 'breaker' | 'runner';
   readonly label: string;
+  readonly pluralLabel: string;
   readonly maxHp: number;
   /** Flat armor subtracted from incoming hits after weapon armorPierce. */
   readonly armor: number;
@@ -754,6 +755,7 @@ export const UNIT_DEFS = {
     id: UNIT_KIND_SWARMER,
     key: 'swarmer',
     label: 'Swarmer',
+    pluralLabel: 'Swarmers',
     maxHp: 40,
     armor: 0,
     speedQ10: 154,
@@ -768,6 +770,7 @@ export const UNIT_DEFS = {
     id: UNIT_KIND_BREAKER,
     key: 'breaker',
     label: 'Armored Breaker',
+    pluralLabel: 'Breakers',
     maxHp: 160,
     armor: 10,
     speedQ10: 102,
@@ -782,6 +785,7 @@ export const UNIT_DEFS = {
     id: UNIT_KIND_RUNNER,
     key: 'runner',
     label: 'Pylon Runner',
+    pluralLabel: 'Runners',
     maxHp: 32,
     armor: 0,
     speedQ10: 246,
@@ -971,6 +975,10 @@ export const PORTAL_FRONT_MASK_WEST = 8 as const;
 export const TELEGRAPH_CONFIG = {
   /** Pre-burst directional telegraph lead window (15 s * 20 Hz = 300 ticks). */
   leadTicks: 15 * SIM_TICK_HZ,
+  /** Number of waypoints emitted per portal in structural `portalPaths` deltas. */
+  portalPathWaypoints: 12,
+  /** Flow-field cells walked between consecutive portal path waypoints. */
+  portalPathStepStride: 2,
 } as const;
 
 export const SPAWN_FRONT_ALL = 0 as const;
@@ -1015,6 +1023,17 @@ export const SPAWN_FRONT_PORTAL_MASKS = {
   [SPAWN_FRONT_EAST_WEST]: PORTAL_FRONT_MASK_EAST | PORTAL_FRONT_MASK_WEST,
   [SPAWN_FRONT_NORTH_SOUTH]: PORTAL_FRONT_MASK_NORTH | PORTAL_FRONT_MASK_SOUTH,
 } as const satisfies Record<SpawnFrontId, number>;
+
+/** Human-readable directional labels for HUD wave forecast chips. */
+export const SPAWN_FRONT_LABELS = {
+  [SPAWN_FRONT_ALL]: 'ALL FRONTS',
+  [SPAWN_FRONT_NORTH]: 'NORTH',
+  [SPAWN_FRONT_EAST]: 'EAST',
+  [SPAWN_FRONT_SOUTH]: 'SOUTH',
+  [SPAWN_FRONT_WEST]: 'WEST',
+  [SPAWN_FRONT_EAST_WEST]: 'EAST + WEST',
+  [SPAWN_FRONT_NORTH_SOUTH]: 'NORTH + SOUTH',
+} as const satisfies Record<SpawnFrontId, string>;
 
 export const MATCH_STATUS_ACTIVE = 0 as const;
 export const MATCH_STATUS_VICTORY = 1 as const;
@@ -1304,6 +1323,36 @@ export function formatMatchClock(ticks: number): string {
   return `${minutes}:${secStr}`;
 }
 
+/** Check whether a scheduled burst lies inside the active pre-burst telegraph lead window. */
+export function isWaveBurstTelegraphed(
+  burst: WaveBurstDef,
+  currentTick: number,
+): boolean {
+  const remaining = burst.triggerTick - currentTick;
+  return remaining >= 0 && remaining <= TELEGRAPH_CONFIG.leadTicks;
+}
+
+/**
+ * Format an arbitrary scheduled wave burst into a concise directional HUD forecast string,
+ * e.g. `IN 0:15 · NORTH · 32 Swarmers` or `IN 0:12 · EAST · 44 Swarmers + 8 Runners`.
+ */
+export function formatWaveBurstForecast(
+  burst: WaveBurstDef,
+  ticksRemaining: number,
+): string {
+  const safeRemaining = ticksRemaining > 0 ? ticksRemaining : 0;
+  const frontLabel = SPAWN_FRONT_LABELS[burst.front];
+  const groupParts: string[] = [];
+  for (let i = 0; i < burst.groups.length; i++) {
+    const g = burst.groups[i];
+    if (g === undefined || g.count <= 0) continue;
+    const def = getUnitDef(g.unitKind);
+    groupParts.push(`${g.count} ${g.count === 1 ? def.label : def.pluralLabel}`);
+  }
+  const summary = groupParts.length > 0 ? groupParts.join(' + ') : 'Swarm';
+  return `IN ${formatMatchClock(safeRemaining)} · ${frontLabel} · ${summary}`;
+}
+
 export const SIM_TUNING = {
   /** Max desired speed multiplier in Q10 (1280 = 1.25x base speed). */
   maxSpeedScaleQ10: 1280,
@@ -1449,6 +1498,8 @@ export interface SwarmWorldDelta {
   readonly powerLinks: Int32Array;
   /** Compact flat pairs [px0, py0, ...] of active Spawn Portals (always present). */
   readonly portalCoords: Int32Array;
+  /** Per-portal cardinal front bitmask (N=1, E=2, S=4, W=8), matching portalCoords order. */
+  readonly portalFrontMask?: Uint8Array;
   /** Optional structural-only portal-to-Core flow paths preserved across damage deltas. */
   readonly portalPaths?: Int32Array | null;
   readonly coreHp: number;

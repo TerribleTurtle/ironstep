@@ -56,6 +56,7 @@ import {
   SPAWN_FRONT_ALL,
   SPAWN_FRONT_EDGES,
   SPAWN_FRONT_PORTAL_MASKS,
+  TELEGRAPH_CONFIG,
   TILE_CLIFF,
   UNIT_FLAG_ATTACKING,
   UNIT_FLAG_BLOCKED,
@@ -93,6 +94,7 @@ import type {
   TurretTargetPriority,
 } from './config.ts';
 import { generateDeterministicMap } from './mapGen.ts';
+import { validateBuildingPlacement } from './placement.ts';
 import {
   createSwarmState,
   inMapBounds,
@@ -265,6 +267,66 @@ function pickMatchingPortalIndex(
     }
   }
   return 0;
+}
+
+/**
+ * Walk each active Spawn Portal along `state.flowField.flowDir` for up to
+ * `TELEGRAPH_CONFIG.portalPathWaypoints` waypoints (striding `portalPathStepStride`
+ * cells per recorded point). Unused trailing slots are padded with `-1, -1`.
+ */
+function buildPortalPaths(state: SwarmState): Int32Array {
+  const { width, height, portalCount, portalCoords, buildings } = state;
+  const flowDir = state.flowField.flowDir;
+  const waypoints = TELEGRAPH_CONFIG.portalPathWaypoints;
+  const stride = TELEGRAPH_CONFIG.portalPathStepStride;
+  const out = new Int32Array(portalCount * waypoints * 2);
+  out.fill(-1);
+
+  for (let p = 0; p < portalCount; p++) {
+    let tx = portalCoords[p * 2] ?? -1;
+    let ty = portalCoords[p * 2 + 1] ?? -1;
+    if (tx < 0 || tx >= width || ty < 0 || ty >= height) {
+      continue;
+    }
+
+    const base = p * waypoints * 2;
+    out[base] = tx;
+    out[base + 1] = ty;
+
+    let stopped = false;
+    for (let w = 1; w < waypoints && !stopped; w++) {
+      let moved = false;
+      for (let s = 0; s < stride; s++) {
+        const cell = ty * width + tx;
+        const b = buildings[cell] ?? BUILDING_NONE;
+        if (b !== BUILDING_NONE && getBuildingDef(b).isPowerSource) {
+          stopped = true;
+          break;
+        }
+        const dir = flowDir[cell] ?? DIR_NONE;
+        if (dir === DIR_NONE) {
+          stopped = true;
+          break;
+        }
+        const nx = tx + (DIR8_DX[dir] ?? 0);
+        const ny = ty + (DIR8_DY[dir] ?? 0);
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
+          stopped = true;
+          break;
+        }
+        tx = nx;
+        ty = ny;
+        moved = true;
+      }
+
+      if (moved) {
+        out[base + w * 2] = tx;
+        out[base + w * 2 + 1] = ty;
+      }
+    }
+  }
+
+  return out;
 }
 
 function findEdgeFallbackTile(
@@ -512,20 +574,23 @@ function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
 
   switch (cmd.kind) {
     case CMD_PLACE_BUILDING: {
-      if (!inMapBounds(state, cmd.tileX, cmd.tileY)) return;
       const requestedId = cmd.arg0 === BUILDING_NONE ? BUILDING_WALL : cmd.arg0;
       const def = getBuildingDef(requestedId);
-      if (!def.placeable) return;
+      const reject = validateBuildingPlacement(
+        tiles,
+        buildings,
+        width,
+        state.height,
+        state.credits,
+        config,
+        cmd.tileX,
+        cmd.tileY,
+        def.id,
+      );
+      if (reject !== 'none') return;
 
       const cell = cmd.tileY * width + cmd.tileX;
-      const tileDef = getTileDef(tiles[cell] ?? TILE_CLIFF);
-      if (!tileDef.buildable) return;
-      if ((buildings[cell] ?? BUILDING_NONE) !== BUILDING_NONE) return;
-      if (def.requiresOreTile && !tileDef.isOre) return;
-
       const cost = getBuildingBuildCost(config, def.id);
-      if (state.credits < cost) return;
-
       const rawMaxHp = getBuildingMaxHp(config, def.id);
       const clampedHp = rawMaxHp > 0xffff ? 0xffff : rawMaxHp < 1 ? 1 : rawMaxHp;
 
@@ -1953,6 +2018,11 @@ export class SwarmSim
         buildingCapacitor: state.buildingCapacitor.slice(),
         powerLinks: state.powerLinks.slice(0, state.powerLinkCount * 2),
         portalCoords: state.portalCoords.slice(0, state.portalCount * 2),
+        portalFrontMask: state.portalFrontMask.slice(0, state.portalCount),
+        portalPaths:
+          hasStructuralChange && state.portalCount > 0
+            ? buildPortalPaths(state)
+            : null,
         coreHp: state.coreHp,
         coreMaxHp: state.coreMaxHp,
       };

@@ -179,6 +179,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       const paused = host.getTelemetry()?.paused ?? false;
       host.setPaused(!paused);
     },
+    onPlacementFeedback(feedback) {
+      hudRef?.setPlacementFeedback(feedback);
+    },
   });
 
   const startSession = (presetId: number, seed: number): void => {
@@ -192,8 +195,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     pendingWorldDelta = null;
 
     hud.showError(null);
+    hud.setPlacementFeedback(null);
     hud.resetMatchOverlay();
-    renderer.setSessionLimits(currentConfig.maxUnits, currentConfig.wallMaxHp);
+    renderer.setSessionConfig(currentConfig);
     host.init(currentSeed, currentConfig, { clockMode: 'local', paused: false });
   };
 
@@ -359,6 +363,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       matchDurationTicks: latestHud.matchDurationTicks,
       nextWaveTick: latestHud.nextWaveTick,
       nextBurstTick: latestHud.nextBurstTick,
+      nextBurstIndex: latestHud.nextBurstIndex,
       rootHash: latestRootHash,
       telemetry: host.getTelemetry(),
     });

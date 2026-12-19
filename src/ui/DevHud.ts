@@ -1,5 +1,8 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
-import type { PaintToolMode } from '../game/render/pixiRenderer.ts';
+import type {
+  PaintToolMode,
+  PlacementFeedbackState,
+} from '../game/render/pixiRenderer.ts';
 import { BUILDING_THEMES } from '../game/render/theme.ts';
 import {
   BUILDING_DEFS,
@@ -14,11 +17,12 @@ import {
   TILE_ORE,
   TILE_ORE_RICH,
   WAVE_PHASE_COUNT,
+  WAVE_SPAWN_BURSTS,
   formatMatchClock,
-  getNextWavePhaseStartTick,
+  formatWaveBurstForecast,
   getTurretDef,
   getWavePhaseById,
-  getWavePhaseForTick,
+  isWaveBurstTelegraphed,
 } from '../game/sim/config.ts';
 import type { MatchStatus, PlaceableBuildingId, PresetId } from '../game/sim/config.ts';
 
@@ -73,6 +77,7 @@ export interface DevHudSnapshot {
   readonly matchDurationTicks: number;
   readonly nextWaveTick: number;
   readonly nextBurstTick: number;
+  readonly nextBurstIndex: number;
   readonly rootHash: number;
   readonly telemetry: WorkerTelemetry | null;
 }
@@ -222,6 +227,7 @@ export class DevHud {
   private readonly waveTimerVal: HTMLSpanElement;
   private readonly waveCountdownVal: HTMLSpanElement;
   private readonly waveProgressFill: HTMLDivElement;
+  private readonly placementBadge: HTMLDivElement;
   private readonly errorBanner: HTMLDivElement;
 
   private readonly devToggleBtn: HTMLButtonElement;
@@ -287,6 +293,8 @@ export class DevHud {
   private prevHotbarBuildingId: PlaceableBuildingId | null = null;
   private prevHotbarCredits = -1;
   private prevPaused: boolean | null = null;
+  private lastPlacementPulseSeq = 0;
+  private placementPulseTimerId: number | null = null;
   private disposed = false;
 
   public constructor(hostElement: HTMLElement, callbacks: DevHudCallbacks) {
@@ -319,11 +327,15 @@ export class DevHud {
       'pf-wave-timer',
       `0:00 / ${formatMatchClock(MATCH_CONFIG.durationTicks)}`,
     );
+    const initialBurst = WAVE_SPAWN_BURSTS[0];
     this.waveCountdownVal = createEl(
       'span',
       'pf-wave-countdown',
-      `Scout in ${formatMatchClock(getNextWavePhaseStartTick(0))}`,
+      initialBurst !== undefined
+        ? formatWaveBurstForecast(initialBurst, initialBurst.triggerTick)
+        : `Hold ${formatMatchClock(MATCH_CONFIG.durationTicks)}`,
     );
+    this.waveCountdownVal.dataset['urgent'] = 'false';
     waveHeader.append(this.waveBadge, this.waveTimerVal, this.waveCountdownVal);
 
     const waveProgress = createEl('div', 'pf-wave-progress');
@@ -495,7 +507,17 @@ export class DevHud {
     this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap);
     topStack.append(topBar, this.devDrawer);
 
-    // --- Bottom Accessible Build Hotbar (`role="toolbar"`) ---
+    // --- Bottom stack: non-blocking placement reason badge + accessible Build Hotbar ---
+    const bottomStack = createEl('div', 'pf-bottom-stack');
+
+    this.placementBadge = createEl('div', 'pf-placement-badge');
+    this.placementBadge.setAttribute('role', 'status');
+    this.placementBadge.setAttribute('aria-live', 'polite');
+    this.placementBadge.setAttribute('aria-atomic', 'true');
+    this.placementBadge.dataset['visible'] = 'false';
+    this.placementBadge.dataset['tone'] = 'error';
+    this.placementBadge.dataset['pulse'] = 'false';
+
     const hotbarDock = createEl('section', 'pf-panel pf-hotbar-dock');
     hotbarDock.setAttribute('aria-label', 'Build hotbar');
 
@@ -584,13 +606,20 @@ export class DevHud {
     toolbar.append(infraGroup, sep1, turretGroup, sep2, toolGroup);
     installToolbarFocusFallback(toolbar, toolbarItems);
 
-    const hint = createEl(
-      'div',
-      'pf-hint',
-      'WASD / Arrows: Pan · Wheel / Pinch: Zoom · 1-8: Build · X / RMB: Erase · Space: Pause · `: Dev',
-    );
+    const hint = createEl('div', 'pf-hint');
+    const appendHintSegment = (keyText: string, labelText: string, isLast = false): void => {
+      const kbd = createEl('kbd', 'pf-kbd', keyText);
+      hint.append(kbd, document.createTextNode(isLast ? ` ${labelText}` : ` ${labelText} · `));
+    };
+    appendHintSegment('WASD / Arrows', 'Pan');
+    appendHintSegment('Wheel / Pinch', 'Zoom');
+    appendHintSegment('1–8', 'Build');
+    appendHintSegment('X / RMB', 'Erase');
+    appendHintSegment('Space', 'Pause');
+    appendHintSegment('`', 'Dev', true);
 
     hotbarDock.append(toolbar, hint);
+    bottomStack.append(this.placementBadge, hotbarDock);
 
     // --- Native Modal <dialog> for Victory / Defeat Flow ---
     this.matchDialog = createEl('dialog', 'pf-match-dialog');
@@ -643,7 +672,7 @@ export class DevHud {
       actionsForm,
     );
 
-    this.layer.append(topStack, hotbarDock, this.matchDialog);
+    this.layer.append(topStack, bottomStack, this.matchDialog);
     this.hostElement.appendChild(this.layer);
     this.syncSliderCssVars();
     this.bindEvents();
@@ -685,6 +714,37 @@ export class DevHud {
     }
     this.errorBanner.textContent = `Worker error: ${message}`;
     this.errorBanner.dataset['visible'] = 'true';
+  }
+
+  public setPlacementFeedback(feedback: PlacementFeedbackState | null): void {
+    if (this.disposed) return;
+    if (feedback === null || feedback.message.length === 0 || this.matchDialog.open) {
+      setDataIfChanged(this.placementBadge, 'visible', 'false');
+      setDataIfChanged(this.placementBadge, 'pulse', 'false');
+      setTextIfChanged(this.placementBadge, '');
+      return;
+    }
+    setTextIfChanged(this.placementBadge, feedback.message);
+    setDataIfChanged(this.placementBadge, 'tone', feedback.tone);
+    setDataIfChanged(this.placementBadge, 'visible', 'true');
+
+    if (feedback.pulseSeq !== this.lastPlacementPulseSeq) {
+      this.lastPlacementPulseSeq = feedback.pulseSeq;
+      if (this.placementPulseTimerId !== null) {
+        window.clearTimeout(this.placementPulseTimerId);
+        this.placementPulseTimerId = null;
+      }
+      this.placementBadge.dataset['pulse'] = 'false';
+      // Restart CSS pulse cleanly on repeated rejected clicks
+      void this.placementBadge.offsetWidth;
+      this.placementBadge.dataset['pulse'] = 'true';
+      this.placementPulseTimerId = window.setTimeout(() => {
+        this.placementPulseTimerId = null;
+        if (!this.disposed) {
+          this.placementBadge.dataset['pulse'] = 'false';
+        }
+      }, 280);
+    }
   }
 
   public update(snapshot: DevHudSnapshot): void {
@@ -749,18 +809,31 @@ export class DevHud {
     }
 
     let countdownText: string;
+    let countdownUrgent = false;
     if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
       countdownText = 'Core Held!';
     } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
       countdownText = 'Core Breached';
-    } else if (snapshot.nextWaveTick > tick && phaseDef.id < snapshot.waveCount) {
-      const nextPhase = getWavePhaseForTick(snapshot.nextWaveTick);
-      countdownText = `${nextPhase.label} in ${formatMatchClock(snapshot.nextWaveTick - tick)}`;
+    } else if (snapshot.nextBurstIndex >= 0) {
+      const nextBurst = WAVE_SPAWN_BURSTS[snapshot.nextBurstIndex];
+      if (nextBurst !== undefined) {
+        const ticksRemaining = Math.max(0, nextBurst.triggerTick - tick);
+        countdownText = formatWaveBurstForecast(nextBurst, ticksRemaining);
+        countdownUrgent = isWaveBurstTelegraphed(nextBurst, tick);
+      } else {
+        const remaining = Math.max(0, durationTicks - tick);
+        countdownText = `Hold ${formatMatchClock(remaining)}`;
+      }
     } else {
       const remaining = Math.max(0, durationTicks - tick);
       countdownText = `Hold ${formatMatchClock(remaining)}`;
     }
     setTextIfChanged(this.waveCountdownVal, countdownText);
+    setDataIfChanged(
+      this.waveCountdownVal,
+      'urgent',
+      countdownUrgent ? 'true' : 'false',
+    );
 
     const totalPowerNodes =
       snapshot.poweredBuildings +
@@ -913,6 +986,10 @@ export class DevHud {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.placementPulseTimerId !== null) {
+      window.clearTimeout(this.placementPulseTimerId);
+      this.placementPulseTimerId = null;
+    }
     if (this.matchDialog.open) {
       this.matchDialog.close();
     }

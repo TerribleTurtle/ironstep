@@ -22,21 +22,28 @@ import {
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
   FX_KIND_IDS,
+  MATCH_STATUS_ACTIVE,
+  MATCH_STATUS_DEFEAT,
+  PORTAL_FRONT_MASK_NORTH,
   TILE_IDS,
   UNIT_KIND_COUNT,
   UNIT_KIND_IDS,
 } from '../sim/config.ts';
 import {
   TILE_PX,
+  computeOffscreenEdgeArrow,
   createArchetypeAtlasTextures,
   createMultiArchetypeParticleContainers,
   createPreallocatedParticleContainer,
+  resolveTelegraphedPortalMask,
   shouldUploadBuildingsNow,
 } from './pixiRenderer.ts';
 import {
   BUILDING_THEMES,
+  CURSOR_THEME,
   FX_THEMES,
   RENDER_TIMING,
+  TELEGRAPH_THEME,
   TILE_THEMES,
   UNIT_ARCHETYPE_THEMES,
   UNIT_ATLAS_THEME,
@@ -44,6 +51,7 @@ import {
   getFxTheme,
   getTileTheme,
   getUnitArchetypeTheme,
+  hexColorToNumber,
 } from './theme.ts';
 
 describe('PixiJS v8 ParticleContainer pool initialization', () => {
@@ -337,5 +345,42 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(shouldUploadBuildingsNow(false, 100 + minMs - 1, 100, minMs)).toBe(false);
     // Once throttle window elapses, pending damage redraw flushes cleanly
     expect(shouldUploadBuildingsNow(false, 100 + minMs, 100, minMs)).toBe(true);
+  });
+
+  it('resolves telegraphed portal masks inside the 15s lead window and projects off-screen edge arrows cleanly', () => {
+    // Burst 0 is tick 600, NORTH front, 300-tick (15s) telegraph lead
+    expect(resolveTelegraphedPortalMask(0, 299, MATCH_STATUS_ACTIVE)).toBe(0);
+    expect(resolveTelegraphedPortalMask(0, 300, MATCH_STATUS_ACTIVE)).toBe(
+      PORTAL_FRONT_MASK_NORTH,
+    );
+    expect(resolveTelegraphedPortalMask(0, 599, MATCH_STATUS_ACTIVE)).toBe(
+      PORTAL_FRONT_MASK_NORTH,
+    );
+    expect(resolveTelegraphedPortalMask(0, 500, MATCH_STATUS_DEFEAT)).toBe(0);
+    expect(resolveTelegraphedPortalMask(-1, 500, MATCH_STATUS_ACTIVE)).toBe(0);
+
+    // Camera zoomed in at map center (640, 640) on 1280x720 viewport
+    const cam: CameraState = { camX: 640, camY: 640, zoom: 2.0 };
+    // On-screen point returns null (no edge arrow needed)
+    expect(computeOffscreenEdgeArrow(640, 640, cam, 1280, 720)).toBeNull();
+
+    // Off-screen North portal at (640, 64) clamps to top inset margin pointing up (-PI/2)
+    const northArrow = computeOffscreenEdgeArrow(640, 64, cam, 1280, 720);
+    expect(northArrow).not.toBeNull();
+    expect(northArrow?.x).toBeCloseTo(640, 3);
+    expect(northArrow?.y).toBeCloseTo(TELEGRAPH_THEME.edgeArrowMarginTop, 3);
+    expect(northArrow?.angleRad).toBeCloseTo(-Math.PI / 2, 4);
+
+    // Off-screen East portal at (1216, 640) clamps to right inset margin pointing right (0)
+    const eastArrow = computeOffscreenEdgeArrow(1216, 640, cam, 1280, 720);
+    expect(eastArrow).not.toBeNull();
+    expect(eastArrow?.x).toBeCloseTo(1280 - TELEGRAPH_THEME.edgeArrowMarginX, 3);
+    expect(eastArrow?.y).toBeCloseTo(360, 3);
+    expect(eastArrow?.angleRad).toBeCloseTo(0, 4);
+
+    // Theme color helper & Wave 2.2b cursor constants sanity
+    expect(hexColorToNumber('#38bdf8')).toBe(0x38bdf8);
+    expect(CURSOR_THEME.placeUnpoweredColor).toBe(0xf59e0b);
+    expect(TELEGRAPH_THEME.activeRingColor).toBe(0xf43f5e);
   });
 });
