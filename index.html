@@ -8,12 +8,12 @@
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0f17'/%3E%3Crect x='4' y='4' width='24' height='24' rx='4' fill='%23082f49'/%3E%3Crect x='7' y='7' width='18' height='18' rx='2' fill='%230ea5e9'/%3E%3Crect x='11' y='11' width='10' height='10' rx='1' fill='%23bae6fd'/%3E%3C/svg%3E"
     />
-    <title>Pylon Fall — Deterministic Swarm Sandbox</title>
+    <title>Pylon Fall — Co-op Swarm Defense</title>
     <style>
       :root {
         color-scheme: dark;
         --bg: #0b0f17;
-        --panel-bg: rgba(13, 19, 30, 0.86);
+        --panel-bg: rgba(13, 19, 30, 0.88);
         --panel-border: rgba(148, 163, 184, 0.22);
         --text-primary: #f1f5f9;
         --text-muted: #94a3b8;
@@ -22,8 +22,9 @@
         --warn: #f59e0b;
         --danger: #f43f5e;
         --ok: #22c55e;
-        --surface: rgba(30, 41, 59, 0.85);
-        --surface-hover: rgba(51, 65, 85, 0.95);
+        --probe: #d946ef;
+        --surface: rgba(30, 41, 59, 0.86);
+        --surface-hover: rgba(51, 65, 85, 0.96);
         font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
           Roboto, sans-serif;
       }
@@ -70,8 +71,17 @@
         display: flex;
         flex-direction: column;
         justify-content: space-between;
-        padding: 12px;
-        gap: 12px;
+        padding: 10px 12px;
+        gap: 10px;
+      }
+
+      .pf-top-stack {
+        pointer-events: none;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+        max-width: min(1240px, 100%);
       }
 
       .pf-panel {
@@ -86,16 +96,24 @@
       .pf-top-bar {
         display: flex;
         flex-direction: column;
-        gap: 8px;
-        padding: 10px 12px;
-        max-width: min(1180px, 100%);
+        gap: 6px;
+        padding: 8px 12px;
+        width: 100%;
       }
 
       .pf-row {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
-        gap: 8px;
+        gap: 8px 10px;
+      }
+
+      .pf-match-row {
+        justify-content: space-between;
+      }
+
+      .pf-identity-group {
+        gap: 6px;
       }
 
       .pf-brand {
@@ -124,22 +142,103 @@
         color: #fde68a;
       }
 
-      .pf-pill[data-state='rewind'] {
+      .pf-pill[data-state='rewind'],
+      .pf-pill[data-state='defeat'] {
         background: rgba(244, 63, 94, 0.18);
-        border-color: rgba(244, 63, 94, 0.5);
+        border-color: rgba(244, 63, 94, 0.52);
         color: #fecdd3;
       }
 
-      .pf-pill[data-state='live'] {
+      .pf-pill[data-state='live'],
+      .pf-pill[data-state='victory'] {
         background: rgba(34, 197, 94, 0.16);
-        border-color: rgba(34, 197, 94, 0.45);
+        border-color: rgba(34, 197, 94, 0.48);
         color: #bbf7d0;
+      }
+
+      /* --- Wave Phase & 5:00 Timer --- */
+      .pf-wave-cluster {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-inline-size: 240px;
+      }
+
+      .pf-wave-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .pf-wave-badge {
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        padding: 2px 7px;
+        border-radius: 6px;
+        border: 1px solid rgba(56, 189, 248, 0.4);
+        background: rgba(56, 189, 248, 0.14);
+        color: #e0f2fe;
+        user-select: none;
+      }
+
+      .pf-wave-badge[data-phase='scout'] {
+        border-color: rgba(245, 158, 11, 0.5);
+        background: rgba(245, 158, 11, 0.16);
+        color: #fde68a;
+      }
+
+      .pf-wave-badge[data-phase='armored'] {
+        border-color: rgba(249, 115, 22, 0.55);
+        background: rgba(249, 115, 22, 0.18);
+        color: #fed7aa;
+      }
+
+      .pf-wave-badge[data-phase='probe'] {
+        border-color: rgba(217, 70, 239, 0.55);
+        background: rgba(217, 70, 239, 0.18);
+        color: #f5d0fe;
+      }
+
+      .pf-wave-badge[data-phase='climax'] {
+        border-color: rgba(244, 63, 94, 0.6);
+        background: rgba(244, 63, 94, 0.22);
+        color: #fecdd3;
+      }
+
+      .pf-wave-timer {
+        font-weight: 700;
+        color: var(--text-primary);
+      }
+
+      .pf-wave-countdown {
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+
+      .pf-wave-progress {
+        block-size: 4px;
+        inline-size: 100%;
+        border-radius: 999px;
+        background: rgba(51, 65, 85, 0.9);
+        overflow: hidden;
+      }
+
+      .pf-wave-progress-fill {
+        block-size: 100%;
+        inline-size: 0%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--accent), var(--warn), var(--danger));
       }
 
       .pf-metrics {
         display: flex;
         flex-wrap: wrap;
-        gap: 10px 14px;
+        gap: 8px 13px;
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         font-size: 12px;
         font-variant-numeric: tabular-nums;
@@ -162,10 +261,14 @@
         font-weight: 600;
       }
 
+      .pf-metric-value[data-critical='true'] {
+        color: var(--danger);
+      }
+
       .pf-divider {
-        width: 1px;
-        height: 18px;
-        background: var(--panel-border);
+        inline-size: 1px;
+        block-size: 20px;
+        border-inline-start: 1px solid var(--panel-border);
       }
 
       .pf-btn-group {
@@ -177,22 +280,54 @@
 
       .pf-btn {
         appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        min-inline-size: 28px;
+        min-block-size: 28px;
         border: 1px solid var(--panel-border);
         background: var(--surface);
         color: var(--text-primary);
         font-family: inherit;
         font-size: 11px;
         font-weight: 600;
-        padding: 4px 8px;
+        padding: 4px 9px;
         border-radius: 6px;
         cursor: pointer;
         user-select: none;
-        transition: background-color 120ms ease, border-color 120ms ease;
       }
 
-      .pf-btn:hover:not(:disabled) {
-        background: var(--surface-hover);
-        border-color: rgba(148, 163, 184, 0.48);
+      @media (prefers-reduced-motion: no-preference) {
+        .pf-btn {
+          transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+        }
+      }
+
+      @media (hover: hover) {
+        .pf-btn:hover:not(:disabled) {
+          background: var(--surface-hover);
+          border-color: rgba(148, 163, 184, 0.5);
+        }
+
+        .pf-btn-accent:hover:not(:disabled) {
+          background: rgba(14, 165, 233, 0.36);
+        }
+
+        .pf-btn-warn:hover:not(:disabled) {
+          background: rgba(245, 158, 11, 0.34);
+        }
+
+        .pf-btn-danger:hover:not(:disabled) {
+          background: rgba(244, 63, 94, 0.3);
+        }
+      }
+
+      @media (pointer: coarse) {
+        .pf-btn {
+          min-inline-size: 40px;
+          min-block-size: 38px;
+        }
       }
 
       .pf-btn:focus-visible {
@@ -205,10 +340,12 @@
         cursor: not-allowed;
       }
 
-      .pf-btn[aria-pressed='true'] {
-        background: rgba(14, 165, 233, 0.25);
+      .pf-btn[aria-pressed='true'],
+      .pf-dev-toggle[aria-expanded='true'] {
+        background: rgba(14, 165, 233, 0.28);
         border-color: var(--accent);
         color: #e0f2fe;
+        box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
       }
 
       .pf-btn-accent {
@@ -217,18 +354,10 @@
         color: #e0f2fe;
       }
 
-      .pf-btn-accent:hover:not(:disabled) {
-        background: rgba(14, 165, 233, 0.36);
-      }
-
       .pf-btn-warn {
         background: rgba(245, 158, 11, 0.2);
         border-color: rgba(245, 158, 11, 0.55);
         color: #fef3c7;
-      }
-
-      .pf-btn-warn:hover:not(:disabled) {
-        background: rgba(245, 158, 11, 0.34);
       }
 
       .pf-btn-danger {
@@ -237,18 +366,25 @@
         color: #ffe4e6;
       }
 
-      .pf-btn-danger:hover:not(:disabled) {
-        background: rgba(244, 63, 94, 0.3);
+      /* --- Collapsible Dev Telemetry & Rewind Drawer --- */
+      .pf-dev-drawer {
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 12px;
+        width: min(980px, 100%);
       }
 
-      .pf-timeline-dock {
-        padding: 10px 14px;
+      .pf-dev-drawer[data-open='true'] {
+        display: flex;
+      }
+
+      .pf-timeline-section {
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        max-width: 980px;
-        width: 100%;
-        align-self: center;
+        gap: 4px;
+        padding-top: 6px;
+        border-top: 1px solid var(--panel-border);
       }
 
       .pf-timeline-header {
@@ -361,10 +497,59 @@
         outline-offset: 3px;
       }
 
+      /* --- Bottom Build Hotbar --- */
+      .pf-hotbar-dock {
+        padding: 8px 12px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        max-width: min(1160px, 100%);
+        align-self: center;
+      }
+
+      .pf-hotbar-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 6px 8px;
+      }
+
+      .pf-hotbar-btn {
+        min-block-size: 32px;
+        padding: 5px 9px;
+      }
+
+      .pf-hotbar-btn[data-affordable='false'] {
+        opacity: 0.58;
+      }
+
+      .pf-hotbar-swatch {
+        display: inline-block;
+        inline-size: 9px;
+        block-size: 9px;
+        border-radius: 2px;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        flex-shrink: 0;
+      }
+
+      .pf-hotbar-cost {
+        color: var(--text-muted);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .pf-hotbar-btn[aria-pressed='true'] .pf-hotbar-cost {
+        color: #bae6fd;
+      }
+
       .pf-hint {
         font-size: 11px;
         color: var(--text-muted);
         user-select: none;
+        text-align: center;
       }
 
       .pf-error-banner {
@@ -379,6 +564,119 @@
 
       .pf-error-banner[data-visible='true'] {
         display: block;
+      }
+
+      /* --- Native Victory / Defeat Modal Dialog --- */
+      .pf-match-dialog {
+        pointer-events: auto;
+        padding: 24px 28px;
+        max-inline-size: min(460px, calc(100vw - 32px));
+        inline-size: 100%;
+        border-radius: 14px;
+        border: 1px solid var(--panel-border);
+        background: rgba(11, 17, 29, 0.96);
+        color: var(--text-primary);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+      }
+
+      .pf-match-dialog[open] {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .pf-match-dialog:modal {
+        overscroll-behavior: contain;
+      }
+
+      .pf-match-dialog::backdrop {
+        background: rgba(4, 8, 16, 0.72);
+        backdrop-filter: blur(4px);
+        overflow: hidden;
+        overscroll-behavior: contain;
+      }
+
+      .pf-match-dialog[data-outcome='victory'] {
+        border-color: rgba(34, 197, 94, 0.55);
+      }
+
+      .pf-match-dialog[data-outcome='defeat'] {
+        border-color: rgba(244, 63, 94, 0.55);
+      }
+
+      .pf-match-title {
+        margin: 0;
+        font-size: 28px;
+        letter-spacing: 0.08em;
+        line-height: 1.1;
+      }
+
+      .pf-match-dialog[data-outcome='victory'] .pf-match-title {
+        color: var(--ok);
+      }
+
+      .pf-match-dialog[data-outcome='defeat'] .pf-match-title {
+        color: var(--danger);
+      }
+
+      .pf-match-subtitle {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.45;
+        color: var(--text-muted);
+      }
+
+      .pf-match-stats {
+        margin: 0;
+        padding: 12px 14px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid var(--panel-border);
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px 16px;
+      }
+
+      .pf-match-stat {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .pf-match-stat-label {
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+
+      .pf-match-stat-value {
+        margin: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 14px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        color: var(--text-primary);
+      }
+
+      .pf-match-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 4px;
+      }
+
+      .pf-match-btn {
+        flex: 1 1 auto;
+        min-block-size: 36px;
+        font-size: 12px;
+        padding: 8px 14px;
+      }
+
+      @media (forced-colors: active) {
+        .pf-btn[aria-pressed='true'],
+        .pf-dev-toggle[aria-expanded='true'] {
+          border-color: Highlight;
+          color: ButtonText;
+        }
       }
     </style>
   </head>

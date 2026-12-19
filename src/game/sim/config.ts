@@ -4,7 +4,7 @@ import {
   COST_OPEN,
   COST_WALL,
 } from '../../engine/sim/flowField.ts';
-import { Q10_SCALE } from '../../engine/sim/types.ts';
+import { Q10_SCALE, SIM_TICK_HZ } from '../../engine/sim/types.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../../engine/sim/types.ts';
 
 export const SIM_VERSION = '0.2.0' as const;
@@ -762,6 +762,336 @@ export const SPAWN_CONFIG = {
   tileJitterMaxQ10: 255,
 } as const;
 
+export const SPAWN_FRONT_ALL = 0 as const;
+export const SPAWN_FRONT_NORTH = 1 as const;
+export const SPAWN_FRONT_EAST = 2 as const;
+export const SPAWN_FRONT_SOUTH = 3 as const;
+export const SPAWN_FRONT_WEST = 4 as const;
+export const SPAWN_FRONT_EAST_WEST = 5 as const;
+export const SPAWN_FRONT_NORTH_SOUTH = 6 as const;
+
+export type SpawnFrontId =
+  | typeof SPAWN_FRONT_ALL
+  | typeof SPAWN_FRONT_NORTH
+  | typeof SPAWN_FRONT_EAST
+  | typeof SPAWN_FRONT_SOUTH
+  | typeof SPAWN_FRONT_WEST
+  | typeof SPAWN_FRONT_EAST_WEST
+  | typeof SPAWN_FRONT_NORTH_SOUTH;
+
+/** Perimeter edge indices (0=North, 1=East, 2=South, 3=West) for each spawn front. */
+export const SPAWN_FRONT_EDGES = {
+  [SPAWN_FRONT_ALL]: [0, 1, 2, 3],
+  [SPAWN_FRONT_NORTH]: [0],
+  [SPAWN_FRONT_EAST]: [1],
+  [SPAWN_FRONT_SOUTH]: [2],
+  [SPAWN_FRONT_WEST]: [3],
+  [SPAWN_FRONT_EAST_WEST]: [1, 3],
+  [SPAWN_FRONT_NORTH_SOUTH]: [0, 2],
+} as const satisfies Record<SpawnFrontId, readonly number[]>;
+
+export const MATCH_STATUS_ACTIVE = 0 as const;
+export const MATCH_STATUS_VICTORY = 1 as const;
+export const MATCH_STATUS_DEFEAT = 2 as const;
+
+export type MatchStatus =
+  | typeof MATCH_STATUS_ACTIVE
+  | typeof MATCH_STATUS_VICTORY
+  | typeof MATCH_STATUS_DEFEAT;
+
+export const MATCH_CONFIG = {
+  /** Standard 5-minute vertical-slice match length (300 s * 20 Hz = 6,000 ticks). */
+  durationTicks: 300 * SIM_TICK_HZ,
+  /** Default rewind window offered on the defeat overlay (15 s * 20 Hz = 300 ticks). */
+  rewindRetryOffsetTicks: 15 * SIM_TICK_HZ,
+  secondsPerMinute: 60,
+  doubleDigitThreshold: 10,
+} as const;
+
+export type WavePhaseId = 1 | 2 | 3 | 4 | 5;
+export type WavePhaseKey = 'calm' | 'scout' | 'armored' | 'probe' | 'climax';
+
+export interface WaveSpawnGroup {
+  readonly unitKind: UnitKindId;
+  readonly count: number;
+}
+
+export interface WaveBurstDef {
+  readonly phaseId: WavePhaseId;
+  readonly triggerTick: number;
+  readonly front: SpawnFrontId;
+  readonly groups: readonly WaveSpawnGroup[];
+}
+
+export interface WavePhaseDef {
+  readonly id: WavePhaseId;
+  readonly key: WavePhaseKey;
+  readonly label: string;
+  readonly summary: string;
+  readonly startTick: number;
+  readonly endTick: number;
+  readonly bursts: readonly WaveBurstDef[];
+}
+
+/**
+ * Declarative 5-minute (6,000-tick @ 20 Hz) wave schedule:
+ *   0:00-0:45 Calm            -> build economy, relay pylons, and opening defenses
+ *   0:45-2:15 Scout           -> escalating perimeter probes across rotating fronts
+ *   2:15-3:45 Armored         -> heavy Armored Wall-Breakers pushing perimeter choke points
+ *   3:45-4:30 Two-Front Probe -> dual opposite-front Runner + Swarmer strikes testing relays
+ *   4:30-5:00 Climax          -> all-front mega-swarm surge to the 5:00 victory line
+ */
+export const WAVE_PHASE_DEFS = [
+  {
+    id: 1,
+    key: 'calm',
+    label: 'Calm',
+    summary: 'Build Extractors, Relay Pylons, and opening defenses.',
+    startTick: 0,
+    endTick: 900,
+    bursts: [],
+  },
+  {
+    id: 2,
+    key: 'scout',
+    label: 'Scout',
+    summary: 'Swarmers and fast Runners probing rotating perimeter edges.',
+    startTick: 900,
+    endTick: 2700,
+    bursts: [
+      {
+        phaseId: 2,
+        triggerTick: 900,
+        front: SPAWN_FRONT_NORTH,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 36 },
+          { unitKind: UNIT_KIND_RUNNER, count: 6 },
+        ],
+      },
+      {
+        phaseId: 2,
+        triggerTick: 1350,
+        front: SPAWN_FRONT_EAST,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 48 },
+          { unitKind: UNIT_KIND_RUNNER, count: 10 },
+        ],
+      },
+      {
+        phaseId: 2,
+        triggerTick: 1800,
+        front: SPAWN_FRONT_SOUTH,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 64 },
+          { unitKind: UNIT_KIND_BREAKER, count: 6 },
+          { unitKind: UNIT_KIND_RUNNER, count: 12 },
+        ],
+      },
+      {
+        phaseId: 2,
+        triggerTick: 2250,
+        front: SPAWN_FRONT_WEST,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 80 },
+          { unitKind: UNIT_KIND_BREAKER, count: 10 },
+          { unitKind: UNIT_KIND_RUNNER, count: 16 },
+        ],
+      },
+    ],
+  },
+  {
+    id: 3,
+    key: 'armored',
+    label: 'Armored',
+    summary: 'Armored Wall-Breakers pushing perimeter fortifications.',
+    startTick: 2700,
+    endTick: 4500,
+    bursts: [
+      {
+        phaseId: 3,
+        triggerTick: 2700,
+        front: SPAWN_FRONT_NORTH,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 70 },
+          { unitKind: UNIT_KIND_BREAKER, count: 24 },
+          { unitKind: UNIT_KIND_RUNNER, count: 12 },
+        ],
+      },
+      {
+        phaseId: 3,
+        triggerTick: 3150,
+        front: SPAWN_FRONT_WEST,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 90 },
+          { unitKind: UNIT_KIND_BREAKER, count: 32 },
+          { unitKind: UNIT_KIND_RUNNER, count: 16 },
+        ],
+      },
+      {
+        phaseId: 3,
+        triggerTick: 3600,
+        front: SPAWN_FRONT_SOUTH,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 110 },
+          { unitKind: UNIT_KIND_BREAKER, count: 40 },
+          { unitKind: UNIT_KIND_RUNNER, count: 20 },
+        ],
+      },
+      {
+        phaseId: 3,
+        triggerTick: 4050,
+        front: SPAWN_FRONT_EAST,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 120 },
+          { unitKind: UNIT_KIND_BREAKER, count: 48 },
+          { unitKind: UNIT_KIND_RUNNER, count: 24 },
+        ],
+      },
+    ],
+  },
+  {
+    id: 4,
+    key: 'probe',
+    label: 'Two-Front Probe',
+    summary: 'Simultaneous dual-front Runner and Swarmer strikes targeting relays.',
+    startTick: 4500,
+    endTick: 5400,
+    bursts: [
+      {
+        phaseId: 4,
+        triggerTick: 4500,
+        front: SPAWN_FRONT_EAST_WEST,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 140 },
+          { unitKind: UNIT_KIND_BREAKER, count: 24 },
+          { unitKind: UNIT_KIND_RUNNER, count: 60 },
+        ],
+      },
+      {
+        phaseId: 4,
+        triggerTick: 4800,
+        front: SPAWN_FRONT_NORTH_SOUTH,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 160 },
+          { unitKind: UNIT_KIND_BREAKER, count: 30 },
+          { unitKind: UNIT_KIND_RUNNER, count: 72 },
+        ],
+      },
+      {
+        phaseId: 4,
+        triggerTick: 5100,
+        front: SPAWN_FRONT_EAST_WEST,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 180 },
+          { unitKind: UNIT_KIND_BREAKER, count: 36 },
+          { unitKind: UNIT_KIND_RUNNER, count: 80 },
+        ],
+      },
+    ],
+  },
+  {
+    id: 5,
+    key: 'climax',
+    label: 'Climax',
+    summary: 'All-front mega-swarm surge — hold the Core until 5:00.',
+    startTick: 5400,
+    endTick: MATCH_CONFIG.durationTicks,
+    bursts: [
+      {
+        phaseId: 5,
+        triggerTick: 5400,
+        front: SPAWN_FRONT_ALL,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 320 },
+          { unitKind: UNIT_KIND_BREAKER, count: 64 },
+          { unitKind: UNIT_KIND_RUNNER, count: 96 },
+        ],
+      },
+      {
+        phaseId: 5,
+        triggerTick: 5600,
+        front: SPAWN_FRONT_ALL,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 420 },
+          { unitKind: UNIT_KIND_BREAKER, count: 80 },
+          { unitKind: UNIT_KIND_RUNNER, count: 110 },
+        ],
+      },
+      {
+        phaseId: 5,
+        triggerTick: 5800,
+        front: SPAWN_FRONT_ALL,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 560 },
+          { unitKind: UNIT_KIND_BREAKER, count: 100 },
+          { unitKind: UNIT_KIND_RUNNER, count: 140 },
+        ],
+      },
+      {
+        phaseId: 5,
+        triggerTick: 5920,
+        front: SPAWN_FRONT_ALL,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 360 },
+          { unitKind: UNIT_KIND_BREAKER, count: 60 },
+          { unitKind: UNIT_KIND_RUNNER, count: 80 },
+        ],
+      },
+    ],
+  },
+] as const satisfies readonly WavePhaseDef[];
+
+export const WAVE_PHASE_COUNT: number = WAVE_PHASE_DEFS.length;
+
+/** Canonical flattened spawn-burst schedule in ascending triggerTick order for 0-GC O(1) stepping. */
+export const WAVE_SPAWN_BURSTS: readonly WaveBurstDef[] = Object.freeze(
+  WAVE_PHASE_DEFS.flatMap((phase: WavePhaseDef): readonly WaveBurstDef[] => phase.bursts),
+);
+
+export function getWavePhaseById(phaseId: number): WavePhaseDef {
+  const idx = phaseId - 1;
+  if (idx >= 0 && idx < WAVE_PHASE_DEFS.length) {
+    const found = WAVE_PHASE_DEFS[idx];
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return WAVE_PHASE_DEFS[0];
+}
+
+export function getWavePhaseForTick(tick: number): WavePhaseDef {
+  const clamped = tick < 0 ? 0 : tick;
+  for (let i = WAVE_PHASE_DEFS.length - 1; i >= 0; i--) {
+    const phase = WAVE_PHASE_DEFS[i];
+    if (phase !== undefined && clamped >= phase.startTick) {
+      return phase;
+    }
+  }
+  return WAVE_PHASE_DEFS[0];
+}
+
+export function getNextWavePhaseStartTick(tick: number): number {
+  const clamped = tick < 0 ? 0 : tick;
+  for (let i = 0; i < WAVE_PHASE_DEFS.length; i++) {
+    const phase = WAVE_PHASE_DEFS[i];
+    if (phase !== undefined && phase.startTick > clamped) {
+      return phase.startTick;
+    }
+  }
+  return MATCH_CONFIG.durationTicks;
+}
+
+/** Deterministic integer MM:SS clock formatter for 20 Hz simulation ticks. */
+export function formatMatchClock(ticks: number): string {
+  const safeTicks = ticks > 0 ? ticks : 0;
+  const totalSeconds = Math.trunc(safeTicks / SIM_TICK_HZ);
+  const minutes = Math.trunc(totalSeconds / MATCH_CONFIG.secondsPerMinute);
+  const seconds = totalSeconds % MATCH_CONFIG.secondsPerMinute;
+  const secStr =
+    seconds < MATCH_CONFIG.doubleDigitThreshold ? `0${seconds}` : String(seconds);
+  return `${minutes}:${secStr}`;
+}
+
 export const SIM_TUNING = {
   /** Max desired speed multiplier in Q10 (1280 = 1.25x base speed). */
   maxSpeedScaleQ10: 1280,
@@ -806,6 +1136,8 @@ export interface SwarmSimConfig extends BaseSimConfig {
   readonly unitCollisionRadiusQ10: number;
   /** Units spawned automatically around the perimeter during init(). */
   readonly initialSwarmCount: number;
+  /** Whether the 5-minute deterministic Wave Director spawns waves and checks 5:00 victory. */
+  readonly waveDirectorEnabled: boolean;
 }
 
 export interface SwarmCommand extends BaseSimCommand {
@@ -833,6 +1165,12 @@ export interface SwarmHudTelemetry {
   readonly unpoweredBuildings: number;
   readonly activeExtractors: number;
   readonly wave: number;
+  readonly waveCount: number;
+  readonly matchStatus: MatchStatus;
+  readonly matchEndTick: number;
+  readonly matchDurationTicks: number;
+  readonly nextWaveTick: number;
+  readonly nextBurstTick: number;
   readonly totalSpawned: number;
   readonly totalKilled: number;
   readonly buildingsBuilt: number;
@@ -905,6 +1243,7 @@ const SHARED_SANDBOX_DEFAULTS = {
   separationMaxNeighbors: 6,
   unitCollisionRadiusQ10: 256,
   initialSwarmCount: 0,
+  waveDirectorEnabled: true,
 } as const;
 
 export const STANDARD_CONFIG: SwarmSimConfig = Object.freeze({
@@ -972,6 +1311,9 @@ export function validateSwarmConfig(config: SwarmSimConfig): void {
   }
   if (!Number.isInteger(config.initialSwarmCount) || config.initialSwarmCount < 0) {
     throw new RangeError(`Invalid initialSwarmCount: ${config.initialSwarmCount}`);
+  }
+  if (typeof config.waveDirectorEnabled !== 'boolean') {
+    throw new RangeError(`Invalid waveDirectorEnabled: ${String(config.waveDirectorEnabled)}`);
   }
 }
 

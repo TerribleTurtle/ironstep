@@ -10,6 +10,7 @@ import { FX_STRIDE_I32, Q10_SHIFT } from '../../engine/sim/types.ts';
 import {
   BUILDING_NONE,
   COMBAT_TUNING,
+  MATCH_STATUS_ACTIVE,
   POWER_STATE_DRAINING,
   POWER_STATE_NONE,
   POWER_STATE_POWERED,
@@ -21,7 +22,7 @@ import {
   getBuildingDef,
   validateSwarmConfig,
 } from './config.ts';
-import type { SwarmSimConfig } from './config.ts';
+import type { MatchStatus, SwarmSimConfig } from './config.ts';
 
 /**
  * Authoritative deterministic state for the Swarm Sandbox simulation.
@@ -77,10 +78,13 @@ export interface SwarmState {
   coreMaxHp: number;
   topologyDirty: boolean;
 
-  // Economy & telemetry counters
+  // Economy, wave director & match status counters
   credits: number;
   incomeAccumTicks: number;
   wave: number;
+  nextWaveBurstIndex: number;
+  matchStatus: MatchStatus;
+  matchEndTick: number;
   totalSpawned: number;
   totalKilled: number;
   buildingsBuilt: number;
@@ -178,6 +182,9 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     credits: config.startingCredits | 0,
     incomeAccumTicks: 0,
     wave: 1,
+    nextWaveBurstIndex: 0,
+    matchStatus: MATCH_STATUS_ACTIVE,
+    matchEndTick: 0,
     totalSpawned: 0,
     totalKilled: 0,
     buildingsBuilt: 0,

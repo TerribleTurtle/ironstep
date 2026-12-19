@@ -43,12 +43,18 @@ import {
   CMD_SPAWN_SWARM,
   COMBAT_TUNING,
   MAP_GEN_CONFIG,
+  MATCH_CONFIG,
+  MATCH_STATUS_ACTIVE,
+  MATCH_STATUS_DEFEAT,
+  MATCH_STATUS_VICTORY,
   POWER_STATE_DRAINING,
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
   SIM_TUNING,
   SIM_VERSION,
   SPAWN_CONFIG,
+  SPAWN_FRONT_ALL,
+  SPAWN_FRONT_EDGES,
   TILE_CLIFF,
   TILE_OPEN,
   TILE_ORE,
@@ -58,21 +64,27 @@ import {
   UNIT_FLAG_NONE,
   UNIT_FLAG_SLOWED,
   UNIT_KIND_SWARMER,
+  WAVE_PHASE_COUNT,
+  WAVE_SPAWN_BURSTS,
   computeTurretHitDamage,
   computeUnitMeleeDamage,
   getBuildingBuildCost,
   getBuildingDef,
   getBuildingMaxHp,
   getBuildingRefundCredits,
+  getNextWavePhaseStartTick,
   getTurretDef,
   getUnitAttackCooldownTicks,
   getUnitAttackDamage,
   getUnitDef,
   getUnitMaxHp,
   getUnitSpeedQ10,
+  getWavePhaseForTick,
   validateSwarmConfig,
 } from './config.ts';
 import type {
+  MatchStatus,
+  SpawnFrontId,
   SwarmCommand,
   SwarmHudTelemetry,
   SwarmSimConfig,
@@ -94,10 +106,10 @@ import type { SwarmState } from './state.ts';
 
 /** Snapshot magic "PFSS" (Pylon Fall Sim Snapshot) in little-endian u32. */
 const SNAPSHOT_MAGIC = 0x53534650 as const;
-const SNAPSHOT_FORMAT_VERSION = 3 as const;
+const SNAPSHOT_FORMAT_VERSION = 4 as const;
 
 /** Number of 32-bit scalar header fields after the aligned version prefix. */
-const SNAPSHOT_SCALAR_I32_COUNT = 45 as const;
+const SNAPSHOT_SCALAR_I32_COUNT = 49 as const;
 const SNAPSHOT_WORLD_BYTES_PER_CELL = 8 as const;
 const SNAPSHOT_UNIT_BYTES = 32 as const;
 
@@ -360,12 +372,47 @@ function generateDeterministicMap(state: SwarmState): void {
   rebuildTopology(state);
 }
 
+function decodeMatchStatus(raw: number): MatchStatus {
+  if (raw === MATCH_STATUS_ACTIVE) return MATCH_STATUS_ACTIVE;
+  if (raw === MATCH_STATUS_VICTORY) return MATCH_STATUS_VICTORY;
+  if (raw === MATCH_STATUS_DEFEAT) return MATCH_STATUS_DEFEAT;
+  throw new Error(`SwarmSim.deserialize: invalid matchStatus ${raw}`);
+}
+
+function findEdgeFallbackTile(
+  state: SwarmState,
+  edge: number,
+): { readonly tx: number; readonly ty: number } | null {
+  const { width, height } = state;
+  if (edge === 0) {
+    for (let tx = 1; tx < width - 1; tx++) {
+      if (!isSolidCell(state, width + tx)) return { tx, ty: 1 };
+    }
+  } else if (edge === 1) {
+    const tx = width - 2;
+    for (let ty = 1; ty < height - 1; ty++) {
+      if (!isSolidCell(state, ty * width + tx)) return { tx, ty };
+    }
+  } else if (edge === 2) {
+    const ty = height - 2;
+    for (let tx = 1; tx < width - 1; tx++) {
+      if (!isSolidCell(state, ty * width + tx)) return { tx, ty };
+    }
+  } else {
+    for (let ty = 1; ty < height - 1; ty++) {
+      if (!isSolidCell(state, ty * width + 1)) return { tx: 1, ty };
+    }
+  }
+  return null;
+}
+
 function spawnSwarmBatch(
   state: SwarmState,
   tileX: number,
   tileY: number,
   requestedCount: number,
   rawUnitKind: number,
+  spawnFront: SpawnFrontId = SPAWN_FRONT_ALL,
 ): number {
   const remaining = state.maxUnits - state.activeUnits;
   const count = requestedCount < remaining ? requestedCount : remaining;
@@ -378,18 +425,25 @@ function spawnSwarmBatch(
   const unitKind = unitDef.id;
   const unitHp = getUnitMaxHp(config, unitKind);
   const perimeterMode = tileX < 0 || tileY < 0;
+  const frontEdges = SPAWN_FRONT_EDGES[spawnFront];
+  const frontEdgeCount = frontEdges.length;
   let spawned = 0;
 
   for (let n = 0; n < count; n++) {
     let chosenTx = -1;
     let chosenTy = -1;
+    let lastEdge = frontEdges[0] ?? 0;
 
     for (let attempt = 0; attempt < SPAWN_CONFIG.placementAttempts; attempt++) {
       let tx: number;
       let ty: number;
 
       if (perimeterMode) {
-        const edge = prng.nextInt(SPAWN_CONFIG.perimeterEdgeCount);
+        const edge =
+          frontEdgeCount === 1
+            ? (frontEdges[0] ?? 0)
+            : (frontEdges[prng.nextInt(frontEdgeCount)] ?? 0);
+        lastEdge = edge;
         const depth = prng.nextRange(
           SPAWN_CONFIG.perimeterDepthMin,
           SPAWN_CONFIG.perimeterDepthMax,
@@ -423,12 +477,20 @@ function spawnSwarmBatch(
     }
 
     if (chosenTx === -1) {
-      // Deterministic fallback along top perimeter row
-      for (let tx = 1; tx < width - 1; tx++) {
-        if (!isSolidCell(state, width + tx)) {
-          chosenTx = tx;
-          chosenTy = 1;
-          break;
+      const edgeFallback = perimeterMode
+        ? findEdgeFallbackTile(state, lastEdge)
+        : null;
+      if (edgeFallback !== null) {
+        chosenTx = edgeFallback.tx;
+        chosenTy = edgeFallback.ty;
+      } else {
+        // Deterministic fallback along top perimeter row
+        for (let tx = 1; tx < width - 1; tx++) {
+          if (!isSolidCell(state, width + tx)) {
+            chosenTx = tx;
+            chosenTy = 1;
+            break;
+          }
         }
       }
     }
@@ -454,6 +516,54 @@ function spawnSwarmBatch(
   }
 
   return spawned;
+}
+
+/**
+ * Deterministic 5-minute Wave Director driven strictly by WAVE_PHASE_DEFS / WAVE_SPAWN_BURSTS.
+ * Advances `state.wave` and spawns scheduled perimeter bursts in canonical order with 0 allocations.
+ */
+function stepWaveDirector(state: SwarmState): void {
+  if (!state.config.waveDirectorEnabled || state.matchStatus !== MATCH_STATUS_ACTIVE) {
+    return;
+  }
+
+  const tick = state.tick;
+  state.wave = getWavePhaseForTick(tick).id;
+
+  const burstCount = WAVE_SPAWN_BURSTS.length;
+  while (state.nextWaveBurstIndex < burstCount) {
+    const burst = WAVE_SPAWN_BURSTS[state.nextWaveBurstIndex];
+    if (burst === undefined || burst.triggerTick > tick) {
+      break;
+    }
+
+    const groups = burst.groups;
+    for (let g = 0; g < groups.length; g++) {
+      const group = groups[g];
+      if (group !== undefined && group.count > 0) {
+        spawnSwarmBatch(state, -1, -1, group.count, group.unitKind, burst.front);
+      }
+    }
+    state.nextWaveBurstIndex++;
+  }
+}
+
+/** Evaluate deterministic victory (hold Core to 5:00) and defeat (Core HP reaches 0). */
+function stepMatchOutcome(state: SwarmState): void {
+  if (state.matchStatus !== MATCH_STATUS_ACTIVE) {
+    return;
+  }
+
+  if (state.coreHp <= 0) {
+    state.matchStatus = MATCH_STATUS_DEFEAT;
+    state.matchEndTick = state.tick;
+    return;
+  }
+
+  if (state.config.waveDirectorEnabled && state.tick >= MATCH_CONFIG.durationTicks) {
+    state.matchStatus = MATCH_STATUS_VICTORY;
+    state.matchEndTick = state.tick;
+  }
 }
 
 function areCommandsSorted(commands: readonly SwarmCommand[]): boolean {
@@ -1034,22 +1144,28 @@ export class SwarmSim
     // 4. Advance power capacitor buffers & passive/extractor income
     stepPowerAndEconomy(state);
 
-    // 5. Rebuild 0-GC spatial grid and run unit steering + slow + wall sliding + building breaching
+    // 5. Run deterministic 5-minute Wave Director spawns
+    stepWaveDirector(state);
+
+    // 6. Rebuild 0-GC spatial grid and run unit steering + slow + wall sliding + building breaching
     const activeCount = state.activeUnits;
     if (activeCount > 0) {
       this.stepUnits(state, activeCount);
     }
 
-    // 6. Flush topology rebuild before turret fire if melee combat destroyed any building/pylon/Core
+    // 7. Flush topology rebuild before turret fire if melee combat destroyed any building/pylon/Core
     //    so power starvation and destroyed turrets take effect immediately.
     if (state.topologyDirty) {
       rebuildTopology(state);
     }
 
-    // 7. Run 0-GC spatial-grid turret targeting, armor/splash/chain/slow combat & death compaction
+    // 8. Run 0-GC spatial-grid turret targeting, armor/splash/chain/slow combat & death compaction
     if (state.turretCount > 0) {
       stepTurrets(state);
     }
+
+    // 9. Evaluate deterministic victory (hold Core to 5:00) and defeat (Core HP <= 0)
+    stepMatchOutcome(state);
   }
 
   private stepUnits(state: SwarmState, activeCount: number): void {
@@ -1366,6 +1482,9 @@ export class SwarmSim
     economyHash = fnv1aI32(economyHash, state.incomeAccumTicks);
     economyHash = fnv1aI32(economyHash, state.incomePerSec);
     economyHash = fnv1aU32(economyHash, state.wave);
+    economyHash = fnv1aU32(economyHash, state.nextWaveBurstIndex);
+    economyHash = fnv1aU32(economyHash, state.matchStatus);
+    economyHash = fnv1aU32(economyHash, state.matchEndTick);
     economyHash = fnv1aU32(economyHash, state.totalSpawned);
     economyHash = fnv1aU32(economyHash, state.totalKilled);
     economyHash = fnv1aU32(economyHash, state.buildingsBuilt);
@@ -1447,6 +1566,7 @@ export class SwarmSim
       c.separationMaxNeighbors | 0,
       c.unitCollisionRadiusQ10 | 0,
       c.initialSwarmCount | 0,
+      c.waveDirectorEnabled ? 1 : 0,
       state.coreTileX | 0,
       state.coreTileY | 0,
       state.coreHp | 0,
@@ -1454,6 +1574,9 @@ export class SwarmSim
       state.credits | 0,
       state.incomeAccumTicks | 0,
       state.wave >>> 0,
+      state.nextWaveBurstIndex >>> 0,
+      state.matchStatus >>> 0,
+      state.matchEndTick >>> 0,
       state.totalSpawned >>> 0,
       state.totalKilled >>> 0,
       state.buildingsBuilt >>> 0,
@@ -1598,6 +1721,7 @@ export class SwarmSim
       separationMaxNeighbors: readI32(),
       unitCollisionRadiusQ10: readI32(),
       initialSwarmCount: readI32(),
+      waveDirectorEnabled: readI32() !== 0,
     };
     validateSwarmConfig(config);
 
@@ -1608,6 +1732,9 @@ export class SwarmSim
     const credits = readI32();
     const incomeAccumTicks = readI32();
     const wave = readU32();
+    const nextWaveBurstIndex = readU32();
+    const matchStatus = decodeMatchStatus(readU32());
+    const matchEndTick = readU32();
     const totalSpawned = readU32();
     const totalKilled = readU32();
     const buildingsBuilt = readU32();
@@ -1620,6 +1747,12 @@ export class SwarmSim
     const s1 = readU32();
     const s2 = readU32();
     const s3 = readU32();
+
+    if (nextWaveBurstIndex > WAVE_SPAWN_BURSTS.length) {
+      throw new Error(
+        `SwarmSim.deserialize: nextWaveBurstIndex (${nextWaveBurstIndex}) exceeds burst count (${WAVE_SPAWN_BURSTS.length})`,
+      );
+    }
 
     if (active > config.maxUnits) {
       throw new Error(
@@ -1671,6 +1804,9 @@ export class SwarmSim
     state.credits = credits;
     state.incomeAccumTicks = incomeAccumTicks;
     state.wave = wave;
+    state.nextWaveBurstIndex = nextWaveBurstIndex;
+    state.matchStatus = matchStatus;
+    state.matchEndTick = matchEndTick;
     state.totalSpawned = totalSpawned;
     state.totalKilled = totalKilled;
     state.buildingsBuilt = buildingsBuilt;
@@ -1797,6 +1933,11 @@ export class SwarmSim
     const fxEvents =
       state.fxCount > 0 ? state.fxBuffer.slice(0, state.fxCount * FX_STRIDE_I32) : null;
 
+    const nextBurstTick =
+      state.config.waveDirectorEnabled && state.matchStatus === MATCH_STATUS_ACTIVE
+        ? (WAVE_SPAWN_BURSTS[state.nextWaveBurstIndex]?.triggerTick ?? 0)
+        : 0;
+
     const hud: SwarmHudTelemetry = {
       credits: state.credits,
       incomePerSec: state.incomePerSec,
@@ -1807,6 +1948,12 @@ export class SwarmSim
       unpoweredBuildings: state.unpoweredBuildings,
       activeExtractors: state.activeExtractors,
       wave: state.wave,
+      waveCount: WAVE_PHASE_COUNT,
+      matchStatus: state.matchStatus,
+      matchEndTick: state.matchEndTick,
+      matchDurationTicks: MATCH_CONFIG.durationTicks,
+      nextWaveTick: getNextWavePhaseStartTick(state.tick),
+      nextBurstTick,
       totalSpawned: state.totalSpawned,
       totalKilled: state.totalKilled,
       buildingsBuilt: state.buildingsBuilt,

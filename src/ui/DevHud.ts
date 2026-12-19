@@ -1,19 +1,39 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
 import type { PaintToolMode } from '../game/render/pixiRenderer.ts';
+import { BUILDING_THEMES } from '../game/render/theme.ts';
 import {
   BUILDING_DEFS,
+  MATCH_CONFIG,
+  MATCH_STATUS_ACTIVE,
+  MATCH_STATUS_DEFEAT,
+  MATCH_STATUS_VICTORY,
   PLACEABLE_BUILDING_IDS,
   PRESET_STANDARD,
   PRESET_STRESS,
+  WAVE_PHASE_COUNT,
+  formatMatchClock,
   getTurretDef,
+  getWavePhaseById,
+  getWavePhaseForTick,
 } from '../game/sim/config.ts';
-import type { PlaceableBuildingId } from '../game/sim/config.ts';
+import type { MatchStatus, PlaceableBuildingId } from '../game/sim/config.ts';
+
+const HUD_CONFIG = {
+  spawnBatchSmall: 1000,
+  spawnBatchMedium: 5000,
+  spawnBatchLarge: 10000,
+  rewindRetryOffsetTicks: MATCH_CONFIG.rewindRetryOffsetTicks,
+  progressScalePct: 100,
+  coreCriticalPct: 35,
+} as const;
 
 export interface DevHudCallbacks {
   readonly onTogglePause: () => void;
   readonly onStepOnce: () => void;
   readonly onSelectPreset: (presetId: number) => void;
   readonly onResetMap: () => void;
+  readonly onRestartMatch: () => void;
+  readonly onRewindRetry: (targetTick: number) => void;
   readonly onSpawnUnits: (count: number) => void;
   readonly onClearUnits: () => void;
   readonly onSelectTool: (tool: PaintToolMode) => void;
@@ -42,6 +62,13 @@ export interface DevHudSnapshot {
   readonly wallsBuilt: number;
   readonly wallsDestroyed: number;
   readonly totalKilled: number;
+  readonly wave: number;
+  readonly waveCount: number;
+  readonly matchStatus: MatchStatus;
+  readonly matchEndTick: number;
+  readonly matchDurationTicks: number;
+  readonly nextWaveTick: number;
+  readonly nextBurstTick: number;
   readonly rootHash: number;
   readonly telemetry: WorkerTelemetry | null;
 }
@@ -82,11 +109,85 @@ function createButton(
   return btn;
 }
 
+function createStatPair(label: string): {
+  readonly row: HTMLDivElement;
+  readonly value: HTMLElement;
+} {
+  const row = createEl('div', 'pf-match-stat');
+  const dt = createEl('dt', 'pf-match-stat-label', label);
+  const dd = createEl('dd', 'pf-match-stat-value', '—');
+  row.append(dt, dd);
+  return { row, value: dd };
+}
+
 /**
- * Lightweight, accessible Developer HUD overlay:
- * live per-tick telemetry readout (tick/FPS/sim-ms/units/credits/power/core/walls/hash),
- * data-driven building selector (Wall/Pylon/Extractor/Turret/Erase), preset switch,
- * swarm spawn buttons, and native-range Rewind + Branch scrubber.
+ * Install a minimal roving-tabindex fallback on a `role="toolbar"` container
+ * ONLY when native `focusgroup` is unavailable.
+ */
+function installToolbarFocusFallback(
+  toolbar: HTMLElement,
+  items: readonly HTMLButtonElement[],
+): void {
+  if ('focusGroup' in HTMLElement.prototype || items.length === 0) {
+    return;
+  }
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item !== undefined) {
+      item.tabIndex = i === 0 ? 0 : -1;
+    }
+  }
+  toolbar.addEventListener('focusin', (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLButtonElement) || !items.includes(target)) {
+      return;
+    }
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item !== undefined) {
+        item.tabIndex = item === target ? 0 : -1;
+      }
+    }
+  });
+  toolbar.addEventListener('keydown', (event) => {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLButtonElement)) return;
+    const currentIdx = items.indexOf(active);
+    if (currentIdx === -1) return;
+
+    const rtl = getComputedStyle(toolbar).direction === 'rtl';
+    let nextIdx = -1;
+    if (event.key === 'ArrowRight') {
+      nextIdx = (currentIdx + (rtl ? -1 : 1) + items.length) % items.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIdx = (currentIdx + (rtl ? 1 : -1) + items.length) % items.length;
+    } else if (event.key === 'Home') {
+      nextIdx = 0;
+    } else if (event.key === 'End') {
+      nextIdx = items.length - 1;
+    }
+    if (nextIdx === -1) return;
+
+    event.preventDefault();
+    const nextItem = items[nextIdx];
+    if (nextItem !== undefined) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item !== undefined) {
+          item.tabIndex = i === nextIdx ? 0 : -1;
+        }
+      }
+      nextItem.focus();
+    }
+  });
+}
+
+/**
+ * Accessible Pylon Fall gameplay HUD + toggleable Developer Telemetry drawer:
+ * - Compact top match bar (wave phase, live 5:00 timer & countdown, credits, core, power, kills, units)
+ * - Toggleable Dev drawer (FPS, sim-ms, tick, branch, walls, hash, sandbox spawners, rewind scrubber)
+ * - Accessible bottom Build Hotbar (`role="toolbar"` with infrastructure, turret, and tool groups)
+ * - Native `<dialog>` Victory / Defeat modal overlay with Play Again, Rewind 15s & Retry, and Continue Sandbox
  */
 export class DevHud {
   private readonly hostElement: HTMLElement;
@@ -95,7 +196,14 @@ export class DevHud {
 
   private readonly backendPill: HTMLSpanElement;
   private readonly statePill: HTMLSpanElement;
+  private readonly waveBadge: HTMLSpanElement;
+  private readonly waveTimerVal: HTMLSpanElement;
+  private readonly waveCountdownVal: HTMLSpanElement;
+  private readonly waveProgressFill: HTMLDivElement;
   private readonly errorBanner: HTMLDivElement;
+
+  private readonly devToggleBtn: HTMLButtonElement;
+  private readonly devDrawer: HTMLElement;
 
   private readonly fpsVal: HTMLSpanElement;
   private readonly simMsVal: HTMLSpanElement;
@@ -120,6 +228,7 @@ export class DevHud {
   private readonly clearUnitsBtn: HTMLButtonElement;
   private readonly buildingButtons: ReadonlyArray<{
     readonly id: PlaceableBuildingId;
+    readonly cost: number;
     readonly btn: HTMLButtonElement;
   }>;
   private readonly eraseToolBtn: HTMLButtonElement;
@@ -131,9 +240,20 @@ export class DevHud {
   private readonly branchHereBtn: HTMLButtonElement;
   private readonly jumpLiveBtn: HTMLButtonElement;
 
+  private readonly matchDialog: HTMLDialogElement;
+  private readonly matchTitleEl: HTMLHeadingElement;
+  private readonly matchSubtitleEl: HTMLParagraphElement;
+  private readonly matchTimeVal: HTMLElement;
+  private readonly matchWaveVal: HTMLElement;
+  private readonly matchKillsVal: HTMLElement;
+  private readonly matchSeedVal: HTMLElement;
+  private readonly rewindRetryBtn: HTMLButtonElement;
+
   private isScrubbing = false;
+  private devDrawerOpen = false;
   private lastKnownTick = 0;
   private lastKnownMaxTick = 0;
+  private dismissedOutcome: MatchStatus = MATCH_STATUS_ACTIVE;
   private disposed = false;
 
   public constructor(hostElement: HTMLElement, callbacks: DevHudCallbacks) {
@@ -142,63 +262,115 @@ export class DevHud {
 
     this.layer = createEl('div', 'pf-hud-layer');
 
-    // --- Top telemetry + controls bar ---
-    const topBar = createEl('section', 'pf-panel pf-top-bar');
-    topBar.setAttribute('aria-label', 'Simulation telemetry and sandbox controls');
+    // --- Top stack: compact gameplay HUD bar + collapsible Dev telemetry drawer ---
+    const topStack = createEl('div', 'pf-top-stack');
 
-    const headerRow = createEl('div', 'pf-row');
+    const topBar = createEl('section', 'pf-panel pf-top-bar');
+    topBar.setAttribute('aria-label', 'Match status and resources');
+
+    const primaryRow = createEl('div', 'pf-row pf-match-row');
+
+    const identityGroup = createEl('div', 'pf-row pf-identity-group');
     const brand = createEl('span', 'pf-brand', 'PYLON FALL');
     this.backendPill = createEl('span', 'pf-pill', 'INIT');
     this.statePill = createEl('span', 'pf-pill', 'LIVE');
     this.statePill.dataset['state'] = 'live';
+    identityGroup.append(brand, this.backendPill, this.statePill);
 
-    const metrics = createEl('div', 'pf-metrics');
+    const waveCluster = createEl('div', 'pf-wave-cluster');
+    const waveHeader = createEl('div', 'pf-wave-header');
+    this.waveBadge = createEl('span', 'pf-wave-badge', `WAVE 1/${WAVE_PHASE_COUNT} · CALM`);
+    this.waveBadge.dataset['phase'] = 'calm';
+    this.waveTimerVal = createEl(
+      'span',
+      'pf-wave-timer',
+      `0:00 / ${formatMatchClock(MATCH_CONFIG.durationTicks)}`,
+    );
+    this.waveCountdownVal = createEl('span', 'pf-wave-countdown', 'Scout in 0:45');
+    waveHeader.append(this.waveBadge, this.waveTimerVal, this.waveCountdownVal);
+
+    const waveProgress = createEl('div', 'pf-wave-progress');
+    waveProgress.setAttribute('aria-hidden', 'true');
+    this.waveProgressFill = createEl('div', 'pf-wave-progress-fill');
+    waveProgress.appendChild(this.waveProgressFill);
+    waveCluster.append(waveHeader, waveProgress);
+
+    const primaryMetrics = createEl('div', 'pf-metrics pf-primary-metrics');
+    const creditsM = createMetric('CREDITS');
+    const coreM = createMetric('CORE');
+    const powerM = createMetric('POWER');
+    const killsM = createMetric('KILLS');
+    const unitsM = createMetric('UNITS');
+
+    this.creditsVal = creditsM.value;
+    this.coreVal = coreM.value;
+    this.powerVal = powerM.value;
+    this.killsVal = killsM.value;
+    this.unitsVal = unitsM.value;
+
+    primaryMetrics.append(
+      creditsM.root,
+      coreM.root,
+      powerM.root,
+      killsM.root,
+      unitsM.root,
+    );
+
+    const topActions = createEl('div', 'pf-btn-group pf-top-actions');
+    this.pauseBtn = createButton('Pause (Space)', 'pf-btn-accent', 'Pause / Resume (Space)');
+    this.devToggleBtn = createButton(
+      'Dev',
+      'pf-dev-toggle',
+      'Toggle developer telemetry, sandbox spawners & rewind scrubber (`)',
+    );
+    this.devToggleBtn.setAttribute('aria-expanded', 'false');
+    this.devToggleBtn.setAttribute('aria-controls', 'pf-dev-drawer');
+    topActions.append(this.pauseBtn, this.devToggleBtn);
+
+    primaryRow.append(identityGroup, waveCluster, primaryMetrics, topActions);
+
+    this.errorBanner = createEl('div', 'pf-error-banner');
+    this.errorBanner.setAttribute('role', 'alert');
+
+    topBar.append(primaryRow, this.errorBanner);
+
+    // --- Toggleable Developer Telemetry, Sandbox Controls & Rewind Drawer ---
+    this.devDrawer = createEl('section', 'pf-panel pf-dev-drawer');
+    this.devDrawer.id = 'pf-dev-drawer';
+    this.devDrawer.dataset['open'] = 'false';
+    this.devDrawer.setAttribute('aria-label', 'Developer telemetry, sandbox controls and timeline');
+
+    const devMetricsRow = createEl('div', 'pf-row');
+    const devMetrics = createEl('div', 'pf-metrics pf-dev-metrics');
     const fpsM = createMetric('FPS');
     const simM = createMetric('SIM');
     const tickM = createMetric('TICK');
     const branchM = createMetric('BRANCH');
-    const unitsM = createMetric('UNITS');
-    const creditsM = createMetric('CREDITS');
-    const powerM = createMetric('POWER');
-    const coreM = createMetric('CORE');
     const wallsM = createMetric('WALLS');
-    const killsM = createMetric('KILLS');
     const hashM = createMetric('HASH');
 
     this.fpsVal = fpsM.value;
     this.simMsVal = simM.value;
     this.tickVal = tickM.value;
     this.branchVal = branchM.value;
-    this.unitsVal = unitsM.value;
-    this.creditsVal = creditsM.value;
-    this.powerVal = powerM.value;
-    this.coreVal = coreM.value;
     this.wallsVal = wallsM.value;
-    this.killsVal = killsM.value;
     this.hashVal = hashM.value;
 
-    metrics.append(
+    devMetrics.append(
       fpsM.root,
       simM.root,
       tickM.root,
       branchM.root,
-      unitsM.root,
-      creditsM.root,
-      powerM.root,
-      coreM.root,
       wallsM.root,
-      killsM.root,
       hashM.root,
     );
+    devMetricsRow.appendChild(devMetrics);
 
-    headerRow.append(brand, this.backendPill, this.statePill, metrics);
+    const devControlsRow = createEl('div', 'pf-row');
 
-    const controlsRow = createEl('div', 'pf-row');
-
-    const playbackGroup = createEl('div', 'pf-btn-group');
-    this.pauseBtn = createButton('Pause', 'pf-btn-accent', 'Pause / Resume (Space)');
+    const stepGroup = createEl('div', 'pf-btn-group');
     this.stepBtn = createButton('Step +1', undefined, 'Advance 1 deterministic tick (50 ms)');
-    playbackGroup.append(this.pauseBtn, this.stepBtn);
+    stepGroup.appendChild(this.stepBtn);
 
     const presetGroup = createEl('div', 'pf-btn-group');
     this.stdPresetBtn = createButton(
@@ -211,71 +383,41 @@ export class DevHud {
       undefined,
       'Stress preset: 192x192 map, 16,384 max units',
     );
-    this.resetBtn = createButton('New Seed', undefined, 'Generate a fresh deterministic map seed');
+    this.resetBtn = createButton(
+      'New Seed',
+      undefined,
+      'Generate a fresh deterministic map seed',
+    );
     presetGroup.append(this.stdPresetBtn, this.stressPresetBtn, this.resetBtn);
 
     const spawnGroup = createEl('div', 'pf-btn-group');
-    this.spawn1kBtn = createButton('+1k', undefined, 'Spawn 1,000 swarmers around perimeter');
-    this.spawn5kBtn = createButton('+5k', 'pf-btn-warn', 'Spawn 5,000 swarmers around perimeter');
-    this.spawn10kBtn = createButton('+10k', 'pf-btn-warn', 'Spawn 10,000 swarmers around perimeter');
-    this.clearUnitsBtn = createButton('Clear', 'pf-btn-danger', 'Clear all active swarmers');
+    this.spawn1kBtn = createButton(
+      '+1k',
+      undefined,
+      `Spawn ${HUD_CONFIG.spawnBatchSmall.toLocaleString()} mixed enemies around perimeter`,
+    );
+    this.spawn5kBtn = createButton(
+      '+5k',
+      'pf-btn-warn',
+      `Spawn ${HUD_CONFIG.spawnBatchMedium.toLocaleString()} mixed enemies around perimeter`,
+    );
+    this.spawn10kBtn = createButton(
+      '+10k',
+      'pf-btn-warn',
+      `Spawn ${HUD_CONFIG.spawnBatchLarge.toLocaleString()} mixed enemies around perimeter`,
+    );
+    this.clearUnitsBtn = createButton('Clear', 'pf-btn-danger', 'Clear all active enemies');
     spawnGroup.append(this.spawn1kBtn, this.spawn5kBtn, this.spawn10kBtn, this.clearUnitsBtn);
 
-    const toolGroup = createEl('div', 'pf-btn-group');
-    const buildingButtons: Array<{
-      readonly id: PlaceableBuildingId;
-      readonly btn: HTMLButtonElement;
-    }> = [];
-    for (let i = 0; i < PLACEABLE_BUILDING_IDS.length; i++) {
-      const id = PLACEABLE_BUILDING_IDS[i];
-      if (id === undefined) continue;
-      const def = BUILDING_DEFS[id];
-      const oreHint = def.requiresOreTile ? ' (place on ore veins)' : '';
-      const incomeHint = def.incomePerSec > 0 ? ` · +${def.incomePerSec}/s` : '';
-      const rangeHint = def.relayRangeTiles > 0 ? ` · relay ${def.relayRangeTiles}` : '';
-      const turretDef = getTurretDef(id);
-      const turretHint =
-        turretDef !== null
-          ? ` · dmg ${turretDef.damage} · rng ${turretDef.rangeTiles}`
-          : '';
-      const btn = createButton(
-        `${def.hotkey}: ${def.label} (${def.buildCost})`,
-        undefined,
-        `Place ${def.label} [Key ${def.hotkey}] — Cost ${def.buildCost}${incomeHint}${rangeHint}${turretHint}${oreHint}`,
-      );
-      btn.dataset['buildingId'] = String(id);
-      toolGroup.appendChild(btn);
-      buildingButtons.push({ id, btn });
-    }
-    this.buildingButtons = buildingButtons;
-
-    this.eraseToolBtn = createButton(
-      'Erase (X)',
-      undefined,
-      'Left-drag or right-drag to remove buildings',
-    );
-    this.centerBtn = createButton('Center (C)', undefined, 'Center camera on Core');
-    toolGroup.append(this.eraseToolBtn, this.centerBtn);
-
-    controlsRow.append(
-      playbackGroup,
+    devControlsRow.append(
+      stepGroup,
       createEl('span', 'pf-divider'),
       presetGroup,
       createEl('span', 'pf-divider'),
       spawnGroup,
-      createEl('span', 'pf-divider'),
-      toolGroup,
     );
 
-    this.errorBanner = createEl('div', 'pf-error-banner');
-    this.errorBanner.setAttribute('role', 'alert');
-
-    topBar.append(headerRow, controlsRow, this.errorBanner);
-
-    // --- Bottom Rewind + Branch Scrubber Dock ---
-    const dock = createEl('section', 'pf-panel pf-timeline-dock');
-    dock.setAttribute('aria-label', 'Local deterministic rewind and branch timeline');
-
+    const timelineWrap = createEl('div', 'pf-timeline-section');
     const timelineHeader = createEl('div', 'pf-timeline-header');
     const titleWrap = createEl('div', 'pf-timeline-title');
     const scrubberLabel = createEl('label', undefined, 'Rewind Scrubber');
@@ -308,19 +450,184 @@ export class DevHud {
     this.jumpLiveBtn.disabled = true;
 
     scrubberRow.append(this.scrubber, this.branchHereBtn, this.jumpLiveBtn);
+    timelineWrap.append(timelineHeader, scrubberRow);
+
+    this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap);
+    topStack.append(topBar, this.devDrawer);
+
+    // --- Bottom Accessible Build Hotbar (`role="toolbar"`) ---
+    const hotbarDock = createEl('section', 'pf-panel pf-hotbar-dock');
+    hotbarDock.setAttribute('aria-label', 'Build hotbar');
+
+    const toolbar = createEl('div', 'pf-hotbar-toolbar');
+    toolbar.setAttribute('role', 'toolbar');
+    toolbar.setAttribute('focusgroup', 'toolbar wrap');
+    toolbar.setAttribute('aria-label', 'Build structures and turrets');
+
+    const infraGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
+    infraGroup.setAttribute('role', 'group');
+    infraGroup.setAttribute('aria-label', 'Infrastructure');
+
+    const turretGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
+    turretGroup.setAttribute('role', 'group');
+    turretGroup.setAttribute('aria-label', 'Turrets');
+
+    const buildingButtons: Array<{
+      readonly id: PlaceableBuildingId;
+      readonly cost: number;
+      readonly btn: HTMLButtonElement;
+    }> = [];
+    const toolbarItems: HTMLButtonElement[] = [];
+
+    for (let i = 0; i < PLACEABLE_BUILDING_IDS.length; i++) {
+      const id = PLACEABLE_BUILDING_IDS[i];
+      if (id === undefined) continue;
+      const def = BUILDING_DEFS[id];
+      const theme = BUILDING_THEMES[id];
+      const oreHint = def.requiresOreTile ? ' (place on ore veins)' : '';
+      const incomeHint = def.incomePerSec > 0 ? ` · +${def.incomePerSec}/s` : '';
+      const rangeHint = def.relayRangeTiles > 0 ? ` · relay ${def.relayRangeTiles}` : '';
+      const turretDef = getTurretDef(id);
+      const turretHint =
+        turretDef !== null
+          ? ` · dmg ${turretDef.damage} · rng ${turretDef.rangeTiles}`
+          : '';
+
+      const btn = createEl('button', 'pf-btn pf-hotbar-btn');
+      btn.type = 'button';
+      btn.dataset['buildingId'] = String(id);
+      btn.dataset['affordable'] = 'true';
+      btn.title = `Place ${def.label} [Key ${def.hotkey}] — Cost ${def.buildCost}${incomeHint}${rangeHint}${turretHint}${oreHint}`;
+
+      const swatch = createEl('span', 'pf-hotbar-swatch');
+      swatch.setAttribute('aria-hidden', 'true');
+      swatch.style.backgroundColor = theme.healthy.fill;
+
+      const labelSpan = createEl('span', 'pf-hotbar-label', `${def.hotkey}: ${def.label} `);
+      const costSpan = createEl('span', 'pf-hotbar-cost', `(${def.buildCost})`);
+      btn.append(swatch, labelSpan, costSpan);
+
+      if (def.isTurret) {
+        turretGroup.appendChild(btn);
+      } else {
+        infraGroup.appendChild(btn);
+      }
+      buildingButtons.push({ id, cost: def.buildCost, btn });
+      toolbarItems.push(btn);
+    }
+    this.buildingButtons = buildingButtons;
+
+    const toolGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
+    toolGroup.setAttribute('role', 'group');
+    toolGroup.setAttribute('aria-label', 'Tools');
+
+    this.eraseToolBtn = createButton(
+      'Erase (X)',
+      'pf-hotbar-tool',
+      'Left-drag or right-drag to remove buildings',
+    );
+    this.centerBtn = createButton('Center (C)', 'pf-hotbar-tool', 'Center camera on Core');
+    toolGroup.append(this.eraseToolBtn, this.centerBtn);
+    toolbarItems.push(this.eraseToolBtn, this.centerBtn);
+
+    const sep1 = createEl('span', 'pf-divider');
+    sep1.setAttribute('role', 'separator');
+    sep1.setAttribute('aria-orientation', 'vertical');
+    const sep2 = createEl('span', 'pf-divider');
+    sep2.setAttribute('role', 'separator');
+    sep2.setAttribute('aria-orientation', 'vertical');
+
+    toolbar.append(infraGroup, sep1, turretGroup, sep2, toolGroup);
+    installToolbarFocusFallback(toolbar, toolbarItems);
 
     const hint = createEl(
       'div',
       'pf-hint',
-      'WASD / Arrows: Pan · Wheel / Pinch: Zoom · 1-8: Build (Wall/Pylon/Extractor/Pulse/Gatling/Mortar/Laser/Arc) · X / RMB: Erase · Space: Pause',
+      'WASD / Arrows: Pan · Wheel / Pinch: Zoom · 1-8: Build · X / RMB: Erase · Space: Pause · `: Dev',
     );
 
-    dock.append(timelineHeader, scrubberRow, hint);
+    hotbarDock.append(toolbar, hint);
 
-    this.layer.append(topBar, dock);
+    // --- Native Modal <dialog> for Victory / Defeat Flow ---
+    this.matchDialog = createEl('dialog', 'pf-match-dialog');
+    this.matchDialog.setAttribute('aria-labelledby', 'pf-match-title');
+
+    this.matchTitleEl = createEl('h1', 'pf-match-title', 'VICTORY');
+    this.matchTitleEl.id = 'pf-match-title';
+    this.matchSubtitleEl = createEl(
+      'p',
+      'pf-match-subtitle',
+      'Core held through the 5:00 climax swarm.',
+    );
+
+    const statsList = createEl('dl', 'pf-match-stats');
+    const timeStat = createStatPair('Time Survived');
+    const waveStat = createStatPair('Wave Reached');
+    const killsStat = createStatPair('Enemies Defeated');
+    const seedStat = createStatPair('Map Seed');
+    this.matchTimeVal = timeStat.value;
+    this.matchWaveVal = waveStat.value;
+    this.matchKillsVal = killsStat.value;
+    this.matchSeedVal = seedStat.value;
+    statsList.append(timeStat.row, waveStat.row, killsStat.row, seedStat.row);
+
+    const actionsForm = createEl('form', 'pf-match-actions');
+    actionsForm.method = 'dialog';
+
+    const playAgainBtn = createEl('button', 'pf-btn pf-btn-accent pf-match-btn', 'Play Again');
+    playAgainBtn.type = 'submit';
+    playAgainBtn.value = 'play-again';
+    playAgainBtn.autofocus = true;
+
+    this.rewindRetryBtn = createEl(
+      'button',
+      'pf-btn pf-btn-warn pf-match-btn',
+      'Rewind 15s & Retry',
+    );
+    this.rewindRetryBtn.type = 'submit';
+    this.rewindRetryBtn.value = 'rewind-retry';
+
+    const continueBtn = createEl('button', 'pf-btn pf-match-btn', 'Continue Sandbox');
+    continueBtn.type = 'submit';
+    continueBtn.value = 'continue';
+
+    actionsForm.append(playAgainBtn, this.rewindRetryBtn, continueBtn);
+    this.matchDialog.append(
+      this.matchTitleEl,
+      this.matchSubtitleEl,
+      statsList,
+      actionsForm,
+    );
+
+    this.layer.append(topStack, hotbarDock, this.matchDialog);
     this.hostElement.appendChild(this.layer);
     this.syncSliderCssVars();
     this.bindEvents();
+  }
+
+  public isDevDrawerOpen(): boolean {
+    return this.devDrawerOpen;
+  }
+
+  public setDevDrawerOpen(open: boolean): void {
+    this.devDrawerOpen = open;
+    this.devDrawer.dataset['open'] = open ? 'true' : 'false';
+    this.devToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  public toggleDevDrawer(): void {
+    this.setDevDrawerOpen(!this.devDrawerOpen);
+  }
+
+  public isMatchDialogOpen(): boolean {
+    return this.matchDialog.open;
+  }
+
+  public resetMatchOverlay(): void {
+    this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+    if (this.matchDialog.open) {
+      this.matchDialog.close();
+    }
   }
 
   public showError(message: string | null): void {
@@ -347,7 +654,13 @@ export class DevHud {
     this.lastKnownMaxTick = maxTick;
 
     this.backendPill.textContent = snapshot.backendName;
-    if (isRewound) {
+    if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
+      this.statePill.textContent = 'VICTORY';
+      this.statePill.dataset['state'] = 'victory';
+    } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
+      this.statePill.textContent = 'DEFEAT';
+      this.statePill.dataset['state'] = 'defeat';
+    } else if (isRewound) {
       this.statePill.textContent = paused ? 'REWIND · PAUSED' : 'REPLAY';
       this.statePill.dataset['state'] = 'rewind';
     } else if (paused) {
@@ -356,6 +669,36 @@ export class DevHud {
     } else {
       this.statePill.textContent = 'LIVE';
       this.statePill.dataset['state'] = 'live';
+    }
+
+    // Wave badge, match clock, countdown & progress bar
+    const phaseDef = getWavePhaseById(snapshot.wave);
+    const durationTicks = Math.max(1, snapshot.matchDurationTicks);
+    const displayTick =
+      snapshot.matchStatus !== MATCH_STATUS_ACTIVE && snapshot.matchEndTick > 0
+        ? snapshot.matchEndTick
+        : tick;
+    const clampedTick = displayTick > durationTicks ? durationTicks : displayTick;
+    const progressPct = Math.min(
+      HUD_CONFIG.progressScalePct,
+      Math.max(0, (clampedTick / durationTicks) * HUD_CONFIG.progressScalePct),
+    );
+
+    this.waveBadge.textContent = `WAVE ${phaseDef.id}/${snapshot.waveCount} · ${phaseDef.label.toUpperCase()}`;
+    this.waveBadge.dataset['phase'] = phaseDef.key;
+    this.waveTimerVal.textContent = `${formatMatchClock(clampedTick)} / ${formatMatchClock(durationTicks)}`;
+    this.waveProgressFill.style.width = `${progressPct.toFixed(1)}%`;
+
+    if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
+      this.waveCountdownVal.textContent = 'Core Held!';
+    } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
+      this.waveCountdownVal.textContent = 'Core Breached';
+    } else if (snapshot.nextWaveTick > tick && phaseDef.id < snapshot.waveCount) {
+      const nextPhase = getWavePhaseForTick(snapshot.nextWaveTick);
+      this.waveCountdownVal.textContent = `${nextPhase.label} in ${formatMatchClock(snapshot.nextWaveTick - tick)}`;
+    } else {
+      const remaining = Math.max(0, durationTicks - tick);
+      this.waveCountdownVal.textContent = `Hold ${formatMatchClock(remaining)}`;
     }
 
     const totalPowerNodes =
@@ -378,6 +721,11 @@ export class DevHud {
     this.creditsVal.textContent = `${snapshot.credits} (+${snapshot.incomePerSec}/s)`;
     this.powerVal.textContent = `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`;
     this.coreVal.textContent = `${snapshot.coreHp}/${snapshot.coreMaxHp}`;
+    const coreCritical =
+      snapshot.coreMaxHp > 0 &&
+      snapshot.coreHp * HUD_CONFIG.progressScalePct <=
+        snapshot.coreMaxHp * HUD_CONFIG.coreCriticalPct;
+    this.coreVal.dataset['critical'] = coreCritical ? 'true' : 'false';
     this.wallsVal.textContent = `${snapshot.wallsBuilt} (-${snapshot.wallsDestroyed})`;
     this.killsVal.textContent = `${snapshot.totalKilled}`;
     this.hashVal.textContent = `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`;
@@ -400,6 +748,7 @@ export class DevHud {
         snapshot.activeTool === 'place' &&
         snapshot.selectedBuildingId === entry.id;
       entry.btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+      entry.btn.dataset['affordable'] = snapshot.credits >= entry.cost ? 'true' : 'false';
     }
     this.eraseToolBtn.setAttribute(
       'aria-pressed',
@@ -433,12 +782,51 @@ export class DevHud {
 
     this.branchHereBtn.disabled = maxTick === 0;
     this.jumpLiveBtn.disabled = !isRewound;
+
+    this.syncMatchOverlay(snapshot, phaseDef.label, clampedTick, durationTicks);
   }
 
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.matchDialog.open) {
+      this.matchDialog.close();
+    }
     this.layer.remove();
+  }
+
+  private syncMatchOverlay(
+    snapshot: DevHudSnapshot,
+    phaseLabel: string,
+    displayTick: number,
+    durationTicks: number,
+  ): void {
+    const status = snapshot.matchStatus;
+    if (status === MATCH_STATUS_ACTIVE) {
+      this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+      if (this.matchDialog.open) {
+        this.matchDialog.close();
+      }
+      return;
+    }
+
+    const isVictory = status === MATCH_STATUS_VICTORY;
+    this.matchDialog.dataset['outcome'] = isVictory ? 'victory' : 'defeat';
+    this.matchTitleEl.textContent = isVictory ? 'VICTORY' : 'DEFEAT';
+    this.matchSubtitleEl.textContent = isVictory
+      ? `Core held for ${formatMatchClock(durationTicks)} — all ${snapshot.waveCount} waves survived.`
+      : `Core breached during Wave ${snapshot.wave} (${phaseLabel}). Rewind to salvage your defense or start fresh.`;
+
+    this.matchTimeVal.textContent = `${formatMatchClock(displayTick)} / ${formatMatchClock(durationTicks)}`;
+    this.matchWaveVal.textContent = `${snapshot.wave} / ${snapshot.waveCount} (${phaseLabel})`;
+    this.matchKillsVal.textContent = String(snapshot.totalKilled);
+    this.matchSeedVal.textContent = String(snapshot.seed);
+    this.rewindRetryBtn.hidden = displayTick === 0;
+
+    if (!this.matchDialog.open && this.dismissedOutcome !== status) {
+      this.matchDialog.returnValue = '';
+      this.matchDialog.showModal();
+    }
   }
 
   private syncSliderCssVars(): void {
@@ -453,6 +841,7 @@ export class DevHud {
 
   private bindEvents(): void {
     this.pauseBtn.addEventListener('click', () => this.callbacks.onTogglePause());
+    this.devToggleBtn.addEventListener('click', () => this.toggleDevDrawer());
     this.stepBtn.addEventListener('click', () => this.callbacks.onStepOnce());
     this.stdPresetBtn.addEventListener('click', () =>
       this.callbacks.onSelectPreset(PRESET_STANDARD),
@@ -461,10 +850,17 @@ export class DevHud {
       this.callbacks.onSelectPreset(PRESET_STRESS),
     );
     this.resetBtn.addEventListener('click', () => this.callbacks.onResetMap());
-    this.spawn1kBtn.addEventListener('click', () => this.callbacks.onSpawnUnits(1000));
-    this.spawn5kBtn.addEventListener('click', () => this.callbacks.onSpawnUnits(5000));
-    this.spawn10kBtn.addEventListener('click', () => this.callbacks.onSpawnUnits(10000));
+    this.spawn1kBtn.addEventListener('click', () =>
+      this.callbacks.onSpawnUnits(HUD_CONFIG.spawnBatchSmall),
+    );
+    this.spawn5kBtn.addEventListener('click', () =>
+      this.callbacks.onSpawnUnits(HUD_CONFIG.spawnBatchMedium),
+    );
+    this.spawn10kBtn.addEventListener('click', () =>
+      this.callbacks.onSpawnUnits(HUD_CONFIG.spawnBatchLarge),
+    );
     this.clearUnitsBtn.addEventListener('click', () => this.callbacks.onClearUnits());
+
     for (let i = 0; i < this.buildingButtons.length; i++) {
       const entry = this.buildingButtons[i];
       if (entry === undefined) continue;
@@ -508,6 +904,29 @@ export class DevHud {
       this.isScrubbing = false;
       if (this.lastKnownTick < this.lastKnownMaxTick) {
         this.callbacks.onJumpLive();
+      }
+    });
+
+    this.matchDialog.addEventListener('close', () => {
+      const action = this.matchDialog.returnValue;
+      this.matchDialog.returnValue = '';
+
+      if (action === 'play-again') {
+        this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+        this.callbacks.onRestartMatch();
+      } else if (action === 'rewind-retry') {
+        this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+        const targetTick = Math.max(
+          0,
+          this.lastKnownTick - HUD_CONFIG.rewindRetryOffsetTicks,
+        );
+        this.callbacks.onRewindRetry(targetTick);
+      } else {
+        // 'continue' or Escape dismiss: keep modal closed until match resets or rewinds to active
+        this.dismissedOutcome =
+          this.matchDialog.dataset['outcome'] === 'victory'
+            ? MATCH_STATUS_VICTORY
+            : MATCH_STATUS_DEFEAT;
       }
     });
   }

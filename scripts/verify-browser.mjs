@@ -444,6 +444,16 @@ async function readHud(cdp) {
       const errEl = document.querySelector('.pf-error-banner');
       const errVisible = errEl?.getAttribute('data-visible') === 'true';
       const errText = errVisible ? (errEl?.textContent?.trim() ?? '') : '';
+      const waveBadge = document.querySelector('.pf-wave-badge')?.textContent?.trim() ?? '';
+      const waveTimer = document.querySelector('.pf-wave-timer')?.textContent?.trim() ?? '';
+      const devDrawer = document.getElementById('pf-dev-drawer');
+      const devDrawerOpen = devDrawer?.getAttribute('data-open') === 'true';
+      const devDrawerHeight = devDrawer ? Math.round(devDrawer.getBoundingClientRect().height) : 0;
+      const hotbarCount = document.querySelectorAll('.pf-hotbar-toolbar button[data-building-id]').length;
+      const dialog = document.querySelector('dialog.pf-match-dialog');
+      const dialogOpen = dialog instanceof HTMLDialogElement ? dialog.open : false;
+      const dialogOutcome = dialog?.getAttribute('data-outcome') ?? '';
+      const dialogTitle = document.getElementById('pf-match-title')?.textContent?.trim() ?? '';
       return {
         backend: pills[0] ?? '',
         state: pills[1] ?? '',
@@ -456,6 +466,14 @@ async function readHud(cdp) {
         kills: Number.parseInt((map['KILLS'] ?? '0').split(' ')[0], 10) || 0,
         fps: Number.parseInt(map['FPS'] ?? '0', 10) || 0,
         errorBanner: errText,
+        waveBadge,
+        waveTimer,
+        devDrawerOpen,
+        devDrawerHeight,
+        hotbarCount,
+        dialogOpen,
+        dialogOutcome,
+        dialogTitle,
       };
     })()`,
   );
@@ -608,9 +626,56 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Core not centered at (${width * 0.5}, ${height * 0.5}) [dpr=${dpr}]: matched ${coreCenter.matches} cyan px (center rgb=${JSON.stringify(coreCenter.centerRgb)})`,
   );
 
-  // 2. Verify all 3 distinct enemy archetypes are visibly rendered on canvas (3 ParticleContainers / 1 atlas)
+  // 1b. Verify Wave 1 Calm timer HUD, 8-button Build Hotbar, and toggleable Dev Telemetry drawer
+  check(
+    initialHud.waveBadge.includes('WAVE 1/5') && initialHud.waveBadge.includes('CALM'),
+    `Expected Wave 1/5 Calm badge on startup, got "${initialHud.waveBadge}"`,
+  );
+  check(
+    initialHud.waveTimer.includes('/ 5:00'),
+    `Expected 5:00 match timer in HUD, got "${initialHud.waveTimer}"`,
+  );
+  check(
+    initialHud.hotbarCount === 8,
+    `Expected 8 buildable buttons in hotbar, found ${initialHud.hotbarCount}`,
+  );
+  check(
+    !initialHud.devDrawerOpen && initialHud.devDrawerHeight === 0,
+    `Expected Dev telemetry drawer collapsed by default (open=${initialHud.devDrawerOpen}, h=${initialHud.devDrawerHeight})`,
+  );
+  check(
+    !initialHud.dialogOpen,
+    'Expected Victory/Defeat modal dialog closed during active match',
+  );
+
+  await clickButtonByPrefix(cdp, 'Dev');
+  await waitFrames(cdp, 2);
+  const devOpenHud = await readHud(cdp);
+  check(
+    devOpenHud.devDrawerOpen && devOpenHud.devDrawerHeight > 40,
+    `Expected Dev telemetry drawer visible after clicking Dev toggle (open=${devOpenHud.devDrawerOpen}, h=${devOpenHud.devDrawerHeight})`,
+  );
+  await clickButtonByPrefix(cdp, 'Dev');
+  await waitFrames(cdp, 2);
+  const devClosedHud = await readHud(cdp);
+  check(
+    !devClosedHud.devDrawerOpen && devClosedHud.devDrawerHeight === 0,
+    `Expected Dev telemetry drawer collapsed after second Dev click (open=${devClosedHud.devDrawerOpen}, h=${devClosedHud.devDrawerHeight})`,
+  );
+
+  // 2. Spawn a mixed 1k sandbox wave and verify all 3 distinct enemy archetypes render on canvas
+  await clickButtonByPrefix(cdp, '+1k');
+  const spawnWaitDeadline = Date.now() + 5000;
+  while (Date.now() < spawnWaitDeadline) {
+    const h = await readHud(cdp);
+    const activeCount = Number.parseInt((h.units ?? '0').split('/')[0].trim(), 10) || 0;
+    if (activeCount >= 500) break;
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  await waitFrames(cdp, 4);
+  const swarmPng = await capturePng(cdp);
   const unitPx = countPixelsInBoxCss(
-    startPng,
+    swarmPng,
     40,
     110,
     width - 40,
@@ -620,7 +685,7 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     isUnitEmber,
   );
   const breakerPx = countPixelsInBoxCss(
-    startPng,
+    swarmPng,
     40,
     110,
     width - 40,
@@ -630,7 +695,7 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     isUnitBreaker,
   );
   const runnerPx = countPixelsInBoxCss(
-    startPng,
+    swarmPng,
     40,
     110,
     width - 40,
@@ -967,6 +1032,35 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       maxPulseFxPx >= 6,
       `Expected visible turret/bolt emerald pixels near combat frontline, found ${maxPulseFxPx}`,
     );
+
+    // 5c. Live Defeat overlay flow: overwhelm Core -> native <dialog> opens -> Play Again resets cleanly
+    await mouseClick(cdp, pulsePt.x, pulsePt.y, 'right');
+    await mouseClick(cdp, mortarPt.x, mortarPt.y, 'right');
+    await clickButtonByPrefix(cdp, '+5k');
+    const defeatDeadline = Date.now() + 20000;
+    let defeatHud = await readHud(cdp);
+    while (Date.now() < defeatDeadline) {
+      defeatHud = await readHud(cdp);
+      if (defeatHud.dialogOpen) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    check(
+      defeatHud.dialogOpen &&
+        defeatHud.dialogOutcome === 'defeat' &&
+        defeatHud.dialogTitle === 'DEFEAT',
+      `Expected Defeat modal dialog after Core breach (open=${defeatHud.dialogOpen}, outcome="${defeatHud.dialogOutcome}", title="${defeatHud.dialogTitle}", state="${defeatHud.state}")`,
+    );
+    if (defeatHud.dialogOpen) {
+      await clickButtonByPrefix(cdp, 'Play Again');
+      await waitForSimReady(cdp, 2);
+      const restartedHud = await readHud(cdp);
+      check(
+        !restartedHud.dialogOpen &&
+          restartedHud.state === 'LIVE' &&
+          restartedHud.waveBadge.includes('WAVE 1/5'),
+        `Expected Play Again to close Defeat dialog and restart Wave 1 LIVE (open=${restartedHud.dialogOpen}, state="${restartedHud.state}", wave="${restartedHud.waveBadge}")`,
+      );
+    }
   }
 
   // 6. Dynamic viewport resize without reload -> verify click-to-wall still aligns
