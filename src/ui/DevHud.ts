@@ -5,6 +5,7 @@ import {
   PLACEABLE_BUILDING_IDS,
   PRESET_STANDARD,
   PRESET_STRESS,
+  getTurretDef,
 } from '../game/sim/config.ts';
 import type { PlaceableBuildingId } from '../game/sim/config.ts';
 
@@ -40,6 +41,7 @@ export interface DevHudSnapshot {
   readonly unpoweredBuildings: number;
   readonly wallsBuilt: number;
   readonly wallsDestroyed: number;
+  readonly totalKilled: number;
   readonly rootHash: number;
   readonly telemetry: WorkerTelemetry | null;
 }
@@ -104,6 +106,7 @@ export class DevHud {
   private readonly powerVal: HTMLSpanElement;
   private readonly coreVal: HTMLSpanElement;
   private readonly wallsVal: HTMLSpanElement;
+  private readonly killsVal: HTMLSpanElement;
   private readonly hashVal: HTMLSpanElement;
 
   private readonly pauseBtn: HTMLButtonElement;
@@ -159,6 +162,7 @@ export class DevHud {
     const powerM = createMetric('POWER');
     const coreM = createMetric('CORE');
     const wallsM = createMetric('WALLS');
+    const killsM = createMetric('KILLS');
     const hashM = createMetric('HASH');
 
     this.fpsVal = fpsM.value;
@@ -170,6 +174,7 @@ export class DevHud {
     this.powerVal = powerM.value;
     this.coreVal = coreM.value;
     this.wallsVal = wallsM.value;
+    this.killsVal = killsM.value;
     this.hashVal = hashM.value;
 
     metrics.append(
@@ -182,6 +187,7 @@ export class DevHud {
       powerM.root,
       coreM.root,
       wallsM.root,
+      killsM.root,
       hashM.root,
     );
 
@@ -226,11 +232,16 @@ export class DevHud {
       const def = BUILDING_DEFS[id];
       const oreHint = def.requiresOreTile ? ' (place on ore veins)' : '';
       const incomeHint = def.incomePerSec > 0 ? ` · +${def.incomePerSec}/s` : '';
-      const rangeHint = def.relayRangeTiles > 0 ? ` · range ${def.relayRangeTiles}` : '';
+      const rangeHint = def.relayRangeTiles > 0 ? ` · relay ${def.relayRangeTiles}` : '';
+      const turretDef = getTurretDef(id);
+      const turretHint =
+        turretDef !== null
+          ? ` · dmg ${turretDef.damage} · rng ${turretDef.rangeTiles}`
+          : '';
       const btn = createButton(
         `${def.hotkey}: ${def.label} (${def.buildCost})`,
         undefined,
-        `Place ${def.label} [Key ${def.hotkey}] — Cost ${def.buildCost}${incomeHint}${rangeHint}${oreHint}`,
+        `Place ${def.label} [Key ${def.hotkey}] — Cost ${def.buildCost}${incomeHint}${rangeHint}${turretHint}${oreHint}`,
       );
       btn.dataset['buildingId'] = String(id);
       toolGroup.appendChild(btn);
@@ -301,7 +312,7 @@ export class DevHud {
     const hint = createEl(
       'div',
       'pf-hint',
-      'WASD / Arrows: Pan · Wheel / Pinch: Zoom · 1-4: Wall/Pylon/Extractor/Turret · X / RMB: Erase · Space: Pause',
+      'WASD / Arrows: Pan · Wheel / Pinch: Zoom · 1-8: Build (Wall/Pylon/Extractor/Pulse/Gatling/Mortar/Laser/Arc) · X / RMB: Erase · Space: Pause',
     );
 
     dock.append(timelineHeader, scrubberRow, hint);
@@ -368,6 +379,7 @@ export class DevHud {
     this.powerVal.textContent = `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`;
     this.coreVal.textContent = `${snapshot.coreHp}/${snapshot.coreMaxHp}`;
     this.wallsVal.textContent = `${snapshot.wallsBuilt} (-${snapshot.wallsDestroyed})`;
+    this.killsVal.textContent = `${snapshot.totalKilled}`;
     this.hashVal.textContent = `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`;
 
     this.pauseBtn.textContent = paused ? 'Play (Space)' : 'Pause (Space)';

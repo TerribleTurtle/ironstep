@@ -5,6 +5,7 @@ import {
   DIR8_VY_Q10,
   DIR_NONE,
   clampInt,
+  distSq,
   isqrt,
   mulQ10,
   tileCenterQ10,
@@ -20,6 +21,7 @@ import {
 } from '../../engine/sim/hash.ts';
 import { compareCommands } from '../../engine/sim/timeline.ts';
 import {
+  FX_STRIDE_I32,
   Q10_SCALE,
   Q10_SHIFT,
   SIM_TICK_HZ,
@@ -39,6 +41,7 @@ import {
   CMD_PLACE_BUILDING,
   CMD_REMOVE_BUILDING,
   CMD_SPAWN_SWARM,
+  COMBAT_TUNING,
   MAP_GEN_CONFIG,
   POWER_STATE_DRAINING,
   POWER_STATE_POWERED,
@@ -53,11 +56,20 @@ import {
   UNIT_FLAG_ATTACKING,
   UNIT_FLAG_BLOCKED,
   UNIT_FLAG_NONE,
+  UNIT_FLAG_SLOWED,
   UNIT_KIND_SWARMER,
+  computeTurretHitDamage,
+  computeUnitMeleeDamage,
   getBuildingBuildCost,
   getBuildingDef,
   getBuildingMaxHp,
   getBuildingRefundCredits,
+  getTurretDef,
+  getUnitAttackCooldownTicks,
+  getUnitAttackDamage,
+  getUnitDef,
+  getUnitMaxHp,
+  getUnitSpeedQ10,
   validateSwarmConfig,
 } from './config.ts';
 import type {
@@ -65,25 +77,29 @@ import type {
   SwarmHudTelemetry,
   SwarmSimConfig,
   SwarmWorldDelta,
+  TurretDef,
+  TurretTargetPriority,
 } from './config.ts';
 import {
   createSwarmState,
   inMapBounds,
   isSolidCell,
+  pushFxEvent,
   rebuildTopology,
   refreshPowerCounters,
+  removeUnitSwap,
   spawnUnit,
 } from './state.ts';
 import type { SwarmState } from './state.ts';
 
 /** Snapshot magic "PFSS" (Pylon Fall Sim Snapshot) in little-endian u32. */
 const SNAPSHOT_MAGIC = 0x53534650 as const;
-const SNAPSHOT_FORMAT_VERSION = 2 as const;
+const SNAPSHOT_FORMAT_VERSION = 3 as const;
 
 /** Number of 32-bit scalar header fields after the aligned version prefix. */
-const SNAPSHOT_SCALAR_I32_COUNT = 44 as const;
+const SNAPSHOT_SCALAR_I32_COUNT = 45 as const;
 const SNAPSHOT_WORLD_BYTES_PER_CELL = 8 as const;
-const SNAPSHOT_UNIT_BYTES = 31 as const;
+const SNAPSHOT_UNIT_BYTES = 32 as const;
 
 /** Host endianness check so little-endian CPUs can use bulk typed-array copies safely. */
 const IS_HOST_LITTLE_ENDIAN =
@@ -91,6 +107,10 @@ const IS_HOST_LITTLE_ENDIAN =
 
 function align4(n: number): number {
   return (n + 3) & ~3;
+}
+
+function packFxParam(splashRadiusQ10: number, durationTicks: number): number {
+  return ((splashRadiusQ10 & 0xffff) | ((durationTicks & 0xff) << 16)) | 0;
 }
 
 function getBuildingDamageTier(hp: number, maxHp: number): number {
@@ -200,6 +220,7 @@ function generateDeterministicMap(state: SwarmState): void {
     buildingHp,
     buildingMaxHp,
     buildingCapacitor,
+    buildingCooldown,
     prng,
   } = state;
   const cx = state.coreTileX;
@@ -213,6 +234,8 @@ function generateDeterministicMap(state: SwarmState): void {
   buildingHp.fill(0);
   buildingMaxHp.fill(0);
   buildingCapacitor.fill(0);
+  buildingCooldown.fill(0);
+  state.fxCount = 0;
 
   // 1. Rough terrain clusters (cost = 2)
   const roughClusters = clampInt(
@@ -342,7 +365,7 @@ function spawnSwarmBatch(
   tileX: number,
   tileY: number,
   requestedCount: number,
-  unitKind: number,
+  rawUnitKind: number,
 ): number {
   const remaining = state.maxUnits - state.activeUnits;
   const count = requestedCount < remaining ? requestedCount : remaining;
@@ -351,7 +374,9 @@ function spawnSwarmBatch(
   }
 
   const { width, height, prng, config } = state;
-  const unitHp = config.unitMaxHp;
+  const unitDef = getUnitDef(rawUnitKind);
+  const unitKind = unitDef.id;
+  const unitHp = getUnitMaxHp(config, unitKind);
   const perimeterMode = tileX < 0 || tileY < 0;
   let spawned = 0;
 
@@ -443,8 +468,16 @@ function areCommandsSorted(commands: readonly SwarmCommand[]): boolean {
 }
 
 function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
-  const { width, config, tiles, buildings, buildingHp, buildingMaxHp, buildingCapacitor } =
-    state;
+  const {
+    width,
+    config,
+    tiles,
+    buildings,
+    buildingHp,
+    buildingMaxHp,
+    buildingCapacitor,
+    buildingCooldown,
+  } = state;
 
   switch (cmd.kind) {
     case CMD_PLACE_BUILDING: {
@@ -470,6 +503,7 @@ function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
       buildingHp[cell] = clampedHp;
       buildingMaxHp[cell] = clampedHp;
       buildingCapacitor[cell] = 0;
+      buildingCooldown[cell] = 0;
 
       state.buildingsBuilt = (state.buildingsBuilt + 1) >>> 0;
       if (def.id === BUILDING_WALL) {
@@ -492,6 +526,7 @@ function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
       buildingHp[cell] = 0;
       buildingMaxHp[cell] = 0;
       buildingCapacitor[cell] = 0;
+      buildingCooldown[cell] = 0;
       state.credits = (state.credits + getBuildingRefundCredits(config, def.id)) | 0;
       state.topologyDirty = true;
       state.hasStructuralWorldChange = true;
@@ -578,9 +613,339 @@ function stepPowerAndEconomy(state: SwarmState): void {
 }
 
 /**
+ * 0-GC spatial-grid target selection for a turret.
+ * Deterministic tie-breaking: highest priorityScore, smallest distSq, lowest unit index.
+ */
+function findTurretTarget(
+  state: SwarmState,
+  centerX: number,
+  centerY: number,
+  rangeQ10: number,
+  priority: TurretTargetPriority,
+): number {
+  const { spatialGrid, currX, currY, hp, kind, slowTicks } = state;
+  const shift = spatialGrid.cellShift;
+  const gridW = spatialGrid.width;
+  const minCx = clampInt((centerX - rangeQ10) >> shift, 0, gridW - 1);
+  const maxCx = clampInt((centerX + rangeQ10) >> shift, 0, gridW - 1);
+  const minCy = clampInt((centerY - rangeQ10) >> shift, 0, spatialGrid.height - 1);
+  const maxCy = clampInt((centerY + rangeQ10) >> shift, 0, spatialGrid.height - 1);
+
+  const rangeSq = rangeQ10 * rangeQ10;
+  const cellStart = spatialGrid.cellStart;
+  const sortedUnitIds = spatialGrid.sortedUnitIds;
+
+  let bestId = -1;
+  let bestScore = -1;
+  let bestDistSq = rangeSq;
+
+  for (let cy = minCy; cy <= maxCy; cy++) {
+    const rowOffset = cy * gridW;
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      const cell = rowOffset + cx;
+      const start = cellStart[cell] ?? 0;
+      const end = cellStart[cell + 1] ?? 0;
+      for (let k = start; k < end; k++) {
+        const uid = sortedUnitIds[k] ?? 0;
+        if ((hp[uid] ?? 0) === 0) continue;
+
+        const dx = (currX[uid] ?? 0) - centerX;
+        const dy = (currY[uid] ?? 0) - centerY;
+        const dSq = distSq(dx, dy);
+        if (dSq > rangeSq) continue;
+
+        let score = 0;
+        if (priority === 'armored') {
+          score = getUnitDef(kind[uid] ?? 0).armor;
+        } else if (priority === 'unslowed') {
+          score = (slowTicks[uid] ?? 0) === 0 ? 1 : 0;
+        }
+
+        if (
+          bestId === -1 ||
+          score > bestScore ||
+          (score === bestScore &&
+            (dSq < bestDistSq || (dSq === bestDistSq && uid < bestId)))
+        ) {
+          bestId = uid;
+          bestScore = score;
+          bestDistSq = dSq;
+        }
+      }
+    }
+  }
+
+  return bestId;
+}
+
+/**
+ * 0-GC spatial-grid next chain-lightning hop target for Arc turrets.
+ * Skips already-visited unit IDs in `chainVisitedIds[0..visitedCount-1]`.
+ */
+function findChainTarget(
+  state: SwarmState,
+  centerX: number,
+  centerY: number,
+  radiusQ10: number,
+  visitedIds: Int32Array,
+  visitedCount: number,
+): number {
+  const { spatialGrid, currX, currY, hp, slowTicks } = state;
+  const shift = spatialGrid.cellShift;
+  const gridW = spatialGrid.width;
+  const minCx = clampInt((centerX - radiusQ10) >> shift, 0, gridW - 1);
+  const maxCx = clampInt((centerX + radiusQ10) >> shift, 0, gridW - 1);
+  const minCy = clampInt((centerY - radiusQ10) >> shift, 0, spatialGrid.height - 1);
+  const maxCy = clampInt((centerY + radiusQ10) >> shift, 0, spatialGrid.height - 1);
+
+  const radiusSq = radiusQ10 * radiusQ10;
+  const cellStart = spatialGrid.cellStart;
+  const sortedUnitIds = spatialGrid.sortedUnitIds;
+
+  let bestId = -1;
+  let bestUnslowed = -1;
+  let bestDistSq = radiusSq;
+
+  for (let cy = minCy; cy <= maxCy; cy++) {
+    const rowOffset = cy * gridW;
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      const cell = rowOffset + cx;
+      const start = cellStart[cell] ?? 0;
+      const end = cellStart[cell + 1] ?? 0;
+      for (let k = start; k < end; k++) {
+        const uid = sortedUnitIds[k] ?? 0;
+        if ((hp[uid] ?? 0) === 0) continue;
+
+        let alreadyVisited = false;
+        for (let v = 0; v < visitedCount; v++) {
+          if ((visitedIds[v] ?? -1) === uid) {
+            alreadyVisited = true;
+            break;
+          }
+        }
+        if (alreadyVisited) continue;
+
+        const dx = (currX[uid] ?? 0) - centerX;
+        const dy = (currY[uid] ?? 0) - centerY;
+        const dSq = distSq(dx, dy);
+        if (dSq > radiusSq) continue;
+
+        const unslowed = (slowTicks[uid] ?? 0) === 0 ? 1 : 0;
+        if (
+          bestId === -1 ||
+          unslowed > bestUnslowed ||
+          (unslowed === bestUnslowed &&
+            (dSq < bestDistSq || (dSq === bestDistSq && uid < bestId)))
+        ) {
+          bestId = uid;
+          bestUnslowed = unslowed;
+          bestDistSq = dSq;
+        }
+      }
+    }
+  }
+
+  return bestId;
+}
+
+/** Apply turret damage, armor reduction, slow debuff, and kill bounty to a single live unit. */
+function applyTurretHit(state: SwarmState, uid: number, turretDef: TurretDef): boolean {
+  const prevHp = state.hp[uid] ?? 0;
+  if (prevHp === 0) {
+    return false;
+  }
+
+  const unitDef = getUnitDef(state.kind[uid] ?? 0);
+  const dmg = computeTurretHitDamage(
+    turretDef.damage,
+    turretDef.armorPierce,
+    unitDef.armor,
+  );
+
+  if (turretDef.slowDurationTicks > 0) {
+    const prevSlow = state.slowTicks[uid] ?? 0;
+    if (turretDef.slowDurationTicks > prevSlow) {
+      state.slowTicks[uid] = turretDef.slowDurationTicks;
+    }
+    state.flags[uid] = (state.flags[uid] ?? 0) | UNIT_FLAG_SLOWED;
+  }
+
+  if (prevHp > dmg) {
+    state.hp[uid] = prevHp - dmg;
+    return false;
+  }
+
+  state.hp[uid] = 0;
+  state.credits = (state.credits + unitDef.killBountyCredits) | 0;
+  return true;
+}
+
+/**
+ * Deterministic 0-GC turret targeting & weapon firing pass.
+ * Gated by BFS Relay Pylon power or local capacitor drain buffer.
+ * Defers swap-remove death compaction until after all turrets fire so
+ * spatialGrid indices stay exact across splash/chain/multi-turret hits.
+ */
+function stepTurrets(state: SwarmState): void {
+  const {
+    width,
+    buildings,
+    buildingPowerState,
+    buildingCooldown,
+    turretCells,
+    turretCount,
+    currX,
+    currY,
+    spatialGrid,
+    splashScratchIds,
+    chainVisitedIds,
+  } = state;
+
+  if (turretCount <= 0) {
+    return;
+  }
+
+  const hasUnits = state.activeUnits > 0;
+  if (hasUnits) {
+    spatialGrid.rebuild(currX, currY, state.activeUnits);
+  }
+
+  let killedAny = false;
+
+  for (let ti = 0; ti < turretCount; ti++) {
+    const cell = turretCells[ti] ?? 0;
+    const turretDef = getTurretDef(buildings[cell] ?? BUILDING_NONE);
+    if (turretDef === null) continue;
+
+    let cd = buildingCooldown[cell] ?? 0;
+    if (cd > 0) {
+      cd--;
+      buildingCooldown[cell] = cd;
+    }
+
+    const pState = buildingPowerState[cell] ?? POWER_STATE_UNPOWERED;
+    if (pState !== POWER_STATE_POWERED && pState !== POWER_STATE_DRAINING) {
+      continue;
+    }
+    if (cd > 0 || !hasUnits) {
+      continue;
+    }
+
+    const tx = cell % width;
+    const ty = Math.trunc(cell / width);
+    const srcX = tileCenterQ10(tx);
+    const srcY = tileCenterQ10(ty);
+
+    const primaryUid = findTurretTarget(
+      state,
+      srcX,
+      srcY,
+      turretDef.rangeQ10,
+      turretDef.targetPriority,
+    );
+    if (primaryUid === -1) {
+      continue;
+    }
+
+    buildingCooldown[cell] = turretDef.fireIntervalTicks;
+    const tgtX = currX[primaryUid] ?? 0;
+    const tgtY = currY[primaryUid] ?? 0;
+
+    pushFxEvent(
+      state,
+      turretDef.fxKind,
+      srcX,
+      srcY,
+      tgtX,
+      tgtY,
+      packFxParam(turretDef.splashRadiusQ10, turretDef.fxDurationTicks),
+    );
+
+    if (applyTurretHit(state, primaryUid, turretDef)) {
+      killedAny = true;
+    }
+
+    // AoE splash detonation (Mortar)
+    if (turretDef.splashRadiusQ10 > 0 && turretDef.splashMaxTargets > 1) {
+      const candidates = spatialGrid.queryRadius(
+        tgtX,
+        tgtY,
+        turretDef.splashRadiusQ10,
+        currX,
+        currY,
+        splashScratchIds,
+        splashScratchIds.length,
+        primaryUid,
+      );
+      let extraHits = 0;
+      const maxExtra = turretDef.splashMaxTargets - 1;
+      for (let s = 0; s < candidates && extraHits < maxExtra; s++) {
+        const splashUid = splashScratchIds[s] ?? -1;
+        if (splashUid < 0 || (state.hp[splashUid] ?? 0) === 0) continue;
+        if (applyTurretHit(state, splashUid, turretDef)) {
+          killedAny = true;
+        }
+        extraHits++;
+      }
+    }
+
+    // Chain lightning bounces (Arc/Slow)
+    if (turretDef.chainCount > 0 && turretDef.chainRadiusQ10 > 0) {
+      const maxVisited = chainVisitedIds.length;
+      chainVisitedIds[0] = primaryUid;
+      let visitedCount = 1;
+      let hopX = tgtX;
+      let hopY = tgtY;
+
+      for (let hop = 0; hop < turretDef.chainCount && visitedCount < maxVisited; hop++) {
+        const nextUid = findChainTarget(
+          state,
+          hopX,
+          hopY,
+          turretDef.chainRadiusQ10,
+          chainVisitedIds,
+          visitedCount,
+        );
+        if (nextUid === -1) {
+          break;
+        }
+        chainVisitedIds[visitedCount] = nextUid;
+        visitedCount++;
+
+        const nextX = currX[nextUid] ?? 0;
+        const nextY = currY[nextUid] ?? 0;
+        pushFxEvent(
+          state,
+          turretDef.fxKind,
+          hopX,
+          hopY,
+          nextX,
+          nextY,
+          packFxParam(0, turretDef.fxDurationTicks),
+        );
+        if (applyTurretHit(state, nextUid, turretDef)) {
+          killedAny = true;
+        }
+        hopX = nextX;
+        hopY = nextY;
+      }
+    }
+  }
+
+  // Deterministic reverse-index compaction preserves prev/curr pairing with zero ghosts
+  if (killedAny) {
+    for (let i = state.activeUnits - 1; i >= 0; i--) {
+      if ((state.hp[i] ?? 0) === 0) {
+        removeUnitSwap(state, i);
+      }
+    }
+  }
+}
+
+/**
  * Deterministic headless Swarm Sandbox simulation implementing SimModule.
- * Pure integer Q10 math, 0-GC spatial separation, breachable flow fields,
- * BFS Relay Pylon power logistics, and canonical little-endian binary snapshots.
+ * Pure integer Q10 math, 0-GC spatial separation & turret combat, breachable
+ * Core + Relay Pylon flow fields, BFS power logistics, and canonical binary snapshots.
  */
 export class SwarmSim
   implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWorldDelta, SwarmHudTelemetry>
@@ -629,6 +994,7 @@ export class SwarmSim
   public step(tick: number, commands: readonly SwarmCommand[]): void {
     const state = this.getState();
     state.tick = tick >>> 0;
+    state.fxCount = 0;
 
     // 1. Snapshot prevX/prevY for all currently active units (zero allocations)
     const initialCount = state.activeUnits;
@@ -660,7 +1026,7 @@ export class SwarmSim
       }
     }
 
-    // 3. Recompute flow field & BFS power graph if commands altered topology
+    // 3. Recompute flow fields & BFS power graph if commands altered topology
     if (state.topologyDirty) {
       rebuildTopology(state);
     }
@@ -668,16 +1034,21 @@ export class SwarmSim
     // 4. Advance power capacitor buffers & passive/extractor income
     stepPowerAndEconomy(state);
 
-    // 5. Rebuild 0-GC spatial grid and run unit steering + wall sliding + building breaching
+    // 5. Rebuild 0-GC spatial grid and run unit steering + slow + wall sliding + building breaching
     const activeCount = state.activeUnits;
     if (activeCount > 0) {
       this.stepUnits(state, activeCount);
     }
 
-    // 6. Flush topology rebuild immediately if melee combat destroyed any building or the Core
-    //    so hash() and serialize() -> deserialize() are always bit-for-bit identical.
+    // 6. Flush topology rebuild before turret fire if melee combat destroyed any building/pylon/Core
+    //    so power starvation and destroyed turrets take effect immediately.
     if (state.topologyDirty) {
       rebuildTopology(state);
+    }
+
+    // 7. Run 0-GC spatial-grid turret targeting, armor/splash/chain/slow combat & death compaction
+    if (state.turretCount > 0) {
+      stepTurrets(state);
     }
   }
 
@@ -690,18 +1061,23 @@ export class SwarmSim
       currY,
       vx: vxArr,
       vy: vyArr,
+      kind: kindArr,
       flags: flagsArr,
       attackCooldown: cdArr,
+      slowTicks: slowArr,
       tiles,
       buildings,
       buildingHp,
       buildingMaxHp,
       buildingCapacitor,
+      buildingCooldown,
       spatialGrid,
       sepForceScratch,
+      hasPylonFlowField,
     } = state;
 
-    const flowDir = state.flowField.flowDir;
+    const coreFlowDir = state.flowField.flowDir;
+    const pylonFlowDir = state.pylonFlowField.flowDir;
     spatialGrid.rebuild(currX, currY, activeCount);
 
     const maxTx = width - 1;
@@ -711,16 +1087,11 @@ export class SwarmSim
     const maxCoordX = ((width << Q10_SHIFT) - 1 - colRadius) | 0;
     const maxCoordY = ((height << Q10_SHIFT) - 1 - colRadius) | 0;
 
-    const speedQ10 = config.unitSpeedQ10;
     const keepQ10 = config.steeringKeepQ10;
     const blendQ10 = (Q10_SCALE - keepQ10) | 0;
     const sepRadiusQ10 = config.separationRadiusQ10;
-    const sepWeightSpeedQ10 = mulQ10(speedQ10, config.separationWeightQ10);
+    const sepWeightQ10 = config.separationWeightQ10;
     const sepMaxNeighbors = config.separationMaxNeighbors;
-    const maxSpeedQ10 = mulQ10(speedQ10, SIM_TUNING.maxSpeedScaleQ10);
-    const maxSpeedSq = maxSpeedQ10 * maxSpeedQ10;
-    const attackDmg = config.unitAttackDamage;
-    const attackCd = config.unitAttackCooldownTicks;
 
     let visualDamageTierChanged = false;
 
@@ -731,8 +1102,28 @@ export class SwarmSim
       const ty = clampInt(y >> Q10_SHIFT, 0, maxTy);
       const cell = ty * width + tx;
 
-      // Sample flow direction Q10 unit vector
-      const dir = flowDir[cell] ?? DIR_NONE;
+      const unitKind = kindArr[i] ?? UNIT_KIND_SWARMER;
+      const unitDef = getUnitDef(unitKind);
+
+      let slow = slowArr[i] ?? 0;
+      let speedQ10 = getUnitSpeedQ10(config, unitKind);
+      let isSlowed = false;
+      if (slow > 0) {
+        isSlowed = true;
+        speedQ10 = mulQ10(speedQ10, COMBAT_TUNING.slowSpeedScaleQ10);
+        slow--;
+        slowArr[i] = slow;
+      }
+
+      // Sample flow direction: Runners flank exposed Relay Pylons whenever any exist
+      let dir: number;
+      if (unitDef.targetsPylons && hasPylonFlowField) {
+        const pylonDir = pylonFlowDir[cell] ?? DIR_NONE;
+        dir = pylonDir <= 7 ? pylonDir : (coreFlowDir[cell] ?? DIR_NONE);
+      } else {
+        dir = coreFlowDir[cell] ?? DIR_NONE;
+      }
+
       let desiredVx = 0;
       let desiredVy = 0;
       if (dir <= 7) {
@@ -753,11 +1144,14 @@ export class SwarmSim
       const sepFx = sepForceScratch[0] ?? 0;
       const sepFy = sepForceScratch[1] ?? 0;
       if (sepFx !== 0 || sepFy !== 0) {
+        const sepWeightSpeedQ10 = mulQ10(speedQ10, sepWeightQ10);
         desiredVx = (desiredVx + mulQ10(sepFx, sepWeightSpeedQ10)) | 0;
         desiredVy = (desiredVy + mulQ10(sepFy, sepWeightSpeedQ10)) | 0;
       }
 
       // Cap combined desired velocity to prevent extreme separation launch spikes
+      const maxSpeedQ10 = mulQ10(speedQ10, SIM_TUNING.maxSpeedScaleQ10);
+      const maxSpeedSq = maxSpeedQ10 * maxSpeedQ10;
       const desiredSq = desiredVx * desiredVx + desiredVy * desiredVy;
       if (desiredSq > maxSpeedSq) {
         const len = isqrt(desiredSq);
@@ -848,14 +1242,23 @@ export class SwarmSim
       }
 
       let uFlags: number = UNIT_FLAG_NONE;
+      if (isSlowed) {
+        uFlags |= UNIT_FLAG_SLOWED;
+      }
       if (blockedX && blockedY) {
         uFlags |= UNIT_FLAG_BLOCKED;
       }
+
+      const baseAttackDmg = getUnitAttackDamage(config, unitKind);
+      const attackCd = getUnitAttackCooldownTicks(config, unitKind);
 
       if (blockedBuildingCell !== -1) {
         uFlags |= UNIT_FLAG_ATTACKING;
         if (cd === 0) {
           cd = attackCd;
+          const targetId = buildings[blockedBuildingCell] ?? BUILDING_NONE;
+          const targetDef = getBuildingDef(targetId);
+          const attackDmg = computeUnitMeleeDamage(baseAttackDmg, unitDef, targetDef);
           const prevHp = buildingHp[blockedBuildingCell] ?? 0;
           const maxHp = buildingMaxHp[blockedBuildingCell] ?? 0;
           if (prevHp > attackDmg) {
@@ -868,13 +1271,13 @@ export class SwarmSim
               visualDamageTierChanged = true;
             }
           } else if (prevHp > 0) {
-            const destroyedId = buildings[blockedBuildingCell] ?? BUILDING_NONE;
             buildingHp[blockedBuildingCell] = 0;
             buildingMaxHp[blockedBuildingCell] = 0;
             buildingCapacitor[blockedBuildingCell] = 0;
+            buildingCooldown[blockedBuildingCell] = 0;
             buildings[blockedBuildingCell] = BUILDING_NONE;
             state.buildingsDestroyed = (state.buildingsDestroyed + 1) >>> 0;
-            if (destroyedId === BUILDING_WALL) {
+            if (targetId === BUILDING_WALL) {
               state.wallsDestroyed = (state.wallsDestroyed + 1) >>> 0;
             }
             state.topologyDirty = true;
@@ -888,6 +1291,7 @@ export class SwarmSim
           uFlags |= UNIT_FLAG_ATTACKING;
           if (cd === 0 && state.coreHp > 0) {
             cd = attackCd;
+            const attackDmg = computeUnitMeleeDamage(baseAttackDmg, unitDef, standingDef);
             const prevCoreHp = state.coreHp;
             const nextCoreHp = prevCoreHp > attackDmg ? prevCoreHp - attackDmg : 0;
             state.coreHp = nextCoreHp;
@@ -935,6 +1339,7 @@ export class SwarmSim
     unitsHash = fnv1aBytes(state.kind, 0, count, unitsHash);
     unitsHash = fnv1aBytes(state.flags, 0, count, unitsHash);
     unitsHash = fnv1aBytes(state.attackCooldown, 0, count, unitsHash);
+    unitsHash = fnv1aBytes(state.slowTicks, 0, count, unitsHash);
 
     let buildingsHash: number = FNV1A_OFFSET_BASIS;
     buildingsHash = fnv1aU32(buildingsHash, state.width);
@@ -948,10 +1353,12 @@ export class SwarmSim
     buildingsHash = fnv1aU16Array(state.buildingHp, state.mapSize, buildingsHash);
     buildingsHash = fnv1aU16Array(state.buildingMaxHp, state.mapSize, buildingsHash);
     buildingsHash = fnv1aU16Array(state.buildingCapacitor, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aBytes(state.buildingCooldown, 0, state.mapSize, buildingsHash);
     buildingsHash = fnv1aBytes(state.buildingConnected, 0, state.mapSize, buildingsHash);
     buildingsHash = fnv1aBytes(state.buildingPowerState, 0, state.mapSize, buildingsHash);
     buildingsHash = fnv1aU32(buildingsHash, state.powerLinkCount);
     buildingsHash = fnv1aI32Array(state.powerLinks, state.powerLinkCount * 2, buildingsHash);
+    buildingsHash = fnv1aU32(buildingsHash, state.turretCount);
 
     let economyHash: number = FNV1A_OFFSET_BASIS;
     economyHash = fnv1aU32(economyHash, state.tick);
@@ -967,7 +1374,11 @@ export class SwarmSim
     economyHash = fnv1aU32(economyHash, state.wallsDestroyed);
 
     const rngHash = state.prng.hash();
-    const flowHash = state.flowField.hash();
+    let flowHash = state.flowField.hash();
+    flowHash = fnv1aU32(flowHash, state.hasPylonFlowField ? 1 : 0);
+    if (state.hasPylonFlowField) {
+      flowHash = fnv1aU32(flowHash, state.pylonFlowField.hash());
+    }
 
     return combineSubsystemHashes({
       units: unitsHash,
@@ -986,8 +1397,9 @@ export class SwarmSim
     const headerBytes = prefixBytes + SNAPSHOT_SCALAR_I32_COUNT * 4;
 
     const mapSize = state.mapSize;
+    const turretCount = state.turretCount;
     const active = state.activeUnits;
-    const worldBytes = mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL;
+    const worldBytes = mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL + turretCount;
     const unitBytes = active * SNAPSHOT_UNIT_BYTES;
     const totalBytes = headerBytes + worldBytes + unitBytes;
 
@@ -1048,6 +1460,7 @@ export class SwarmSim
       state.buildingsDestroyed >>> 0,
       state.wallsBuilt >>> 0,
       state.wallsDestroyed >>> 0,
+      turretCount >>> 0,
       active >>> 0,
       prngState[0] >>> 0,
       prngState[1] >>> 0,
@@ -1069,6 +1482,13 @@ export class SwarmSim
     off = writeU16SliceLE(out, view, off, state.buildingMaxHp, mapSize);
     off = writeU16SliceLE(out, view, off, state.buildingCapacitor, mapSize);
 
+    // Compact per-turret cooldowns in canonical ascending turretCells order
+    for (let i = 0; i < turretCount; i++) {
+      const cell = state.turretCells[i] ?? 0;
+      out[off + i] = state.buildingCooldown[cell] ?? 0;
+    }
+    off += turretCount;
+
     // Active unit SoA slices [0 .. active - 1]
     if (active > 0) {
       off = writeI32SliceLE(out, view, off, state.prevX, active);
@@ -1084,6 +1504,8 @@ export class SwarmSim
       out.set(state.flags.subarray(0, active), off);
       off += active;
       out.set(state.attackCooldown.subarray(0, active), off);
+      off += active;
+      out.set(state.slowTicks.subarray(0, active), off);
       off += active;
     }
 
@@ -1192,6 +1614,7 @@ export class SwarmSim
     const buildingsDestroyed = readU32();
     const wallsBuilt = readU32();
     const wallsDestroyed = readU32();
+    const serializedTurretCount = readU32();
     const active = readU32();
     const s0 = readU32();
     const s1 = readU32();
@@ -1205,9 +1628,16 @@ export class SwarmSim
     }
 
     const mapSize = config.width * config.height;
+    if (serializedTurretCount > mapSize) {
+      throw new Error(
+        `SwarmSim.deserialize: turretCount (${serializedTurretCount}) exceeds mapSize (${mapSize})`,
+      );
+    }
+
     const expectedTotalBytes =
       headerBytes +
       mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL +
+      serializedTurretCount +
       active * SNAPSHOT_UNIT_BYTES;
     if (bytes.byteLength !== expectedTotalBytes) {
       throw new Error(
@@ -1248,6 +1678,7 @@ export class SwarmSim
     state.wallsBuilt = wallsBuilt;
     state.wallsDestroyed = wallsDestroyed;
     state.activeUnits = active;
+    state.fxCount = 0;
     state.prng.setState(s0, s1, s2, s3);
 
     // Restore world layers
@@ -1258,6 +1689,9 @@ export class SwarmSim
     off = readU16SliceLE(bytes, view, off, state.buildingHp, mapSize);
     off = readU16SliceLE(bytes, view, off, state.buildingMaxHp, mapSize);
     off = readU16SliceLE(bytes, view, off, state.buildingCapacitor, mapSize);
+
+    const turretCooldownOff = off;
+    off += serializedTurretCount;
 
     // Restore active unit SoA slices [0 .. active - 1]
     if (active > 0) {
@@ -1275,10 +1709,23 @@ export class SwarmSim
       off += active;
       state.attackCooldown.set(bytes.subarray(off, off + active));
       off += active;
+      state.slowTicks.set(bytes.subarray(off, off + active));
+      off += active;
     }
 
-    // Recompute derived flow field & BFS power network deterministically
+    // Recompute derived flow fields, BFS power network, and canonical turretCells order
+    state.buildingCooldown.fill(0);
     rebuildTopology(state);
+
+    if (state.turretCount !== serializedTurretCount) {
+      throw new Error(
+        `SwarmSim.deserialize: turretCount mismatch (${state.turretCount} !== ${serializedTurretCount})`,
+      );
+    }
+    for (let i = 0; i < serializedTurretCount; i++) {
+      const cell = state.turretCells[i] ?? 0;
+      state.buildingCooldown[cell] = bytes[turretCooldownOff + i] ?? 0;
+    }
   }
 
   public packRenderFrame(
@@ -1347,6 +1794,9 @@ export class SwarmSim
       state.hasStructuralWorldChange = false;
     }
 
+    const fxEvents =
+      state.fxCount > 0 ? state.fxBuffer.slice(0, state.fxCount * FX_STRIDE_I32) : null;
+
     const hud: SwarmHudTelemetry = {
       credits: state.credits,
       incomePerSec: state.incomePerSec,
@@ -1373,6 +1823,7 @@ export class SwarmSim
       terrainVersion: state.terrainVersion,
       worldDelta,
       hud,
+      fxEvents,
       hashes: this.hash(),
     };
   }

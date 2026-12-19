@@ -8,9 +8,12 @@ import {
   Rectangle,
   Sprite,
   Texture,
+  TextureSource,
 } from 'pixi.js';
 import {
+  FX_STRIDE_I32,
   Q10_SCALE,
+  SIM_TICK_MS,
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
 } from '../../engine/sim/types.ts';
@@ -19,17 +22,28 @@ import type {
   RendererModule,
 } from '../../engine/sim/types.ts';
 import {
-  BUILDING_EXTRACTOR,
+  BUILDING_DEFS,
   BUILDING_NONE,
-  BUILDING_PYLON,
-  BUILDING_TURRET,
   BUILDING_WALL,
+  FX_KIND_ARC,
+  FX_KIND_GATLING,
+  FX_KIND_LASER,
+  FX_KIND_MORTAR,
+  FX_KIND_PULSE,
+  PLACEABLE_BUILDING_IDS,
   POWER_STATE_DRAINING,
   POWER_STATE_UNPOWERED,
   TILE_CLIFF,
   TILE_ORE,
   TILE_ROUGH,
+  UNIT_FLAG_SLOWED,
+  UNIT_KIND_BREAKER,
+  UNIT_KIND_COUNT,
+  UNIT_KIND_IDS,
+  UNIT_KIND_RUNNER,
+  UNIT_KIND_SWARMER,
   getBuildingDef,
+  getTurretDef,
 } from '../sim/config.ts';
 import type {
   PlaceableBuildingId,
@@ -46,13 +60,17 @@ import type { CameraState, ViewportMetrics } from './camera.ts';
 import {
   CAMERA_THEME,
   CURSOR_THEME,
+  FX_RENDER_CONFIG,
   OFF_SCREEN_COORD,
   POWER_OVERLAY_THEME,
   RENDER_TIMING,
   TERRAIN_THEME,
   TILE_PX,
+  UNIT_ARCHETYPE_THEMES,
   UNIT_ATLAS_THEME,
   getBuildingTheme,
+  getFxTheme,
+  getUnitArchetypeTheme,
 } from './theme.ts';
 import type { BuildingPalette } from './theme.ts';
 
@@ -64,6 +82,8 @@ export interface RendererUploadStats {
   readonly terrainUploadCount: number;
   readonly buildingsUploadCount: number;
   readonly powerLinksRedrawCount: number;
+  readonly archetypeContainerCount: number;
+  readonly activeFxCount: number;
 }
 
 export interface PixiRendererCallbacks {
@@ -117,6 +137,10 @@ function isEditableElement(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
+/**
+ * Build a single procedural texture atlas (96x32) containing 3 distinct enemy
+ * archetypes (Swarmer, Armored Breaker, Runner) on one shared TextureSource.
+ */
 function createProceduralUnitAtlasCanvas(): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = UNIT_ATLAS_THEME.canvasWidth;
@@ -126,8 +150,8 @@ function createProceduralUnitAtlasCanvas(): HTMLCanvasElement {
     throw new Error('Failed to create 2D context for procedural unit atlas');
   }
 
-  // Slot 0 (0..31, 0..31): Swarmer — high-contrast ember chitin silhouette
-  const sw = UNIT_ATLAS_THEME.swarmer;
+  // Slot 0 (0..31, 0..31): Swarmer — high-contrast ember diamond chitin
+  const sw = UNIT_ARCHETYPE_THEMES[UNIT_KIND_SWARMER];
   ctx.save();
   ctx.translate(sw.centerX, sw.centerY);
   ctx.beginPath();
@@ -136,10 +160,10 @@ function createProceduralUnitAtlasCanvas(): HTMLCanvasElement {
   ctx.fill();
 
   ctx.beginPath();
-  ctx.moveTo(0, -sw.diamondTip);
-  ctx.lineTo(sw.diamondHalf, 0);
-  ctx.lineTo(0, sw.diamondTip);
-  ctx.lineTo(-sw.diamondHalf, 0);
+  ctx.moveTo(0, -UNIT_ATLAS_THEME.swarmerDiamondTip);
+  ctx.lineTo(UNIT_ATLAS_THEME.swarmerDiamondHalf, 0);
+  ctx.lineTo(0, UNIT_ATLAS_THEME.swarmerDiamondTip);
+  ctx.lineTo(-UNIT_ATLAS_THEME.swarmerDiamondHalf, 0);
   ctx.closePath();
   ctx.fillStyle = sw.bodyFill;
   ctx.fill();
@@ -150,8 +174,8 @@ function createProceduralUnitAtlasCanvas(): HTMLCanvasElement {
   ctx.fill();
   ctx.restore();
 
-  // Slot 1 (32..63, 0..31): Breaker / accent variant sharing the exact same atlas source
-  const br = UNIT_ATLAS_THEME.breaker;
+  // Slot 1 (32..63, 0..31): Armored Breaker — heavy crimson hull + steel shoulder armor
+  const br = UNIT_ARCHETYPE_THEMES[UNIT_KIND_BREAKER];
   ctx.save();
   ctx.translate(br.centerX, br.centerY);
   ctx.beginPath();
@@ -159,10 +183,27 @@ function createProceduralUnitAtlasCanvas(): HTMLCanvasElement {
   ctx.fillStyle = br.outerFill;
   ctx.fill();
 
+  const hullR = UNIT_ATLAS_THEME.breakerHullRadius;
+  const cut = hullR * 0.45;
   ctx.beginPath();
-  ctx.arc(0, 0, br.bodyRadius, 0, Math.PI * 2);
+  ctx.moveTo(-cut, -hullR);
+  ctx.lineTo(cut, -hullR);
+  ctx.lineTo(hullR, -cut);
+  ctx.lineTo(hullR, cut);
+  ctx.lineTo(cut, hullR);
+  ctx.lineTo(-cut, hullR);
+  ctx.lineTo(-hullR, cut);
+  ctx.lineTo(-hullR, -cut);
+  ctx.closePath();
   ctx.fillStyle = br.bodyFill;
   ctx.fill();
+
+  const pw = UNIT_ATLAS_THEME.breakerPlateWidth;
+  const ph = UNIT_ATLAS_THEME.breakerPlateHeight;
+  const pox = UNIT_ATLAS_THEME.breakerPlateOffsetX;
+  ctx.fillStyle = br.accentFill;
+  ctx.fillRect(-pox - pw * 0.5, -ph * 0.5, pw, ph);
+  ctx.fillRect(pox - pw * 0.5, -ph * 0.5, pw, ph);
 
   ctx.beginPath();
   ctx.arc(0, 0, br.coreRadius, 0, Math.PI * 2);
@@ -170,7 +211,46 @@ function createProceduralUnitAtlasCanvas(): HTMLCanvasElement {
   ctx.fill();
   ctx.restore();
 
+  // Slot 2 (64..95, 0..31): Runner — sleek magenta/violet flanking dart
+  const rn = UNIT_ARCHETYPE_THEMES[UNIT_KIND_RUNNER];
+  ctx.save();
+  ctx.translate(rn.centerX, rn.centerY);
+  ctx.beginPath();
+  ctx.arc(0, 0, rn.outerRadius, 0, Math.PI * 2);
+  ctx.fillStyle = rn.outerFill;
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(0, UNIT_ATLAS_THEME.runnerNoseY);
+  ctx.lineTo(UNIT_ATLAS_THEME.runnerWingHalfX, UNIT_ATLAS_THEME.runnerTailY);
+  ctx.lineTo(0, UNIT_ATLAS_THEME.runnerNotchY);
+  ctx.lineTo(-UNIT_ATLAS_THEME.runnerWingHalfX, UNIT_ATLAS_THEME.runnerTailY);
+  ctx.closePath();
+  ctx.fillStyle = rn.bodyFill;
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(0, -1, rn.coreRadius, 0, Math.PI * 2);
+  ctx.fillStyle = rn.coreFill;
+  ctx.fill();
+  ctx.restore();
+
   return canvas;
+}
+
+/**
+ * Slice 3 archetype sub-textures from a single shared TextureSource atlas.
+ * Guarantees all 3 enemy ParticleContainers share one GPU texture atlas.
+ */
+export function createArchetypeAtlasTextures(atlasSource: TextureSource): readonly Texture[] {
+  const slot = UNIT_ATLAS_THEME.slotSize;
+  return UNIT_KIND_IDS.map((kindId) => {
+    const theme = UNIT_ARCHETYPE_THEMES[kindId];
+    return new Texture({
+      source: atlasSource,
+      frame: new Rectangle(theme.slotIndex * slot, 0, slot, slot),
+    });
+  });
 }
 
 function createOffscreenCanvas(width: number, height: number): HTMLCanvasElement {
@@ -227,6 +307,40 @@ export function createPreallocatedParticleContainer(
   });
   container.update();
   return { container, pool };
+}
+
+/**
+ * Create 3 pre-allocated ParticleContainers (Swarmer, Breaker, Runner) sharing one atlas
+ * so all enemy sprites render in exactly 3 GPU draw calls with static UVs.
+ */
+export function createMultiArchetypeParticleContainers(
+  textures: readonly Texture[],
+  capacityPerArchetype: number,
+  worldPxW: number,
+  worldPxH: number,
+): {
+  readonly containers: readonly ParticleContainer[];
+  readonly pools: readonly Particle[][];
+} {
+  const containers: ParticleContainer[] = [];
+  const pools: Particle[][] = [];
+
+  for (let k = 0; k < UNIT_KIND_COUNT; k++) {
+    const tex = textures[k] ?? textures[0] ?? Texture.WHITE;
+    const theme = getUnitArchetypeTheme(k);
+    const unitScale = (TILE_PX * theme.scaleRatio) / UNIT_ATLAS_THEME.slotSize;
+    const built = createPreallocatedParticleContainer(
+      tex,
+      capacityPerArchetype,
+      worldPxW,
+      worldPxH,
+      unitScale,
+    );
+    containers.push(built.container);
+    pools.push(built.pool);
+  }
+
+  return { containers, pools };
 }
 
 function resolveBuildingPalette(
@@ -315,7 +429,7 @@ function drawBuildingTile(
       break;
     }
 
-    case 'turret': {
+    case 'turret_pulse': {
       ctx.fillStyle = palette.border;
       ctx.fillRect(px, py, TILE_PX, TILE_PX);
       ctx.fillStyle = palette.fill;
@@ -324,6 +438,58 @@ function drawBuildingTile(
       ctx.fillRect(px + 3, py + 3, TILE_PX - 6, TILE_PX - 6);
       ctx.fillStyle = palette.core;
       ctx.fillRect(px + 6, py + 2, 4, 7);
+      break;
+    }
+
+    case 'turret_gatling': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 3, py + 6, TILE_PX - 6, 7);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 4, py + 1, 3, 7);
+      ctx.fillRect(px + 9, py + 1, 3, 7);
+      break;
+    }
+
+    case 'turret_mortar': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 2, py + 2, TILE_PX - 4, TILE_PX - 4);
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px + 4, py + 4, TILE_PX - 8, TILE_PX - 8);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 6, py + 6, 4, 4);
+      break;
+    }
+
+    case 'turret_laser': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 4, py + 4, TILE_PX - 8, TILE_PX - 8);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 6, py + 1, 4, 14);
+      break;
+    }
+
+    case 'turret_arc': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 3, py + 3, 3, 10);
+      ctx.fillRect(px + 10, py + 3, 3, 10);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 5, py + 6, 6, 4);
       break;
     }
 
@@ -349,9 +515,9 @@ function drawBuildingTile(
 
 /**
  * PixiJS v8 main-thread renderer for Pylon Fall.
- * - Pre-allocated Particle pool inside ParticleContainer (zero per-frame add/remove)
+ * - 3 pre-allocated ParticleContainers (Swarmer, Breaker, Runner) sharing 1 atlas (3 draw calls)
  * - Explicit boundsArea & minimal dynamicProperties ({ position: true })
- * - Single procedural texture atlas
+ * - Compact projectile / beam / splash / arc FX overlay styled via theme.ts
  * - Split static terrain (uploaded once per map) and dirty/throttled building layer
  * - Vector BFS power-link overlay & dimmed unpowered building visuals
  * - Laptop-friendly WASD/Arrow pan, wheel & trackpad/touch pinch zoom, and drag painting
@@ -375,18 +541,37 @@ export class PixiSwarmRenderer
   private readonly buildingsSprite: Sprite;
 
   private readonly powerLinksGraphics: Graphics;
+  private readonly fxGraphics: Graphics;
   private readonly cursorGraphics: Graphics;
 
   private readonly atlasCanvas: HTMLCanvasElement;
   private readonly atlasSource: CanvasSource;
-  private readonly swarmerTexture: Texture;
+  private readonly archetypeTextures: readonly Texture[];
 
-  private particleContainer: ParticleContainer | null = null;
-  private particlePool: Particle[] = [];
+  private archetypeContainers: readonly ParticleContainer[] = [];
+  private archetypePools: readonly Particle[][] = [];
+  private readonly archetypeWriteCursors = new Int32Array(UNIT_KIND_COUNT);
+  private readonly lastArchetypeCounts = new Int32Array(UNIT_KIND_COUNT);
   private poolCapacity = 0;
-  private lastActiveUnits = 0;
+
+  // Pre-allocated flat typed-array FX pool (zero per-frame heap allocations)
+  private readonly fxKindPool = new Uint8Array(FX_RENDER_CONFIG.maxActiveFx);
+  private readonly fxSrcXPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
+  private readonly fxSrcYPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
+  private readonly fxDstXPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
+  private readonly fxDstYPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
+  private readonly fxSplashPxPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
+  private readonly fxSpawnMsPool = new Float64Array(FX_RENDER_CONFIG.maxActiveFx);
+  private readonly fxDurationMsPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
+  private fxActiveCount = 0;
+  private lastFxTick = -1;
+
+  // Pre-allocated slowed-unit halo marker coordinates [x0, y0, x1, y1, ...]
+  private readonly slowMarkerCoords = new Float32Array(FX_RENDER_CONFIG.maxSlowMarkers * 2);
+  private slowMarkerCount = 0;
 
   private readonly int32ViewCache = new WeakMap<ArrayBuffer, Int32Array>();
+  private readonly hotkeyToBuilding: ReadonlyMap<string, PlaceableBuildingId>;
 
   private mapWidth = 128;
   private mapHeight = 128;
@@ -437,6 +622,17 @@ export class PixiSwarmRenderer
     this.app = new Application();
     this.worldContainer = new Container();
 
+    const hotkeys = new Map<string, PlaceableBuildingId>();
+    for (let i = 0; i < PLACEABLE_BUILDING_IDS.length; i++) {
+      const id = PLACEABLE_BUILDING_IDS[i];
+      if (id === undefined) continue;
+      const key = BUILDING_DEFS[id].hotkey;
+      if (key.length > 0) {
+        hotkeys.set(`Digit${key}`, id);
+      }
+    }
+    this.hotkeyToBuilding = hotkeys;
+
     this.terrainCanvas = createOffscreenCanvas(
       this.mapWidth * TILE_PX,
       this.mapHeight * TILE_PX,
@@ -460,6 +656,7 @@ export class PixiSwarmRenderer
     this.buildingsSprite = new Sprite(this.buildingsTexture);
 
     this.powerLinksGraphics = new Graphics();
+    this.fxGraphics = new Graphics();
     this.cursorGraphics = new Graphics();
 
     this.atlasCanvas = createProceduralUnitAtlasCanvas();
@@ -467,17 +664,15 @@ export class PixiSwarmRenderer
       resource: this.atlasCanvas,
       scaleMode: 'linear',
     });
-    this.swarmerTexture = new Texture({
-      source: this.atlasSource,
-      frame: new Rectangle(0, 0, UNIT_ATLAS_THEME.slotSize, UNIT_ATLAS_THEME.slotSize),
-    });
+    this.archetypeTextures = createArchetypeAtlasTextures(this.atlasSource);
 
     this.worldContainer.addChild(this.terrainSprite);
     this.worldContainer.addChild(this.buildingsSprite);
     this.worldContainer.addChild(this.powerLinksGraphics);
+    this.worldContainer.addChild(this.fxGraphics);
     this.worldContainer.addChild(this.cursorGraphics);
 
-    this.rebuildParticlePool(
+    this.rebuildParticlePools(
       options.initialMaxUnits,
       this.mapWidth * TILE_PX,
       this.mapHeight * TILE_PX,
@@ -538,6 +733,8 @@ export class PixiSwarmRenderer
       terrainUploadCount: this.terrainUploadCount,
       buildingsUploadCount: this.buildingsUploadCount,
       powerLinksRedrawCount: this.powerLinksRedrawCount,
+      archetypeContainerCount: this.archetypeContainers.length,
+      activeFxCount: this.fxActiveCount,
     };
   }
 
@@ -562,7 +759,7 @@ export class PixiSwarmRenderer
 
   public setSessionLimits(maxUnits: number, _wallMaxHp?: number): void {
     if (maxUnits !== this.poolCapacity) {
-      this.rebuildParticlePool(
+      this.rebuildParticlePools(
         maxUnits,
         this.mapWidth * TILE_PX,
         this.mapHeight * TILE_PX,
@@ -572,6 +769,9 @@ export class PixiSwarmRenderer
     this.pendingBuildingsDelta = null;
     this.lastBuildingsUploadMs = -1;
     this.lastTerrainVersion = -1;
+    this.fxActiveCount = 0;
+    this.lastFxTick = -1;
+    this.slowMarkerCount = 0;
     this.hasAutoCentered = false;
   }
 
@@ -656,9 +856,26 @@ export class PixiSwarmRenderer
       this.flushBuildingsUpload(pending, nowMs);
     }
 
-    // 2. Interpolate active units from single prev+curr buffer into pre-allocated Particle pool
+    // 2. Ingest per-tick compact projectile/FX events (clear on rewind)
+    if (meta.tick !== this.lastFxTick) {
+      if (meta.tick < this.lastFxTick) {
+        this.fxActiveCount = 0;
+      }
+      this.lastFxTick = meta.tick;
+      const fxEvents = meta.fxEvents;
+      if (fxEvents !== undefined && fxEvents !== null && fxEvents.length >= FX_STRIDE_I32) {
+        this.ingestFxEvents(fxEvents, nowMs);
+      }
+    }
+
+    // 3. Interpolate active units from single prev+curr buffer into 3 archetype ParticleContainers
     const activeCount = Math.min(meta.activeUnits, this.poolCapacity);
     const requiredBytes = activeCount * UNIT_STRIDE_BYTES;
+    const writeCursors = this.archetypeWriteCursors;
+    writeCursors.fill(0);
+    let slowCount = 0;
+    const maxSlowMarkers = FX_RENDER_CONFIG.maxSlowMarkers;
+    const slowCoords = this.slowMarkerCoords;
 
     if (activeCount > 0 && unitBuf.byteLength >= requiredBytes) {
       let view = this.int32ViewCache.get(unitBuf);
@@ -667,35 +884,66 @@ export class PixiSwarmRenderer
         this.int32ViewCache.set(unitBuf, view);
       }
 
-      const pool = this.particlePool;
+      const pools = this.archetypePools;
       const pxPerQ10 = TILE_PX / Q10_SCALE;
 
       for (let i = 0; i < activeCount; i++) {
-        const p = pool[i];
-        if (p === undefined) break;
         const base = i * UNIT_STRIDE_I32;
         const prevX = view[base] ?? 0;
         const prevY = view[base + 1] ?? 0;
         const currX = view[base + 2] ?? 0;
         const currY = view[base + 3] ?? 0;
+        const kindAndFlags = view[base + 4] ?? 0;
+        const rawKind = kindAndFlags & 0xff;
+        const kindIdx = rawKind >= 0 && rawKind < UNIT_KIND_COUNT ? rawKind : 0;
 
-        p.x = (prevX + (currX - prevX) * clampedAlpha) * pxPerQ10;
-        p.y = (prevY + (currY - prevY) * clampedAlpha) * pxPerQ10;
-      }
-    }
+        const pool = pools[kindIdx];
+        const slot = writeCursors[kindIdx] ?? 0;
+        if (pool === undefined || slot >= this.poolCapacity) {
+          continue;
+        }
+        const p = pool[slot];
+        if (p === undefined) {
+          continue;
+        }
 
-    // Hide any retired slots without calling removeParticle()
-    if (activeCount < this.lastActiveUnits) {
-      const pool = this.particlePool;
-      for (let i = activeCount; i < this.lastActiveUnits; i++) {
-        const p = pool[i];
-        if (p !== undefined) {
-          p.x = OFF_SCREEN_COORD;
-          p.y = OFF_SCREEN_COORD;
+        const xPx = (prevX + (currX - prevX) * clampedAlpha) * pxPerQ10;
+        const yPx = (prevY + (currY - prevY) * clampedAlpha) * pxPerQ10;
+        p.x = xPx;
+        p.y = yPx;
+        writeCursors[kindIdx] = slot + 1;
+
+        if (((kindAndFlags >> 8) & UNIT_FLAG_SLOWED) !== 0 && slowCount < maxSlowMarkers) {
+          const sOff = slowCount * 2;
+          slowCoords[sOff] = xPx;
+          slowCoords[sOff + 1] = yPx;
+          slowCount++;
         }
       }
     }
-    this.lastActiveUnits = activeCount;
+    this.slowMarkerCount = slowCount;
+
+    // Hide any retired slots per archetype without calling removeParticle()
+    for (let k = 0; k < UNIT_KIND_COUNT; k++) {
+      const nextCount = writeCursors[k] ?? 0;
+      const prevCount = this.lastArchetypeCounts[k] ?? 0;
+      if (nextCount < prevCount) {
+        const pool = this.archetypePools[k];
+        if (pool !== undefined) {
+          for (let i = nextCount; i < prevCount; i++) {
+            const p = pool[i];
+            if (p !== undefined) {
+              p.x = OFF_SCREEN_COORD;
+              p.y = OFF_SCREEN_COORD;
+            }
+          }
+        }
+      }
+      this.lastArchetypeCounts[k] = nextCount;
+    }
+
+    // 4. Redraw transient projectile/beam/splash/arc FX & slow halos
+    this.renderFxLayer(nowMs);
 
     this.applyCameraTransform();
     this.app.renderer.render(this.app.stage);
@@ -717,19 +965,25 @@ export class PixiSwarmRenderer
     this.heldKeys.clear();
     this.touchPointers.clear();
 
-    if (this.particleContainer !== null) {
-      this.particleContainer.destroy();
-      this.particleContainer = null;
+    for (let i = 0; i < this.archetypeContainers.length; i++) {
+      const c = this.archetypeContainers[i];
+      if (c !== undefined) {
+        c.destroy();
+      }
     }
-    this.particlePool.length = 0;
+    this.archetypeContainers = [];
+    this.archetypePools = [];
 
     this.powerLinksGraphics.destroy();
+    this.fxGraphics.destroy();
     this.cursorGraphics.destroy();
     this.terrainSprite.destroy();
     this.buildingsSprite.destroy();
     this.terrainTexture.destroy(true);
     this.buildingsTexture.destroy(true);
-    this.swarmerTexture.destroy(false);
+    for (let i = 0; i < this.archetypeTextures.length; i++) {
+      this.archetypeTextures[i]?.destroy(false);
+    }
     this.atlasSource.destroy();
 
     if (this.initialized) {
@@ -738,36 +992,230 @@ export class PixiSwarmRenderer
     }
   }
 
-  private rebuildParticlePool(
+  private ingestFxEvents(events: Int32Array, nowMs: number): void {
+    const pxPerQ10 = TILE_PX / Q10_SCALE;
+    const maxActive = FX_RENDER_CONFIG.maxActiveFx;
+    const totalWords = events.length;
+
+    for (let off = 0; off + FX_STRIDE_I32 <= totalWords; off += FX_STRIDE_I32) {
+      const fxKind = events[off] ?? FX_KIND_PULSE;
+      const srcX = (events[off + 1] ?? 0) * pxPerQ10;
+      const srcY = (events[off + 2] ?? 0) * pxPerQ10;
+      const dstX = (events[off + 3] ?? 0) * pxPerQ10;
+      const dstY = (events[off + 4] ?? 0) * pxPerQ10;
+      const param = events[off + 5] ?? 0;
+      const splashPx = (param & 0xffff) * pxPerQ10;
+      const durationTicks = (param >>> 16) & 0xff;
+      const theme = getFxTheme(fxKind);
+      const durationMs = Math.max(durationTicks * SIM_TICK_MS, theme.durationMs);
+
+      let slot = this.fxActiveCount;
+      if (slot >= maxActive) {
+        // Evict oldest slot when saturated
+        slot = 0;
+      } else {
+        this.fxActiveCount = slot + 1;
+      }
+
+      this.fxKindPool[slot] = fxKind & 0xff;
+      this.fxSrcXPool[slot] = srcX;
+      this.fxSrcYPool[slot] = srcY;
+      this.fxDstXPool[slot] = dstX;
+      this.fxDstYPool[slot] = dstY;
+      this.fxSplashPxPool[slot] = splashPx;
+      this.fxSpawnMsPool[slot] = nowMs;
+      this.fxDurationMsPool[slot] = durationMs;
+    }
+  }
+
+  private renderFxLayer(nowMs: number): void {
+    const g = this.fxGraphics;
+    g.clear();
+
+    // Draw subtle slow rings around slowed enemies (Arc turret feedback)
+    const slowCount = this.slowMarkerCount;
+    if (slowCount > 0) {
+      const coords = this.slowMarkerCoords;
+      const r = FX_RENDER_CONFIG.slowHaloRadiusPx;
+      for (let i = 0; i < slowCount; i++) {
+        const off = i * 2;
+        g.circle(coords[off] ?? 0, coords[off + 1] ?? 0, r);
+      }
+      g.stroke({
+        width: FX_RENDER_CONFIG.slowHaloStrokeWidth,
+        color: FX_RENDER_CONFIG.slowHaloColor,
+        alpha: FX_RENDER_CONFIG.slowHaloAlpha,
+      });
+    }
+
+    if (this.fxActiveCount === 0) {
+      return;
+    }
+
+    let i = 0;
+    while (i < this.fxActiveCount) {
+      const spawnMs = this.fxSpawnMsPool[i] ?? 0;
+      const durMs = this.fxDurationMsPool[i] ?? 1;
+      const elapsed = nowMs - spawnMs;
+      if (elapsed >= durMs || durMs <= 0) {
+        const last = this.fxActiveCount - 1;
+        if (i !== last) {
+          this.fxKindPool[i] = this.fxKindPool[last] ?? 0;
+          this.fxSrcXPool[i] = this.fxSrcXPool[last] ?? 0;
+          this.fxSrcYPool[i] = this.fxSrcYPool[last] ?? 0;
+          this.fxDstXPool[i] = this.fxDstXPool[last] ?? 0;
+          this.fxDstYPool[i] = this.fxDstYPool[last] ?? 0;
+          this.fxSplashPxPool[i] = this.fxSplashPxPool[last] ?? 0;
+          this.fxSpawnMsPool[i] = this.fxSpawnMsPool[last] ?? 0;
+          this.fxDurationMsPool[i] = this.fxDurationMsPool[last] ?? 0;
+        }
+        this.fxActiveCount = last;
+        continue;
+      }
+
+      const t = elapsed <= 0 ? 0 : elapsed / durMs;
+      const fxKind = this.fxKindPool[i] ?? FX_KIND_PULSE;
+      const sx = this.fxSrcXPool[i] ?? 0;
+      const sy = this.fxSrcYPool[i] ?? 0;
+      const dx = this.fxDstXPool[i] ?? 0;
+      const dy = this.fxDstYPool[i] ?? 0;
+      const splashPx = this.fxSplashPxPool[i] ?? 0;
+      const style = getFxTheme(fxKind);
+      const fade = Math.max(0.15, 1 - t) * style.alpha;
+
+      if (fxKind === FX_KIND_LASER) {
+        g.moveTo(sx, sy);
+        g.lineTo(dx, dy);
+        g.stroke({ width: style.lineWidth, color: style.primaryColor, alpha: fade });
+
+        g.moveTo(sx, sy);
+        g.lineTo(dx, dy);
+        g.stroke({ width: style.coreWidth, color: style.coreColor, alpha: fade });
+
+        g.circle(dx, dy, style.impactRadius * (1 - t * 0.4));
+        g.fill({ color: style.primaryColor, alpha: fade * 0.85 });
+      } else if (fxKind === FX_KIND_ARC) {
+        const vx = dx - sx;
+        const vy = dy - sy;
+        const len = Math.hypot(vx, vy) || 1;
+        const nx = -vy / len;
+        const ny = vx / len;
+        const sign = (i & 1) === 0 ? 1 : -1;
+        const jitter = FX_RENDER_CONFIG.arcJitterPx * sign;
+        const m1x = sx + vx * 0.33 + nx * jitter;
+        const m1y = sy + vy * 0.33 + ny * jitter;
+        const m2x = sx + vx * 0.67 - nx * jitter * 0.8;
+        const m2y = sy + vy * 0.67 - ny * jitter * 0.8;
+
+        g.moveTo(sx, sy);
+        g.lineTo(m1x, m1y);
+        g.lineTo(m2x, m2y);
+        g.lineTo(dx, dy);
+        g.stroke({ width: style.lineWidth, color: style.primaryColor, alpha: fade });
+
+        g.moveTo(sx, sy);
+        g.lineTo(m1x, m1y);
+        g.lineTo(m2x, m2y);
+        g.lineTo(dx, dy);
+        g.stroke({ width: style.coreWidth, color: style.coreColor, alpha: fade });
+
+        g.circle(dx, dy, style.impactRadius * (0.6 + t * 0.4));
+        g.stroke({ width: style.coreWidth, color: style.primaryColor, alpha: fade });
+      } else if (fxKind === FX_KIND_MORTAR) {
+        const split = FX_RENDER_CONFIG.mortarBlastSplitT;
+        if (t < split) {
+          const flightT = t / split;
+          const dist = Math.hypot(dx - sx, dy - sy);
+          const arcH = Math.max(
+            FX_RENDER_CONFIG.mortarMinArcPx,
+            dist * FX_RENDER_CONFIG.mortarArcHeightRatio,
+          );
+          const bx = sx + (dx - sx) * flightT;
+          const by =
+            sy + (dy - sy) * flightT - 4 * arcH * flightT * (1 - flightT);
+          const prevT = Math.max(0, flightT - 0.18);
+          const px = sx + (dx - sx) * prevT;
+          const py =
+            sy + (dy - sy) * prevT - 4 * arcH * prevT * (1 - prevT);
+
+          g.moveTo(px, py);
+          g.lineTo(bx, by);
+          g.stroke({ width: style.lineWidth, color: style.primaryColor, alpha: style.alpha });
+
+          g.circle(bx, by, style.headRadius);
+          g.fill({ color: style.coreColor, alpha: style.alpha });
+        } else {
+          const blastT = (t - split) / (1 - split);
+          const maxR = splashPx > 0 ? splashPx : style.impactRadius;
+          const ringR = Math.max(3, maxR * (0.35 + 0.65 * blastT));
+          const blastAlpha = Math.max(0.1, 1 - blastT) * style.alpha;
+          g.circle(dx, dy, ringR);
+          g.fill({ color: style.primaryColor, alpha: blastAlpha * 0.25 });
+          g.stroke({ width: style.lineWidth, color: style.primaryColor, alpha: blastAlpha });
+
+          g.circle(dx, dy, ringR * 0.45);
+          g.fill({ color: style.coreColor, alpha: blastAlpha * 0.7 });
+        }
+      } else {
+        // Pulse & Gatling ballistic bolts
+        const headT = Math.min(1, t * 1.35);
+        const tailT = Math.max(0, headT - FX_RENDER_CONFIG.boltTailRatio);
+        const hx = sx + (dx - sx) * headT;
+        const hy = sy + (dy - sy) * headT;
+        const tx = sx + (dx - sx) * tailT;
+        const ty = sy + (dy - sy) * tailT;
+
+        g.moveTo(tx, ty);
+        g.lineTo(hx, hy);
+        g.stroke({ width: style.lineWidth, color: style.primaryColor, alpha: fade });
+
+        g.circle(hx, hy, style.headRadius);
+        g.fill({ color: style.coreColor, alpha: fade });
+
+        if (fxKind === FX_KIND_PULSE || fxKind === FX_KIND_GATLING) {
+          g.circle(dx, dy, style.impactRadius * (1 - t * 0.5));
+          g.fill({ color: style.primaryColor, alpha: fade * 0.65 });
+        }
+      }
+
+      i++;
+    }
+  }
+
+  private rebuildParticlePools(
     maxUnits: number,
     worldPxW: number,
     worldPxH: number,
   ): void {
     const capacity = Math.max(1, maxUnits | 0);
-    if (this.particleContainer !== null) {
-      this.worldContainer.removeChild(this.particleContainer);
-      this.particleContainer.destroy();
-      this.particleContainer = null;
+    for (let i = 0; i < this.archetypeContainers.length; i++) {
+      const c = this.archetypeContainers[i];
+      if (c !== undefined) {
+        this.worldContainer.removeChild(c);
+        c.destroy();
+      }
     }
 
-    const unitScale =
-      (TILE_PX * UNIT_ATLAS_THEME.unitScaleRatio) / UNIT_ATLAS_THEME.slotSize;
-    const { container, pool } = createPreallocatedParticleContainer(
-      this.swarmerTexture,
+    const { containers, pools } = createMultiArchetypeParticleContainers(
+      this.archetypeTextures,
       capacity,
       worldPxW,
       worldPxH,
-      unitScale,
     );
 
-    this.particleContainer = container;
-    this.particlePool = pool;
+    this.archetypeContainers = containers;
+    this.archetypePools = pools;
     this.poolCapacity = capacity;
-    this.lastActiveUnits = 0;
+    this.lastArchetypeCounts.fill(0);
 
-    // Keep particles above buildings/power-links and below hover cursor
-    const cursorIndex = this.worldContainer.getChildIndex(this.cursorGraphics);
-    this.worldContainer.addChildAt(container, cursorIndex);
+    // Keep all 3 enemy ParticleContainers above buildings/power-links and below FX & cursor
+    const fxIndex = this.worldContainer.getChildIndex(this.fxGraphics);
+    for (let i = 0; i < containers.length; i++) {
+      const c = containers[i];
+      if (c !== undefined) {
+        this.worldContainer.addChildAt(c, fxIndex + i);
+      }
+    }
   }
 
   private applyWorldDelta(delta: SwarmWorldDelta, nowMs: number): void {
@@ -788,8 +1236,11 @@ export class PixiSwarmRenderer
       this.buildingsCanvas.height = pxH;
       this.buildingsSource.resize(pxW, pxH, 1);
 
-      if (this.particleContainer !== null) {
-        this.particleContainer.boundsArea = new Rectangle(0, 0, pxW, pxH);
+      for (let i = 0; i < this.archetypeContainers.length; i++) {
+        const c = this.archetypeContainers[i];
+        if (c !== undefined) {
+          c.boundsArea = new Rectangle(0, 0, pxW, pxH);
+        }
       }
       this.lastTerrainVersion = -1;
       this.lastBuildingsUploadMs = -1;
@@ -1036,14 +1487,25 @@ export class PixiSwarmRenderer
         ? CURSOR_THEME.placeInvalidColor
         : CURSOR_THEME.placeValidColor;
 
+      const cx = (this.hoverTileX + 0.5) * TILE_PX;
+      const cy = (this.hoverTileY + 0.5) * TILE_PX;
+
       if (placeDef.relayRangeTiles > 0) {
-        const cx = (this.hoverTileX + 0.5) * TILE_PX;
-        const cy = (this.hoverTileY + 0.5) * TILE_PX;
         g.circle(cx, cy, placeDef.relayRangeTiles * TILE_PX);
         g.stroke({
           width: POWER_OVERLAY_THEME.rangeRingWidth,
           color: POWER_OVERLAY_THEME.rangeRingColor,
           alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
+        });
+      }
+
+      const turretDef = getTurretDef(placeDef.id);
+      if (turretDef !== null) {
+        g.circle(cx, cy, turretDef.rangeTiles * TILE_PX);
+        g.stroke({
+          width: POWER_OVERLAY_THEME.turretRangeRingWidth,
+          color: POWER_OVERLAY_THEME.turretRangeRingColor,
+          alpha: POWER_OVERLAY_THEME.turretRangeRingAlpha,
         });
       }
     }
@@ -1235,20 +1697,9 @@ export class PixiSwarmRenderer
       return;
     }
     if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
-      if (event.code === 'Digit1') {
-        this.selectBuildingHotkey(BUILDING_WALL);
-        return;
-      }
-      if (event.code === 'Digit2') {
-        this.selectBuildingHotkey(BUILDING_PYLON);
-        return;
-      }
-      if (event.code === 'Digit3') {
-        this.selectBuildingHotkey(BUILDING_EXTRACTOR);
-        return;
-      }
-      if (event.code === 'Digit4') {
-        this.selectBuildingHotkey(BUILDING_TURRET);
+      const hotkeyBuilding = this.hotkeyToBuilding.get(event.code);
+      if (hotkeyBuilding !== undefined) {
+        this.selectBuildingHotkey(hotkeyBuilding);
         return;
       }
       if (event.code === 'KeyX') {

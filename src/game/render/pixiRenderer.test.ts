@@ -15,17 +15,32 @@ import {
   BUILDING_NONE,
   BUILDING_PYLON,
   BUILDING_TURRET,
+  BUILDING_TURRET_ARC,
+  BUILDING_TURRET_GATLING,
+  BUILDING_TURRET_LASER,
+  BUILDING_TURRET_MORTAR,
+  BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  FX_KIND_IDS,
+  UNIT_KIND_COUNT,
+  UNIT_KIND_IDS,
 } from '../sim/config.ts';
 import {
   TILE_PX,
+  createArchetypeAtlasTextures,
+  createMultiArchetypeParticleContainers,
   createPreallocatedParticleContainer,
   shouldUploadBuildingsNow,
 } from './pixiRenderer.ts';
 import {
   BUILDING_THEMES,
+  FX_THEMES,
   RENDER_TIMING,
+  UNIT_ARCHETYPE_THEMES,
+  UNIT_ATLAS_THEME,
   getBuildingTheme,
+  getFxTheme,
+  getUnitArchetypeTheme,
 } from './theme.ts';
 
 describe('PixiJS v8 ParticleContainer pool initialization', () => {
@@ -53,6 +68,57 @@ describe('PixiJS v8 ParticleContainer pool initialization', () => {
     expect(container._properties['color']?.dynamic).toBe(false);
 
     container.destroy();
+  });
+
+  it('splits enemies into 3 pre-allocated ParticleContainers sharing one atlas TextureSource (3 draw calls)', () => {
+    const sharedSource = new TextureSource({
+      width: UNIT_ATLAS_THEME.canvasWidth,
+      height: UNIT_ATLAS_THEME.canvasHeight,
+      resolution: 1,
+    });
+    const textures = createArchetypeAtlasTextures(sharedSource);
+    expect(textures.length).toBe(UNIT_KIND_COUNT);
+
+    for (let i = 0; i < UNIT_KIND_COUNT; i++) {
+      const tex = textures[i];
+      expect(tex).toBeDefined();
+      expect(tex?.source).toBe(sharedSource);
+      expect(tex?.frame.x).toBe(i * UNIT_ATLAS_THEME.slotSize);
+      expect(tex?.frame.width).toBe(UNIT_ATLAS_THEME.slotSize);
+      expect(tex?.frame.height).toBe(UNIT_ATLAS_THEME.slotSize);
+    }
+
+    const { containers, pools } = createMultiArchetypeParticleContainers(
+      textures,
+      128,
+      2048,
+      2048,
+    );
+    expect(containers.length).toBe(UNIT_KIND_COUNT);
+    expect(pools.length).toBe(UNIT_KIND_COUNT);
+
+    for (let i = 0; i < UNIT_KIND_COUNT; i++) {
+      const container = containers[i];
+      const pool = pools[i];
+      expect(container).toBeDefined();
+      expect(pool?.length).toBe(128);
+      expect(container?.particleChildren.length).toBe(128);
+      expect(container?._childrenDirty).toBe(true);
+      expect(container?.texture?.source).toBe(sharedSource);
+      expect(container?.boundsArea.width).toBe(2048);
+      expect(container?.boundsArea.height).toBe(2048);
+      expect(container?._properties['position']?.dynamic).toBe(true);
+      expect(container?._properties['rotation']?.dynamic).toBe(false);
+      expect(container?._properties['vertex']?.dynamic).toBe(false);
+      expect(container?._properties['uvs']?.dynamic).toBe(false);
+      expect(container?._properties['color']?.dynamic).toBe(false);
+      container?.destroy();
+    }
+
+    for (const tex of textures) {
+      tex.destroy(false);
+    }
+    sharedSource.destroy();
   });
 });
 
@@ -219,6 +285,11 @@ describe('Theme registry & throttled building canvas upload guard', () => {
       BUILDING_PYLON,
       BUILDING_EXTRACTOR,
       BUILDING_TURRET,
+      BUILDING_TURRET_PULSE,
+      BUILDING_TURRET_GATLING,
+      BUILDING_TURRET_MORTAR,
+      BUILDING_TURRET_LASER,
+      BUILDING_TURRET_ARC,
     ] as const;
 
     for (const id of ids) {
@@ -227,6 +298,22 @@ describe('Theme registry & throttled building canvas upload guard', () => {
       expect(theme.healthy.fill).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.unpowered.fill).toMatch(/^#[0-9a-f]{6}$/i);
       expect(theme.draining.fill).toMatch(/^#[0-9a-f]{6}$/i);
+    }
+  });
+
+  it('defines exhaustive UNIT_ARCHETYPE_THEMES and FX_THEMES registries', () => {
+    for (const kindId of UNIT_KIND_IDS) {
+      const uTheme = getUnitArchetypeTheme(kindId);
+      expect(uTheme).toBe(UNIT_ARCHETYPE_THEMES[kindId]);
+      expect(uTheme.bodyFill).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(uTheme.scaleRatio).toBeGreaterThan(0);
+    }
+
+    for (const fxId of FX_KIND_IDS) {
+      const fxTheme = getFxTheme(fxId);
+      expect(fxTheme).toBe(FX_THEMES[fxId]);
+      expect(fxTheme.durationMs).toBeGreaterThan(0);
+      expect(fxTheme.lineWidth).toBeGreaterThan(0);
     }
   });
 

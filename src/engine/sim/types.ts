@@ -12,6 +12,12 @@ export const Q10_SCALE = 1024 as const;
 export const UNIT_STRIDE_BYTES = 24 as const;
 export const UNIT_STRIDE_I32 = 6 as const;
 
+/**
+ * Per-event packed stride in the optional compact FX render side-channel:
+ * 6 x 32-bit words = 24 bytes: [fxKind, srcX, srcY, dstX, dstY, paramWord].
+ */
+export const FX_STRIDE_I32 = 6 as const;
+
 export type ClockMode = 'local' | 'remote';
 
 export interface BaseSimConfig {
@@ -45,6 +51,7 @@ export interface PackedFrameMeta<TWorldDelta, THud = undefined> {
   readonly terrainVersion?: number;
   readonly worldDelta: TWorldDelta | null;
   readonly hud?: THud;
+  readonly fxEvents?: Int32Array | null;
   readonly hashes: SubsystemHashes;
 }
 

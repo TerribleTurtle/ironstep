@@ -140,7 +140,14 @@ const isWallBlue = ({ r, g, b }) =>
   b >= 115 && b <= 235 && g >= 85 && g <= 190 && r >= 55 && r <= 145 && b - r >= 22;
 // Powered Relay Pylon indigo/cyan beacon (#6366f1 / #67e8f9)
 const isPylonIndigo = ({ r, g, b }) => b >= 195 && r >= 75 && r <= 235 && b - g >= 20;
+// Powered Pulse Turret emerald (#10b981 / #6ee7b7) & pulse bolt FX (#34d399)
+const isPulseEmerald = ({ r, g, b }) => g >= 145 && r <= 130 && b >= 90 && g - r >= 45;
+// Enemy archetypes sharing the single procedural atlas:
+// Swarmer (#f97316 orange), Armored Breaker (#dc2626 crimson), Runner (#d946ef magenta)
 const isUnitEmber = ({ r, g, b }) => r >= 185 && g >= 70 && g <= 195 && b <= 75;
+const isUnitBreaker = ({ r, g, b }) => r >= 165 && g <= 65 && b <= 75 && r - g >= 105;
+const isUnitRunner = ({ r, g, b }) =>
+  r >= 155 && b >= 165 && g <= 140 && r - g >= 45 && b - g >= 55;
 const isOpenTerrain = ({ r, g, b }) => r <= 36 && g <= 46 && b <= 58;
 
 function countPixelsNearCss(png, cssX, cssY, cssW, cssH, radiusCssPx, predicate) {
@@ -446,6 +453,7 @@ async function readHud(cdp) {
         credits: Number.parseInt((map['CREDITS'] ?? '0').split(' ')[0], 10) || 0,
         power: map['POWER'] ?? '',
         walls: Number.parseInt((map['WALLS'] ?? '0').split(' ')[0], 10) || 0,
+        kills: Number.parseInt((map['KILLS'] ?? '0').split(' ')[0], 10) || 0,
         fps: Number.parseInt(map['FPS'] ?? '0', 10) || 0,
         errorBanner: errText,
       };
@@ -600,7 +608,7 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Core not centered at (${width * 0.5}, ${height * 0.5}) [dpr=${dpr}]: matched ${coreCenter.matches} cyan px (center rgb=${JSON.stringify(coreCenter.centerRgb)})`,
   );
 
-  // 2. Verify swarm units are visibly rendered (ember/orange pixels on canvas)
+  // 2. Verify all 3 distinct enemy archetypes are visibly rendered on canvas (3 ParticleContainers / 1 atlas)
   const unitPx = countPixelsInBoxCss(
     startPng,
     40,
@@ -611,9 +619,37 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     height,
     isUnitEmber,
   );
+  const breakerPx = countPixelsInBoxCss(
+    startPng,
+    40,
+    110,
+    width - 40,
+    height - 120,
+    width,
+    height,
+    isUnitBreaker,
+  );
+  const runnerPx = countPixelsInBoxCss(
+    startPng,
+    40,
+    110,
+    width - 40,
+    height - 120,
+    width,
+    height,
+    isUnitRunner,
+  );
   check(
     unitPx >= 100,
-    `Expected >=100 visible unit pixels on canvas [dpr=${dpr}], found ${unitPx}`,
+    `Expected >=100 visible Swarmer (ember) pixels on canvas [dpr=${dpr}], found ${unitPx}`,
+  );
+  check(
+    breakerPx >= 20,
+    `Expected >=20 visible Breaker (crimson) pixels on canvas [dpr=${dpr}], found ${breakerPx}`,
+  );
+  check(
+    runnerPx >= 20,
+    `Expected >=20 visible Runner (magenta) pixels on canvas [dpr=${dpr}], found ${runnerPx}`,
   );
 
   // 2b. Verify live passive credits tick up while LIVE without any building edit
@@ -838,6 +874,99 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       branchedHud.branch === '#1',
       `Expected BRANCH #1 after Branch Here, got "${branchedHud.branch}"`,
     );
+
+    // 5b. Live multi-turret combat check: relay chain + Pulse & Laser turrets firing & killing swarmers
+    await clickButtonByPrefix(cdp, 'Center');
+    await waitFrames(cdp, 4);
+    await ensurePaused(cdp);
+    const combatBasePng = await capturePng(cdp);
+
+    // Build a 6-hop Relay Pylon chain east from Core toward the eastern perimeter spawn ring
+    await clickButtonByPrefix(cdp, '2: Relay Pylon');
+    const centerX = Math.round(width * 0.5);
+    const centerY = Math.round(height * 0.5);
+    const hopOffsets = [44, 88, 132, 176, 220, 264];
+    for (const dx of hopOffsets) {
+      const hopPt = findOpenTerrainPoint(combatBasePng, width, height, [
+        { x: centerX + dx, y: centerY },
+        { x: centerX + dx, y: centerY - 12 },
+        { x: centerX + dx, y: centerY + 12 },
+        { x: centerX + dx, y: centerY - 22 },
+        { x: centerX + dx, y: centerY + 22 },
+      ]);
+      assert(hopPt !== null, `Could not find open tile for Relay Pylon hop dx=${dx}`);
+      await mouseClick(cdp, hopPt.x, hopPt.y, 'left');
+    }
+
+    // Place a Pulse turret & Mortar turret at the end of the Relay Pylon chain
+    const pulsePt = findOpenTerrainPoint(combatBasePng, width, height, [
+      { x: centerX + 294, y: centerY - 10 },
+      { x: centerX + 290, y: centerY - 20 },
+      { x: centerX + 286, y: centerY + 14 },
+    ]);
+    assert(pulsePt !== null, 'Could not find open tile for Pulse turret');
+    await clickButtonByPrefix(cdp, '4: Pulse');
+    await mouseClick(cdp, pulsePt.x, pulsePt.y, 'left');
+
+    const mortarPt = findOpenTerrainPoint(combatBasePng, width, height, [
+      { x: centerX + 294, y: centerY + 12 },
+      { x: centerX + 290, y: centerY + 22 },
+      { x: centerX + 286, y: centerY - 18 },
+    ]);
+    assert(mortarPt !== null, 'Could not find open tile for Mortar turret');
+    await clickButtonByPrefix(cdp, '6: Mortar');
+    await mouseClick(cdp, mortarPt.x, mortarPt.y, 'left');
+
+    await stepTicks(cdp, 2);
+    const turretPlacedPng = await capturePng(cdp);
+    const pulsePlaced = countPixelsNearCss(
+      turretPlacedPng,
+      pulsePt.x,
+      pulsePt.y,
+      width,
+      height,
+      6,
+      isPulseEmerald,
+    );
+    check(
+      pulsePlaced.matches >= 4,
+      `Expected powered Pulse turret emerald pixels at (${pulsePt.x}, ${pulsePt.y}), matched ${pulsePlaced.matches}`,
+    );
+
+    // Spawn a dense mixed wave and unpause so powered turrets fire & kill approaching enemies
+    await clickButtonByPrefix(cdp, '+5k');
+    await clickButtonByPrefix(cdp, 'Play');
+    const combatDeadline = Date.now() + 6000;
+    let combatHud = await readHud(cdp);
+    let maxPulseFxPx = 0;
+    while (Date.now() < combatDeadline) {
+      combatHud = await readHud(cdp);
+      if (combatHud.kills >= 1 && maxPulseFxPx === 0) {
+        const fxPng = await capturePng(cdp);
+        maxPulseFxPx = countPixelsInBoxCss(
+          fxPng,
+          centerX + 240,
+          centerY - 80,
+          Math.min(width - 20, centerX + 350),
+          centerY + 80,
+          width,
+          height,
+          isPulseEmerald,
+        );
+      }
+      if (combatHud.kills >= 5 && maxPulseFxPx >= 6) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    check(
+      combatHud.kills >= 5,
+      `Expected live turret combat to record >=5 KILLS, got ${combatHud.kills}`,
+    );
+    check(
+      maxPulseFxPx >= 6,
+      `Expected visible turret/bolt emerald pixels near combat frontline, found ${maxPulseFxPx}`,
+    );
   }
 
   // 6. Dynamic viewport resize without reload -> verify click-to-wall still aligns
@@ -884,6 +1013,8 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     backend: initialHud.backend,
     corePx: coreCenter.matches,
     unitPx,
+    breakerPx,
+    runnerPx,
     placedPx: placedHere.matches,
     failures,
   };
@@ -971,7 +1102,7 @@ async function main() {
       const result = await runScenario(cdp, url, sc);
       const status = result.failures.length === 0 ? 'PASS' : 'FAIL';
       console.log(
-        `[${status}] ${result.name} | backend=${result.backend} | corePx=${result.corePx} | unitPx=${result.unitPx} | placedWallPx=${result.placedPx}`,
+        `[${status}] ${result.name} | backend=${result.backend} | corePx=${result.corePx} | swarm=${result.unitPx} brk=${result.breakerPx} run=${result.runnerPx} | placedWallPx=${result.placedPx}`,
       );
       for (const f of result.failures) {
         console.error(`   - ${f}`);

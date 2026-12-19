@@ -3,10 +3,22 @@ import {
   BUILDING_EXTRACTOR,
   BUILDING_NONE,
   BUILDING_PYLON,
-  BUILDING_TURRET,
+  BUILDING_TURRET_ARC,
+  BUILDING_TURRET_GATLING,
+  BUILDING_TURRET_LASER,
+  BUILDING_TURRET_MORTAR,
+  BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  FX_KIND_ARC,
+  FX_KIND_GATLING,
+  FX_KIND_LASER,
+  FX_KIND_MORTAR,
+  FX_KIND_PULSE,
+  UNIT_KIND_BREAKER,
+  UNIT_KIND_RUNNER,
+  UNIT_KIND_SWARMER,
 } from '../sim/config.ts';
-import type { BuildingId } from '../sim/config.ts';
+import type { BuildingId, FxKindId, UnitKindId } from '../sim/config.ts';
 
 export const TILE_PX = 16 as const;
 export const OFF_SCREEN_COORD = -1_000_000 as const;
@@ -37,33 +49,87 @@ export const RENDER_TIMING = {
   coreCriticalRatio: 0.35,
 } as const;
 
+export interface UnitArchetypeTheme {
+  readonly id: UnitKindId;
+  readonly slotIndex: number;
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly scaleRatio: number;
+  readonly outerRadius: number;
+  readonly outerFill: string;
+  readonly bodyFill: string;
+  readonly accentFill: string;
+  readonly coreRadius: number;
+  readonly coreFill: string;
+}
+
 export const UNIT_ATLAS_THEME = {
-  canvasWidth: 64,
+  canvasWidth: 96,
   canvasHeight: 32,
   slotSize: 32,
-  unitScaleRatio: 0.78,
-  swarmer: {
+  swarmerDiamondHalf: 8,
+  swarmerDiamondTip: 9,
+  breakerHullRadius: 10,
+  breakerPlateWidth: 5,
+  breakerPlateHeight: 11,
+  breakerPlateOffsetX: 5.5,
+  runnerWingHalfX: 9,
+  runnerNoseY: -10,
+  runnerTailY: 8,
+  runnerNotchY: 3,
+} as const;
+
+export const UNIT_ARCHETYPE_THEMES = {
+  [UNIT_KIND_SWARMER]: {
+    id: UNIT_KIND_SWARMER,
+    slotIndex: 0,
     centerX: 16,
     centerY: 16,
+    scaleRatio: 0.78,
     outerRadius: 11,
     outerFill: '#3b0d14',
-    diamondHalf: 8,
-    diamondTip: 9,
     bodyFill: '#f97316',
+    accentFill: '#fb923c',
     coreRadius: 3.8,
     coreFill: '#fef08a',
   },
-  breaker: {
+  [UNIT_KIND_BREAKER]: {
+    id: UNIT_KIND_BREAKER,
+    slotIndex: 1,
     centerX: 48,
     centerY: 16,
-    outerRadius: 12,
-    outerFill: '#450a0a',
-    bodyRadius: 8.5,
-    bodyFill: '#ef4444',
-    coreRadius: 3.5,
+    scaleRatio: 1.05,
+    outerRadius: 13,
+    outerFill: '#2e0812',
+    bodyFill: '#dc2626',
+    accentFill: '#cbd5e1',
+    coreRadius: 3.6,
     coreFill: '#fecaca',
   },
-} as const;
+  [UNIT_KIND_RUNNER]: {
+    id: UNIT_KIND_RUNNER,
+    slotIndex: 2,
+    centerX: 80,
+    centerY: 16,
+    scaleRatio: 0.76,
+    outerRadius: 11,
+    outerFill: '#2e1065',
+    bodyFill: '#d946ef',
+    accentFill: '#f0abfc',
+    coreRadius: 3.2,
+    coreFill: '#fdf4ff',
+  },
+} as const satisfies Record<UnitKindId, UnitArchetypeTheme>;
+
+const UNIT_ARCHETYPE_THEME_BY_ID: readonly UnitArchetypeTheme[] = [
+  UNIT_ARCHETYPE_THEMES[UNIT_KIND_SWARMER],
+  UNIT_ARCHETYPE_THEMES[UNIT_KIND_BREAKER],
+  UNIT_ARCHETYPE_THEMES[UNIT_KIND_RUNNER],
+];
+
+export function getUnitArchetypeTheme(kind: number): UnitArchetypeTheme {
+  return UNIT_ARCHETYPE_THEME_BY_ID[kind] ?? UNIT_ARCHETYPE_THEMES[UNIT_KIND_SWARMER];
+}
 
 export const TERRAIN_THEME = {
   openEvenFill: '#131b26',
@@ -89,7 +155,17 @@ export const TERRAIN_THEME = {
   },
 } as const;
 
-export type BuildingShapeKind = 'none' | 'core' | 'wall' | 'pylon' | 'extractor' | 'turret';
+export type BuildingShapeKind =
+  | 'none'
+  | 'core'
+  | 'wall'
+  | 'pylon'
+  | 'extractor'
+  | 'turret_pulse'
+  | 'turret_gatling'
+  | 'turret_mortar'
+  | 'turret_laser'
+  | 'turret_arc';
 
 export interface BuildingPalette {
   readonly border: string;
@@ -112,6 +188,20 @@ const EMPTY_PALETTE: BuildingPalette = {
   fill: '#000000',
   accent: '#000000',
   core: '#000000',
+} as const;
+
+const SHARED_DRAINING_PALETTE: BuildingPalette = {
+  border: '#451a03',
+  fill: '#b45309',
+  accent: '#fbbf24',
+  core: '#fef3c7',
+} as const;
+
+const SHARED_UNPOWERED_PALETTE: BuildingPalette = {
+  border: '#0f172a',
+  fill: '#334155',
+  accent: '#475569',
+  core: '#64748b',
 } as const;
 
 export const BUILDING_THEMES = {
@@ -209,18 +299,8 @@ export const BUILDING_THEMES = {
       accent: '#fca5a5',
       core: '#fee2e2',
     },
-    draining: {
-      border: '#451a03',
-      fill: '#b45309',
-      accent: '#fbbf24',
-      core: '#fef3c7',
-    },
-    unpowered: {
-      border: '#0f172a',
-      fill: '#334155',
-      accent: '#475569',
-      core: '#64748b',
-    },
+    draining: SHARED_DRAINING_PALETTE,
+    unpowered: SHARED_UNPOWERED_PALETTE,
   },
   [BUILDING_EXTRACTOR]: {
     shape: 'extractor',
@@ -255,8 +335,8 @@ export const BUILDING_THEMES = {
       core: '#71717a',
     },
   },
-  [BUILDING_TURRET]: {
-    shape: 'turret',
+  [BUILDING_TURRET_PULSE]: {
+    shape: 'turret_pulse',
     healthy: {
       border: '#064e3b',
       fill: '#10b981',
@@ -275,18 +355,100 @@ export const BUILDING_THEMES = {
       accent: '#f87171',
       core: '#fee2e2',
     },
-    draining: {
-      border: '#451a03',
-      fill: '#b45309',
-      accent: '#fbbf24',
-      core: '#fef3c7',
+    draining: SHARED_DRAINING_PALETTE,
+    unpowered: SHARED_UNPOWERED_PALETTE,
+  },
+  [BUILDING_TURRET_GATLING]: {
+    shape: 'turret_gatling',
+    healthy: {
+      border: '#713f12',
+      fill: '#eab308',
+      accent: '#fef08a',
+      core: '#fefce8',
     },
-    unpowered: {
-      border: '#0f172a',
-      fill: '#334155',
-      accent: '#475569',
-      core: '#64748b',
+    damaged: {
+      border: '#78350f',
+      fill: '#d97706',
+      accent: '#fde047',
+      core: '#fef9c3',
     },
+    critical: {
+      border: '#450a0a',
+      fill: '#dc2626',
+      accent: '#f87171',
+      core: '#fee2e2',
+    },
+    draining: SHARED_DRAINING_PALETTE,
+    unpowered: SHARED_UNPOWERED_PALETTE,
+  },
+  [BUILDING_TURRET_MORTAR]: {
+    shape: 'turret_mortar',
+    healthy: {
+      border: '#431407',
+      fill: '#ea580c',
+      accent: '#fdba74',
+      core: '#fff7ed',
+    },
+    damaged: {
+      border: '#7c2d12',
+      fill: '#c2410c',
+      accent: '#fed7aa',
+      core: '#ffedd5',
+    },
+    critical: {
+      border: '#450a0a',
+      fill: '#dc2626',
+      accent: '#f87171',
+      core: '#fee2e2',
+    },
+    draining: SHARED_DRAINING_PALETTE,
+    unpowered: SHARED_UNPOWERED_PALETTE,
+  },
+  [BUILDING_TURRET_LASER]: {
+    shape: 'turret_laser',
+    healthy: {
+      border: '#4c0519',
+      fill: '#e11d48',
+      accent: '#fda4af',
+      core: '#fff1f2',
+    },
+    damaged: {
+      border: '#881337',
+      fill: '#be123c',
+      accent: '#fecdd3',
+      core: '#ffe4e6',
+    },
+    critical: {
+      border: '#450a0a',
+      fill: '#991b1b',
+      accent: '#fca5a5',
+      core: '#fee2e2',
+    },
+    draining: SHARED_DRAINING_PALETTE,
+    unpowered: SHARED_UNPOWERED_PALETTE,
+  },
+  [BUILDING_TURRET_ARC]: {
+    shape: 'turret_arc',
+    healthy: {
+      border: '#164e63',
+      fill: '#06b6d4',
+      accent: '#67e8f9',
+      core: '#ecfeff',
+    },
+    damaged: {
+      border: '#155e75',
+      fill: '#0891b2',
+      accent: '#a5f3fc',
+      core: '#cffafe',
+    },
+    critical: {
+      border: '#450a0a',
+      fill: '#dc2626',
+      accent: '#f87171',
+      core: '#fee2e2',
+    },
+    draining: SHARED_DRAINING_PALETTE,
+    unpowered: SHARED_UNPOWERED_PALETTE,
   },
 } as const satisfies Record<BuildingId, BuildingTheme>;
 
@@ -296,12 +458,112 @@ const BUILDING_THEME_BY_ID: readonly BuildingTheme[] = [
   BUILDING_THEMES[BUILDING_WALL],
   BUILDING_THEMES[BUILDING_PYLON],
   BUILDING_THEMES[BUILDING_EXTRACTOR],
-  BUILDING_THEMES[BUILDING_TURRET],
+  BUILDING_THEMES[BUILDING_TURRET_PULSE],
+  BUILDING_THEMES[BUILDING_TURRET_GATLING],
+  BUILDING_THEMES[BUILDING_TURRET_MORTAR],
+  BUILDING_THEMES[BUILDING_TURRET_LASER],
+  BUILDING_THEMES[BUILDING_TURRET_ARC],
 ];
 
 export function getBuildingTheme(id: number): BuildingTheme {
   return BUILDING_THEME_BY_ID[id] ?? BUILDING_THEMES[BUILDING_NONE];
 }
+
+export interface FxStyleTheme {
+  readonly id: FxKindId;
+  readonly primaryColor: number;
+  readonly coreColor: number;
+  readonly lineWidth: number;
+  readonly coreWidth: number;
+  readonly headRadius: number;
+  readonly impactRadius: number;
+  readonly durationMs: number;
+  readonly alpha: number;
+}
+
+export const FX_THEMES = {
+  [FX_KIND_PULSE]: {
+    id: FX_KIND_PULSE,
+    primaryColor: 0x34d399,
+    coreColor: 0xecfdf5,
+    lineWidth: 2.2,
+    coreWidth: 1.0,
+    headRadius: 2.8,
+    impactRadius: 4.5,
+    durationMs: 220,
+    alpha: 0.95,
+  },
+  [FX_KIND_GATLING]: {
+    id: FX_KIND_GATLING,
+    primaryColor: 0xfacc15,
+    coreColor: 0xfefce8,
+    lineWidth: 1.5,
+    coreWidth: 0.8,
+    headRadius: 1.8,
+    impactRadius: 2.8,
+    durationMs: 140,
+    alpha: 0.9,
+  },
+  [FX_KIND_MORTAR]: {
+    id: FX_KIND_MORTAR,
+    primaryColor: 0xfb923c,
+    coreColor: 0xfef08a,
+    lineWidth: 2.4,
+    coreWidth: 1.2,
+    headRadius: 3.4,
+    impactRadius: 18,
+    durationMs: 420,
+    alpha: 0.92,
+  },
+  [FX_KIND_LASER]: {
+    id: FX_KIND_LASER,
+    primaryColor: 0xf43f5e,
+    coreColor: 0xfff1f2,
+    lineWidth: 3.8,
+    coreWidth: 1.5,
+    headRadius: 3.2,
+    impactRadius: 5.5,
+    durationMs: 320,
+    alpha: 0.96,
+  },
+  [FX_KIND_ARC]: {
+    id: FX_KIND_ARC,
+    primaryColor: 0x22d3ee,
+    coreColor: 0xe0f2fe,
+    lineWidth: 2.2,
+    coreWidth: 1.0,
+    headRadius: 2.4,
+    impactRadius: 7.0,
+    durationMs: 300,
+    alpha: 0.95,
+  },
+} as const satisfies Record<FxKindId, FxStyleTheme>;
+
+const FX_THEME_BY_ID: readonly FxStyleTheme[] = [
+  FX_THEMES[FX_KIND_PULSE],
+  FX_THEMES[FX_KIND_GATLING],
+  FX_THEMES[FX_KIND_MORTAR],
+  FX_THEMES[FX_KIND_LASER],
+  FX_THEMES[FX_KIND_ARC],
+];
+
+export function getFxTheme(kind: number): FxStyleTheme {
+  return FX_THEME_BY_ID[kind] ?? FX_THEMES[FX_KIND_PULSE];
+}
+
+export const FX_RENDER_CONFIG = {
+  maxActiveFx: 512,
+  boltTailRatio: 0.35,
+  mortarArcHeightRatio: 0.22,
+  mortarMinArcPx: 8,
+  mortarBlastSplitT: 0.55,
+  arcJitterPx: 5.5,
+  slowHaloColor: 0x38bdf8,
+  slowHaloAlpha: 0.55,
+  slowHaloRadiusPx: 6.5,
+  slowHaloStrokeWidth: 1.2,
+  maxSlowMarkers: 96,
+} as const;
 
 export const POWER_OVERLAY_THEME = {
   linkColor: 0x38bdf8,
@@ -313,6 +575,9 @@ export const POWER_OVERLAY_THEME = {
   rangeRingColor: 0x38bdf8,
   rangeRingAlpha: 0.35,
   rangeRingWidth: 1.25,
+  turretRangeRingColor: 0x34d399,
+  turretRangeRingAlpha: 0.32,
+  turretRangeRingWidth: 1.25,
   capacitorBgFill: '#0f172a',
   capacitorBarFill: '#fbbf24',
   unpoweredDimOverlay: 'rgba(9, 13, 22, 0.45)',

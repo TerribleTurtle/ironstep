@@ -6,9 +6,10 @@ import {
 } from '../../engine/sim/flowField.ts';
 import { Prng } from '../../engine/sim/prng.ts';
 import { SpatialGrid } from '../../engine/sim/spatialGrid.ts';
-import { Q10_SHIFT } from '../../engine/sim/types.ts';
+import { FX_STRIDE_I32, Q10_SHIFT } from '../../engine/sim/types.ts';
 import {
   BUILDING_NONE,
+  COMBAT_TUNING,
   POWER_STATE_DRAINING,
   POWER_STATE_NONE,
   POWER_STATE_POWERED,
@@ -25,8 +26,9 @@ import type { SwarmSimConfig } from './config.ts';
 /**
  * Authoritative deterministic state for the Swarm Sandbox simulation.
  * All hot entity data lives in contiguous typed-array SoA buffers; derived
- * acceleration structures (flowField, spatialGrid, BFS power connectivity)
- * are rebuilt deterministically on topologyDirty and deserialize().
+ * acceleration structures (flowField, pylonFlowField, spatialGrid, BFS power
+ * connectivity, turret index list) are rebuilt deterministically on
+ * topologyDirty and deserialize().
  */
 export interface SwarmState {
   config: SwarmSimConfig;
@@ -56,6 +58,8 @@ export interface SwarmState {
   readonly kind: Uint8Array;
   readonly flags: Uint8Array;
   readonly attackCooldown: Uint8Array;
+  /** Remaining Arc slow status duration in 20Hz simulation ticks. */
+  readonly slowTicks: Uint8Array;
 
   // World & building layers (size = width * height)
   readonly tiles: Uint8Array;
@@ -64,6 +68,8 @@ export interface SwarmState {
   readonly buildingMaxHp: Uint16Array;
   /** Authoritative remaining local capacitor buffer in ticks per cell. */
   readonly buildingCapacitor: Uint16Array;
+  /** Authoritative remaining turret fire cooldown in ticks per cell (0 for non-turrets). */
+  readonly buildingCooldown: Uint8Array;
 
   coreTileX: number;
   coreTileY: number;
@@ -85,11 +91,13 @@ export interface SwarmState {
   // Authoritative PRNG
   readonly prng: Prng;
 
-  // Derived power-network structures (rebuilt deterministically on topologyDirty & deserialize)
+  // Derived power-network & turret structures (rebuilt deterministically on topologyDirty & deserialize)
   readonly buildingConnected: Uint8Array;
   readonly buildingPowerState: Uint8Array;
   powerNodeCells: Int32Array;
   powerNodeCount: number;
+  turretCells: Int32Array;
+  turretCount: number;
   bfsQueue: Int32Array;
   powerLinks: Int32Array;
   powerLinkCount: number;
@@ -101,9 +109,18 @@ export interface SwarmState {
 
   // Derived flow/spatial acceleration structures (never serialized; rebuilt on init & deserialize)
   readonly flowField: FlowField;
+  readonly pylonFlowField: FlowField;
+  hasPylonFlowField: boolean;
   readonly spatialGrid: SpatialGrid;
   goalCells: Int32Array;
+  pylonGoalCells: Int32Array;
   readonly sepForceScratch: Int32Array;
+  readonly splashScratchIds: Int32Array;
+  readonly chainVisitedIds: Int32Array;
+
+  // Transient per-tick visual FX side-channel (never serialized or hashed)
+  readonly fxBuffer: Int32Array;
+  fxCount: number;
 }
 
 export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmState {
@@ -143,12 +160,14 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     kind: new Uint8Array(maxUnits),
     flags: new Uint8Array(maxUnits),
     attackCooldown: new Uint8Array(maxUnits),
+    slowTicks: new Uint8Array(maxUnits),
 
     tiles: new Uint8Array(mapSize),
     buildings: new Uint8Array(mapSize),
     buildingHp: new Uint16Array(mapSize),
     buildingMaxHp: new Uint16Array(mapSize),
     buildingCapacitor: new Uint16Array(mapSize),
+    buildingCooldown: new Uint8Array(mapSize),
 
     coreTileX,
     coreTileY,
@@ -172,6 +191,8 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     buildingPowerState: new Uint8Array(mapSize),
     powerNodeCells: new Int32Array(initPowerCap),
     powerNodeCount: 0,
+    turretCells: new Int32Array(COMBAT_TUNING.initialTurretCapacity),
+    turretCount: 0,
     bfsQueue: new Int32Array(initPowerCap),
     powerLinks: new Int32Array(initPowerCap * 2),
     powerLinkCount: 0,
@@ -182,9 +203,17 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     incomePerSec: config.passiveIncomePerSec | 0,
 
     flowField: new FlowField(width, height),
+    pylonFlowField: new FlowField(width, height),
+    hasPylonFlowField: false,
     spatialGrid: new SpatialGrid(width, height, maxUnits, Q10_SHIFT),
     goalCells: new Int32Array(0),
+    pylonGoalCells: new Int32Array(0),
     sepForceScratch: new Int32Array(2),
+    splashScratchIds: new Int32Array(COMBAT_TUNING.maxSplashScratch),
+    chainVisitedIds: new Int32Array(COMBAT_TUNING.maxChainTargets),
+
+    fxBuffer: new Int32Array(COMBAT_TUNING.maxFxEventsPerTick * FX_STRIDE_I32),
+    fxCount: 0,
   };
 }
 
@@ -232,6 +261,7 @@ export function spawnUnit(
   state.kind[idx] = unitKind & 0xff;
   state.flags[idx] = UNIT_FLAG_NONE;
   state.attackCooldown[idx] = 0;
+  state.slowTicks[idx] = 0;
 
   state.activeUnits = idx + 1;
   state.totalSpawned = (state.totalSpawned + 1) >>> 0;
@@ -262,10 +292,36 @@ export function removeUnitSwap(state: SwarmState, idx: number): void {
     state.kind[idx] = state.kind[last] ?? 0;
     state.flags[idx] = state.flags[last] ?? 0;
     state.attackCooldown[idx] = state.attackCooldown[last] ?? 0;
+    state.slowTicks[idx] = state.slowTicks[last] ?? 0;
   }
 
   state.activeUnits = last;
   state.totalKilled = (state.totalKilled + 1) >>> 0;
+}
+
+/** Record a transient visual FX event into the pre-allocated side-channel buffer. */
+export function pushFxEvent(
+  state: SwarmState,
+  fxKind: number,
+  srcX: number,
+  srcY: number,
+  dstX: number,
+  dstY: number,
+  paramWord: number,
+): void {
+  const idx = state.fxCount;
+  if (idx >= COMBAT_TUNING.maxFxEventsPerTick) {
+    return;
+  }
+  const base = idx * FX_STRIDE_I32;
+  const buf = state.fxBuffer;
+  buf[base] = fxKind | 0;
+  buf[base + 1] = srcX | 0;
+  buf[base + 2] = srcY | 0;
+  buf[base + 3] = dstX | 0;
+  buf[base + 4] = dstY | 0;
+  buf[base + 5] = paramWord | 0;
+  state.fxCount = idx + 1;
 }
 
 function growInt32Array(arr: Int32Array, minCapacity: number): Int32Array {
@@ -324,7 +380,8 @@ export function refreshPowerCounters(state: SwarmState): void {
 }
 
 /**
- * Deterministic BFS power/supply connectivity graph from the Core through Relay Pylons.
+ * Deterministic BFS power/supply connectivity graph from the Core through Relay Pylons,
+ * plus ascending cell-order active turret registry.
  * Recomputed on `topologyDirty` and `deserialize()` using strict ascending cell-index order
  * and integer squared-distance checks. Never mutates authoritative `buildingCapacitor`.
  */
@@ -335,6 +392,7 @@ export function rebuildPowerNetwork(state: SwarmState): void {
   buildingPowerState.fill(POWER_STATE_NONE);
 
   let nodeCount = 0;
+  let turretCount = 0;
   for (let cell = 0; cell < mapSize; cell++) {
     const b = buildings[cell] ?? BUILDING_NONE;
     if (b === BUILDING_NONE) continue;
@@ -349,8 +407,16 @@ export function rebuildPowerNetwork(state: SwarmState): void {
       state.powerNodeCells[nodeCount] = cell;
       nodeCount++;
     }
+    if (def.isTurret) {
+      if (turretCount >= state.turretCells.length) {
+        state.turretCells = growInt32Array(state.turretCells, turretCount + 1);
+      }
+      state.turretCells[turretCount] = cell;
+      turretCount++;
+    }
   }
   state.powerNodeCount = nodeCount;
+  state.turretCount = turretCount;
 
   // Ensure BFS queue and link buffer can accommodate all power nodes + Core root
   if (state.bfsQueue.length < nodeCount + 1) {
@@ -412,8 +478,8 @@ export function rebuildPowerNetwork(state: SwarmState): void {
 }
 
 /**
- * Recompute flowField.costField, goalCells, integrationField, and flowDir strictly
- * from authoritative tiles + buildings arrays via BUILDING_DEFS.
+ * Recompute Core flowField and optional multi-goal Relay Pylon flanking flowField
+ * strictly from authoritative tiles + buildings arrays via BUILDING_DEFS.
  */
 export function rebuildFlowField(state: SwarmState): void {
   const size = state.mapSize;
@@ -422,6 +488,7 @@ export function rebuildFlowField(state: SwarmState): void {
   const costField = state.flowField.costField;
 
   let goalCount = 0;
+  let pylonGoalCount = 0;
   for (let i = 0; i < size; i++) {
     const b = buildings[i] ?? BUILDING_NONE;
     const t = tiles[i] ?? TILE_CLIFF;
@@ -433,6 +500,8 @@ export function rebuildFlowField(state: SwarmState): void {
       costField[i] = def.flowCost;
       if (def.isPowerSource) {
         goalCount++;
+      } else if (def.category === 'pylon') {
+        pylonGoalCount++;
       }
     } else if (t === TILE_ROUGH) {
       costField[i] = COST_ROUGH;
@@ -444,20 +513,38 @@ export function rebuildFlowField(state: SwarmState): void {
   if (state.goalCells.length !== goalCount) {
     state.goalCells = new Int32Array(goalCount);
   }
+  if (state.pylonGoalCells.length !== pylonGoalCount) {
+    state.pylonGoalCells = new Int32Array(pylonGoalCount);
+  }
+
   let g = 0;
+  let p = 0;
   for (let i = 0; i < size; i++) {
     const b = buildings[i] ?? BUILDING_NONE;
-    if (b !== BUILDING_NONE && getBuildingDef(b).isPowerSource) {
+    if (b === BUILDING_NONE) continue;
+    const def = getBuildingDef(b);
+    if (def.isPowerSource) {
       state.goalCells[g] = i;
       g++;
+    } else if (def.category === 'pylon') {
+      state.pylonGoalCells[p] = i;
+      p++;
     }
   }
 
   state.flowField.compute(state.goalCells);
+
+  if (pylonGoalCount > 0) {
+    state.pylonFlowField.costField.set(costField);
+    state.pylonFlowField.compute(state.pylonGoalCells);
+    state.hasPylonFlowField = true;
+  } else {
+    state.hasPylonFlowField = false;
+  }
 }
 
 /**
- * Flush all topology-dependent derived structures (flow field + BFS power network)
+ * Flush all topology-dependent derived structures (flow fields + BFS power network + turrets)
  * on the shared `topologyDirty` flag or after `deserialize()`.
  */
 export function rebuildTopology(state: SwarmState): void {

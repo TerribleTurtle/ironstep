@@ -3,6 +3,9 @@ import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
 import type { PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
   PRESET_STANDARD,
+  UNIT_KIND_BREAKER,
+  UNIT_KIND_RUNNER,
+  UNIT_KIND_SWARMER,
   createClearUnitsCmd,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
@@ -21,6 +24,31 @@ import { DevHud } from './ui/DevHud.ts';
 const DEFAULT_SEED = 1337 as const;
 const LOCAL_PLAYER_ID = 1 as const;
 const INITIAL_SANDBOX_SWARM = 1000 as const;
+const SANDBOX_MIX_PCT = {
+  breakerPct: 15,
+  runnerPct: 15,
+} as const;
+
+function buildMixedSpawnCommands(
+  tick: number,
+  playerId: number,
+  totalCount: number,
+): SwarmCommand[] {
+  const breakers = Math.floor((totalCount * SANDBOX_MIX_PCT.breakerPct) / 100);
+  const runners = Math.floor((totalCount * SANDBOX_MIX_PCT.runnerPct) / 100);
+  const swarmers = Math.max(0, totalCount - breakers - runners);
+  const cmds: SwarmCommand[] = [];
+  if (swarmers > 0) {
+    cmds.push(createSpawnSwarmCmd(tick, 0, playerId, swarmers, -1, -1, UNIT_KIND_SWARMER));
+  }
+  if (breakers > 0) {
+    cmds.push(createSpawnSwarmCmd(tick, 1, playerId, breakers, -1, -1, UNIT_KIND_BREAKER));
+  }
+  if (runners > 0) {
+    cmds.push(createSpawnSwarmCmd(tick, 2, playerId, runners, -1, -1, UNIT_KIND_RUNNER));
+  }
+  return cmds;
+}
 
 interface AppRuntimeHandle {
   dispose(): void;
@@ -51,6 +79,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let latestUnpoweredBuildings = 0;
   let latestWallsBuilt = 0;
   let latestWallsDestroyed = 0;
+  let latestTotalKilled = 0;
   let latestRootHash = 0;
 
   let pendingSeekTick: number | null = null;
@@ -83,6 +112,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         latestUnpoweredBuildings = hudData.unpoweredBuildings;
         latestWallsBuilt = hudData.wallsBuilt;
         latestWallsDestroyed = hudData.wallsDestroyed;
+        latestTotalKilled = hudData.totalKilled;
       }
     },
     onError(message) {
@@ -126,14 +156,15 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     latestUnpoweredBuildings = 0;
     latestWallsBuilt = 0;
     latestWallsDestroyed = 0;
+    latestTotalKilled = 0;
     latestRootHash = 0;
     pendingSeekTick = null;
 
     hud.showError(null);
     renderer.setSessionLimits(currentConfig.maxUnits, currentConfig.wallMaxHp);
     host.init(currentSeed, currentConfig, { clockMode: 'local', paused: false });
-    host.enqueue(
-      createSpawnSwarmCmd(1, 0, LOCAL_PLAYER_ID, INITIAL_SANDBOX_SWARM),
+    host.enqueueBatch(
+      buildMixedSpawnCommands(1, LOCAL_PLAYER_ID, INITIAL_SANDBOX_SWARM),
     );
   };
 
@@ -155,7 +186,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       startSession(currentPresetId, nextSeed || 1);
     },
     onSpawnUnits(count) {
-      host.enqueue(createSpawnSwarmCmd(0, 0, LOCAL_PLAYER_ID, count));
+      host.enqueueBatch(buildMixedSpawnCommands(0, LOCAL_PLAYER_ID, count));
     },
     onClearUnits() {
       host.enqueue(createClearUnitsCmd(0, 0, LOCAL_PLAYER_ID));
@@ -242,6 +273,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       unpoweredBuildings: latestUnpoweredBuildings,
       wallsBuilt: latestWallsBuilt,
       wallsDestroyed: latestWallsDestroyed,
+      totalKilled: latestTotalKilled,
       rootHash: latestRootHash,
       telemetry: host.getTelemetry(),
     });

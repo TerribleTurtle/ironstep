@@ -1,8 +1,10 @@
+import { mulQ10 } from '../../engine/sim/fixed.ts';
 import {
   COST_BUILDING,
   COST_OPEN,
   COST_WALL,
 } from '../../engine/sim/flowField.ts';
+import { Q10_SCALE } from '../../engine/sim/types.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../../engine/sim/types.ts';
 
 export const SIM_VERSION = '0.2.0' as const;
@@ -20,7 +22,21 @@ export const BUILDING_CORE = 1 as const;
 export const BUILDING_WALL = 2 as const;
 export const BUILDING_PYLON = 3 as const;
 export const BUILDING_EXTRACTOR = 4 as const;
-export const BUILDING_TURRET = 5 as const;
+export const BUILDING_TURRET_PULSE = 5 as const;
+export const BUILDING_TURRET_GATLING = 6 as const;
+export const BUILDING_TURRET_MORTAR = 7 as const;
+export const BUILDING_TURRET_LASER = 8 as const;
+export const BUILDING_TURRET_ARC = 9 as const;
+
+/** Backwards-compatible alias for the default Pulse Turret. */
+export const BUILDING_TURRET = BUILDING_TURRET_PULSE;
+
+export type TurretBuildingId =
+  | typeof BUILDING_TURRET_PULSE
+  | typeof BUILDING_TURRET_GATLING
+  | typeof BUILDING_TURRET_MORTAR
+  | typeof BUILDING_TURRET_LASER
+  | typeof BUILDING_TURRET_ARC;
 
 export type BuildingId =
   | typeof BUILDING_NONE
@@ -28,13 +44,13 @@ export type BuildingId =
   | typeof BUILDING_WALL
   | typeof BUILDING_PYLON
   | typeof BUILDING_EXTRACTOR
-  | typeof BUILDING_TURRET;
+  | TurretBuildingId;
 
 export type PlaceableBuildingId =
   | typeof BUILDING_WALL
   | typeof BUILDING_PYLON
   | typeof BUILDING_EXTRACTOR
-  | typeof BUILDING_TURRET;
+  | TurretBuildingId;
 
 export const POWER_STATE_NONE = 0 as const;
 export const POWER_STATE_UNPOWERED = 1 as const;
@@ -51,9 +67,44 @@ export const UNIT_KIND_SWARMER = 0 as const;
 export const UNIT_KIND_BREAKER = 1 as const;
 export const UNIT_KIND_RUNNER = 2 as const;
 
+export type UnitKindId =
+  | typeof UNIT_KIND_SWARMER
+  | typeof UNIT_KIND_BREAKER
+  | typeof UNIT_KIND_RUNNER;
+
+export const UNIT_KIND_IDS = [
+  UNIT_KIND_SWARMER,
+  UNIT_KIND_BREAKER,
+  UNIT_KIND_RUNNER,
+] as const satisfies readonly UnitKindId[];
+
+export const UNIT_KIND_COUNT = 3 as const;
+
 export const UNIT_FLAG_NONE = 0 as const;
 export const UNIT_FLAG_ATTACKING = 1 as const;
 export const UNIT_FLAG_BLOCKED = 2 as const;
+export const UNIT_FLAG_SLOWED = 4 as const;
+
+export const FX_KIND_PULSE = 0 as const;
+export const FX_KIND_GATLING = 1 as const;
+export const FX_KIND_MORTAR = 2 as const;
+export const FX_KIND_LASER = 3 as const;
+export const FX_KIND_ARC = 4 as const;
+
+export type FxKindId =
+  | typeof FX_KIND_PULSE
+  | typeof FX_KIND_GATLING
+  | typeof FX_KIND_MORTAR
+  | typeof FX_KIND_LASER
+  | typeof FX_KIND_ARC;
+
+export const FX_KIND_IDS = [
+  FX_KIND_PULSE,
+  FX_KIND_GATLING,
+  FX_KIND_MORTAR,
+  FX_KIND_LASER,
+  FX_KIND_ARC,
+] as const satisfies readonly FxKindId[];
 
 export const CMD_PLACE_BUILDING = 1 as const;
 export const CMD_REMOVE_BUILDING = 2 as const;
@@ -64,9 +115,28 @@ export const CMD_CLEAR_UNITS = 4 as const;
 export const CMD_PLACE_WALL = CMD_PLACE_BUILDING;
 export const CMD_REMOVE_WALL = CMD_REMOVE_BUILDING;
 
+export type BuildingCategory =
+  | 'none'
+  | 'core'
+  | 'wall'
+  | 'pylon'
+  | 'extractor'
+  | 'turret';
+
 export interface BuildingDef {
   readonly id: BuildingId;
-  readonly key: 'none' | 'core' | 'wall' | 'pylon' | 'extractor' | 'turret';
+  readonly category: BuildingCategory;
+  readonly key:
+    | 'none'
+    | 'core'
+    | 'wall'
+    | 'pylon'
+    | 'extractor'
+    | 'turret_pulse'
+    | 'turret_gatling'
+    | 'turret_mortar'
+    | 'turret_laser'
+    | 'turret_arc';
   readonly label: string;
   readonly hotkey: string;
   readonly buildCost: number;
@@ -81,6 +151,7 @@ export interface BuildingDef {
   readonly isPowerSource: boolean;
   readonly relaysPower: boolean;
   readonly requiresPower: boolean;
+  readonly isTurret: boolean;
   /** Euclidean relay reach in tiles (checked with integer squared distance). */
   readonly relayRangeTiles: number;
   /** Local capacitor buffer in ticks (20 ticks = 1 simulated second). */
@@ -92,6 +163,7 @@ export interface BuildingDef {
 export const BUILDING_DEFS = {
   [BUILDING_NONE]: {
     id: BUILDING_NONE,
+    category: 'none',
     key: 'none',
     label: 'Empty',
     hotkey: '',
@@ -107,12 +179,14 @@ export const BUILDING_DEFS = {
     isPowerSource: false,
     relaysPower: false,
     requiresPower: false,
+    isTurret: false,
     relayRangeTiles: 0,
     capacitorTicks: 0,
     incomePerSec: 0,
   },
   [BUILDING_CORE]: {
     id: BUILDING_CORE,
+    category: 'core',
     key: 'core',
     label: 'Core',
     hotkey: '',
@@ -128,12 +202,14 @@ export const BUILDING_DEFS = {
     isPowerSource: true,
     relaysPower: true,
     requiresPower: false,
+    isTurret: false,
     relayRangeTiles: 12,
     capacitorTicks: 0,
     incomePerSec: 0,
   },
   [BUILDING_WALL]: {
     id: BUILDING_WALL,
+    category: 'wall',
     key: 'wall',
     label: 'Wall',
     hotkey: '1',
@@ -149,12 +225,14 @@ export const BUILDING_DEFS = {
     isPowerSource: false,
     relaysPower: false,
     requiresPower: false,
+    isTurret: false,
     relayRangeTiles: 0,
     capacitorTicks: 0,
     incomePerSec: 0,
   },
   [BUILDING_PYLON]: {
     id: BUILDING_PYLON,
+    category: 'pylon',
     key: 'pylon',
     label: 'Relay Pylon',
     hotkey: '2',
@@ -170,14 +248,16 @@ export const BUILDING_DEFS = {
     isPowerSource: false,
     relaysPower: true,
     requiresPower: true,
+    isTurret: false,
     relayRangeTiles: 10,
     capacitorTicks: 0,
     incomePerSec: 0,
   },
   [BUILDING_EXTRACTOR]: {
     id: BUILDING_EXTRACTOR,
+    category: 'extractor',
     key: 'extractor',
-    label: 'Ore Extractor',
+    label: 'Extractor',
     hotkey: '3',
     buildCost: 40,
     refundCredits: 20,
@@ -191,14 +271,16 @@ export const BUILDING_DEFS = {
     isPowerSource: false,
     relaysPower: false,
     requiresPower: true,
+    isTurret: false,
     relayRangeTiles: 0,
     capacitorTicks: 60,
     incomePerSec: 6,
   },
-  [BUILDING_TURRET]: {
-    id: BUILDING_TURRET,
-    key: 'turret',
-    label: 'Pulse Turret',
+  [BUILDING_TURRET_PULSE]: {
+    id: BUILDING_TURRET_PULSE,
+    category: 'turret',
+    key: 'turret_pulse',
+    label: 'Pulse',
     hotkey: '4',
     buildCost: 50,
     refundCredits: 25,
@@ -212,8 +294,101 @@ export const BUILDING_DEFS = {
     isPowerSource: false,
     relaysPower: false,
     requiresPower: true,
+    isTurret: true,
     relayRangeTiles: 0,
     capacitorTicks: 100,
+    incomePerSec: 0,
+  },
+  [BUILDING_TURRET_GATLING]: {
+    id: BUILDING_TURRET_GATLING,
+    category: 'turret',
+    key: 'turret_gatling',
+    label: 'Gatling',
+    hotkey: '5',
+    buildCost: 65,
+    refundCredits: 32,
+    maxHp: 130,
+    flowCost: COST_BUILDING,
+    blocksMovement: true,
+    attackable: true,
+    removable: true,
+    placeable: true,
+    requiresOreTile: false,
+    isPowerSource: false,
+    relaysPower: false,
+    requiresPower: true,
+    isTurret: true,
+    relayRangeTiles: 0,
+    capacitorTicks: 90,
+    incomePerSec: 0,
+  },
+  [BUILDING_TURRET_MORTAR]: {
+    id: BUILDING_TURRET_MORTAR,
+    category: 'turret',
+    key: 'turret_mortar',
+    label: 'Mortar',
+    hotkey: '6',
+    buildCost: 95,
+    refundCredits: 47,
+    maxHp: 150,
+    flowCost: COST_BUILDING,
+    blocksMovement: true,
+    attackable: true,
+    removable: true,
+    placeable: true,
+    requiresOreTile: false,
+    isPowerSource: false,
+    relaysPower: false,
+    requiresPower: true,
+    isTurret: true,
+    relayRangeTiles: 0,
+    capacitorTicks: 120,
+    incomePerSec: 0,
+  },
+  [BUILDING_TURRET_LASER]: {
+    id: BUILDING_TURRET_LASER,
+    category: 'turret',
+    key: 'turret_laser',
+    label: 'Laser',
+    hotkey: '7',
+    buildCost: 110,
+    refundCredits: 55,
+    maxHp: 140,
+    flowCost: COST_BUILDING,
+    blocksMovement: true,
+    attackable: true,
+    removable: true,
+    placeable: true,
+    requiresOreTile: false,
+    isPowerSource: false,
+    relaysPower: false,
+    requiresPower: true,
+    isTurret: true,
+    relayRangeTiles: 0,
+    capacitorTicks: 100,
+    incomePerSec: 0,
+  },
+  [BUILDING_TURRET_ARC]: {
+    id: BUILDING_TURRET_ARC,
+    category: 'turret',
+    key: 'turret_arc',
+    label: 'Arc',
+    hotkey: '8',
+    buildCost: 80,
+    refundCredits: 40,
+    maxHp: 130,
+    flowCost: COST_BUILDING,
+    blocksMovement: true,
+    attackable: true,
+    removable: true,
+    placeable: true,
+    requiresOreTile: false,
+    isPowerSource: false,
+    relaysPower: false,
+    requiresPower: true,
+    isTurret: true,
+    relayRangeTiles: 0,
+    capacitorTicks: 110,
     incomePerSec: 0,
   },
 } as const satisfies Record<BuildingId, BuildingDef>;
@@ -224,18 +399,330 @@ export const BUILDING_DEF_BY_ID: readonly BuildingDef[] = [
   BUILDING_DEFS[BUILDING_WALL],
   BUILDING_DEFS[BUILDING_PYLON],
   BUILDING_DEFS[BUILDING_EXTRACTOR],
-  BUILDING_DEFS[BUILDING_TURRET],
+  BUILDING_DEFS[BUILDING_TURRET_PULSE],
+  BUILDING_DEFS[BUILDING_TURRET_GATLING],
+  BUILDING_DEFS[BUILDING_TURRET_MORTAR],
+  BUILDING_DEFS[BUILDING_TURRET_LASER],
+  BUILDING_DEFS[BUILDING_TURRET_ARC],
 ];
+
+export const TURRET_BUILDING_IDS = [
+  BUILDING_TURRET_PULSE,
+  BUILDING_TURRET_GATLING,
+  BUILDING_TURRET_MORTAR,
+  BUILDING_TURRET_LASER,
+  BUILDING_TURRET_ARC,
+] as const satisfies readonly TurretBuildingId[];
 
 export const PLACEABLE_BUILDING_IDS = [
   BUILDING_WALL,
   BUILDING_PYLON,
   BUILDING_EXTRACTOR,
-  BUILDING_TURRET,
+  BUILDING_TURRET_PULSE,
+  BUILDING_TURRET_GATLING,
+  BUILDING_TURRET_MORTAR,
+  BUILDING_TURRET_LASER,
+  BUILDING_TURRET_ARC,
 ] as const satisfies readonly PlaceableBuildingId[];
 
 export function getBuildingDef(id: number): BuildingDef {
   return BUILDING_DEF_BY_ID[id] ?? BUILDING_DEFS[BUILDING_NONE];
+}
+
+export type TurretTargetPriority = 'nearest' | 'armored' | 'unslowed';
+
+export interface TurretDef {
+  readonly buildingId: TurretBuildingId;
+  readonly key: 'pulse' | 'gatling' | 'mortar' | 'laser' | 'arc';
+  readonly label: string;
+  readonly fxKind: FxKindId;
+  /** Maximum weapon range in map tiles. */
+  readonly rangeTiles: number;
+  /** Maximum weapon range in Q10 sub-units (`rangeTiles * Q10_SCALE`). */
+  readonly rangeQ10: number;
+  /** Cooldown between shots in 20Hz simulation ticks. */
+  readonly fireIntervalTicks: number;
+  /** Raw weapon damage per hit before armor reduction. */
+  readonly damage: number;
+  /** Armor points ignored on impact (effectiveArmor = max(0, targetArmor - armorPierce)). */
+  readonly armorPierce: number;
+  /** AoE splash radius in Q10 sub-units (0 = single target). */
+  readonly splashRadiusQ10: number;
+  /** Max total units damaged by one splash detonation (1 = single target). */
+  readonly splashMaxTargets: number;
+  /** Additional chain jumps after primary target (0 = no chain). */
+  readonly chainCount: number;
+  /** Max jump distance per chain hop in Q10 sub-units. */
+  readonly chainRadiusQ10: number;
+  /** Slow status duration applied on hit in 20Hz ticks (0 = no slow). */
+  readonly slowDurationTicks: number;
+  /** Visual projectile/beam lifetime hint in 20Hz ticks (packed into FX side-channel). */
+  readonly fxDurationTicks: number;
+  /** Deterministic targeting priority before (distSq, unitId) tie-break. */
+  readonly targetPriority: TurretTargetPriority;
+}
+
+export const TURRET_DEFS = {
+  [BUILDING_TURRET_PULSE]: {
+    buildingId: BUILDING_TURRET_PULSE,
+    key: 'pulse',
+    label: 'Pulse Turret',
+    fxKind: FX_KIND_PULSE,
+    rangeTiles: 7,
+    rangeQ10: 7 * Q10_SCALE,
+    fireIntervalTicks: 10,
+    damage: 18,
+    armorPierce: 2,
+    splashRadiusQ10: 0,
+    splashMaxTargets: 1,
+    chainCount: 0,
+    chainRadiusQ10: 0,
+    slowDurationTicks: 0,
+    fxDurationTicks: 4,
+    targetPriority: 'nearest',
+  },
+  [BUILDING_TURRET_GATLING]: {
+    buildingId: BUILDING_TURRET_GATLING,
+    key: 'gatling',
+    label: 'Gatling Turret',
+    fxKind: FX_KIND_GATLING,
+    rangeTiles: 6,
+    rangeQ10: 6 * Q10_SCALE,
+    fireIntervalTicks: 3,
+    damage: 9,
+    armorPierce: 0,
+    splashRadiusQ10: 0,
+    splashMaxTargets: 1,
+    chainCount: 0,
+    chainRadiusQ10: 0,
+    slowDurationTicks: 0,
+    fxDurationTicks: 3,
+    targetPriority: 'nearest',
+  },
+  [BUILDING_TURRET_MORTAR]: {
+    buildingId: BUILDING_TURRET_MORTAR,
+    key: 'mortar',
+    label: 'Mortar Turret',
+    fxKind: FX_KIND_MORTAR,
+    rangeTiles: 11,
+    rangeQ10: 11 * Q10_SCALE,
+    fireIntervalTicks: 30,
+    damage: 34,
+    armorPierce: 4,
+    splashRadiusQ10: 2304,
+    splashMaxTargets: 16,
+    chainCount: 0,
+    chainRadiusQ10: 0,
+    slowDurationTicks: 0,
+    fxDurationTicks: 8,
+    targetPriority: 'nearest',
+  },
+  [BUILDING_TURRET_LASER]: {
+    buildingId: BUILDING_TURRET_LASER,
+    key: 'laser',
+    label: 'Laser Turret',
+    fxKind: FX_KIND_LASER,
+    rangeTiles: 9,
+    rangeQ10: 9 * Q10_SCALE,
+    fireIntervalTicks: 16,
+    damage: 56,
+    armorPierce: 16,
+    splashRadiusQ10: 0,
+    splashMaxTargets: 1,
+    chainCount: 0,
+    chainRadiusQ10: 0,
+    slowDurationTicks: 0,
+    fxDurationTicks: 6,
+    targetPriority: 'armored',
+  },
+  [BUILDING_TURRET_ARC]: {
+    buildingId: BUILDING_TURRET_ARC,
+    key: 'arc',
+    label: 'Arc Slow Turret',
+    fxKind: FX_KIND_ARC,
+    rangeTiles: 7,
+    rangeQ10: 7 * Q10_SCALE,
+    fireIntervalTicks: 14,
+    damage: 10,
+    armorPierce: 2,
+    splashRadiusQ10: 0,
+    splashMaxTargets: 1,
+    chainCount: 3,
+    chainRadiusQ10: 3072,
+    slowDurationTicks: 50,
+    fxDurationTicks: 6,
+    targetPriority: 'unslowed',
+  },
+} as const satisfies Record<TurretBuildingId, TurretDef>;
+
+const TURRET_DEF_BY_BUILDING_ID: readonly (TurretDef | null)[] = [
+  null,
+  null,
+  null,
+  null,
+  null,
+  TURRET_DEFS[BUILDING_TURRET_PULSE],
+  TURRET_DEFS[BUILDING_TURRET_GATLING],
+  TURRET_DEFS[BUILDING_TURRET_MORTAR],
+  TURRET_DEFS[BUILDING_TURRET_LASER],
+  TURRET_DEFS[BUILDING_TURRET_ARC],
+];
+
+export function getTurretDef(buildingId: number): TurretDef | null {
+  return TURRET_DEF_BY_BUILDING_ID[buildingId] ?? null;
+}
+
+export interface UnitDef {
+  readonly id: UnitKindId;
+  readonly key: 'swarmer' | 'breaker' | 'runner';
+  readonly label: string;
+  readonly maxHp: number;
+  /** Flat armor subtracted from incoming hits after weapon armorPierce. */
+  readonly armor: number;
+  /** Base travel speed in Q10 sub-units per 50 ms tick. */
+  readonly speedQ10: number;
+  /** Base melee damage per attack against buildings and Core. */
+  readonly attackDamage: number;
+  /** Q10 damage multiplier against walls (1024 = 1x, 2560 = 2.5x). */
+  readonly wallDamageScaleQ10: number;
+  /** Q10 damage multiplier against Relay Pylons (1024 = 1x, 2560 = 2.5x). */
+  readonly pylonDamageScaleQ10: number;
+  /** Ticks between melee strikes. */
+  readonly attackCooldownTicks: number;
+  /** Credits awarded when killed by player defenses. */
+  readonly killBountyCredits: number;
+  /** If true, follows the multi-goal Relay Pylon flanking field whenever Pylons exist. */
+  readonly targetsPylons: boolean;
+}
+
+export const UNIT_DEFS = {
+  [UNIT_KIND_SWARMER]: {
+    id: UNIT_KIND_SWARMER,
+    key: 'swarmer',
+    label: 'Swarmer',
+    maxHp: 40,
+    armor: 0,
+    speedQ10: 154,
+    attackDamage: 12,
+    wallDamageScaleQ10: Q10_SCALE,
+    pylonDamageScaleQ10: Q10_SCALE,
+    attackCooldownTicks: 10,
+    killBountyCredits: 2,
+    targetsPylons: false,
+  },
+  [UNIT_KIND_BREAKER]: {
+    id: UNIT_KIND_BREAKER,
+    key: 'breaker',
+    label: 'Armored Breaker',
+    maxHp: 160,
+    armor: 10,
+    speedQ10: 102,
+    attackDamage: 20,
+    wallDamageScaleQ10: 2560,
+    pylonDamageScaleQ10: Q10_SCALE,
+    attackCooldownTicks: 14,
+    killBountyCredits: 8,
+    targetsPylons: false,
+  },
+  [UNIT_KIND_RUNNER]: {
+    id: UNIT_KIND_RUNNER,
+    key: 'runner',
+    label: 'Pylon Runner',
+    maxHp: 32,
+    armor: 0,
+    speedQ10: 246,
+    attackDamage: 10,
+    wallDamageScaleQ10: 768,
+    pylonDamageScaleQ10: 2560,
+    attackCooldownTicks: 8,
+    killBountyCredits: 4,
+    targetsPylons: true,
+  },
+} as const satisfies Record<UnitKindId, UnitDef>;
+
+const UNIT_DEF_BY_ID: readonly UnitDef[] = [
+  UNIT_DEFS[UNIT_KIND_SWARMER],
+  UNIT_DEFS[UNIT_KIND_BREAKER],
+  UNIT_DEFS[UNIT_KIND_RUNNER],
+];
+
+export function getUnitDef(kind: number): UnitDef {
+  return UNIT_DEF_BY_ID[kind] ?? UNIT_DEFS[UNIT_KIND_SWARMER];
+}
+
+export const COMBAT_TUNING = {
+  /** Movement speed multiplier in Q10 while slowed by Arc turrets (512 = 50% speed). */
+  slowSpeedScaleQ10: 512,
+  /** Minimum damage dealt by any weapon hit after armor reduction. */
+  minHitDamage: 1,
+  /** Minimum melee damage dealt by any unit against buildings. */
+  minMeleeDamage: 1,
+  /** Maximum transient FX events emitted per tick (caps render side-channel). */
+  maxFxEventsPerTick: 256,
+  /** Pre-allocated scratch buffer capacity for AoE splash spatial queries. */
+  maxSplashScratch: 64,
+  /** Pre-allocated visited-ID scratch buffer capacity for Arc chain lightning. */
+  maxChainTargets: 8,
+  /** Initial pre-allocated capacity for active turret cell index list. */
+  initialTurretCapacity: 64,
+  /** Initial pre-allocated capacity for Relay Pylon goal cell list. */
+  initialPylonGoalCapacity: 32,
+} as const;
+
+export function computeTurretHitDamage(
+  rawDamage: number,
+  armorPierce: number,
+  targetArmor: number,
+): number {
+  const effectiveArmor = targetArmor > armorPierce ? targetArmor - armorPierce : 0;
+  const reduced = rawDamage - effectiveArmor;
+  return reduced < COMBAT_TUNING.minHitDamage ? COMBAT_TUNING.minHitDamage : reduced;
+}
+
+export function computeUnitMeleeDamage(
+  baseDamage: number,
+  unitDef: UnitDef,
+  targetDef: BuildingDef,
+): number {
+  let dmg = baseDamage;
+  if (targetDef.category === 'wall' && unitDef.wallDamageScaleQ10 !== Q10_SCALE) {
+    dmg = mulQ10(dmg, unitDef.wallDamageScaleQ10);
+  } else if (targetDef.category === 'pylon' && unitDef.pylonDamageScaleQ10 !== Q10_SCALE) {
+    dmg = mulQ10(dmg, unitDef.pylonDamageScaleQ10);
+  }
+  return dmg < COMBAT_TUNING.minMeleeDamage ? COMBAT_TUNING.minMeleeDamage : dmg;
+}
+
+export function getUnitMaxHp(config: SwarmSimConfig, kind: number): number {
+  const def = getUnitDef(kind);
+  if (def.id === UNIT_KIND_SWARMER) {
+    return config.unitMaxHp;
+  }
+  return def.maxHp;
+}
+
+export function getUnitSpeedQ10(config: SwarmSimConfig, kind: number): number {
+  const def = getUnitDef(kind);
+  if (def.id === UNIT_KIND_SWARMER) {
+    return config.unitSpeedQ10;
+  }
+  return def.speedQ10;
+}
+
+export function getUnitAttackDamage(config: SwarmSimConfig, kind: number): number {
+  const def = getUnitDef(kind);
+  if (def.id === UNIT_KIND_SWARMER) {
+    return config.unitAttackDamage;
+  }
+  return def.attackDamage;
+}
+
+export function getUnitAttackCooldownTicks(config: SwarmSimConfig, kind: number): number {
+  const def = getUnitDef(kind);
+  if (def.id === UNIT_KIND_SWARMER) {
+    return config.unitAttackCooldownTicks;
+  }
+  return def.attackCooldownTicks;
 }
 
 export const MAP_GEN_CONFIG = {
@@ -302,7 +789,7 @@ export interface SwarmSimConfig extends BaseSimConfig {
   readonly coreMaxHp: number;
   /** Passive credits added every 20 ticks (1 simulated second). */
   readonly passiveIncomePerSec: number;
-  /** Base unit travel speed in Q10 sub-units per 50 ms tick. */
+  /** Base Swarmer travel speed in Q10 sub-units per 50 ms tick. */
   readonly unitSpeedQ10: number;
   readonly unitMaxHp: number;
   readonly unitAttackDamage: number;
@@ -408,10 +895,10 @@ const SHARED_SANDBOX_DEFAULTS = {
   wallMaxHp: BUILDING_DEFS[BUILDING_WALL].maxHp,
   coreMaxHp: BUILDING_DEFS[BUILDING_CORE].maxHp,
   passiveIncomePerSec: 4,
-  unitSpeedQ10: 154,
-  unitMaxHp: 40,
-  unitAttackDamage: 12,
-  unitAttackCooldownTicks: 10,
+  unitSpeedQ10: UNIT_DEFS[UNIT_KIND_SWARMER].speedQ10,
+  unitMaxHp: UNIT_DEFS[UNIT_KIND_SWARMER].maxHp,
+  unitAttackDamage: UNIT_DEFS[UNIT_KIND_SWARMER].attackDamage,
+  unitAttackCooldownTicks: UNIT_DEFS[UNIT_KIND_SWARMER].attackCooldownTicks,
   steeringKeepQ10: 768,
   separationRadiusQ10: 768,
   separationWeightQ10: 448,
@@ -476,7 +963,7 @@ export function validateSwarmConfig(config: SwarmSimConfig): void {
   if (
     !Number.isInteger(config.steeringKeepQ10) ||
     config.steeringKeepQ10 < 0 ||
-    config.steeringKeepQ10 > 1024
+    config.steeringKeepQ10 > Q10_SCALE
   ) {
     throw new RangeError(`Invalid steeringKeepQ10: ${config.steeringKeepQ10}`);
   }
