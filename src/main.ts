@@ -4,13 +4,15 @@ import type { PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
   PRESET_STANDARD,
   createClearUnitsCmd,
-  createPlaceWallCmd,
-  createRemoveWallCmd,
+  createPlaceBuildingCmd,
+  createRemoveBuildingCmd,
   createSpawnSwarmCmd,
   getPresetConfig,
 } from './game/sim/config.ts';
 import type {
+  PlaceableBuildingId,
   SwarmCommand,
+  SwarmHudTelemetry,
   SwarmSimConfig,
   SwarmWorldDelta,
 } from './game/sim/config.ts';
@@ -41,8 +43,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let currentConfig: SwarmSimConfig = getPresetConfig(currentPresetId);
 
   let latestCredits = currentConfig.startingCredits;
+  let latestIncomePerSec = currentConfig.passiveIncomePerSec;
   let latestCoreHp = currentConfig.coreMaxHp;
   let latestCoreMaxHp = currentConfig.coreMaxHp;
+  let latestPoweredBuildings = 0;
+  let latestDrainingBuildings = 0;
+  let latestUnpoweredBuildings = 0;
   let latestWallsBuilt = 0;
   let latestWallsDestroyed = 0;
   let latestRootHash = 0;
@@ -58,16 +64,25 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     type: 'module',
   });
 
-  const host = new WorkerHost<SwarmSimConfig, SwarmCommand, SwarmWorldDelta>(worker, {
+  const host = new WorkerHost<
+    SwarmSimConfig,
+    SwarmCommand,
+    SwarmWorldDelta,
+    SwarmHudTelemetry
+  >(worker, {
     onFrame(frame) {
       latestRootHash = frame.meta.hashes.root;
-      const delta = frame.meta.worldDelta;
-      if (delta !== null) {
-        latestCredits = delta.credits;
-        latestCoreHp = delta.coreHp;
-        latestCoreMaxHp = delta.coreMaxHp;
-        latestWallsBuilt = delta.wallsBuilt;
-        latestWallsDestroyed = delta.wallsDestroyed;
+      const hudData = frame.meta.hud;
+      if (hudData !== undefined) {
+        latestCredits = hudData.credits;
+        latestIncomePerSec = hudData.incomePerSec;
+        latestCoreHp = hudData.coreHp;
+        latestCoreMaxHp = hudData.coreMaxHp;
+        latestPoweredBuildings = hudData.poweredBuildings;
+        latestDrainingBuildings = hudData.drainingBuildings;
+        latestUnpoweredBuildings = hudData.unpoweredBuildings;
+        latestWallsBuilt = hudData.wallsBuilt;
+        latestWallsDestroyed = hudData.wallsDestroyed;
       }
     },
     onError(message) {
@@ -79,11 +94,16 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     container: stageHost,
     initialMaxUnits: currentConfig.maxUnits,
     initialWallMaxHp: currentConfig.wallMaxHp,
-    onTileAction(tool: PaintToolMode, tileX: number, tileY: number) {
+    onTileAction(
+      tool: PaintToolMode,
+      tileX: number,
+      tileY: number,
+      buildingId: PlaceableBuildingId,
+    ) {
       const cmd =
         tool === 'place'
-          ? createPlaceWallCmd(0, 0, LOCAL_PLAYER_ID, tileX, tileY)
-          : createRemoveWallCmd(0, 0, LOCAL_PLAYER_ID, tileX, tileY);
+          ? createPlaceBuildingCmd(0, 0, LOCAL_PLAYER_ID, tileX, tileY, buildingId)
+          : createRemoveBuildingCmd(0, 0, LOCAL_PLAYER_ID, tileX, tileY);
       host.enqueue(cmd);
     },
     onTogglePause() {
@@ -98,8 +118,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     currentConfig = getPresetConfig(presetId);
 
     latestCredits = currentConfig.startingCredits;
+    latestIncomePerSec = currentConfig.passiveIncomePerSec;
     latestCoreHp = currentConfig.coreMaxHp;
     latestCoreMaxHp = currentConfig.coreMaxHp;
+    latestPoweredBuildings = 0;
+    latestDrainingBuildings = 0;
+    latestUnpoweredBuildings = 0;
     latestWallsBuilt = 0;
     latestWallsDestroyed = 0;
     latestRootHash = 0;
@@ -138,6 +162,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     },
     onSelectTool(tool) {
       renderer.setTool(tool);
+    },
+    onSelectBuilding(buildingId) {
+      renderer.setSelectedBuilding(buildingId);
     },
     onCenterCamera() {
       renderer.centerOnCore();
@@ -205,9 +232,14 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       maxUnits: currentConfig.maxUnits,
       seed: currentSeed,
       activeTool: renderer.getTool(),
+      selectedBuildingId: renderer.getSelectedBuilding(),
       credits: latestCredits,
+      incomePerSec: latestIncomePerSec,
       coreHp: latestCoreHp,
       coreMaxHp: latestCoreMaxHp,
+      poweredBuildings: latestPoweredBuildings,
+      drainingBuildings: latestDrainingBuildings,
+      unpoweredBuildings: latestUnpoweredBuildings,
       wallsBuilt: latestWallsBuilt,
       wallsDestroyed: latestWallsDestroyed,
       rootHash: latestRootHash,

@@ -17,28 +17,30 @@ export interface WorkerLike<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
   TWorldDelta,
+  THud = undefined,
 > {
   postMessage(
     message: HostToWorkerMessage<TConfig, TCmd>,
     transfer?: Transferable[],
   ): void;
   onmessage:
-    | ((event: MessageEvent<WorkerToHostMessage<TWorldDelta>>) => void)
+    | ((event: MessageEvent<WorkerToHostMessage<TWorldDelta, THud>>) => void)
     | null;
   onerror: ((event: ErrorEvent) => void) | null;
   terminate(): void;
 }
 
-export interface WorkerHostCallbacks<TWorldDelta> {
+export interface WorkerHostCallbacks<TWorldDelta, THud = undefined> {
   readonly onFrame?: (
-    frame: RenderFrame<TWorldDelta>,
+    frame: RenderFrame<TWorldDelta, THud>,
     telemetry: WorkerTelemetry,
   ) => void;
   readonly onStatus?: (telemetry: WorkerTelemetry) => void;
   readonly onError?: (message: string) => void;
 }
 
-export interface WorkerHostOptions<TWorldDelta> extends WorkerHostCallbacks<TWorldDelta> {
+export interface WorkerHostOptions<TWorldDelta, THud = undefined>
+  extends WorkerHostCallbacks<TWorldDelta, THud> {
   readonly now?: () => number;
 }
 
@@ -60,27 +62,28 @@ export class WorkerHost<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
   TWorldDelta,
+  THud = undefined,
 > {
-  private readonly worker: WorkerLike<TConfig, TCmd, TWorldDelta>;
+  private readonly worker: WorkerLike<TConfig, TCmd, TWorldDelta, THud>;
   private readonly now: () => number;
-  private readonly onFrame: WorkerHostCallbacks<TWorldDelta>['onFrame'];
-  private readonly onStatus: WorkerHostCallbacks<TWorldDelta>['onStatus'];
-  private readonly onError: WorkerHostCallbacks<TWorldDelta>['onError'];
+  private readonly onFrame: WorkerHostCallbacks<TWorldDelta, THud>['onFrame'];
+  private readonly onStatus: WorkerHostCallbacks<TWorldDelta, THud>['onStatus'];
+  private readonly onError: WorkerHostCallbacks<TWorldDelta, THud>['onError'];
 
   private sessionId = 0;
   private disposed = false;
-  private frontFrame: RenderFrame<TWorldDelta> | null = null;
+  private frontFrame: RenderFrame<TWorldDelta, THud> | null = null;
   private telemetry: WorkerTelemetry | null = null;
   private lastFrameReceivedMs = 0;
 
   private readonly boundOnMessage: (
-    event: MessageEvent<WorkerToHostMessage<TWorldDelta>>,
+    event: MessageEvent<WorkerToHostMessage<TWorldDelta, THud>>,
   ) => void;
   private readonly boundOnError: (event: ErrorEvent) => void;
 
   public constructor(
-    worker: WorkerLike<TConfig, TCmd, TWorldDelta>,
-    options: WorkerHostOptions<TWorldDelta> = {},
+    worker: WorkerLike<TConfig, TCmd, TWorldDelta, THud>,
+    options: WorkerHostOptions<TWorldDelta, THud> = {},
   ) {
     this.worker = worker;
     this.now = options.now ?? (() => performance.now());
@@ -108,7 +111,7 @@ export class WorkerHost<
     return this.disposed;
   }
 
-  public getFrontFrame(): RenderFrame<TWorldDelta> | null {
+  public getFrontFrame(): RenderFrame<TWorldDelta, THud> | null {
     return this.frontFrame;
   }
 
@@ -280,7 +283,7 @@ export class WorkerHost<
     this.worker.terminate();
   }
 
-  private handleWorkerMessage(message: WorkerToHostMessage<TWorldDelta>): void {
+  private handleWorkerMessage(message: WorkerToHostMessage<TWorldDelta, THud>): void {
     if (this.disposed) {
       return;
     }
@@ -319,7 +322,7 @@ export class WorkerHost<
       }
     }
 
-    const nextFrame: RenderFrame<TWorldDelta> = {
+    const nextFrame: RenderFrame<TWorldDelta, THud> = {
       meta: message.meta,
       unitBuf: message.unitBuf,
     };

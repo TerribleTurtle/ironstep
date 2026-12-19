@@ -1,21 +1,23 @@
 import {
-  COST_BUILDING,
   COST_IMPASSABLE,
   COST_OPEN,
   COST_ROUGH,
-  COST_WALL,
   FlowField,
 } from '../../engine/sim/flowField.ts';
 import { Prng } from '../../engine/sim/prng.ts';
 import { SpatialGrid } from '../../engine/sim/spatialGrid.ts';
 import { Q10_SHIFT } from '../../engine/sim/types.ts';
 import {
-  BUILDING_CORE,
   BUILDING_NONE,
-  BUILDING_WALL,
+  POWER_STATE_DRAINING,
+  POWER_STATE_NONE,
+  POWER_STATE_POWERED,
+  POWER_STATE_UNPOWERED,
+  SIM_TUNING,
   TILE_CLIFF,
   TILE_ROUGH,
   UNIT_FLAG_NONE,
+  getBuildingDef,
   validateSwarmConfig,
 } from './config.ts';
 import type { SwarmSimConfig } from './config.ts';
@@ -23,7 +25,8 @@ import type { SwarmSimConfig } from './config.ts';
 /**
  * Authoritative deterministic state for the Swarm Sandbox simulation.
  * All hot entity data lives in contiguous typed-array SoA buffers; derived
- * acceleration structures (flowField, spatialGrid) are rebuilt deterministically.
+ * acceleration structures (flowField, spatialGrid, BFS power connectivity)
+ * are rebuilt deterministically on topologyDirty and deserialize().
  */
 export interface SwarmState {
   config: SwarmSimConfig;
@@ -31,6 +34,9 @@ export interface SwarmState {
   tick: number;
   branchId: number;
   worldVersion: number;
+  terrainVersion: number;
+  /** True when worldVersion bumped due to structural/power-state changes (not minor HP ticks). */
+  hasStructuralWorldChange: boolean;
 
   readonly width: number;
   readonly height: number;
@@ -56,6 +62,8 @@ export interface SwarmState {
   readonly buildings: Uint8Array;
   readonly buildingHp: Uint16Array;
   readonly buildingMaxHp: Uint16Array;
+  /** Authoritative remaining local capacitor buffer in ticks per cell. */
+  readonly buildingCapacitor: Uint16Array;
 
   coreTileX: number;
   coreTileY: number;
@@ -66,15 +74,32 @@ export interface SwarmState {
   // Economy & telemetry counters
   credits: number;
   incomeAccumTicks: number;
+  wave: number;
   totalSpawned: number;
   totalKilled: number;
+  buildingsBuilt: number;
+  buildingsDestroyed: number;
   wallsBuilt: number;
   wallsDestroyed: number;
 
   // Authoritative PRNG
   readonly prng: Prng;
 
-  // Derived acceleration structures (never serialized; rebuilt on init & deserialize)
+  // Derived power-network structures (rebuilt deterministically on topologyDirty & deserialize)
+  readonly buildingConnected: Uint8Array;
+  readonly buildingPowerState: Uint8Array;
+  powerNodeCells: Int32Array;
+  powerNodeCount: number;
+  bfsQueue: Int32Array;
+  powerLinks: Int32Array;
+  powerLinkCount: number;
+  poweredBuildings: number;
+  drainingBuildings: number;
+  unpoweredBuildings: number;
+  activeExtractors: number;
+  incomePerSec: number;
+
+  // Derived flow/spatial acceleration structures (never serialized; rebuilt on init & deserialize)
   readonly flowField: FlowField;
   readonly spatialGrid: SpatialGrid;
   goalCells: Int32Array;
@@ -90,6 +115,7 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
   const maxUnits = config.maxUnits;
   const coreTileX = width >> 1;
   const coreTileY = height >> 1;
+  const initPowerCap = SIM_TUNING.initialPowerCapacity;
 
   return {
     config: { ...config },
@@ -97,6 +123,8 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     tick: 0,
     branchId: 0,
     worldVersion: 1,
+    terrainVersion: 1,
+    hasStructuralWorldChange: true,
 
     width,
     height,
@@ -120,6 +148,7 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     buildings: new Uint8Array(mapSize),
     buildingHp: new Uint16Array(mapSize),
     buildingMaxHp: new Uint16Array(mapSize),
+    buildingCapacitor: new Uint16Array(mapSize),
 
     coreTileX,
     coreTileY,
@@ -129,12 +158,28 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
 
     credits: config.startingCredits | 0,
     incomeAccumTicks: 0,
+    wave: 1,
     totalSpawned: 0,
     totalKilled: 0,
+    buildingsBuilt: 0,
+    buildingsDestroyed: 0,
     wallsBuilt: 0,
     wallsDestroyed: 0,
 
     prng: new Prng(seed >>> 0),
+
+    buildingConnected: new Uint8Array(mapSize),
+    buildingPowerState: new Uint8Array(mapSize),
+    powerNodeCells: new Int32Array(initPowerCap),
+    powerNodeCount: 0,
+    bfsQueue: new Int32Array(initPowerCap),
+    powerLinks: new Int32Array(initPowerCap * 2),
+    powerLinkCount: 0,
+    poweredBuildings: 0,
+    drainingBuildings: 0,
+    unpoweredBuildings: 0,
+    activeExtractors: 0,
+    incomePerSec: config.passiveIncomePerSec | 0,
 
     flowField: new FlowField(width, height),
     spatialGrid: new SpatialGrid(width, height, maxUnits, Q10_SHIFT),
@@ -148,12 +193,12 @@ export function inMapBounds(state: SwarmState, tx: number, ty: number): boolean 
   return tx >= 0 && tx < state.width && ty >= 0 && ty < state.height;
 }
 
-/** Check whether a tile blocks unit body movement (natural cliff or intact wall). */
+/** Check whether a tile blocks unit body movement (natural cliff or blocking building). */
 export function isSolidCell(state: SwarmState, cell: number): boolean {
   const tile = state.tiles[cell] ?? TILE_CLIFF;
   if (tile === TILE_CLIFF) return true;
   const building = state.buildings[cell] ?? BUILDING_NONE;
-  return building === BUILDING_WALL;
+  return getBuildingDef(building).blocksMovement;
 }
 
 /**
@@ -200,7 +245,9 @@ export function spawnUnit(
 export function removeUnitSwap(state: SwarmState, idx: number): void {
   const last = state.activeUnits - 1;
   if (idx < 0 || idx > last) {
-    throw new RangeError(`removeUnitSwap index out of bounds: ${idx} (active=${state.activeUnits})`);
+    throw new RangeError(
+      `removeUnitSwap index out of bounds: ${idx} (active=${state.activeUnits})`,
+    );
   }
 
   if (idx !== last) {
@@ -221,9 +268,152 @@ export function removeUnitSwap(state: SwarmState, idx: number): void {
   state.totalKilled = (state.totalKilled + 1) >>> 0;
 }
 
+function growInt32Array(arr: Int32Array, minCapacity: number): Int32Array {
+  let nextCap = arr.length > 0 ? arr.length : SIM_TUNING.initialPowerCapacity;
+  while (nextCap < minCapacity) {
+    nextCap *= 2;
+  }
+  const next = new Int32Array(nextCap);
+  next.set(arr);
+  return next;
+}
+
+/**
+ * Recompute derived power summary counters & buildingPowerState from
+ * buildingConnected + buildingCapacitor without re-running BFS.
+ */
+export function refreshPowerCounters(state: SwarmState): void {
+  const { buildings, buildingConnected, buildingCapacitor, buildingPowerState } = state;
+  const nodeCells = state.powerNodeCells;
+  const nodeCount = state.powerNodeCount;
+
+  let powered = 0;
+  let draining = 0;
+  let unpowered = 0;
+  let activeExtractors = 0;
+  let extraIncome = 0;
+
+  for (let i = 0; i < nodeCount; i++) {
+    const cell = nodeCells[i] ?? 0;
+    const def = getBuildingDef(buildings[cell] ?? BUILDING_NONE);
+    if ((buildingConnected[cell] ?? 0) !== 0) {
+      buildingPowerState[cell] = POWER_STATE_POWERED;
+      powered++;
+      if (def.incomePerSec > 0) {
+        activeExtractors++;
+        extraIncome = (extraIncome + def.incomePerSec) | 0;
+      }
+    } else if ((buildingCapacitor[cell] ?? 0) > 0) {
+      buildingPowerState[cell] = POWER_STATE_DRAINING;
+      draining++;
+      if (def.incomePerSec > 0) {
+        activeExtractors++;
+        extraIncome = (extraIncome + def.incomePerSec) | 0;
+      }
+    } else {
+      buildingPowerState[cell] = POWER_STATE_UNPOWERED;
+      unpowered++;
+    }
+  }
+
+  state.poweredBuildings = powered;
+  state.drainingBuildings = draining;
+  state.unpoweredBuildings = unpowered;
+  state.activeExtractors = activeExtractors;
+  state.incomePerSec = (state.config.passiveIncomePerSec + extraIncome) | 0;
+}
+
+/**
+ * Deterministic BFS power/supply connectivity graph from the Core through Relay Pylons.
+ * Recomputed on `topologyDirty` and `deserialize()` using strict ascending cell-index order
+ * and integer squared-distance checks. Never mutates authoritative `buildingCapacitor`.
+ */
+export function rebuildPowerNetwork(state: SwarmState): void {
+  const { width, mapSize, buildings, buildingConnected, buildingPowerState } = state;
+
+  buildingConnected.fill(0);
+  buildingPowerState.fill(POWER_STATE_NONE);
+
+  let nodeCount = 0;
+  for (let cell = 0; cell < mapSize; cell++) {
+    const b = buildings[cell] ?? BUILDING_NONE;
+    if (b === BUILDING_NONE) continue;
+    const def = getBuildingDef(b);
+    if (def.isPowerSource) {
+      buildingConnected[cell] = 1;
+      buildingPowerState[cell] = POWER_STATE_POWERED;
+    } else if (def.requiresPower) {
+      if (nodeCount >= state.powerNodeCells.length) {
+        state.powerNodeCells = growInt32Array(state.powerNodeCells, nodeCount + 1);
+      }
+      state.powerNodeCells[nodeCount] = cell;
+      nodeCount++;
+    }
+  }
+  state.powerNodeCount = nodeCount;
+
+  // Ensure BFS queue and link buffer can accommodate all power nodes + Core root
+  if (state.bfsQueue.length < nodeCount + 1) {
+    state.bfsQueue = growInt32Array(state.bfsQueue, nodeCount + 1);
+  }
+  if (state.powerLinks.length < nodeCount * 2) {
+    state.powerLinks = growInt32Array(state.powerLinks, nodeCount * 2);
+  }
+
+  const queue = state.bfsQueue;
+  const nodeCells = state.powerNodeCells;
+  const links = state.powerLinks;
+  let head = 0;
+  let tail = 0;
+  let linkCount = 0;
+
+  const coreCenterCell = state.coreTileY * width + state.coreTileX;
+  const coreCenterDef = getBuildingDef(buildings[coreCenterCell] ?? BUILDING_NONE);
+  if (state.coreHp > 0 && coreCenterDef.isPowerSource) {
+    queue[tail] = coreCenterCell;
+    tail++;
+  }
+
+  while (head < tail) {
+    const srcCell = queue[head] ?? 0;
+    head++;
+    const srcDef = getBuildingDef(buildings[srcCell] ?? BUILDING_NONE);
+    const range = srcDef.relayRangeTiles;
+    if (range <= 0) continue;
+
+    const rangeSq = range * range;
+    const sx = srcCell % width;
+    const sy = Math.trunc(srcCell / width);
+
+    for (let i = 0; i < nodeCount; i++) {
+      const dstCell = nodeCells[i] ?? 0;
+      if ((buildingConnected[dstCell] ?? 0) !== 0) continue;
+
+      const dx = (dstCell % width) - sx;
+      const dy = Math.trunc(dstCell / width) - sy;
+      if (dx * dx + dy * dy <= rangeSq) {
+        buildingConnected[dstCell] = 1;
+        const linkOff = linkCount * 2;
+        links[linkOff] = srcCell;
+        links[linkOff + 1] = dstCell;
+        linkCount++;
+
+        const dstDef = getBuildingDef(buildings[dstCell] ?? BUILDING_NONE);
+        if (dstDef.relaysPower) {
+          queue[tail] = dstCell;
+          tail++;
+        }
+      }
+    }
+  }
+
+  state.powerLinkCount = linkCount;
+  refreshPowerCounters(state);
+}
+
 /**
  * Recompute flowField.costField, goalCells, integrationField, and flowDir strictly
- * from authoritative tiles + buildings arrays. Guarantees exact parity after deserialize().
+ * from authoritative tiles + buildings arrays via BUILDING_DEFS.
  */
 export function rebuildFlowField(state: SwarmState): void {
   const size = state.mapSize;
@@ -238,13 +428,12 @@ export function rebuildFlowField(state: SwarmState): void {
 
     if (t === TILE_CLIFF) {
       costField[i] = COST_IMPASSABLE;
-    } else if (b === BUILDING_WALL) {
-      costField[i] = COST_WALL;
-    } else if (b === BUILDING_CORE) {
-      costField[i] = COST_OPEN;
-      goalCount++;
     } else if (b !== BUILDING_NONE) {
-      costField[i] = COST_BUILDING;
+      const def = getBuildingDef(b);
+      costField[i] = def.flowCost;
+      if (def.isPowerSource) {
+        goalCount++;
+      }
     } else if (t === TILE_ROUGH) {
       costField[i] = COST_ROUGH;
     } else {
@@ -257,12 +446,22 @@ export function rebuildFlowField(state: SwarmState): void {
   }
   let g = 0;
   for (let i = 0; i < size; i++) {
-    if ((buildings[i] ?? BUILDING_NONE) === BUILDING_CORE) {
+    const b = buildings[i] ?? BUILDING_NONE;
+    if (b !== BUILDING_NONE && getBuildingDef(b).isPowerSource) {
       state.goalCells[g] = i;
       g++;
     }
   }
 
   state.flowField.compute(state.goalCells);
+}
+
+/**
+ * Flush all topology-dependent derived structures (flow field + BFS power network)
+ * on the shared `topologyDirty` flag or after `deserialize()`.
+ */
+export function rebuildTopology(state: SwarmState): void {
+  rebuildFlowField(state);
+  rebuildPowerNetwork(state);
   state.topologyDirty = false;
 }

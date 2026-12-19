@@ -36,10 +36,16 @@ import {
   BUILDING_NONE,
   BUILDING_WALL,
   CMD_CLEAR_UNITS,
-  CMD_PLACE_WALL,
-  CMD_REMOVE_WALL,
+  CMD_PLACE_BUILDING,
+  CMD_REMOVE_BUILDING,
   CMD_SPAWN_SWARM,
+  MAP_GEN_CONFIG,
+  POWER_STATE_DRAINING,
+  POWER_STATE_POWERED,
+  POWER_STATE_UNPOWERED,
+  SIM_TUNING,
   SIM_VERSION,
+  SPAWN_CONFIG,
   TILE_CLIFF,
   TILE_OPEN,
   TILE_ORE,
@@ -48,10 +54,15 @@ import {
   UNIT_FLAG_BLOCKED,
   UNIT_FLAG_NONE,
   UNIT_KIND_SWARMER,
+  getBuildingBuildCost,
+  getBuildingDef,
+  getBuildingMaxHp,
+  getBuildingRefundCredits,
   validateSwarmConfig,
 } from './config.ts';
 import type {
   SwarmCommand,
+  SwarmHudTelemetry,
   SwarmSimConfig,
   SwarmWorldDelta,
 } from './config.ts';
@@ -59,17 +70,20 @@ import {
   createSwarmState,
   inMapBounds,
   isSolidCell,
-  rebuildFlowField,
+  rebuildTopology,
+  refreshPowerCounters,
   spawnUnit,
 } from './state.ts';
 import type { SwarmState } from './state.ts';
 
 /** Snapshot magic "PFSS" (Pylon Fall Sim Snapshot) in little-endian u32. */
 const SNAPSHOT_MAGIC = 0x53534650 as const;
-const SNAPSHOT_FORMAT_VERSION = 1 as const;
+const SNAPSHOT_FORMAT_VERSION = 2 as const;
 
 /** Number of 32-bit scalar header fields after the aligned version prefix. */
-const SNAPSHOT_SCALAR_I32_COUNT = 40 as const;
+const SNAPSHOT_SCALAR_I32_COUNT = 44 as const;
+const SNAPSHOT_WORLD_BYTES_PER_CELL = 8 as const;
+const SNAPSHOT_UNIT_BYTES = 31 as const;
 
 /** Host endianness check so little-endian CPUs can use bulk typed-array copies safely. */
 const IS_HOST_LITTLE_ENDIAN =
@@ -77,6 +91,19 @@ const IS_HOST_LITTLE_ENDIAN =
 
 function align4(n: number): number {
   return (n + 3) & ~3;
+}
+
+function getBuildingDamageTier(hp: number, maxHp: number): number {
+  if (maxHp <= 0 || hp <= 0) return 0;
+  const pct100 = hp * 100;
+  if (pct100 < maxHp * SIM_TUNING.damageCriticalRatioPct) return 1;
+  if (pct100 < maxHp * SIM_TUNING.damageMidRatioPct) return 2;
+  return 3;
+}
+
+function isCoreCritical(coreHp: number, coreMaxHp: number): boolean {
+  if (coreMaxHp <= 0) return false;
+  return coreHp * 100 <= coreMaxHp * SIM_TUNING.coreCriticalRatioPct;
 }
 
 function writeU16SliceLE(
@@ -164,24 +191,42 @@ function readI32SliceLE(
 }
 
 function generateDeterministicMap(state: SwarmState): void {
-  const { width, height, mapSize, tiles, buildings, buildingHp, buildingMaxHp, prng } = state;
+  const {
+    width,
+    height,
+    mapSize,
+    tiles,
+    buildings,
+    buildingHp,
+    buildingMaxHp,
+    buildingCapacitor,
+    prng,
+  } = state;
   const cx = state.coreTileX;
   const cy = state.coreTileY;
   const coreHalf = state.config.coreHalfExtent;
-  const coreSafeRadius = coreHalf + 8;
-  const edgeMargin = 4;
+  const coreSafeRadius = coreHalf + MAP_GEN_CONFIG.coreSafeRadiusPadding;
+  const edgeMargin = MAP_GEN_CONFIG.edgeMargin;
 
   tiles.fill(TILE_OPEN);
   buildings.fill(BUILDING_NONE);
   buildingHp.fill(0);
   buildingMaxHp.fill(0);
+  buildingCapacitor.fill(0);
 
   // 1. Rough terrain clusters (cost = 2)
-  const roughClusters = clampInt((mapSize / 512) | 0, 6, 96);
+  const roughClusters = clampInt(
+    Math.trunc(mapSize / MAP_GEN_CONFIG.roughTileDivisor),
+    MAP_GEN_CONFIG.roughClusterMin,
+    MAP_GEN_CONFIG.roughClusterMax,
+  );
   for (let c = 0; c < roughClusters; c++) {
     const centerX = prng.nextRange(edgeMargin, width - 1 - edgeMargin);
     const centerY = prng.nextRange(edgeMargin, height - 1 - edgeMargin);
-    const radius = prng.nextRange(2, 4);
+    const radius = prng.nextRange(
+      MAP_GEN_CONFIG.roughRadiusMin,
+      MAP_GEN_CONFIG.roughRadiusMax,
+    );
     const radiusSq = radius * radius;
     for (let dy = -radius; dy <= radius; dy++) {
       for (let dx = -radius; dx <= radius; dx++) {
@@ -189,8 +234,18 @@ function generateDeterministicMap(state: SwarmState): void {
         const tx = centerX + dx;
         const ty = centerY + dy;
         if (!inMapBounds(state, tx, ty)) continue;
-        if (Math.abs(tx - cx) <= coreHalf + 2 && Math.abs(ty - cy) <= coreHalf + 2) continue;
-        if (prng.chance(3, 4)) {
+        if (
+          Math.abs(tx - cx) <= coreHalf + MAP_GEN_CONFIG.roughCoreBuffer &&
+          Math.abs(ty - cy) <= coreHalf + MAP_GEN_CONFIG.roughCoreBuffer
+        ) {
+          continue;
+        }
+        if (
+          prng.chance(
+            MAP_GEN_CONFIG.roughFillChanceNum,
+            MAP_GEN_CONFIG.roughFillChanceDen,
+          )
+        ) {
           tiles[ty * width + tx] = TILE_ROUGH;
         }
       }
@@ -198,15 +253,26 @@ function generateDeterministicMap(state: SwarmState): void {
   }
 
   // 2. Natural cliff outcrops (cost = 255), kept away from core safe zone & perimeter spawn ring
-  const cliffClusters = clampInt((mapSize / 1024) | 0, 4, 48);
+  const cliffClusters = clampInt(
+    Math.trunc(mapSize / MAP_GEN_CONFIG.cliffTileDivisor),
+    MAP_GEN_CONFIG.cliffClusterMin,
+    MAP_GEN_CONFIG.cliffClusterMax,
+  );
+  const cliffMin = edgeMargin + MAP_GEN_CONFIG.cliffEdgePadding;
   for (let c = 0; c < cliffClusters; c++) {
-    const centerX = prng.nextRange(edgeMargin + 2, width - 3 - edgeMargin);
-    const centerY = prng.nextRange(edgeMargin + 2, height - 3 - edgeMargin);
-    if (Math.abs(centerX - cx) <= coreSafeRadius && Math.abs(centerY - cy) <= coreSafeRadius) {
+    const centerX = prng.nextRange(cliffMin, width - 1 - cliffMin);
+    const centerY = prng.nextRange(cliffMin, height - 1 - cliffMin);
+    if (
+      Math.abs(centerX - cx) <= coreSafeRadius &&
+      Math.abs(centerY - cy) <= coreSafeRadius
+    ) {
       continue;
     }
 
-    const steps = prng.nextRange(4, 10);
+    const steps = prng.nextRange(
+      MAP_GEN_CONFIG.cliffWalkMinSteps,
+      MAP_GEN_CONFIG.cliffWalkMaxSteps,
+    );
     let rx = centerX;
     let ry = centerY;
     for (let s = 0; s < steps; s++) {
@@ -219,22 +285,27 @@ function generateDeterministicMap(state: SwarmState): void {
       ) {
         tiles[ry * width + rx] = TILE_CLIFF;
       }
-      const dir = prng.nextInt(4);
+      const dir = prng.nextInt(MAP_GEN_CONFIG.cliffCardinalDirs);
       rx += DIR8_DX[dir] ?? 0;
       ry += DIR8_DY[dir] ?? 0;
     }
   }
 
-  // 3. Seeded ore veins (for Milestone 2 Ore Extractors)
-  const oreVeins = clampInt((mapSize / 1536) | 0, 6, 32);
+  // 3. Seeded ore veins (for Ore Extractors)
+  const oreVeins = clampInt(
+    Math.trunc(mapSize / MAP_GEN_CONFIG.oreTileDivisor),
+    MAP_GEN_CONFIG.oreVeinMin,
+    MAP_GEN_CONFIG.oreVeinMax,
+  );
+  const oreMin = edgeMargin + MAP_GEN_CONFIG.oreEdgePadding;
   for (let v = 0; v < oreVeins; v++) {
-    const ox = prng.nextRange(edgeMargin + 2, width - 3 - edgeMargin);
-    const oy = prng.nextRange(edgeMargin + 2, height - 3 - edgeMargin);
+    const ox = prng.nextRange(oreMin, width - 1 - oreMin);
+    const oy = prng.nextRange(oreMin, height - 1 - oreMin);
     const distFromCore = Math.max(Math.abs(ox - cx), Math.abs(oy - cy));
-    if (distFromCore <= coreHalf + 3) continue;
+    if (distFromCore <= coreHalf + MAP_GEN_CONFIG.oreCoreMinDistPadding) continue;
 
-    for (let dy = 0; dy <= 1; dy++) {
-      for (let dx = 0; dx <= 1; dx++) {
+    for (let dy = 0; dy <= MAP_GEN_CONFIG.oreVeinSpan; dy++) {
+      for (let dx = 0; dx <= MAP_GEN_CONFIG.oreVeinSpan; dx++) {
         const tx = ox + dx;
         const ty = oy + dy;
         if (!inMapBounds(state, tx, ty)) continue;
@@ -261,7 +332,9 @@ function generateDeterministicMap(state: SwarmState): void {
     }
   }
 
-  rebuildFlowField(state);
+  state.terrainVersion = (state.terrainVersion + 1) >>> 0 || 1;
+  state.hasStructuralWorldChange = true;
+  rebuildTopology(state);
 }
 
 function spawnSwarmBatch(
@@ -286,29 +359,34 @@ function spawnSwarmBatch(
     let chosenTx = -1;
     let chosenTy = -1;
 
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let attempt = 0; attempt < SPAWN_CONFIG.placementAttempts; attempt++) {
       let tx: number;
       let ty: number;
 
       if (perimeterMode) {
-        const edge = prng.nextInt(4);
-        const depth = prng.nextRange(1, 2);
+        const edge = prng.nextInt(SPAWN_CONFIG.perimeterEdgeCount);
+        const depth = prng.nextRange(
+          SPAWN_CONFIG.perimeterDepthMin,
+          SPAWN_CONFIG.perimeterDepthMax,
+        );
+        const margin = SPAWN_CONFIG.perimeterEdgeMargin;
         if (edge === 0) {
-          tx = prng.nextRange(2, width - 3);
+          tx = prng.nextRange(margin, width - 1 - margin);
           ty = depth;
         } else if (edge === 1) {
           tx = width - 1 - depth;
-          ty = prng.nextRange(2, height - 3);
+          ty = prng.nextRange(margin, height - 1 - margin);
         } else if (edge === 2) {
-          tx = prng.nextRange(2, width - 3);
+          tx = prng.nextRange(margin, width - 1 - margin);
           ty = height - 1 - depth;
         } else {
           tx = depth;
-          ty = prng.nextRange(2, height - 3);
+          ty = prng.nextRange(margin, height - 1 - margin);
         }
       } else {
-        tx = clampInt(tileX + prng.nextRange(-3, 3), 1, width - 2);
-        ty = clampInt(tileY + prng.nextRange(-3, 3), 1, height - 2);
+        const spread = SPAWN_CONFIG.clusterSpreadTiles;
+        tx = clampInt(tileX + prng.nextRange(-spread, spread), 1, width - 2);
+        ty = clampInt(tileY + prng.nextRange(-spread, spread), 1, height - 2);
       }
 
       const cell = ty * width + tx;
@@ -334,8 +412,14 @@ function spawnSwarmBatch(
       break;
     }
 
-    const jitterX = prng.nextRange(-256, 255);
-    const jitterY = prng.nextRange(-256, 255);
+    const jitterX = prng.nextRange(
+      SPAWN_CONFIG.tileJitterMinQ10,
+      SPAWN_CONFIG.tileJitterMaxQ10,
+    );
+    const jitterY = prng.nextRange(
+      SPAWN_CONFIG.tileJitterMinQ10,
+      SPAWN_CONFIG.tileJitterMaxQ10,
+    );
     const xQ10 = (tileCenterQ10(chosenTx) + jitterX) | 0;
     const yQ10 = (tileCenterQ10(chosenTy) + jitterY) | 0;
 
@@ -359,37 +443,58 @@ function areCommandsSorted(commands: readonly SwarmCommand[]): boolean {
 }
 
 function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
-  const { width, config, tiles, buildings, buildingHp, buildingMaxHp } = state;
+  const { width, config, tiles, buildings, buildingHp, buildingMaxHp, buildingCapacitor } =
+    state;
 
   switch (cmd.kind) {
-    case CMD_PLACE_WALL: {
+    case CMD_PLACE_BUILDING: {
       if (!inMapBounds(state, cmd.tileX, cmd.tileY)) return;
-      const cell = cmd.tileY * width + cmd.tileX;
-      if ((tiles[cell] ?? TILE_CLIFF) === TILE_CLIFF) return;
-      if ((buildings[cell] ?? BUILDING_NONE) !== BUILDING_NONE) return;
-      if (state.credits < config.wallBuildCost) return;
+      const requestedId = cmd.arg0 === BUILDING_NONE ? BUILDING_WALL : cmd.arg0;
+      const def = getBuildingDef(requestedId);
+      if (!def.placeable) return;
 
-      state.credits = (state.credits - config.wallBuildCost) | 0;
-      const wallHp = config.wallMaxHp > 0xffff ? 0xffff : config.wallMaxHp;
-      buildings[cell] = BUILDING_WALL;
-      buildingHp[cell] = wallHp;
-      buildingMaxHp[cell] = wallHp;
-      state.wallsBuilt = (state.wallsBuilt + 1) >>> 0;
+      const cell = cmd.tileY * width + cmd.tileX;
+      const tile = tiles[cell] ?? TILE_CLIFF;
+      if (tile === TILE_CLIFF) return;
+      if ((buildings[cell] ?? BUILDING_NONE) !== BUILDING_NONE) return;
+      if (def.requiresOreTile && tile !== TILE_ORE) return;
+
+      const cost = getBuildingBuildCost(config, def.id);
+      if (state.credits < cost) return;
+
+      const rawMaxHp = getBuildingMaxHp(config, def.id);
+      const clampedHp = rawMaxHp > 0xffff ? 0xffff : rawMaxHp < 1 ? 1 : rawMaxHp;
+
+      state.credits = (state.credits - cost) | 0;
+      buildings[cell] = def.id;
+      buildingHp[cell] = clampedHp;
+      buildingMaxHp[cell] = clampedHp;
+      buildingCapacitor[cell] = 0;
+
+      state.buildingsBuilt = (state.buildingsBuilt + 1) >>> 0;
+      if (def.id === BUILDING_WALL) {
+        state.wallsBuilt = (state.wallsBuilt + 1) >>> 0;
+      }
       state.topologyDirty = true;
+      state.hasStructuralWorldChange = true;
       state.worldVersion = (state.worldVersion + 1) >>> 0;
       return;
     }
 
-    case CMD_REMOVE_WALL: {
+    case CMD_REMOVE_BUILDING: {
       if (!inMapBounds(state, cmd.tileX, cmd.tileY)) return;
       const cell = cmd.tileY * width + cmd.tileX;
-      if ((buildings[cell] ?? BUILDING_NONE) !== BUILDING_WALL) return;
+      const existing = buildings[cell] ?? BUILDING_NONE;
+      const def = getBuildingDef(existing);
+      if (!def.removable) return;
 
       buildings[cell] = BUILDING_NONE;
       buildingHp[cell] = 0;
       buildingMaxHp[cell] = 0;
-      state.credits = (state.credits + config.wallRefundCredits) | 0;
+      buildingCapacitor[cell] = 0;
+      state.credits = (state.credits + getBuildingRefundCredits(config, def.id)) | 0;
       state.topologyDirty = true;
+      state.hasStructuralWorldChange = true;
       state.worldVersion = (state.worldVersion + 1) >>> 0;
       return;
     }
@@ -411,12 +516,75 @@ function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
   }
 }
 
+function stepPowerAndEconomy(state: SwarmState): void {
+  const {
+    buildings,
+    buildingConnected,
+    buildingCapacitor,
+    buildingPowerState,
+    powerNodeCells,
+    powerNodeCount,
+  } = state;
+
+  let powerStateTransitioned = false;
+  let visualCapacitorStep = false;
+  const stepInterval = SIM_TUNING.capacitorVisualStepTicks;
+
+  for (let i = 0; i < powerNodeCount; i++) {
+    const cell = powerNodeCells[i] ?? 0;
+    const def = getBuildingDef(buildings[cell] ?? BUILDING_NONE);
+    if (def.capacitorTicks <= 0) {
+      continue;
+    }
+
+    if ((buildingConnected[cell] ?? 0) !== 0) {
+      buildingCapacitor[cell] = def.capacitorTicks;
+      if ((buildingPowerState[cell] ?? POWER_STATE_UNPOWERED) !== POWER_STATE_POWERED) {
+        buildingPowerState[cell] = POWER_STATE_POWERED;
+        powerStateTransitioned = true;
+      }
+    } else {
+      const prevCap = buildingCapacitor[cell] ?? 0;
+      if (prevCap > 0) {
+        const nextCap = prevCap - 1;
+        buildingCapacitor[cell] = nextCap;
+        if (nextCap === 0) {
+          buildingPowerState[cell] = POWER_STATE_UNPOWERED;
+          powerStateTransitioned = true;
+        } else {
+          buildingPowerState[cell] = POWER_STATE_DRAINING;
+          if (stepInterval > 0 && nextCap % stepInterval === 0) {
+            visualCapacitorStep = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (powerStateTransitioned) {
+    refreshPowerCounters(state);
+    state.hasStructuralWorldChange = true;
+    state.worldVersion = (state.worldVersion + 1) >>> 0;
+  } else if (visualCapacitorStep) {
+    state.worldVersion = (state.worldVersion + 1) >>> 0;
+  }
+
+  // Passive + active Ore Extractor economy income (every SIM_TICK_HZ = 20 ticks)
+  state.incomeAccumTicks = (state.incomeAccumTicks + 1) | 0;
+  if (state.incomeAccumTicks >= SIM_TICK_HZ) {
+    state.incomeAccumTicks = 0;
+    state.credits = (state.credits + state.incomePerSec) | 0;
+  }
+}
+
 /**
  * Deterministic headless Swarm Sandbox simulation implementing SimModule.
  * Pure integer Q10 math, 0-GC spatial separation, breachable flow fields,
- * and canonical little-endian binary snapshots.
+ * BFS Relay Pylon power logistics, and canonical little-endian binary snapshots.
  */
-export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWorldDelta> {
+export class SwarmSim
+  implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWorldDelta, SwarmHudTelemetry>
+{
   public readonly simVersion: string = SIM_VERSION;
   private state: SwarmState | null = null;
 
@@ -492,28 +660,24 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       }
     }
 
-    // 3. Recompute flow field if commands altered walls/buildings
+    // 3. Recompute flow field & BFS power graph if commands altered topology
     if (state.topologyDirty) {
-      rebuildFlowField(state);
+      rebuildTopology(state);
     }
 
-    // 4. Passive economy income (every 20 ticks = 1 simulated second)
-    state.incomeAccumTicks = (state.incomeAccumTicks + 1) | 0;
-    if (state.incomeAccumTicks >= SIM_TICK_HZ) {
-      state.incomeAccumTicks = 0;
-      state.credits = (state.credits + state.config.passiveIncomePerSec) | 0;
-    }
+    // 4. Advance power capacitor buffers & passive/extractor income
+    stepPowerAndEconomy(state);
 
-    // 5. Rebuild 0-GC spatial grid and run unit steering + wall sliding + wall breaching
+    // 5. Rebuild 0-GC spatial grid and run unit steering + wall sliding + building breaching
     const activeCount = state.activeUnits;
     if (activeCount > 0) {
       this.stepUnits(state, activeCount);
     }
 
-    // 6. Flush flow-field rebuild immediately if melee combat destroyed any wall this tick
-    //    so hash().flow is always identical before and after serialize() -> deserialize().
+    // 6. Flush topology rebuild immediately if melee combat destroyed any building or the Core
+    //    so hash() and serialize() -> deserialize() are always bit-for-bit identical.
     if (state.topologyDirty) {
-      rebuildFlowField(state);
+      rebuildTopology(state);
     }
   }
 
@@ -532,6 +696,7 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       buildings,
       buildingHp,
       buildingMaxHp,
+      buildingCapacitor,
       spatialGrid,
       sepForceScratch,
     } = state;
@@ -552,10 +717,12 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     const sepRadiusQ10 = config.separationRadiusQ10;
     const sepWeightSpeedQ10 = mulQ10(speedQ10, config.separationWeightQ10);
     const sepMaxNeighbors = config.separationMaxNeighbors;
-    const maxSpeedQ10 = ((speedQ10 * 5) >> 2) | 0;
+    const maxSpeedQ10 = mulQ10(speedQ10, SIM_TUNING.maxSpeedScaleQ10);
     const maxSpeedSq = maxSpeedQ10 * maxSpeedQ10;
     const attackDmg = config.unitAttackDamage;
     const attackCd = config.unitAttackCooldownTicks;
+
+    let visualDamageTierChanged = false;
 
     for (let i = 0; i < activeCount; i++) {
       const x = currX[i] ?? 0;
@@ -604,11 +771,11 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       let nvx = (mulQ10(vxArr[i] ?? 0, keepQ10) + mulQ10(desiredVx, blendQ10)) | 0;
       let nvy = (mulQ10(vyArr[i] ?? 0, keepQ10) + mulQ10(desiredVy, blendQ10)) | 0;
 
-      const startInSolid =
-        (tiles[cell] ?? TILE_CLIFF) === TILE_CLIFF ||
-        (buildings[cell] ?? BUILDING_NONE) === BUILDING_WALL;
+      const startTile = tiles[cell] ?? TILE_CLIFF;
+      const startDef = getBuildingDef(buildings[cell] ?? BUILDING_NONE);
+      const startInSolid = startTile === TILE_CLIFF || startDef.blocksMovement;
 
-      let blockedWallCell = -1;
+      let blockedBuildingCell = -1;
       let blockedX = false;
       let blockedY = false;
 
@@ -623,13 +790,13 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
         if (ptx !== tx || !startInSolid) {
           const pCell = ty * width + ptx;
           const pTile = tiles[pCell] ?? TILE_CLIFF;
-          const pBld = buildings[pCell] ?? BUILDING_NONE;
-          if (pTile === TILE_CLIFF || pBld === BUILDING_WALL) {
+          const pDef = getBuildingDef(buildings[pCell] ?? BUILDING_NONE);
+          if (pTile === TILE_CLIFF || pDef.blocksMovement) {
             nextX = x;
             nvx = 0;
             blockedX = true;
-            if (pBld === BUILDING_WALL) {
-              blockedWallCell = pCell;
+            if (pDef.attackable && pDef.blocksMovement) {
+              blockedBuildingCell = pCell;
             }
           }
         }
@@ -647,13 +814,13 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
         if (pty !== ty || !startInSolid) {
           const pCell = pty * width + resolvedTx;
           const pTile = tiles[pCell] ?? TILE_CLIFF;
-          const pBld = buildings[pCell] ?? BUILDING_NONE;
-          if (pTile === TILE_CLIFF || pBld === BUILDING_WALL) {
+          const pDef = getBuildingDef(buildings[pCell] ?? BUILDING_NONE);
+          if (pTile === TILE_CLIFF || pDef.blocksMovement) {
             nextY = y;
             nvy = 0;
             blockedY = true;
-            if (blockedWallCell === -1 && pBld === BUILDING_WALL) {
-              blockedWallCell = pCell;
+            if (blockedBuildingCell === -1 && pDef.attackable && pDef.blocksMovement) {
+              blockedBuildingCell = pCell;
             }
           }
         }
@@ -662,14 +829,15 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       const resolvedTy = clampInt(nextY >> Q10_SHIFT, 0, maxTy);
       const resolvedCell = resolvedTy * width + resolvedTx;
 
-      // If blocked while the flow field points into an adjacent wall, target that wall for breaching
-      if (blockedWallCell === -1 && (blockedX || blockedY) && dir <= 7) {
+      // If blocked while the flow field points into an adjacent attackable building, breach it
+      if (blockedBuildingCell === -1 && (blockedX || blockedY) && dir <= 7) {
         const ftx = resolvedTx + (DIR8_DX[dir] ?? 0);
         const fty = resolvedTy + (DIR8_DY[dir] ?? 0);
         if (ftx >= 0 && ftx < width && fty >= 0 && fty < height) {
           const fCell = fty * width + ftx;
-          if ((buildings[fCell] ?? BUILDING_NONE) === BUILDING_WALL) {
-            blockedWallCell = fCell;
+          const fDef = getBuildingDef(buildings[fCell] ?? BUILDING_NONE);
+          if (fDef.attackable && fDef.blocksMovement) {
+            blockedBuildingCell = fCell;
           }
         }
       }
@@ -684,30 +852,56 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
         uFlags |= UNIT_FLAG_BLOCKED;
       }
 
-      if (blockedWallCell !== -1) {
+      if (blockedBuildingCell !== -1) {
         uFlags |= UNIT_FLAG_ATTACKING;
         if (cd === 0) {
           cd = attackCd;
-          const prevHp = buildingHp[blockedWallCell] ?? 0;
+          const prevHp = buildingHp[blockedBuildingCell] ?? 0;
+          const maxHp = buildingMaxHp[blockedBuildingCell] ?? 0;
           if (prevHp > attackDmg) {
-            buildingHp[blockedWallCell] = prevHp - attackDmg;
-            state.worldVersion = (state.worldVersion + 1) >>> 0;
+            const nextHp = prevHp - attackDmg;
+            buildingHp[blockedBuildingCell] = nextHp;
+            if (
+              getBuildingDamageTier(prevHp, maxHp) !==
+              getBuildingDamageTier(nextHp, maxHp)
+            ) {
+              visualDamageTierChanged = true;
+            }
           } else if (prevHp > 0) {
-            buildingHp[blockedWallCell] = 0;
-            buildingMaxHp[blockedWallCell] = 0;
-            buildings[blockedWallCell] = BUILDING_NONE;
-            state.wallsDestroyed = (state.wallsDestroyed + 1) >>> 0;
+            const destroyedId = buildings[blockedBuildingCell] ?? BUILDING_NONE;
+            buildingHp[blockedBuildingCell] = 0;
+            buildingMaxHp[blockedBuildingCell] = 0;
+            buildingCapacitor[blockedBuildingCell] = 0;
+            buildings[blockedBuildingCell] = BUILDING_NONE;
+            state.buildingsDestroyed = (state.buildingsDestroyed + 1) >>> 0;
+            if (destroyedId === BUILDING_WALL) {
+              state.wallsDestroyed = (state.wallsDestroyed + 1) >>> 0;
+            }
             state.topologyDirty = true;
+            state.hasStructuralWorldChange = true;
             state.worldVersion = (state.worldVersion + 1) >>> 0;
           }
         }
-      } else if ((buildings[resolvedCell] ?? BUILDING_NONE) === BUILDING_CORE) {
-        uFlags |= UNIT_FLAG_ATTACKING;
-        if (cd === 0 && state.coreHp > 0) {
-          cd = attackCd;
-          const nextCoreHp = state.coreHp - attackDmg;
-          state.coreHp = nextCoreHp > 0 ? nextCoreHp : 0;
-          state.worldVersion = (state.worldVersion + 1) >>> 0;
+      } else {
+        const standingDef = getBuildingDef(buildings[resolvedCell] ?? BUILDING_NONE);
+        if (standingDef.isPowerSource && standingDef.attackable) {
+          uFlags |= UNIT_FLAG_ATTACKING;
+          if (cd === 0 && state.coreHp > 0) {
+            cd = attackCd;
+            const prevCoreHp = state.coreHp;
+            const nextCoreHp = prevCoreHp > attackDmg ? prevCoreHp - attackDmg : 0;
+            state.coreHp = nextCoreHp;
+            if (nextCoreHp === 0) {
+              state.topologyDirty = true;
+              state.hasStructuralWorldChange = true;
+              state.worldVersion = (state.worldVersion + 1) >>> 0;
+            } else if (
+              isCoreCritical(prevCoreHp, state.coreMaxHp) !==
+              isCoreCritical(nextCoreHp, state.coreMaxHp)
+            ) {
+              visualDamageTierChanged = true;
+            }
+          }
         }
       }
 
@@ -717,6 +911,10 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       vyArr[i] = nvy;
       flagsArr[i] = uFlags;
       cdArr[i] = cd;
+    }
+
+    if (visualDamageTierChanged) {
+      state.worldVersion = (state.worldVersion + 1) >>> 0;
     }
   }
 
@@ -749,13 +947,22 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     buildingsHash = fnv1aBytes(state.buildings, 0, state.mapSize, buildingsHash);
     buildingsHash = fnv1aU16Array(state.buildingHp, state.mapSize, buildingsHash);
     buildingsHash = fnv1aU16Array(state.buildingMaxHp, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aU16Array(state.buildingCapacitor, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aBytes(state.buildingConnected, 0, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aBytes(state.buildingPowerState, 0, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aU32(buildingsHash, state.powerLinkCount);
+    buildingsHash = fnv1aI32Array(state.powerLinks, state.powerLinkCount * 2, buildingsHash);
 
     let economyHash: number = FNV1A_OFFSET_BASIS;
     economyHash = fnv1aU32(economyHash, state.tick);
     economyHash = fnv1aI32(economyHash, state.credits);
     economyHash = fnv1aI32(economyHash, state.incomeAccumTicks);
+    economyHash = fnv1aI32(economyHash, state.incomePerSec);
+    economyHash = fnv1aU32(economyHash, state.wave);
     economyHash = fnv1aU32(economyHash, state.totalSpawned);
     economyHash = fnv1aU32(economyHash, state.totalKilled);
+    economyHash = fnv1aU32(economyHash, state.buildingsBuilt);
+    economyHash = fnv1aU32(economyHash, state.buildingsDestroyed);
     economyHash = fnv1aU32(economyHash, state.wallsBuilt);
     economyHash = fnv1aU32(economyHash, state.wallsDestroyed);
 
@@ -780,8 +987,8 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
 
     const mapSize = state.mapSize;
     const active = state.activeUnits;
-    const worldBytes = mapSize * 6; // tiles(1) + buildings(1) + buildingHp(2) + buildingMaxHp(2)
-    const unitBytes = active * 31; // 6*i32(24) + 2*u16(4) + 3*u8(3)
+    const worldBytes = mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL;
+    const unitBytes = active * SNAPSHOT_UNIT_BYTES;
     const totalBytes = headerBytes + worldBytes + unitBytes;
 
     const out = new Uint8Array(totalBytes);
@@ -806,6 +1013,7 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       state.tick >>> 0,
       state.branchId >>> 0,
       state.worldVersion >>> 0,
+      state.terrainVersion >>> 0,
       c.width | 0,
       c.height | 0,
       c.maxUnits | 0,
@@ -833,8 +1041,11 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       state.coreMaxHp | 0,
       state.credits | 0,
       state.incomeAccumTicks | 0,
+      state.wave >>> 0,
       state.totalSpawned >>> 0,
       state.totalKilled >>> 0,
+      state.buildingsBuilt >>> 0,
+      state.buildingsDestroyed >>> 0,
       state.wallsBuilt >>> 0,
       state.wallsDestroyed >>> 0,
       active >>> 0,
@@ -856,6 +1067,7 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     off += mapSize;
     off = writeU16SliceLE(out, view, off, state.buildingHp, mapSize);
     off = writeU16SliceLE(out, view, off, state.buildingMaxHp, mapSize);
+    off = writeU16SliceLE(out, view, off, state.buildingCapacitor, mapSize);
 
     // Active unit SoA slices [0 .. active - 1]
     if (active > 0) {
@@ -940,6 +1152,7 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     const tick = readU32();
     const branchId = readU32();
     const worldVersion = readU32();
+    const terrainVersion = readU32();
 
     const config: SwarmSimConfig = {
       width: readI32(),
@@ -972,8 +1185,11 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     const coreMaxHp = readI32();
     const credits = readI32();
     const incomeAccumTicks = readI32();
+    const wave = readU32();
     const totalSpawned = readU32();
     const totalKilled = readU32();
+    const buildingsBuilt = readU32();
+    const buildingsDestroyed = readU32();
     const wallsBuilt = readU32();
     const wallsDestroyed = readU32();
     const active = readU32();
@@ -989,7 +1205,10 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     }
 
     const mapSize = config.width * config.height;
-    const expectedTotalBytes = headerBytes + mapSize * 6 + active * 31;
+    const expectedTotalBytes =
+      headerBytes +
+      mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL +
+      active * SNAPSHOT_UNIT_BYTES;
     if (bytes.byteLength !== expectedTotalBytes) {
       throw new Error(
         `SwarmSim.deserialize: payload length mismatch (${bytes.byteLength} !== ${expectedTotalBytes})`,
@@ -1013,14 +1232,19 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     state.tick = tick;
     state.branchId = branchId;
     state.worldVersion = worldVersion;
+    state.terrainVersion = terrainVersion;
+    state.hasStructuralWorldChange = true;
     state.coreTileX = coreTileX;
     state.coreTileY = coreTileY;
     state.coreHp = coreHp;
     state.coreMaxHp = coreMaxHp;
     state.credits = credits;
     state.incomeAccumTicks = incomeAccumTicks;
+    state.wave = wave;
     state.totalSpawned = totalSpawned;
     state.totalKilled = totalKilled;
+    state.buildingsBuilt = buildingsBuilt;
+    state.buildingsDestroyed = buildingsDestroyed;
     state.wallsBuilt = wallsBuilt;
     state.wallsDestroyed = wallsDestroyed;
     state.activeUnits = active;
@@ -1033,6 +1257,7 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
     off += mapSize;
     off = readU16SliceLE(bytes, view, off, state.buildingHp, mapSize);
     off = readU16SliceLE(bytes, view, off, state.buildingMaxHp, mapSize);
+    off = readU16SliceLE(bytes, view, off, state.buildingCapacitor, mapSize);
 
     // Restore active unit SoA slices [0 .. active - 1]
     if (active > 0) {
@@ -1052,14 +1277,15 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       off += active;
     }
 
-    // Recompute derived flow field deterministically from restored tiles & buildings
-    rebuildFlowField(state);
+    // Recompute derived flow field & BFS power network deterministically
+    rebuildTopology(state);
   }
 
   public packRenderFrame(
     unitBuf: ArrayBuffer,
     lastWorldVersion: number,
-  ): PackedFrameMeta<SwarmWorldDelta> {
+    lastTerrainVersion?: number,
+  ): PackedFrameMeta<SwarmWorldDelta, SwarmHudTelemetry> {
     const state = this.getState();
     const activeUnits = state.activeUnits;
     const requiredBytes = activeUnits * UNIT_STRIDE_BYTES;
@@ -1091,31 +1317,62 @@ export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWo
       }
     }
 
-    const worldDelta: SwarmWorldDelta | null =
-      lastWorldVersion !== state.worldVersion
-        ? {
-            width: state.width,
-            height: state.height,
-            worldVersion: state.worldVersion,
-            tiles: state.tiles.slice(),
-            buildings: state.buildings.slice(),
-            buildingHp: state.buildingHp.slice(),
-            coreHp: state.coreHp,
-            coreMaxHp: state.coreMaxHp,
-            credits: state.credits,
-            totalSpawned: state.totalSpawned,
-            totalKilled: state.totalKilled,
-            wallsBuilt: state.wallsBuilt,
-            wallsDestroyed: state.wallsDestroyed,
-          }
-        : null;
+    const worldDirty = lastWorldVersion !== state.worldVersion;
+    const terrainDirty =
+      lastTerrainVersion !== undefined
+        ? lastTerrainVersion !== state.terrainVersion
+        : worldDirty;
+    const shouldEmitDelta = worldDirty || terrainDirty;
+
+    let worldDelta: SwarmWorldDelta | null = null;
+    if (shouldEmitDelta) {
+      const hasStructuralChange =
+        state.hasStructuralWorldChange || terrainDirty || lastWorldVersion <= 0;
+      worldDelta = {
+        width: state.width,
+        height: state.height,
+        worldVersion: state.worldVersion,
+        terrainVersion: state.terrainVersion,
+        hasStructuralChange,
+        tiles: terrainDirty ? state.tiles.slice() : null,
+        buildings: state.buildings.slice(),
+        buildingHp: state.buildingHp.slice(),
+        buildingMaxHp: state.buildingMaxHp.slice(),
+        buildingPowerState: state.buildingPowerState.slice(),
+        buildingCapacitor: state.buildingCapacitor.slice(),
+        powerLinks: state.powerLinks.slice(0, state.powerLinkCount * 2),
+        coreHp: state.coreHp,
+        coreMaxHp: state.coreMaxHp,
+      };
+      state.hasStructuralWorldChange = false;
+    }
+
+    const hud: SwarmHudTelemetry = {
+      credits: state.credits,
+      incomePerSec: state.incomePerSec,
+      coreHp: state.coreHp,
+      coreMaxHp: state.coreMaxHp,
+      poweredBuildings: state.poweredBuildings,
+      drainingBuildings: state.drainingBuildings,
+      unpoweredBuildings: state.unpoweredBuildings,
+      activeExtractors: state.activeExtractors,
+      wave: state.wave,
+      totalSpawned: state.totalSpawned,
+      totalKilled: state.totalKilled,
+      buildingsBuilt: state.buildingsBuilt,
+      buildingsDestroyed: state.buildingsDestroyed,
+      wallsBuilt: state.wallsBuilt,
+      wallsDestroyed: state.wallsDestroyed,
+    };
 
     return {
       tick: state.tick,
       branchId: state.branchId,
       activeUnits,
       worldVersion: state.worldVersion,
+      terrainVersion: state.terrainVersion,
       worldDelta,
+      hud,
       hashes: this.hash(),
     };
   }

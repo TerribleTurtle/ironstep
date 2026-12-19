@@ -133,11 +133,13 @@ function samplePixel(png, px, py) {
   };
 }
 
-// Color predicates matching PixiSwarmRenderer palette
+// Color predicates matching PixiSwarmRenderer theme.ts palette
 const isCoreCyan = ({ r, g, b }) => b >= 180 && g >= 130 && r <= 200 && b - r >= 25;
 // Full-HP wall fill (#4d7aa6) & bevel (#7eb2e0); excludes bright sky-blue hover outline (#38bdf8, b>=220)
 const isWallBlue = ({ r, g, b }) =>
   b >= 115 && b <= 235 && g >= 85 && g <= 190 && r >= 55 && r <= 145 && b - r >= 22;
+// Powered Relay Pylon indigo/cyan beacon (#6366f1 / #67e8f9)
+const isPylonIndigo = ({ r, g, b }) => b >= 195 && r >= 75 && r <= 235 && b - g >= 20;
 const isUnitEmber = ({ r, g, b }) => r >= 185 && g >= 70 && g <= 195 && b <= 75;
 const isOpenTerrain = ({ r, g, b }) => r <= 36 && g <= 46 && b <= 58;
 
@@ -441,6 +443,8 @@ async function readHud(cdp) {
         tick: Number.parseInt(map['TICK'] ?? '0', 10) || 0,
         branch: map['BRANCH'] ?? '',
         units: map['UNITS'] ?? '',
+        credits: Number.parseInt((map['CREDITS'] ?? '0').split(' ')[0], 10) || 0,
+        power: map['POWER'] ?? '',
         walls: Number.parseInt((map['WALLS'] ?? '0').split(' ')[0], 10) || 0,
         fps: Number.parseInt(map['FPS'] ?? '0', 10) || 0,
         errorBanner: errText,
@@ -612,6 +616,21 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected >=100 visible unit pixels on canvas [dpr=${dpr}], found ${unitPx}`,
   );
 
+  // 2b. Verify live passive credits tick up while LIVE without any building edit
+  const creditsBeforeLive = initialHud.credits;
+  const targetLiveTick = initialHud.tick + 25;
+  const liveDeadline = Date.now() + 6000;
+  let afterLiveHud = initialHud;
+  while (Date.now() < liveDeadline) {
+    afterLiveHud = await readHud(cdp);
+    if (afterLiveHud.tick >= targetLiveTick) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  check(
+    afterLiveHud.credits > creditsBeforeLive,
+    `Expected live passive CREDITS to increase while LIVE (tick ${initialHud.tick}->${afterLiveHud.tick}), stayed at ${creditsBeforeLive}->${afterLiveHud.credits}`,
+  );
+
   // Pause so units don't cover or attack placed walls
   await ensurePaused(cdp);
   const pausedPng = await capturePng(cdp);
@@ -677,8 +696,49 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected wall erased at (${target.x}, ${target.y}) [dpr=${dpr}], still found ${erasedHere.matches} wall-blue px`,
   );
 
-  // 5. Zoom-under-cursor anchor + WASD pan + Rewind/Branch visual truth
+  // 5. Relay Pylon power-link visual + Zoom-under-cursor anchor + WASD pan + Rewind/Branch visual truth
   if (testZoomPanRewind) {
+    // Select Relay Pylon tool and place one inside Core power range (~32 CSS px from center)
+    await clickButtonByPrefix(cdp, '2: Relay Pylon');
+    const pylonTarget = findOpenTerrainPoint(afterErasePng, width, height, [
+      { x: Math.round(width * 0.5 + 32), y: Math.round(height * 0.5) },
+      { x: Math.round(width * 0.5 - 32), y: Math.round(height * 0.5) },
+      { x: Math.round(width * 0.5), y: Math.round(height * 0.5 + 32) },
+      { x: Math.round(width * 0.5), y: Math.round(height * 0.5 - 32) },
+    ]);
+    assert(pylonTarget !== null, 'Could not find open tile near Core for Relay Pylon check');
+    await mouseClick(cdp, pylonTarget.x, pylonTarget.y, 'left');
+    await stepTicks(cdp, 2);
+    const pylonHud = await readHud(cdp);
+    const pylonPng = await capturePng(cdp);
+    const pylonPx = countPixelsNearCss(
+      pylonPng,
+      pylonTarget.x,
+      pylonTarget.y,
+      width,
+      height,
+      5,
+      isPylonIndigo,
+    );
+    check(
+      pylonHud.power.startsWith('1/1'),
+      `Expected POWER HUD "1/1" after placing Relay Pylon near Core, got "${pylonHud.power}"`,
+    );
+    check(
+      pylonPx.matches >= 4,
+      `Expected Relay Pylon pixels at (${pylonTarget.x}, ${pylonTarget.y}), matched ${pylonPx.matches}`,
+    );
+
+    // Erase the Relay Pylon and return to Wall tool
+    await mouseClick(cdp, pylonTarget.x, pylonTarget.y, 'right');
+    await stepTicks(cdp, 2);
+    const afterPylonEraseHud = await readHud(cdp);
+    check(
+      afterPylonEraseHud.power.startsWith('0/0'),
+      `Expected POWER HUD "0/0" after erasing Relay Pylon, got "${afterPylonEraseHud.power}"`,
+    );
+    await clickButtonByPrefix(cdp, '1: Wall');
+
     // Place wall again at target
     await mouseClick(cdp, target.x, target.y, 'left');
     await stepTicks(cdp, 2);

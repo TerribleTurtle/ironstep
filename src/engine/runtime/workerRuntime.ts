@@ -110,11 +110,11 @@ export type HostToWorkerMessage<
       readonly type: 'dispose';
     };
 
-export type WorkerToHostMessage<TWorldDelta> =
+export type WorkerToHostMessage<TWorldDelta, THud = undefined> =
   | {
       readonly type: 'frame';
       readonly sessionId: number;
-      readonly meta: PackedFrameMeta<TWorldDelta>;
+      readonly meta: PackedFrameMeta<TWorldDelta, THud>;
       readonly unitBuf: ArrayBuffer;
       readonly telemetry: WorkerTelemetry;
     }
@@ -129,9 +129,9 @@ export type WorkerToHostMessage<TWorldDelta> =
       readonly message: string;
     };
 
-export interface WorkerTransport<TWorldDelta> {
+export interface WorkerTransport<TWorldDelta, THud = undefined> {
   postMessage(
-    message: WorkerToHostMessage<TWorldDelta>,
+    message: WorkerToHostMessage<TWorldDelta, THud>,
     transfer?: Transferable[],
   ): void;
 }
@@ -177,9 +177,10 @@ export class WorkerRuntime<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
   TWorldDelta,
+  THud = undefined,
 > {
-  private readonly sim: SimModule<TConfig, TCmd, TWorldDelta>;
-  private readonly transport: WorkerTransport<TWorldDelta>;
+  private readonly sim: SimModule<TConfig, TCmd, TWorldDelta, THud>;
+  private readonly transport: WorkerTransport<TWorldDelta, THud>;
   private readonly scheduler: RuntimeScheduler;
   private readonly bufferPoolSize: number;
   private readonly snapshotIntervalTicks: number;
@@ -202,6 +203,7 @@ export class WorkerRuntime<
   private unitBufferBytes: number = UNIT_STRIDE_BYTES;
   private freeBuffers: ArrayBuffer[] = [];
   private lastPackedWorldVersion = -1;
+  private lastPackedTerrainVersion = -1;
   private pendingFrameFlush = false;
 
   private timerHandle: RuntimeTimerHandle | null = null;
@@ -214,8 +216,8 @@ export class WorkerRuntime<
   private lastSeekMs = 0;
 
   public constructor(
-    sim: SimModule<TConfig, TCmd, TWorldDelta>,
-    transport: WorkerTransport<TWorldDelta>,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud>,
+    transport: WorkerTransport<TWorldDelta, THud>,
     options: WorkerRuntimeOptions = {},
   ) {
     const bufferPoolSize = options.bufferPoolSize ?? DEFAULT_BUFFER_POOL_SIZE;
@@ -390,6 +392,7 @@ export class WorkerRuntime<
     this.lastSeekTicks = 0;
     this.lastSeekMs = 0;
     this.lastPackedWorldVersion = -1;
+    this.lastPackedTerrainVersion = -1;
     this.pendingFrameFlush = false;
 
     this.timeline.clear(0);
@@ -711,12 +714,19 @@ export class WorkerRuntime<
     }
 
     this.pendingFrameFlush = false;
-    const packed = this.sim.packRenderFrame(unitBuf, this.lastPackedWorldVersion);
+    const packed = this.sim.packRenderFrame(
+      unitBuf,
+      this.lastPackedWorldVersion,
+      this.lastPackedTerrainVersion,
+    );
     this.lastPackedWorldVersion = packed.worldVersion;
+    if (packed.terrainVersion !== undefined) {
+      this.lastPackedTerrainVersion = packed.terrainVersion;
+    }
     this.activeUnits = packed.activeUnits;
 
     const activeBranch = this.timeline.branchId;
-    const meta: PackedFrameMeta<TWorldDelta> =
+    const meta: PackedFrameMeta<TWorldDelta, THud> =
       packed.branchId === activeBranch
         ? packed
         : { ...packed, branchId: activeBranch };
@@ -756,9 +766,10 @@ export interface DedicatedWorkerScopeLike<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
   TWorldDelta,
+  THud = undefined,
 > {
   postMessage(
-    message: WorkerToHostMessage<TWorldDelta>,
+    message: WorkerToHostMessage<TWorldDelta, THud>,
     transfer?: Transferable[],
   ): void;
   addEventListener(
@@ -779,12 +790,14 @@ export function startSimWorker<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
   TWorldDelta,
+  THud = undefined,
 >(
-  sim: SimModule<TConfig, TCmd, TWorldDelta>,
+  sim: SimModule<TConfig, TCmd, TWorldDelta, THud>,
   options?: WorkerRuntimeOptions,
-  scope?: DedicatedWorkerScopeLike<TConfig, TCmd, TWorldDelta>,
-): WorkerRuntime<TConfig, TCmd, TWorldDelta> {
-  const resolvedScope = scope ?? resolveDedicatedWorkerScope<TConfig, TCmd, TWorldDelta>();
+  scope?: DedicatedWorkerScopeLike<TConfig, TCmd, TWorldDelta, THud>,
+): WorkerRuntime<TConfig, TCmd, TWorldDelta, THud> {
+  const resolvedScope =
+    scope ?? resolveDedicatedWorkerScope<TConfig, TCmd, TWorldDelta, THud>();
   const runtime = new WorkerRuntime(sim, resolvedScope, options);
 
   const onMessage = (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd>>): void => {
@@ -799,7 +812,8 @@ function resolveDedicatedWorkerScope<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
   TWorldDelta,
->(): DedicatedWorkerScopeLike<TConfig, TCmd, TWorldDelta> {
+  THud = undefined,
+>(): DedicatedWorkerScopeLike<TConfig, TCmd, TWorldDelta, THud> {
   if (
     typeof DedicatedWorkerGlobalScope !== 'undefined' &&
     globalThis instanceof DedicatedWorkerGlobalScope

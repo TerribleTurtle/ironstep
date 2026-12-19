@@ -37,12 +37,14 @@ export interface SubsystemHashes {
   readonly root: number;
 }
 
-export interface PackedFrameMeta<TWorldDelta> {
+export interface PackedFrameMeta<TWorldDelta, THud = undefined> {
   readonly tick: number;
   readonly branchId: number;
   readonly activeUnits: number;
   readonly worldVersion: number;
+  readonly terrainVersion?: number;
   readonly worldDelta: TWorldDelta | null;
+  readonly hud?: THud;
   readonly hashes: SubsystemHashes;
 }
 
@@ -54,6 +56,7 @@ export interface SimModule<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
   TWorldDelta,
+  THud = undefined,
 > {
   readonly simVersion: string;
   init(seed: number, config: TConfig): void;
@@ -64,11 +67,12 @@ export interface SimModule<
   packRenderFrame(
     unitBuf: ArrayBuffer,
     lastWorldVersion: number,
-  ): PackedFrameMeta<TWorldDelta>;
+    lastTerrainVersion?: number,
+  ): PackedFrameMeta<TWorldDelta, THud>;
 }
 
-export interface RenderFrame<TWorldDelta> {
-  readonly meta: PackedFrameMeta<TWorldDelta>;
+export interface RenderFrame<TWorldDelta, THud = undefined> {
+  readonly meta: PackedFrameMeta<TWorldDelta, THud>;
   readonly unitBuf: ArrayBuffer;
 }
 
@@ -76,7 +80,7 @@ export interface RenderFrame<TWorldDelta> {
  * Main-thread renderer contract (e.g. PixiJS v8) consuming a single
  * self-contained prev+curr unit buffer to avoid swap-remove ghost interpolation.
  */
-export interface RendererModule<TWorldDelta> {
-  render(frame: RenderFrame<TWorldDelta>, alpha: number): void;
+export interface RendererModule<TWorldDelta, THud = undefined> {
+  render(frame: RenderFrame<TWorldDelta, THud>, alpha: number): void;
   dispose(): void;
 }

@@ -10,9 +10,23 @@ import {
 } from './camera.ts';
 import type { CameraState, ViewportMetrics } from './camera.ts';
 import {
+  BUILDING_CORE,
+  BUILDING_EXTRACTOR,
+  BUILDING_NONE,
+  BUILDING_PYLON,
+  BUILDING_TURRET,
+  BUILDING_WALL,
+} from '../sim/config.ts';
+import {
   TILE_PX,
   createPreallocatedParticleContainer,
+  shouldUploadBuildingsNow,
 } from './pixiRenderer.ts';
+import {
+  BUILDING_THEMES,
+  RENDER_TIMING,
+  getBuildingTheme,
+} from './theme.ts';
 
 describe('PixiJS v8 ParticleContainer pool initialization', () => {
   it('marks _childrenDirty via update() so static vertex/UV/color buffers upload on first render', () => {
@@ -193,5 +207,38 @@ describe('PixiJS v8 HiDPI screen dimensions & camera/pointer projection', () => 
 
     expect(afterClient.clientX).toBeCloseTo(startClient.x + dx, 6);
     expect(afterClient.clientY).toBeCloseTo(startClient.y + dy, 6);
+  });
+});
+
+describe('Theme registry & throttled building canvas upload guard', () => {
+  it('defines exhaustive BUILDING_THEMES palettes for every BuildingId', () => {
+    const ids = [
+      BUILDING_NONE,
+      BUILDING_CORE,
+      BUILDING_WALL,
+      BUILDING_PYLON,
+      BUILDING_EXTRACTOR,
+      BUILDING_TURRET,
+    ] as const;
+
+    for (const id of ids) {
+      const theme = getBuildingTheme(id);
+      expect(theme).toBe(BUILDING_THEMES[id]);
+      expect(theme.healthy.fill).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(theme.unpowered.fill).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(theme.draining.fill).toMatch(/^#[0-9a-f]{6}$/i);
+    }
+  });
+
+  it('uploads structural building changes immediately while throttling non-structural damage redraws', () => {
+    const minMs = RENDER_TIMING.buildingDamageRedrawMinMs;
+    // Initial upload (lastUploadMs < 0) always runs
+    expect(shouldUploadBuildingsNow(false, 100, -1, minMs)).toBe(true);
+    // Structural change (place/remove/power state) bypasses throttle
+    expect(shouldUploadBuildingsNow(true, 105, 100, minMs)).toBe(true);
+    // Non-structural damage update inside throttle window is deferred (prevents 20Hz GPU re-uploads)
+    expect(shouldUploadBuildingsNow(false, 100 + minMs - 1, 100, minMs)).toBe(false);
+    // Once throttle window elapses, pending damage redraw flushes cleanly
+    expect(shouldUploadBuildingsNow(false, 100 + minMs, 100, minMs)).toBe(true);
   });
 });

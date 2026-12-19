@@ -19,13 +19,23 @@ import type {
   RendererModule,
 } from '../../engine/sim/types.ts';
 import {
-  BUILDING_CORE,
+  BUILDING_EXTRACTOR,
+  BUILDING_NONE,
+  BUILDING_PYLON,
+  BUILDING_TURRET,
   BUILDING_WALL,
+  POWER_STATE_DRAINING,
+  POWER_STATE_UNPOWERED,
   TILE_CLIFF,
   TILE_ORE,
   TILE_ROUGH,
+  getBuildingDef,
 } from '../sim/config.ts';
-import type { SwarmWorldDelta } from '../sim/config.ts';
+import type {
+  PlaceableBuildingId,
+  SwarmHudTelemetry,
+  SwarmWorldDelta,
+} from '../sim/config.ts';
 import {
   clientToTile as projectClientToTile,
   computeWorldContainerTransform,
@@ -33,20 +43,40 @@ import {
   zoomCameraAtClientPoint,
 } from './camera.ts';
 import type { CameraState, ViewportMetrics } from './camera.ts';
+import {
+  CAMERA_THEME,
+  CURSOR_THEME,
+  OFF_SCREEN_COORD,
+  POWER_OVERLAY_THEME,
+  RENDER_TIMING,
+  TERRAIN_THEME,
+  TILE_PX,
+  UNIT_ATLAS_THEME,
+  getBuildingTheme,
+} from './theme.ts';
+import type { BuildingPalette } from './theme.ts';
 
-export const TILE_PX = 16 as const;
-const OFF_SCREEN_COORD = -1_000_000 as const;
-const MIN_ZOOM = 0.25 as const;
-const MAX_ZOOM = 4.0 as const;
-const PAN_SPEED_PX_PER_SEC = 560 as const;
+export { TILE_PX };
 
 export type PaintToolMode = 'place' | 'remove';
 
+export interface RendererUploadStats {
+  readonly terrainUploadCount: number;
+  readonly buildingsUploadCount: number;
+  readonly powerLinksRedrawCount: number;
+}
+
 export interface PixiRendererCallbacks {
-  readonly onTileAction?: (tool: PaintToolMode, tileX: number, tileY: number) => void;
+  readonly onTileAction?: (
+    tool: PaintToolMode,
+    tileX: number,
+    tileY: number,
+    buildingId: PlaceableBuildingId,
+  ) => void;
   readonly onTogglePause?: () => void;
   readonly onCenterCamera?: () => void;
   readonly onHoverTileChange?: (tileX: number, tileY: number) => void;
+  readonly onSelectionChange?: (tool: PaintToolMode, buildingId: PlaceableBuildingId) => void;
 }
 
 export interface PixiRendererOptions extends PixiRendererCallbacks {
@@ -60,6 +90,22 @@ interface ActivePointer {
   y: number;
 }
 
+/**
+ * Pure decision helper determining whether a dirty building delta should trigger
+ * an immediate canvas upload or wait for the damage-redraw throttle window.
+ */
+export function shouldUploadBuildingsNow(
+  hasStructuralChange: boolean,
+  nowMs: number,
+  lastUploadMs: number,
+  minIntervalMs: number = RENDER_TIMING.buildingDamageRedrawMinMs,
+): boolean {
+  if (hasStructuralChange || lastUploadMs < 0) {
+    return true;
+  }
+  return nowMs - lastUploadMs >= minIntervalMs;
+}
+
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
@@ -71,65 +117,56 @@ function isEditableElement(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-function hashUint8Sample(bytes: Uint8Array): number {
-  let h = 2166136261 >>> 0;
-  const len = bytes.length;
-  h = Math.imul(h ^ len, 16777619) >>> 0;
-  // Deterministic full pass over terrain tiles (16k–36k bytes takes <0.05ms, only on worldDelta).
-  for (let i = 0; i < len; i++) {
-    h = Math.imul(h ^ (bytes[i] ?? 0), 16777619) >>> 0;
-  }
-  return h >>> 0;
-}
-
 function createProceduralUnitAtlasCanvas(): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
-  canvas.width = 64;
-  canvas.height = 32;
+  canvas.width = UNIT_ATLAS_THEME.canvasWidth;
+  canvas.height = UNIT_ATLAS_THEME.canvasHeight;
   const ctx = canvas.getContext('2d');
   if (ctx === null) {
     throw new Error('Failed to create 2D context for procedural unit atlas');
   }
 
   // Slot 0 (0..31, 0..31): Swarmer — high-contrast ember chitin silhouette
+  const sw = UNIT_ATLAS_THEME.swarmer;
   ctx.save();
-  ctx.translate(16, 16);
+  ctx.translate(sw.centerX, sw.centerY);
   ctx.beginPath();
-  ctx.arc(0, 0, 11, 0, Math.PI * 2);
-  ctx.fillStyle = '#3b0d14';
+  ctx.arc(0, 0, sw.outerRadius, 0, Math.PI * 2);
+  ctx.fillStyle = sw.outerFill;
   ctx.fill();
 
   ctx.beginPath();
-  ctx.moveTo(0, -9);
-  ctx.lineTo(8, 0);
-  ctx.lineTo(0, 9);
-  ctx.lineTo(-8, 0);
+  ctx.moveTo(0, -sw.diamondTip);
+  ctx.lineTo(sw.diamondHalf, 0);
+  ctx.lineTo(0, sw.diamondTip);
+  ctx.lineTo(-sw.diamondHalf, 0);
   ctx.closePath();
-  ctx.fillStyle = '#f97316';
+  ctx.fillStyle = sw.bodyFill;
   ctx.fill();
 
   ctx.beginPath();
-  ctx.arc(0, 0, 3.8, 0, Math.PI * 2);
-  ctx.fillStyle = '#fef08a';
+  ctx.arc(0, 0, sw.coreRadius, 0, Math.PI * 2);
+  ctx.fillStyle = sw.coreFill;
   ctx.fill();
   ctx.restore();
 
   // Slot 1 (32..63, 0..31): Breaker / accent variant sharing the exact same atlas source
+  const br = UNIT_ATLAS_THEME.breaker;
   ctx.save();
-  ctx.translate(48, 16);
+  ctx.translate(br.centerX, br.centerY);
   ctx.beginPath();
-  ctx.arc(0, 0, 12, 0, Math.PI * 2);
-  ctx.fillStyle = '#450a0a';
+  ctx.arc(0, 0, br.outerRadius, 0, Math.PI * 2);
+  ctx.fillStyle = br.outerFill;
   ctx.fill();
 
   ctx.beginPath();
-  ctx.arc(0, 0, 8.5, 0, Math.PI * 2);
-  ctx.fillStyle = '#ef4444';
+  ctx.arc(0, 0, br.bodyRadius, 0, Math.PI * 2);
+  ctx.fillStyle = br.bodyFill;
   ctx.fill();
 
   ctx.beginPath();
-  ctx.arc(0, 0, 3.5, 0, Math.PI * 2);
-  ctx.fillStyle = '#fecaca';
+  ctx.arc(0, 0, br.coreRadius, 0, Math.PI * 2);
+  ctx.fillStyle = br.coreFill;
   ctx.fill();
   ctx.restore();
 
@@ -192,15 +229,136 @@ export function createPreallocatedParticleContainer(
   return { container, pool };
 }
 
+function resolveBuildingPalette(
+  buildingId: number,
+  hpRatio: number,
+  powerState: number,
+): BuildingPalette {
+  const theme = getBuildingTheme(buildingId);
+  const def = getBuildingDef(buildingId);
+  if (def.requiresPower) {
+    if (powerState === POWER_STATE_UNPOWERED) {
+      return theme.unpowered;
+    }
+    if (powerState === POWER_STATE_DRAINING) {
+      return theme.draining;
+    }
+  }
+  if (def.isPowerSource) {
+    return hpRatio <= RENDER_TIMING.coreCriticalRatio ? theme.critical : theme.healthy;
+  }
+  if (hpRatio < RENDER_TIMING.damageCriticalRatio) {
+    return theme.critical;
+  }
+  if (hpRatio < RENDER_TIMING.damageMidRatio) {
+    return theme.damaged;
+  }
+  return theme.healthy;
+}
+
+function drawBuildingTile(
+  ctx: CanvasRenderingContext2D,
+  buildingId: number,
+  px: number,
+  py: number,
+  hpRatio: number,
+  powerState: number,
+  capacitorRatio: number,
+): void {
+  const theme = getBuildingTheme(buildingId);
+  const palette = resolveBuildingPalette(buildingId, hpRatio, powerState);
+  const def = getBuildingDef(buildingId);
+
+  switch (theme.shape) {
+    case 'wall': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 2, py + 2, TILE_PX - 4, 3);
+      return;
+    }
+
+    case 'core': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 4, py + 4, TILE_PX - 8, TILE_PX - 8);
+      return;
+    }
+
+    case 'pylon': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 2, py + 2, TILE_PX - 4, TILE_PX - 4);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 4, py + 4, TILE_PX - 8, TILE_PX - 8);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 6, py + 6, TILE_PX - 12, TILE_PX - 12);
+      break;
+    }
+
+    case 'extractor': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 3, py + 3, TILE_PX - 6, 3);
+      ctx.fillRect(px + 3, py + TILE_PX - 6, TILE_PX - 6, 3);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 5, py + 5, TILE_PX - 10, TILE_PX - 10);
+      break;
+    }
+
+    case 'turret': {
+      ctx.fillStyle = palette.border;
+      ctx.fillRect(px, py, TILE_PX, TILE_PX);
+      ctx.fillStyle = palette.fill;
+      ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+      ctx.fillStyle = palette.accent;
+      ctx.fillRect(px + 3, py + 3, TILE_PX - 6, TILE_PX - 6);
+      ctx.fillStyle = palette.core;
+      ctx.fillRect(px + 6, py + 2, 4, 7);
+      break;
+    }
+
+    case 'none':
+    default:
+      return;
+  }
+
+  // Visual unpowered dimming overlay & offline indicator for power-requiring buildings
+  if (def.requiresPower && powerState === POWER_STATE_UNPOWERED) {
+    ctx.fillStyle = POWER_OVERLAY_THEME.unpoweredDimOverlay;
+    ctx.fillRect(px, py, TILE_PX, TILE_PX);
+    ctx.fillStyle = POWER_OVERLAY_THEME.unpoweredSlashColor;
+    ctx.fillRect(px + TILE_PX - 4, py + 1, 3, 3);
+  } else if (def.capacitorTicks > 0 && powerState === POWER_STATE_DRAINING) {
+    const barW = Math.max(1, Math.round((TILE_PX - 4) * capacitorRatio));
+    ctx.fillStyle = POWER_OVERLAY_THEME.capacitorBgFill;
+    ctx.fillRect(px + 2, py + TILE_PX - 4, TILE_PX - 4, 2);
+    ctx.fillStyle = POWER_OVERLAY_THEME.capacitorBarFill;
+    ctx.fillRect(px + 2, py + TILE_PX - 4, barW, 2);
+  }
+}
+
 /**
  * PixiJS v8 main-thread renderer for Pylon Fall.
  * - Pre-allocated Particle pool inside ParticleContainer (zero per-frame add/remove)
  * - Explicit boundsArea & minimal dynamicProperties ({ position: true })
  * - Single procedural texture atlas
- * - Dirty-versioned static terrain & dynamic wall/building layers
- * - Laptop-friendly WASD/Arrow pan, wheel & trackpad/touch pinch zoom, and drag wall painting
+ * - Split static terrain (uploaded once per map) and dirty/throttled building layer
+ * - Vector BFS power-link overlay & dimmed unpowered building visuals
+ * - Laptop-friendly WASD/Arrow pan, wheel & trackpad/touch pinch zoom, and drag painting
  */
-export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
+export class PixiSwarmRenderer
+  implements RendererModule<SwarmWorldDelta, SwarmHudTelemetry>
+{
   private readonly hostElement: HTMLElement;
   private readonly callbacks: PixiRendererCallbacks;
   private readonly app: Application;
@@ -216,6 +374,7 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
   private readonly buildingsTexture: Texture;
   private readonly buildingsSprite: Sprite;
 
+  private readonly powerLinksGraphics: Graphics;
   private readonly cursorGraphics: Graphics;
 
   private readonly atlasCanvas: HTMLCanvasElement;
@@ -231,18 +390,24 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
 
   private mapWidth = 128;
   private mapHeight = 128;
-  private wallMaxHp: number;
   private lastAppliedWorldDelta: SwarmWorldDelta | null = null;
-  private lastTerrainHash = -1;
+  private pendingBuildingsDelta: SwarmWorldDelta | null = null;
+  private lastBuildingsUploadMs = -1;
+  private lastTerrainVersion = -1;
   private latestTiles: Uint8Array | null = null;
   private latestBuildings: Uint8Array | null = null;
 
+  private terrainUploadCount = 0;
+  private buildingsUploadCount = 0;
+  private powerLinksRedrawCount = 0;
+
   private camX = 128 * TILE_PX * 0.5;
   private camY = 128 * TILE_PX * 0.5;
-  private zoom = 0.7;
+  private zoom: number = CAMERA_THEME.defaultZoom;
   private hasAutoCentered = false;
 
   private activeTool: PaintToolMode = 'place';
+  private selectedBuildingId: PlaceableBuildingId = BUILDING_WALL;
   private hoverTileX = -1;
   private hoverTileY = -1;
   private lastPointerClientX = 0;
@@ -269,7 +434,6 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
   public constructor(options: PixiRendererOptions) {
     this.hostElement = options.container;
     this.callbacks = options;
-    this.wallMaxHp = Math.max(1, options.initialWallMaxHp);
     this.app = new Application();
     this.worldContainer = new Container();
 
@@ -295,6 +459,7 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     this.buildingsTexture = new Texture({ source: this.buildingsSource });
     this.buildingsSprite = new Sprite(this.buildingsTexture);
 
+    this.powerLinksGraphics = new Graphics();
     this.cursorGraphics = new Graphics();
 
     this.atlasCanvas = createProceduralUnitAtlasCanvas();
@@ -304,11 +469,12 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     });
     this.swarmerTexture = new Texture({
       source: this.atlasSource,
-      frame: new Rectangle(0, 0, 32, 32),
+      frame: new Rectangle(0, 0, UNIT_ATLAS_THEME.slotSize, UNIT_ATLAS_THEME.slotSize),
     });
 
     this.worldContainer.addChild(this.terrainSprite);
     this.worldContainer.addChild(this.buildingsSprite);
+    this.worldContainer.addChild(this.powerLinksGraphics);
     this.worldContainer.addChild(this.cursorGraphics);
 
     this.rebuildParticlePool(
@@ -324,11 +490,11 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     }
 
     const commonInit = {
-      background: '#0b0f17',
+      background: CAMERA_THEME.backgroundHex,
       antialias: false,
       autoStart: false,
       autoDensity: true,
-      resolution: Math.min(window.devicePixelRatio || 1, 2),
+      resolution: Math.min(window.devicePixelRatio || 1, CAMERA_THEME.maxDevicePixelRatio),
       resizeTo: this.hostElement,
       powerPreference: 'high-performance' as const,
     };
@@ -367,6 +533,14 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     return raw.toUpperCase();
   }
 
+  public getUploadStats(): RendererUploadStats {
+    return {
+      terrainUploadCount: this.terrainUploadCount,
+      buildingsUploadCount: this.buildingsUploadCount,
+      powerLinksRedrawCount: this.powerLinksRedrawCount,
+    };
+  }
+
   public setTool(tool: PaintToolMode): void {
     this.activeTool = tool;
     this.redrawHoverCursor();
@@ -376,8 +550,17 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     return this.activeTool;
   }
 
-  public setSessionLimits(maxUnits: number, wallMaxHp: number): void {
-    this.wallMaxHp = Math.max(1, wallMaxHp);
+  public setSelectedBuilding(buildingId: PlaceableBuildingId): void {
+    this.selectedBuildingId = buildingId;
+    this.activeTool = 'place';
+    this.redrawHoverCursor();
+  }
+
+  public getSelectedBuilding(): PlaceableBuildingId {
+    return this.selectedBuildingId;
+  }
+
+  public setSessionLimits(maxUnits: number, _wallMaxHp?: number): void {
     if (maxUnits !== this.poolCapacity) {
       this.rebuildParticlePool(
         maxUnits,
@@ -386,7 +569,9 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       );
     }
     this.lastAppliedWorldDelta = null;
-    this.lastTerrainHash = -1;
+    this.pendingBuildingsDelta = null;
+    this.lastBuildingsUploadMs = -1;
+    this.lastTerrainVersion = -1;
     this.hasAutoCentered = false;
   }
 
@@ -397,19 +582,23 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     this.camY = worldH * 0.5;
 
     const viewW = Math.max(
-      320,
+      CAMERA_THEME.minViewportWidth,
       this.initialized
         ? this.app.screen.width
         : this.hostElement.clientWidth || window.innerWidth,
     );
     const viewH = Math.max(
-      240,
+      CAMERA_THEME.minViewportHeight,
       this.initialized
         ? this.app.screen.height
         : this.hostElement.clientHeight || window.innerHeight,
     );
-    const fitZoom = Math.min(viewW / worldW, viewH / worldH) * 0.92;
-    this.zoom = Math.max(MIN_ZOOM, Math.min(1.1, fitZoom));
+    const fitZoom =
+      Math.min(viewW / worldW, viewH / worldH) * CAMERA_THEME.fitZoomMargin;
+    this.zoom = Math.max(
+      CAMERA_THEME.minZoom,
+      Math.min(CAMERA_THEME.fitZoomMax, fitZoom),
+    );
     this.applyCameraTransform();
     this.refreshHoverFromLastPointer();
   }
@@ -425,8 +614,9 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     if (this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight')) moveX += 1;
 
     if (moveX !== 0 || moveY !== 0) {
-      const invLen = moveX !== 0 && moveY !== 0 ? 0.70710678 : 1;
-      const step = (PAN_SPEED_PX_PER_SEC / this.zoom) * dtSec * invLen;
+      const invLen =
+        moveX !== 0 && moveY !== 0 ? CAMERA_THEME.diagonalNormFactor : 1;
+      const step = (CAMERA_THEME.panSpeedPxPerSec / this.zoom) * dtSec * invLen;
       this.camX += moveX * step;
       this.camY += moveY * step;
       this.clampCamera();
@@ -438,21 +628,32 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     this.applyCameraTransform();
   }
 
-  public render(frame: RenderFrame<SwarmWorldDelta>, alpha: number): void {
+  public render(
+    frame: RenderFrame<SwarmWorldDelta, SwarmHudTelemetry>,
+    alpha: number,
+  ): void {
     if (!this.initialized || this.disposed) {
       return;
     }
 
     const clampedAlpha = alpha <= 0 ? 0 : alpha >= 1 ? 1 : alpha;
     const { meta, unitBuf } = frame;
+    const nowMs = performance.now();
 
-    // 1. Apply dirty-versioned world/wall layers once per distinct delta object
+    // 1. Apply dirty-versioned terrain (once per map) and dirty/throttled building updates
     if (
       meta.worldDelta !== null &&
       meta.worldDelta !== this.lastAppliedWorldDelta
     ) {
-      this.applyWorldDelta(meta.worldDelta);
+      this.applyWorldDelta(meta.worldDelta, nowMs);
       this.lastAppliedWorldDelta = meta.worldDelta;
+    } else if (
+      this.pendingBuildingsDelta !== null &&
+      shouldUploadBuildingsNow(false, nowMs, this.lastBuildingsUploadMs)
+    ) {
+      const pending = this.pendingBuildingsDelta;
+      this.pendingBuildingsDelta = null;
+      this.flushBuildingsUpload(pending, nowMs);
     }
 
     // 2. Interpolate active units from single prev+curr buffer into pre-allocated Particle pool
@@ -522,6 +723,7 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     }
     this.particlePool.length = 0;
 
+    this.powerLinksGraphics.destroy();
     this.cursorGraphics.destroy();
     this.terrainSprite.destroy();
     this.buildingsSprite.destroy();
@@ -548,7 +750,8 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       this.particleContainer = null;
     }
 
-    const unitScale = (TILE_PX * 0.78) / 32;
+    const unitScale =
+      (TILE_PX * UNIT_ATLAS_THEME.unitScaleRatio) / UNIT_ATLAS_THEME.slotSize;
     const { container, pool } = createPreallocatedParticleContainer(
       this.swarmerTexture,
       capacity,
@@ -562,12 +765,12 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     this.poolCapacity = capacity;
     this.lastActiveUnits = 0;
 
-    // Keep particles above buildings and below hover cursor
+    // Keep particles above buildings/power-links and below hover cursor
     const cursorIndex = this.worldContainer.getChildIndex(this.cursorGraphics);
     this.worldContainer.addChildAt(container, cursorIndex);
   }
 
-  private applyWorldDelta(delta: SwarmWorldDelta): void {
+  private applyWorldDelta(delta: SwarmWorldDelta, nowMs: number): void {
     const dimensionsChanged =
       delta.width !== this.mapWidth || delta.height !== this.mapHeight;
 
@@ -588,33 +791,55 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       if (this.particleContainer !== null) {
         this.particleContainer.boundsArea = new Rectangle(0, 0, pxW, pxH);
       }
-      this.lastTerrainHash = -1;
+      this.lastTerrainVersion = -1;
+      this.lastBuildingsUploadMs = -1;
       this.hasAutoCentered = false;
     }
 
-    this.latestTiles = delta.tiles;
-    this.latestBuildings = delta.buildings;
-
-    const terrainHash = hashUint8Sample(delta.tiles);
-    if (terrainHash !== this.lastTerrainHash) {
-      this.redrawTerrainLayer(delta.width, delta.height, delta.tiles);
-      this.lastTerrainHash = terrainHash;
+    if (delta.tiles !== null) {
+      this.latestTiles = delta.tiles;
+      if (dimensionsChanged || delta.terrainVersion !== this.lastTerrainVersion) {
+        this.redrawTerrainLayer(delta.width, delta.height, delta.tiles);
+        this.lastTerrainVersion = delta.terrainVersion;
+      }
     }
 
-    this.redrawBuildingsLayer(
-      delta.width,
-      delta.height,
-      delta.buildings,
-      delta.buildingHp,
-      delta.coreHp,
-      delta.coreMaxHp,
-    );
+    this.latestBuildings = delta.buildings;
+
+    if (
+      shouldUploadBuildingsNow(
+        delta.hasStructuralChange || dimensionsChanged,
+        nowMs,
+        this.lastBuildingsUploadMs,
+      )
+    ) {
+      this.pendingBuildingsDelta = null;
+      this.flushBuildingsUpload(delta, nowMs);
+    } else {
+      this.pendingBuildingsDelta = delta;
+    }
 
     if (!this.hasAutoCentered) {
       this.hasAutoCentered = true;
       this.centerOnCore();
     }
     this.redrawHoverCursor();
+  }
+
+  private flushBuildingsUpload(delta: SwarmWorldDelta, nowMs: number): void {
+    this.redrawBuildingsLayer(
+      delta.width,
+      delta.height,
+      delta.buildings,
+      delta.buildingHp,
+      delta.buildingMaxHp,
+      delta.buildingPowerState,
+      delta.buildingCapacitor,
+      delta.coreHp,
+      delta.coreMaxHp,
+    );
+    this.redrawPowerLinks(delta.width, delta.powerLinks);
+    this.lastBuildingsUploadMs = nowMs;
   }
 
   private redrawTerrainLayer(
@@ -628,10 +853,13 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     const pxW = width * TILE_PX;
     const pxH = height * TILE_PX;
 
-    ctx.fillStyle = '#101620';
+    ctx.fillStyle = TERRAIN_THEME.openOddFill;
     ctx.fillRect(0, 0, pxW, pxH);
 
-    // Subtle tile checkerboard + special terrain cells
+    const cliff = TERRAIN_THEME.cliff;
+    const ore = TERRAIN_THEME.ore;
+    const rough = TERRAIN_THEME.rough;
+
     for (let ty = 0; ty < height; ty++) {
       const py = ty * TILE_PX;
       const rowOff = ty * width;
@@ -640,39 +868,49 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
         const tile = tiles[rowOff + tx] ?? 0;
 
         if (tile === TILE_CLIFF) {
-          ctx.fillStyle = '#252f3f';
+          ctx.fillStyle = cliff.baseFill;
           ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = '#38465d';
-          ctx.fillRect(px + 1, py + 1, TILE_PX - 2, 4);
-          ctx.fillStyle = '#0c1118';
-          ctx.fillRect(px, py + TILE_PX - 3, TILE_PX, 3);
+          ctx.fillStyle = cliff.topHighlight;
+          ctx.fillRect(px + 1, py + 1, TILE_PX - 2, cliff.topHeightPx);
+          ctx.fillStyle = cliff.bottomShadow;
+          ctx.fillRect(
+            px,
+            py + TILE_PX - cliff.bottomHeightPx,
+            TILE_PX,
+            cliff.bottomHeightPx,
+          );
         } else if (tile === TILE_ORE) {
-          ctx.fillStyle = '#18202c';
+          ctx.fillStyle = ore.baseFill;
           ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = '#b47b19';
-          ctx.fillRect(px + 3, py + 3, TILE_PX - 6, TILE_PX - 6);
-          ctx.fillStyle = '#f5c451';
+          ctx.fillStyle = ore.veinFill;
+          ctx.fillRect(
+            px + ore.veinInsetPx,
+            py + ore.veinInsetPx,
+            TILE_PX - ore.veinInsetPx * 2,
+            TILE_PX - ore.veinInsetPx * 2,
+          );
+          ctx.fillStyle = ore.glintFill;
           ctx.fillRect(px + 5, py + 5, 4, 4);
           ctx.fillRect(px + 9, py + 8, 3, 3);
         } else if (tile === TILE_ROUGH) {
-          ctx.fillStyle = '#18221e';
+          ctx.fillStyle = rough.baseFill;
           ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = '#23312b';
+          ctx.fillStyle = rough.patchFill;
           ctx.fillRect(px + 2, py + 2, 5, 4);
           ctx.fillRect(px + 9, py + 9, 4, 4);
         } else if (((tx + ty) & 1) === 0) {
-          ctx.fillStyle = '#131b26';
+          ctx.fillStyle = TERRAIN_THEME.openEvenFill;
           ctx.fillRect(px, py, TILE_PX, TILE_PX);
         }
       }
     }
 
-    // Subtle tactical border frame
-    ctx.strokeStyle = '#263549';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = TERRAIN_THEME.borderStroke;
+    ctx.lineWidth = TERRAIN_THEME.borderWidth;
     ctx.strokeRect(1, 1, pxW - 2, pxH - 2);
 
     this.terrainSource.update();
+    this.terrainUploadCount++;
   }
 
   private redrawBuildingsLayer(
@@ -680,6 +918,9 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     height: number,
     buildings: Uint8Array,
     buildingHp: Uint16Array,
+    buildingMaxHp: Uint16Array,
+    buildingPowerState: Uint8Array,
+    buildingCapacitor: Uint16Array,
     coreHp: number,
     coreMaxHp: number,
   ): void {
@@ -690,53 +931,78 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     const pxH = height * TILE_PX;
     ctx.clearRect(0, 0, pxW, pxH);
 
-    const wallMaxHp = this.wallMaxHp;
-    const coreRatio = coreMaxHp > 0 ? Math.max(0, Math.min(1, coreHp / coreMaxHp)) : 1;
+    const coreRatio =
+      coreMaxHp > 0 ? Math.max(0, Math.min(1, coreHp / coreMaxHp)) : 1;
 
     for (let ty = 0; ty < height; ty++) {
       const py = ty * TILE_PX;
       const rowOff = ty * width;
       for (let tx = 0; tx < width; tx++) {
         const cell = rowOff + tx;
-        const b = buildings[cell] ?? 0;
-        if (b === 0) continue;
+        const b = buildings[cell] ?? BUILDING_NONE;
+        if (b === BUILDING_NONE) continue;
 
+        const def = getBuildingDef(b);
         const px = tx * TILE_PX;
-        if (b === BUILDING_WALL) {
-          const hp = buildingHp[cell] ?? wallMaxHp;
-          const ratio = Math.max(0, Math.min(1, hp / wallMaxHp));
-          let fill = '#4d7aa6';
-          let topBevel = '#7eb2e0';
-          let border = '#1f364d';
-
-          if (ratio < 0.35) {
-            fill = '#b91c1c';
-            topBevel = '#f87171';
-            border = '#450a0a';
-          } else if (ratio < 0.7) {
-            fill = '#c27011';
-            topBevel = '#fbbf24';
-            border = '#451a03';
-          }
-
-          ctx.fillStyle = border;
-          ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = fill;
-          ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
-          ctx.fillStyle = topBevel;
-          ctx.fillRect(px + 2, py + 2, TILE_PX - 4, 3);
-        } else if (b === BUILDING_CORE) {
-          ctx.fillStyle = '#082f49';
-          ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = coreRatio > 0.35 ? '#0ea5e9' : '#f43f5e';
-          ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
-          ctx.fillStyle = coreRatio > 0.35 ? '#bae6fd' : '#fecdd3';
-          ctx.fillRect(px + 4, py + 4, TILE_PX - 8, TILE_PX - 8);
+        let hpRatio: number;
+        if (def.isPowerSource) {
+          hpRatio = coreRatio;
+        } else {
+          const maxHp = buildingMaxHp[cell] ?? def.maxHp;
+          const hp = buildingHp[cell] ?? maxHp;
+          hpRatio = maxHp > 0 ? Math.max(0, Math.min(1, hp / maxHp)) : 1;
         }
+
+        const powerState = buildingPowerState[cell] ?? 0;
+        const capMax = def.capacitorTicks;
+        const capVal = buildingCapacitor[cell] ?? 0;
+        const capRatio = capMax > 0 ? Math.max(0, Math.min(1, capVal / capMax)) : 0;
+
+        drawBuildingTile(ctx, b, px, py, hpRatio, powerState, capRatio);
       }
     }
 
     this.buildingsSource.update();
+    this.buildingsUploadCount++;
+  }
+
+  private redrawPowerLinks(width: number, powerLinks: Int32Array): void {
+    const g = this.powerLinksGraphics;
+    g.clear();
+    const pairLen = powerLinks.length;
+    if (pairLen < 2 || width <= 0) {
+      this.powerLinksRedrawCount++;
+      return;
+    }
+
+    const halfTile = TILE_PX * 0.5;
+    for (let i = 0; i + 1 < pairLen; i += 2) {
+      const fromCell = powerLinks[i] ?? 0;
+      const toCell = powerLinks[i + 1] ?? 0;
+      const fx = (fromCell % width) * TILE_PX + halfTile;
+      const fy = Math.trunc(fromCell / width) * TILE_PX + halfTile;
+      const tx = (toCell % width) * TILE_PX + halfTile;
+      const ty = Math.trunc(toCell / width) * TILE_PX + halfTile;
+      g.moveTo(fx, fy);
+      g.lineTo(tx, ty);
+    }
+    g.stroke({
+      width: POWER_OVERLAY_THEME.linkWidth,
+      color: POWER_OVERLAY_THEME.linkColor,
+      alpha: POWER_OVERLAY_THEME.linkAlpha,
+    });
+
+    for (let i = 0; i + 1 < pairLen; i += 2) {
+      const toCell = powerLinks[i + 1] ?? 0;
+      const tx = (toCell % width) * TILE_PX + halfTile;
+      const ty = Math.trunc(toCell / width) * TILE_PX + halfTile;
+      g.circle(tx, ty, POWER_OVERLAY_THEME.nodeDotRadius);
+    }
+    g.fill({
+      color: POWER_OVERLAY_THEME.nodeDotColor,
+      alpha: POWER_OVERLAY_THEME.nodeDotAlpha,
+    });
+    this.powerLinksRedrawCount++;
   }
 
   private redrawHoverCursor(): void {
@@ -753,25 +1019,49 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
 
     const cell = this.hoverTileY * this.mapWidth + this.hoverTileX;
     const tile = this.latestTiles?.[cell] ?? 0;
-    const bld = this.latestBuildings?.[cell] ?? 0;
+    const bld = this.latestBuildings?.[cell] ?? BUILDING_NONE;
 
-    let strokeColor = 0x38bdf8;
+    let strokeColor: number;
     if (this.activeTool === 'remove') {
-      strokeColor = bld === BUILDING_WALL ? 0xf87171 : 0x64748b;
-    } else if (tile === TILE_CLIFF || bld !== 0) {
-      strokeColor = 0xf43f5e;
+      strokeColor = getBuildingDef(bld).removable
+        ? CURSOR_THEME.removeValidColor
+        : CURSOR_THEME.removeInvalidColor;
+    } else {
+      const placeDef = getBuildingDef(this.selectedBuildingId);
+      const invalidTile =
+        tile === TILE_CLIFF ||
+        bld !== BUILDING_NONE ||
+        (placeDef.requiresOreTile && tile !== TILE_ORE);
+      strokeColor = invalidTile
+        ? CURSOR_THEME.placeInvalidColor
+        : CURSOR_THEME.placeValidColor;
+
+      if (placeDef.relayRangeTiles > 0) {
+        const cx = (this.hoverTileX + 0.5) * TILE_PX;
+        const cy = (this.hoverTileY + 0.5) * TILE_PX;
+        g.circle(cx, cy, placeDef.relayRangeTiles * TILE_PX);
+        g.stroke({
+          width: POWER_OVERLAY_THEME.rangeRingWidth,
+          color: POWER_OVERLAY_THEME.rangeRingColor,
+          alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
+        });
+      }
     }
 
     const px = this.hoverTileX * TILE_PX;
     const py = this.hoverTileY * TILE_PX;
     g.rect(px + 0.5, py + 0.5, TILE_PX - 1, TILE_PX - 1);
-    g.stroke({ width: 1.5, color: strokeColor, alpha: 0.95 });
+    g.stroke({
+      width: CURSOR_THEME.strokeWidth,
+      color: strokeColor,
+      alpha: CURSOR_THEME.strokeAlpha,
+    });
   }
 
   private clampCamera(): void {
     const worldW = this.mapWidth * TILE_PX;
     const worldH = this.mapHeight * TILE_PX;
-    const margin = 128;
+    const margin = CAMERA_THEME.clampMarginPx;
     this.camX = Math.max(-margin, Math.min(worldW + margin, this.camX));
     this.camY = Math.max(-margin, Math.min(worldH + margin, this.camY));
   }
@@ -800,7 +1090,10 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     if (!this.initialized || this.disposed) return;
     const targetW = Math.max(1, this.hostElement.clientWidth || window.innerWidth);
     const targetH = Math.max(1, this.hostElement.clientHeight || window.innerHeight);
-    const targetRes = Math.min(window.devicePixelRatio || 1, 2);
+    const targetRes = Math.min(
+      window.devicePixelRatio || 1,
+      CAMERA_THEME.maxDevicePixelRatio,
+    );
     if (
       Math.round(this.app.screen.width) !== targetW ||
       Math.round(this.app.screen.height) !== targetH ||
@@ -865,8 +1158,8 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       clientX,
       clientY,
       factor,
-      MIN_ZOOM,
-      MAX_ZOOM,
+      CAMERA_THEME.minZoom,
+      CAMERA_THEME.maxZoom,
       this.getViewportMetrics(),
     );
     if (next.zoom === this.zoom) return;
@@ -917,7 +1210,12 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     if (tx < 0 || ty < 0 || tx >= this.mapWidth || ty >= this.mapHeight) {
       return;
     }
-    this.callbacks.onTileAction?.(tool, tx, ty);
+    this.callbacks.onTileAction?.(tool, tx, ty, this.selectedBuildingId);
+  }
+
+  private selectBuildingHotkey(buildingId: PlaceableBuildingId): void {
+    this.setSelectedBuilding(buildingId);
+    this.callbacks.onSelectionChange?.(this.activeTool, this.selectedBuildingId);
   }
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
@@ -935,6 +1233,29 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
       this.centerOnCore();
       this.callbacks.onCenterCamera?.();
       return;
+    }
+    if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.code === 'Digit1') {
+        this.selectBuildingHotkey(BUILDING_WALL);
+        return;
+      }
+      if (event.code === 'Digit2') {
+        this.selectBuildingHotkey(BUILDING_PYLON);
+        return;
+      }
+      if (event.code === 'Digit3') {
+        this.selectBuildingHotkey(BUILDING_EXTRACTOR);
+        return;
+      }
+      if (event.code === 'Digit4') {
+        this.selectBuildingHotkey(BUILDING_TURRET);
+        return;
+      }
+      if (event.code === 'KeyX') {
+        this.setTool('remove');
+        this.callbacks.onSelectionChange?.(this.activeTool, this.selectedBuildingId);
+        return;
+      }
     }
     if (
       event.code === 'KeyW' ||
@@ -975,8 +1296,13 @@ export class PixiSwarmRenderer implements RendererModule<SwarmWorldDelta> {
     this.lastPointerClientY = event.clientY;
     this.hasPointerInCanvas = true;
     // Trackpad pinch gestures report ctrlKey=true with smaller deltaY values.
-    const sensitivity = event.ctrlKey ? 0.012 : 0.0014;
-    const clampedDelta = Math.max(-240, Math.min(240, event.deltaY));
+    const sensitivity = event.ctrlKey
+      ? CAMERA_THEME.wheelSensitivityPinch
+      : CAMERA_THEME.wheelSensitivityMouse;
+    const clampedDelta = Math.max(
+      -CAMERA_THEME.wheelDeltaClamp,
+      Math.min(CAMERA_THEME.wheelDeltaClamp, event.deltaY),
+    );
     const factor = Math.exp(-clampedDelta * sensitivity);
     this.zoomAtClientPoint(event.clientX, event.clientY, factor);
   };

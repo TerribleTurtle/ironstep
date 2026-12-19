@@ -1,9 +1,12 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
 import type { PaintToolMode } from '../game/render/pixiRenderer.ts';
 import {
+  BUILDING_DEFS,
+  PLACEABLE_BUILDING_IDS,
   PRESET_STANDARD,
   PRESET_STRESS,
 } from '../game/sim/config.ts';
+import type { PlaceableBuildingId } from '../game/sim/config.ts';
 
 export interface DevHudCallbacks {
   readonly onTogglePause: () => void;
@@ -13,6 +16,7 @@ export interface DevHudCallbacks {
   readonly onSpawnUnits: (count: number) => void;
   readonly onClearUnits: () => void;
   readonly onSelectTool: (tool: PaintToolMode) => void;
+  readonly onSelectBuilding: (buildingId: PlaceableBuildingId) => void;
   readonly onCenterCamera: () => void;
   readonly onSeekTick: (targetTick: number) => void;
   readonly onBranchAtTick: (targetTick: number) => void;
@@ -26,9 +30,14 @@ export interface DevHudSnapshot {
   readonly maxUnits: number;
   readonly seed: number;
   readonly activeTool: PaintToolMode;
+  readonly selectedBuildingId: PlaceableBuildingId;
   readonly credits: number;
+  readonly incomePerSec: number;
   readonly coreHp: number;
   readonly coreMaxHp: number;
+  readonly poweredBuildings: number;
+  readonly drainingBuildings: number;
+  readonly unpoweredBuildings: number;
   readonly wallsBuilt: number;
   readonly wallsDestroyed: number;
   readonly rootHash: number;
@@ -72,9 +81,10 @@ function createButton(
 }
 
 /**
- * Lightweight, accessible Developer HUD overlay for Wave 1.4:
- * telemetry readout (tick/FPS/sim-ms/units/credits/core/hash), preset switch,
- * 5k/10k swarm spawn, wall-paint tool toggle, and native-range Rewind + Branch scrubber.
+ * Lightweight, accessible Developer HUD overlay:
+ * live per-tick telemetry readout (tick/FPS/sim-ms/units/credits/power/core/walls/hash),
+ * data-driven building selector (Wall/Pylon/Extractor/Turret/Erase), preset switch,
+ * swarm spawn buttons, and native-range Rewind + Branch scrubber.
  */
 export class DevHud {
   private readonly hostElement: HTMLElement;
@@ -91,6 +101,7 @@ export class DevHud {
   private readonly branchVal: HTMLSpanElement;
   private readonly unitsVal: HTMLSpanElement;
   private readonly creditsVal: HTMLSpanElement;
+  private readonly powerVal: HTMLSpanElement;
   private readonly coreVal: HTMLSpanElement;
   private readonly wallsVal: HTMLSpanElement;
   private readonly hashVal: HTMLSpanElement;
@@ -104,7 +115,10 @@ export class DevHud {
   private readonly spawn5kBtn: HTMLButtonElement;
   private readonly spawn10kBtn: HTMLButtonElement;
   private readonly clearUnitsBtn: HTMLButtonElement;
-  private readonly wallToolBtn: HTMLButtonElement;
+  private readonly buildingButtons: ReadonlyArray<{
+    readonly id: PlaceableBuildingId;
+    readonly btn: HTMLButtonElement;
+  }>;
   private readonly eraseToolBtn: HTMLButtonElement;
   private readonly centerBtn: HTMLButtonElement;
 
@@ -142,6 +156,7 @@ export class DevHud {
     const branchM = createMetric('BRANCH');
     const unitsM = createMetric('UNITS');
     const creditsM = createMetric('CREDITS');
+    const powerM = createMetric('POWER');
     const coreM = createMetric('CORE');
     const wallsM = createMetric('WALLS');
     const hashM = createMetric('HASH');
@@ -152,6 +167,7 @@ export class DevHud {
     this.branchVal = branchM.value;
     this.unitsVal = unitsM.value;
     this.creditsVal = creditsM.value;
+    this.powerVal = powerM.value;
     this.coreVal = coreM.value;
     this.wallsVal = wallsM.value;
     this.hashVal = hashM.value;
@@ -163,6 +179,7 @@ export class DevHud {
       branchM.root,
       unitsM.root,
       creditsM.root,
+      powerM.root,
       coreM.root,
       wallsM.root,
       hashM.root,
@@ -178,8 +195,16 @@ export class DevHud {
     playbackGroup.append(this.pauseBtn, this.stepBtn);
 
     const presetGroup = createEl('div', 'pf-btn-group');
-    this.stdPresetBtn = createButton('128×128 (8k)', undefined, 'Standard preset: 128x128 map, 8,192 max units');
-    this.stressPresetBtn = createButton('192×192 (16k)', undefined, 'Stress preset: 192x192 map, 16,384 max units');
+    this.stdPresetBtn = createButton(
+      '128×128 (8k)',
+      undefined,
+      'Standard preset: 128x128 map, 8,192 max units',
+    );
+    this.stressPresetBtn = createButton(
+      '192×192 (16k)',
+      undefined,
+      'Stress preset: 192x192 map, 16,384 max units',
+    );
     this.resetBtn = createButton('New Seed', undefined, 'Generate a fresh deterministic map seed');
     presetGroup.append(this.stdPresetBtn, this.stressPresetBtn, this.resetBtn);
 
@@ -191,10 +216,35 @@ export class DevHud {
     spawnGroup.append(this.spawn1kBtn, this.spawn5kBtn, this.spawn10kBtn, this.clearUnitsBtn);
 
     const toolGroup = createEl('div', 'pf-btn-group');
-    this.wallToolBtn = createButton('Paint Wall', undefined, 'Left-drag to paint walls');
-    this.eraseToolBtn = createButton('Erase Wall', undefined, 'Left-drag or right-drag to remove walls');
+    const buildingButtons: Array<{
+      readonly id: PlaceableBuildingId;
+      readonly btn: HTMLButtonElement;
+    }> = [];
+    for (let i = 0; i < PLACEABLE_BUILDING_IDS.length; i++) {
+      const id = PLACEABLE_BUILDING_IDS[i];
+      if (id === undefined) continue;
+      const def = BUILDING_DEFS[id];
+      const oreHint = def.requiresOreTile ? ' (place on ore veins)' : '';
+      const incomeHint = def.incomePerSec > 0 ? ` · +${def.incomePerSec}/s` : '';
+      const rangeHint = def.relayRangeTiles > 0 ? ` · range ${def.relayRangeTiles}` : '';
+      const btn = createButton(
+        `${def.hotkey}: ${def.label} (${def.buildCost})`,
+        undefined,
+        `Place ${def.label} [Key ${def.hotkey}] — Cost ${def.buildCost}${incomeHint}${rangeHint}${oreHint}`,
+      );
+      btn.dataset['buildingId'] = String(id);
+      toolGroup.appendChild(btn);
+      buildingButtons.push({ id, btn });
+    }
+    this.buildingButtons = buildingButtons;
+
+    this.eraseToolBtn = createButton(
+      'Erase (X)',
+      undefined,
+      'Left-drag or right-drag to remove buildings',
+    );
     this.centerBtn = createButton('Center (C)', undefined, 'Center camera on Core');
-    toolGroup.append(this.wallToolBtn, this.eraseToolBtn, this.centerBtn);
+    toolGroup.append(this.eraseToolBtn, this.centerBtn);
 
     controlsRow.append(
       playbackGroup,
@@ -251,7 +301,7 @@ export class DevHud {
     const hint = createEl(
       'div',
       'pf-hint',
-      'WASD / Arrows: Pan · Wheel / Pinch: Zoom · Shift+Drag / MMB: Pan · LMB Drag: Paint Wall · RMB Drag: Erase · Space: Pause',
+      'WASD / Arrows: Pan · Wheel / Pinch: Zoom · 1-4: Wall/Pylon/Extractor/Turret · X / RMB: Erase · Space: Pause',
     );
 
     dock.append(timelineHeader, scrubberRow, hint);
@@ -297,13 +347,25 @@ export class DevHud {
       this.statePill.dataset['state'] = 'live';
     }
 
+    const totalPowerNodes =
+      snapshot.poweredBuildings +
+      snapshot.drainingBuildings +
+      snapshot.unpoweredBuildings;
+    const powerSuffix =
+      snapshot.drainingBuildings > 0
+        ? ` (${snapshot.drainingBuildings} drain)`
+        : snapshot.unpoweredBuildings > 0
+          ? ` (${snapshot.unpoweredBuildings} off)`
+          : '';
+
     this.fpsVal.textContent = `${Math.round(snapshot.fps)}`;
     this.simMsVal.textContent =
       tel !== null ? `${tel.simEmaMs.toFixed(1)} ms` : '0.0 ms';
     this.tickVal.textContent = `${tick}`;
     this.branchVal.textContent = `#${branchId}`;
     this.unitsVal.textContent = `${tel?.activeUnits ?? 0} / ${snapshot.maxUnits}`;
-    this.creditsVal.textContent = `${snapshot.credits}`;
+    this.creditsVal.textContent = `${snapshot.credits} (+${snapshot.incomePerSec}/s)`;
+    this.powerVal.textContent = `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`;
     this.coreVal.textContent = `${snapshot.coreHp}/${snapshot.coreMaxHp}`;
     this.wallsVal.textContent = `${snapshot.wallsBuilt} (-${snapshot.wallsDestroyed})`;
     this.hashVal.textContent = `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`;
@@ -319,10 +381,14 @@ export class DevHud {
       'aria-pressed',
       snapshot.presetId === PRESET_STRESS ? 'true' : 'false',
     );
-    this.wallToolBtn.setAttribute(
-      'aria-pressed',
-      snapshot.activeTool === 'place' ? 'true' : 'false',
-    );
+    for (let i = 0; i < this.buildingButtons.length; i++) {
+      const entry = this.buildingButtons[i];
+      if (entry === undefined) continue;
+      const pressed =
+        snapshot.activeTool === 'place' &&
+        snapshot.selectedBuildingId === entry.id;
+      entry.btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+    }
     this.eraseToolBtn.setAttribute(
       'aria-pressed',
       snapshot.activeTool === 'remove' ? 'true' : 'false',
@@ -387,7 +453,11 @@ export class DevHud {
     this.spawn5kBtn.addEventListener('click', () => this.callbacks.onSpawnUnits(5000));
     this.spawn10kBtn.addEventListener('click', () => this.callbacks.onSpawnUnits(10000));
     this.clearUnitsBtn.addEventListener('click', () => this.callbacks.onClearUnits());
-    this.wallToolBtn.addEventListener('click', () => this.callbacks.onSelectTool('place'));
+    for (let i = 0; i < this.buildingButtons.length; i++) {
+      const entry = this.buildingButtons[i];
+      if (entry === undefined) continue;
+      entry.btn.addEventListener('click', () => this.callbacks.onSelectBuilding(entry.id));
+    }
     this.eraseToolBtn.addEventListener('click', () => this.callbacks.onSelectTool('remove'));
     this.centerBtn.addEventListener('click', () => this.callbacks.onCenterCamera());
 
