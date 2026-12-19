@@ -1,0 +1,1126 @@
+import {
+  DIR8_DX,
+  DIR8_DY,
+  DIR8_VX_Q10,
+  DIR8_VY_Q10,
+  DIR_NONE,
+  clampInt,
+  isqrt,
+  mulQ10,
+  tileCenterQ10,
+} from '../../engine/sim/fixed.ts';
+import {
+  FNV1A_OFFSET_BASIS,
+  combineSubsystemHashes,
+  fnv1aBytes,
+  fnv1aI32,
+  fnv1aI32Array,
+  fnv1aU16Array,
+  fnv1aU32,
+} from '../../engine/sim/hash.ts';
+import { compareCommands } from '../../engine/sim/timeline.ts';
+import {
+  Q10_SCALE,
+  Q10_SHIFT,
+  SIM_TICK_HZ,
+  UNIT_STRIDE_BYTES,
+  UNIT_STRIDE_I32,
+} from '../../engine/sim/types.ts';
+import type {
+  PackedFrameMeta,
+  SimModule,
+  SubsystemHashes,
+} from '../../engine/sim/types.ts';
+import {
+  BUILDING_CORE,
+  BUILDING_NONE,
+  BUILDING_WALL,
+  CMD_CLEAR_UNITS,
+  CMD_PLACE_WALL,
+  CMD_REMOVE_WALL,
+  CMD_SPAWN_SWARM,
+  SIM_VERSION,
+  TILE_CLIFF,
+  TILE_OPEN,
+  TILE_ORE,
+  TILE_ROUGH,
+  UNIT_FLAG_ATTACKING,
+  UNIT_FLAG_BLOCKED,
+  UNIT_FLAG_NONE,
+  UNIT_KIND_SWARMER,
+  validateSwarmConfig,
+} from './config.ts';
+import type {
+  SwarmCommand,
+  SwarmSimConfig,
+  SwarmWorldDelta,
+} from './config.ts';
+import {
+  createSwarmState,
+  inMapBounds,
+  isSolidCell,
+  rebuildFlowField,
+  spawnUnit,
+} from './state.ts';
+import type { SwarmState } from './state.ts';
+
+/** Snapshot magic "PFSS" (Pylon Fall Sim Snapshot) in little-endian u32. */
+const SNAPSHOT_MAGIC = 0x53534650 as const;
+const SNAPSHOT_FORMAT_VERSION = 1 as const;
+
+/** Number of 32-bit scalar header fields after the aligned version prefix. */
+const SNAPSHOT_SCALAR_I32_COUNT = 40 as const;
+
+/** Host endianness check so little-endian CPUs can use bulk typed-array copies safely. */
+const IS_HOST_LITTLE_ENDIAN =
+  (new Uint8Array(new Uint16Array([0x00ff]).buffer)[0] ?? 0) === 0xff;
+
+function align4(n: number): number {
+  return (n + 3) & ~3;
+}
+
+function writeU16SliceLE(
+  outBytes: Uint8Array,
+  view: DataView,
+  byteOffset: number,
+  src: Uint16Array,
+  count: number,
+): number {
+  const byteLen = count * 2;
+  if (IS_HOST_LITTLE_ENDIAN) {
+    outBytes.set(new Uint8Array(src.buffer, src.byteOffset, byteLen), byteOffset);
+  } else {
+    let off = byteOffset;
+    for (let i = 0; i < count; i++) {
+      view.setUint16(off, src[i] ?? 0, true);
+      off += 2;
+    }
+  }
+  return byteOffset + byteLen;
+}
+
+function readU16SliceLE(
+  inBytes: Uint8Array,
+  view: DataView,
+  byteOffset: number,
+  dst: Uint16Array,
+  count: number,
+): number {
+  const byteLen = count * 2;
+  if (IS_HOST_LITTLE_ENDIAN) {
+    new Uint8Array(dst.buffer, dst.byteOffset, byteLen).set(
+      inBytes.subarray(byteOffset, byteOffset + byteLen),
+    );
+  } else {
+    let off = byteOffset;
+    for (let i = 0; i < count; i++) {
+      dst[i] = view.getUint16(off, true);
+      off += 2;
+    }
+  }
+  return byteOffset + byteLen;
+}
+
+function writeI32SliceLE(
+  outBytes: Uint8Array,
+  view: DataView,
+  byteOffset: number,
+  src: Int32Array,
+  count: number,
+): number {
+  const byteLen = count * 4;
+  if (IS_HOST_LITTLE_ENDIAN) {
+    outBytes.set(new Uint8Array(src.buffer, src.byteOffset, byteLen), byteOffset);
+  } else {
+    let off = byteOffset;
+    for (let i = 0; i < count; i++) {
+      view.setInt32(off, src[i] ?? 0, true);
+      off += 4;
+    }
+  }
+  return byteOffset + byteLen;
+}
+
+function readI32SliceLE(
+  inBytes: Uint8Array,
+  view: DataView,
+  byteOffset: number,
+  dst: Int32Array,
+  count: number,
+): number {
+  const byteLen = count * 4;
+  if (IS_HOST_LITTLE_ENDIAN) {
+    new Uint8Array(dst.buffer, dst.byteOffset, byteLen).set(
+      inBytes.subarray(byteOffset, byteOffset + byteLen),
+    );
+  } else {
+    let off = byteOffset;
+    for (let i = 0; i < count; i++) {
+      dst[i] = view.getInt32(off, true);
+      off += 4;
+    }
+  }
+  return byteOffset + byteLen;
+}
+
+function generateDeterministicMap(state: SwarmState): void {
+  const { width, height, mapSize, tiles, buildings, buildingHp, buildingMaxHp, prng } = state;
+  const cx = state.coreTileX;
+  const cy = state.coreTileY;
+  const coreHalf = state.config.coreHalfExtent;
+  const coreSafeRadius = coreHalf + 8;
+  const edgeMargin = 4;
+
+  tiles.fill(TILE_OPEN);
+  buildings.fill(BUILDING_NONE);
+  buildingHp.fill(0);
+  buildingMaxHp.fill(0);
+
+  // 1. Rough terrain clusters (cost = 2)
+  const roughClusters = clampInt((mapSize / 512) | 0, 6, 96);
+  for (let c = 0; c < roughClusters; c++) {
+    const centerX = prng.nextRange(edgeMargin, width - 1 - edgeMargin);
+    const centerY = prng.nextRange(edgeMargin, height - 1 - edgeMargin);
+    const radius = prng.nextRange(2, 4);
+    const radiusSq = radius * radius;
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > radiusSq) continue;
+        const tx = centerX + dx;
+        const ty = centerY + dy;
+        if (!inMapBounds(state, tx, ty)) continue;
+        if (Math.abs(tx - cx) <= coreHalf + 2 && Math.abs(ty - cy) <= coreHalf + 2) continue;
+        if (prng.chance(3, 4)) {
+          tiles[ty * width + tx] = TILE_ROUGH;
+        }
+      }
+    }
+  }
+
+  // 2. Natural cliff outcrops (cost = 255), kept away from core safe zone & perimeter spawn ring
+  const cliffClusters = clampInt((mapSize / 1024) | 0, 4, 48);
+  for (let c = 0; c < cliffClusters; c++) {
+    const centerX = prng.nextRange(edgeMargin + 2, width - 3 - edgeMargin);
+    const centerY = prng.nextRange(edgeMargin + 2, height - 3 - edgeMargin);
+    if (Math.abs(centerX - cx) <= coreSafeRadius && Math.abs(centerY - cy) <= coreSafeRadius) {
+      continue;
+    }
+
+    const steps = prng.nextRange(4, 10);
+    let rx = centerX;
+    let ry = centerY;
+    for (let s = 0; s < steps; s++) {
+      if (
+        rx >= edgeMargin &&
+        rx < width - edgeMargin &&
+        ry >= edgeMargin &&
+        ry < height - edgeMargin &&
+        (Math.abs(rx - cx) > coreSafeRadius || Math.abs(ry - cy) > coreSafeRadius)
+      ) {
+        tiles[ry * width + rx] = TILE_CLIFF;
+      }
+      const dir = prng.nextInt(4);
+      rx += DIR8_DX[dir] ?? 0;
+      ry += DIR8_DY[dir] ?? 0;
+    }
+  }
+
+  // 3. Seeded ore veins (for Milestone 2 Ore Extractors)
+  const oreVeins = clampInt((mapSize / 1536) | 0, 6, 32);
+  for (let v = 0; v < oreVeins; v++) {
+    const ox = prng.nextRange(edgeMargin + 2, width - 3 - edgeMargin);
+    const oy = prng.nextRange(edgeMargin + 2, height - 3 - edgeMargin);
+    const distFromCore = Math.max(Math.abs(ox - cx), Math.abs(oy - cy));
+    if (distFromCore <= coreHalf + 3) continue;
+
+    for (let dy = 0; dy <= 1; dy++) {
+      for (let dx = 0; dx <= 1; dx++) {
+        const tx = ox + dx;
+        const ty = oy + dy;
+        if (!inMapBounds(state, tx, ty)) continue;
+        const cell = ty * width + tx;
+        if ((tiles[cell] ?? TILE_CLIFF) !== TILE_CLIFF) {
+          tiles[cell] = TILE_ORE;
+        }
+      }
+    }
+  }
+
+  // 4. Stamp central Core footprint (always clear open ground)
+  const coreMaxHp = state.coreMaxHp > 0xffff ? 0xffff : state.coreMaxHp;
+  for (let dy = -coreHalf; dy <= coreHalf; dy++) {
+    for (let dx = -coreHalf; dx <= coreHalf; dx++) {
+      const tx = cx + dx;
+      const ty = cy + dy;
+      if (!inMapBounds(state, tx, ty)) continue;
+      const cell = ty * width + tx;
+      tiles[cell] = TILE_OPEN;
+      buildings[cell] = BUILDING_CORE;
+      buildingHp[cell] = coreMaxHp;
+      buildingMaxHp[cell] = coreMaxHp;
+    }
+  }
+
+  rebuildFlowField(state);
+}
+
+function spawnSwarmBatch(
+  state: SwarmState,
+  tileX: number,
+  tileY: number,
+  requestedCount: number,
+  unitKind: number,
+): number {
+  const remaining = state.maxUnits - state.activeUnits;
+  const count = requestedCount < remaining ? requestedCount : remaining;
+  if (count <= 0) {
+    return 0;
+  }
+
+  const { width, height, prng, config } = state;
+  const unitHp = config.unitMaxHp;
+  const perimeterMode = tileX < 0 || tileY < 0;
+  let spawned = 0;
+
+  for (let n = 0; n < count; n++) {
+    let chosenTx = -1;
+    let chosenTy = -1;
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let tx: number;
+      let ty: number;
+
+      if (perimeterMode) {
+        const edge = prng.nextInt(4);
+        const depth = prng.nextRange(1, 2);
+        if (edge === 0) {
+          tx = prng.nextRange(2, width - 3);
+          ty = depth;
+        } else if (edge === 1) {
+          tx = width - 1 - depth;
+          ty = prng.nextRange(2, height - 3);
+        } else if (edge === 2) {
+          tx = prng.nextRange(2, width - 3);
+          ty = height - 1 - depth;
+        } else {
+          tx = depth;
+          ty = prng.nextRange(2, height - 3);
+        }
+      } else {
+        tx = clampInt(tileX + prng.nextRange(-3, 3), 1, width - 2);
+        ty = clampInt(tileY + prng.nextRange(-3, 3), 1, height - 2);
+      }
+
+      const cell = ty * width + tx;
+      if (!isSolidCell(state, cell)) {
+        chosenTx = tx;
+        chosenTy = ty;
+        break;
+      }
+    }
+
+    if (chosenTx === -1) {
+      // Deterministic fallback along top perimeter row
+      for (let tx = 1; tx < width - 1; tx++) {
+        if (!isSolidCell(state, width + tx)) {
+          chosenTx = tx;
+          chosenTy = 1;
+          break;
+        }
+      }
+    }
+
+    if (chosenTx === -1 || chosenTy === -1) {
+      break;
+    }
+
+    const jitterX = prng.nextRange(-256, 255);
+    const jitterY = prng.nextRange(-256, 255);
+    const xQ10 = (tileCenterQ10(chosenTx) + jitterX) | 0;
+    const yQ10 = (tileCenterQ10(chosenTy) + jitterY) | 0;
+
+    if (spawnUnit(state, xQ10, yQ10, unitKind, unitHp) !== -1) {
+      spawned++;
+    }
+  }
+
+  return spawned;
+}
+
+function areCommandsSorted(commands: readonly SwarmCommand[]): boolean {
+  for (let i = 1; i < commands.length; i++) {
+    const prev = commands[i - 1];
+    const curr = commands[i];
+    if (prev !== undefined && curr !== undefined && compareCommands(prev, curr) > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
+  const { width, config, tiles, buildings, buildingHp, buildingMaxHp } = state;
+
+  switch (cmd.kind) {
+    case CMD_PLACE_WALL: {
+      if (!inMapBounds(state, cmd.tileX, cmd.tileY)) return;
+      const cell = cmd.tileY * width + cmd.tileX;
+      if ((tiles[cell] ?? TILE_CLIFF) === TILE_CLIFF) return;
+      if ((buildings[cell] ?? BUILDING_NONE) !== BUILDING_NONE) return;
+      if (state.credits < config.wallBuildCost) return;
+
+      state.credits = (state.credits - config.wallBuildCost) | 0;
+      const wallHp = config.wallMaxHp > 0xffff ? 0xffff : config.wallMaxHp;
+      buildings[cell] = BUILDING_WALL;
+      buildingHp[cell] = wallHp;
+      buildingMaxHp[cell] = wallHp;
+      state.wallsBuilt = (state.wallsBuilt + 1) >>> 0;
+      state.topologyDirty = true;
+      state.worldVersion = (state.worldVersion + 1) >>> 0;
+      return;
+    }
+
+    case CMD_REMOVE_WALL: {
+      if (!inMapBounds(state, cmd.tileX, cmd.tileY)) return;
+      const cell = cmd.tileY * width + cmd.tileX;
+      if ((buildings[cell] ?? BUILDING_NONE) !== BUILDING_WALL) return;
+
+      buildings[cell] = BUILDING_NONE;
+      buildingHp[cell] = 0;
+      buildingMaxHp[cell] = 0;
+      state.credits = (state.credits + config.wallRefundCredits) | 0;
+      state.topologyDirty = true;
+      state.worldVersion = (state.worldVersion + 1) >>> 0;
+      return;
+    }
+
+    case CMD_SPAWN_SWARM: {
+      const count = cmd.arg0 > 0 ? cmd.arg0 : 0;
+      const kind = cmd.arg1 >= 0 ? cmd.arg1 : UNIT_KIND_SWARMER;
+      spawnSwarmBatch(state, cmd.tileX, cmd.tileY, count, kind);
+      return;
+    }
+
+    case CMD_CLEAR_UNITS: {
+      state.activeUnits = 0;
+      return;
+    }
+
+    default:
+      return;
+  }
+}
+
+/**
+ * Deterministic headless Swarm Sandbox simulation implementing SimModule.
+ * Pure integer Q10 math, 0-GC spatial separation, breachable flow fields,
+ * and canonical little-endian binary snapshots.
+ */
+export class SwarmSim implements SimModule<SwarmSimConfig, SwarmCommand, SwarmWorldDelta> {
+  public readonly simVersion: string = SIM_VERSION;
+  private state: SwarmState | null = null;
+
+  public init(seed: number, config: SwarmSimConfig): void {
+    const nextState = createSwarmState(seed, config);
+    generateDeterministicMap(nextState);
+    if (nextState.config.initialSwarmCount > 0) {
+      spawnSwarmBatch(
+        nextState,
+        -1,
+        -1,
+        nextState.config.initialSwarmCount,
+        UNIT_KIND_SWARMER,
+      );
+    }
+    this.state = nextState;
+  }
+
+  public getState(): SwarmState {
+    if (this.state === null) {
+      throw new Error('SwarmSim has not been initialized. Call init() or deserialize() first.');
+    }
+    return this.state;
+  }
+
+  public getTick(): number {
+    return this.getState().tick;
+  }
+
+  public getActiveUnits(): number {
+    return this.getState().activeUnits;
+  }
+
+  public getBranchId(): number {
+    return this.getState().branchId;
+  }
+
+  public setBranchId(branchId: number): void {
+    this.getState().branchId = branchId >>> 0;
+  }
+
+  public step(tick: number, commands: readonly SwarmCommand[]): void {
+    const state = this.getState();
+    state.tick = tick >>> 0;
+
+    // 1. Snapshot prevX/prevY for all currently active units (zero allocations)
+    const initialCount = state.activeUnits;
+    const prevX = state.prevX;
+    const prevY = state.prevY;
+    const currX = state.currX;
+    const currY = state.currY;
+    for (let i = 0; i < initialCount; i++) {
+      prevX[i] = currX[i] ?? 0;
+      prevY[i] = currY[i] ?? 0;
+    }
+
+    // 2. Apply commands in canonical (tick, seq, playerId) order
+    const cmdCount = commands.length;
+    if (cmdCount === 1) {
+      const only = commands[0];
+      if (only !== undefined) {
+        applyCommand(state, only);
+      }
+    } else if (cmdCount > 1) {
+      const ordered = areCommandsSorted(commands)
+        ? commands
+        : commands.slice().sort(compareCommands);
+      for (let i = 0; i < ordered.length; i++) {
+        const cmd = ordered[i];
+        if (cmd !== undefined) {
+          applyCommand(state, cmd);
+        }
+      }
+    }
+
+    // 3. Recompute flow field if commands altered walls/buildings
+    if (state.topologyDirty) {
+      rebuildFlowField(state);
+    }
+
+    // 4. Passive economy income (every 20 ticks = 1 simulated second)
+    state.incomeAccumTicks = (state.incomeAccumTicks + 1) | 0;
+    if (state.incomeAccumTicks >= SIM_TICK_HZ) {
+      state.incomeAccumTicks = 0;
+      state.credits = (state.credits + state.config.passiveIncomePerSec) | 0;
+    }
+
+    // 5. Rebuild 0-GC spatial grid and run unit steering + wall sliding + wall breaching
+    const activeCount = state.activeUnits;
+    if (activeCount > 0) {
+      this.stepUnits(state, activeCount);
+    }
+
+    // 6. Flush flow-field rebuild immediately if melee combat destroyed any wall this tick
+    //    so hash().flow is always identical before and after serialize() -> deserialize().
+    if (state.topologyDirty) {
+      rebuildFlowField(state);
+    }
+  }
+
+  private stepUnits(state: SwarmState, activeCount: number): void {
+    const {
+      width,
+      height,
+      config,
+      currX,
+      currY,
+      vx: vxArr,
+      vy: vyArr,
+      flags: flagsArr,
+      attackCooldown: cdArr,
+      tiles,
+      buildings,
+      buildingHp,
+      buildingMaxHp,
+      spatialGrid,
+      sepForceScratch,
+    } = state;
+
+    const flowDir = state.flowField.flowDir;
+    spatialGrid.rebuild(currX, currY, activeCount);
+
+    const maxTx = width - 1;
+    const maxTy = height - 1;
+    const colRadius = config.unitCollisionRadiusQ10;
+    const minCoord = colRadius;
+    const maxCoordX = ((width << Q10_SHIFT) - 1 - colRadius) | 0;
+    const maxCoordY = ((height << Q10_SHIFT) - 1 - colRadius) | 0;
+
+    const speedQ10 = config.unitSpeedQ10;
+    const keepQ10 = config.steeringKeepQ10;
+    const blendQ10 = (Q10_SCALE - keepQ10) | 0;
+    const sepRadiusQ10 = config.separationRadiusQ10;
+    const sepWeightSpeedQ10 = mulQ10(speedQ10, config.separationWeightQ10);
+    const sepMaxNeighbors = config.separationMaxNeighbors;
+    const maxSpeedQ10 = ((speedQ10 * 5) >> 2) | 0;
+    const maxSpeedSq = maxSpeedQ10 * maxSpeedQ10;
+    const attackDmg = config.unitAttackDamage;
+    const attackCd = config.unitAttackCooldownTicks;
+
+    for (let i = 0; i < activeCount; i++) {
+      const x = currX[i] ?? 0;
+      const y = currY[i] ?? 0;
+      const tx = clampInt(x >> Q10_SHIFT, 0, maxTx);
+      const ty = clampInt(y >> Q10_SHIFT, 0, maxTy);
+      const cell = ty * width + tx;
+
+      // Sample flow direction Q10 unit vector
+      const dir = flowDir[cell] ?? DIR_NONE;
+      let desiredVx = 0;
+      let desiredVy = 0;
+      if (dir <= 7) {
+        desiredVx = mulQ10(DIR8_VX_Q10[dir] ?? 0, speedQ10);
+        desiredVy = mulQ10(DIR8_VY_Q10[dir] ?? 0, speedQ10);
+      }
+
+      // Add 0-GC spatial separation steering
+      spatialGrid.computeSeparationQ10(
+        i,
+        currX,
+        currY,
+        sepRadiusQ10,
+        sepMaxNeighbors,
+        sepForceScratch,
+        0,
+      );
+      const sepFx = sepForceScratch[0] ?? 0;
+      const sepFy = sepForceScratch[1] ?? 0;
+      if (sepFx !== 0 || sepFy !== 0) {
+        desiredVx = (desiredVx + mulQ10(sepFx, sepWeightSpeedQ10)) | 0;
+        desiredVy = (desiredVy + mulQ10(sepFy, sepWeightSpeedQ10)) | 0;
+      }
+
+      // Cap combined desired velocity to prevent extreme separation launch spikes
+      const desiredSq = desiredVx * desiredVx + desiredVy * desiredVy;
+      if (desiredSq > maxSpeedSq) {
+        const len = isqrt(desiredSq);
+        if (len > 0) {
+          desiredVx = Math.trunc((desiredVx * maxSpeedQ10) / len) | 0;
+          desiredVy = Math.trunc((desiredVy * maxSpeedQ10) / len) | 0;
+        }
+      }
+
+      // Low-pass integer velocity blend (anti-jitter on tile boundaries)
+      let nvx = (mulQ10(vxArr[i] ?? 0, keepQ10) + mulQ10(desiredVx, blendQ10)) | 0;
+      let nvy = (mulQ10(vyArr[i] ?? 0, keepQ10) + mulQ10(desiredVy, blendQ10)) | 0;
+
+      const startInSolid =
+        (tiles[cell] ?? TILE_CLIFF) === TILE_CLIFF ||
+        (buildings[cell] ?? BUILDING_NONE) === BUILDING_WALL;
+
+      let blockedWallCell = -1;
+      let blockedX = false;
+      let blockedY = false;
+
+      // Axis-separated collision: X axis first
+      let nextX = clampInt((x + nvx) | 0, minCoord, maxCoordX);
+      if (nvx !== 0) {
+        const probeX =
+          nvx > 0
+            ? clampInt((nextX + colRadius) | 0, minCoord, maxCoordX)
+            : clampInt((nextX - colRadius) | 0, minCoord, maxCoordX);
+        const ptx = probeX >> Q10_SHIFT;
+        if (ptx !== tx || !startInSolid) {
+          const pCell = ty * width + ptx;
+          const pTile = tiles[pCell] ?? TILE_CLIFF;
+          const pBld = buildings[pCell] ?? BUILDING_NONE;
+          if (pTile === TILE_CLIFF || pBld === BUILDING_WALL) {
+            nextX = x;
+            nvx = 0;
+            blockedX = true;
+            if (pBld === BUILDING_WALL) {
+              blockedWallCell = pCell;
+            }
+          }
+        }
+      }
+
+      // Axis-separated collision: Y axis second (using resolved nextX)
+      const resolvedTx = clampInt(nextX >> Q10_SHIFT, 0, maxTx);
+      let nextY = clampInt((y + nvy) | 0, minCoord, maxCoordY);
+      if (nvy !== 0) {
+        const probeY =
+          nvy > 0
+            ? clampInt((nextY + colRadius) | 0, minCoord, maxCoordY)
+            : clampInt((nextY - colRadius) | 0, minCoord, maxCoordY);
+        const pty = probeY >> Q10_SHIFT;
+        if (pty !== ty || !startInSolid) {
+          const pCell = pty * width + resolvedTx;
+          const pTile = tiles[pCell] ?? TILE_CLIFF;
+          const pBld = buildings[pCell] ?? BUILDING_NONE;
+          if (pTile === TILE_CLIFF || pBld === BUILDING_WALL) {
+            nextY = y;
+            nvy = 0;
+            blockedY = true;
+            if (blockedWallCell === -1 && pBld === BUILDING_WALL) {
+              blockedWallCell = pCell;
+            }
+          }
+        }
+      }
+
+      const resolvedTy = clampInt(nextY >> Q10_SHIFT, 0, maxTy);
+      const resolvedCell = resolvedTy * width + resolvedTx;
+
+      // If blocked while the flow field points into an adjacent wall, target that wall for breaching
+      if (blockedWallCell === -1 && (blockedX || blockedY) && dir <= 7) {
+        const ftx = resolvedTx + (DIR8_DX[dir] ?? 0);
+        const fty = resolvedTy + (DIR8_DY[dir] ?? 0);
+        if (ftx >= 0 && ftx < width && fty >= 0 && fty < height) {
+          const fCell = fty * width + ftx;
+          if ((buildings[fCell] ?? BUILDING_NONE) === BUILDING_WALL) {
+            blockedWallCell = fCell;
+          }
+        }
+      }
+
+      let cd = cdArr[i] ?? 0;
+      if (cd > 0) {
+        cd--;
+      }
+
+      let uFlags: number = UNIT_FLAG_NONE;
+      if (blockedX && blockedY) {
+        uFlags |= UNIT_FLAG_BLOCKED;
+      }
+
+      if (blockedWallCell !== -1) {
+        uFlags |= UNIT_FLAG_ATTACKING;
+        if (cd === 0) {
+          cd = attackCd;
+          const prevHp = buildingHp[blockedWallCell] ?? 0;
+          if (prevHp > attackDmg) {
+            buildingHp[blockedWallCell] = prevHp - attackDmg;
+            state.worldVersion = (state.worldVersion + 1) >>> 0;
+          } else if (prevHp > 0) {
+            buildingHp[blockedWallCell] = 0;
+            buildingMaxHp[blockedWallCell] = 0;
+            buildings[blockedWallCell] = BUILDING_NONE;
+            state.wallsDestroyed = (state.wallsDestroyed + 1) >>> 0;
+            state.topologyDirty = true;
+            state.worldVersion = (state.worldVersion + 1) >>> 0;
+          }
+        }
+      } else if ((buildings[resolvedCell] ?? BUILDING_NONE) === BUILDING_CORE) {
+        uFlags |= UNIT_FLAG_ATTACKING;
+        if (cd === 0 && state.coreHp > 0) {
+          cd = attackCd;
+          const nextCoreHp = state.coreHp - attackDmg;
+          state.coreHp = nextCoreHp > 0 ? nextCoreHp : 0;
+          state.worldVersion = (state.worldVersion + 1) >>> 0;
+        }
+      }
+
+      currX[i] = nextX;
+      currY[i] = nextY;
+      vxArr[i] = nvx;
+      vyArr[i] = nvy;
+      flagsArr[i] = uFlags;
+      cdArr[i] = cd;
+    }
+  }
+
+  public hash(): SubsystemHashes {
+    const state = this.getState();
+    const count = state.activeUnits;
+
+    let unitsHash: number = FNV1A_OFFSET_BASIS;
+    unitsHash = fnv1aU32(unitsHash, count);
+    unitsHash = fnv1aI32Array(state.prevX, count, unitsHash);
+    unitsHash = fnv1aI32Array(state.prevY, count, unitsHash);
+    unitsHash = fnv1aI32Array(state.currX, count, unitsHash);
+    unitsHash = fnv1aI32Array(state.currY, count, unitsHash);
+    unitsHash = fnv1aI32Array(state.vx, count, unitsHash);
+    unitsHash = fnv1aI32Array(state.vy, count, unitsHash);
+    unitsHash = fnv1aU16Array(state.hp, count, unitsHash);
+    unitsHash = fnv1aU16Array(state.maxHp, count, unitsHash);
+    unitsHash = fnv1aBytes(state.kind, 0, count, unitsHash);
+    unitsHash = fnv1aBytes(state.flags, 0, count, unitsHash);
+    unitsHash = fnv1aBytes(state.attackCooldown, 0, count, unitsHash);
+
+    let buildingsHash: number = FNV1A_OFFSET_BASIS;
+    buildingsHash = fnv1aU32(buildingsHash, state.width);
+    buildingsHash = fnv1aU32(buildingsHash, state.height);
+    buildingsHash = fnv1aI32(buildingsHash, state.coreTileX);
+    buildingsHash = fnv1aI32(buildingsHash, state.coreTileY);
+    buildingsHash = fnv1aI32(buildingsHash, state.coreHp);
+    buildingsHash = fnv1aI32(buildingsHash, state.coreMaxHp);
+    buildingsHash = fnv1aBytes(state.tiles, 0, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aBytes(state.buildings, 0, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aU16Array(state.buildingHp, state.mapSize, buildingsHash);
+    buildingsHash = fnv1aU16Array(state.buildingMaxHp, state.mapSize, buildingsHash);
+
+    let economyHash: number = FNV1A_OFFSET_BASIS;
+    economyHash = fnv1aU32(economyHash, state.tick);
+    economyHash = fnv1aI32(economyHash, state.credits);
+    economyHash = fnv1aI32(economyHash, state.incomeAccumTicks);
+    economyHash = fnv1aU32(economyHash, state.totalSpawned);
+    economyHash = fnv1aU32(economyHash, state.totalKilled);
+    economyHash = fnv1aU32(economyHash, state.wallsBuilt);
+    economyHash = fnv1aU32(economyHash, state.wallsDestroyed);
+
+    const rngHash = state.prng.hash();
+    const flowHash = state.flowField.hash();
+
+    return combineSubsystemHashes({
+      units: unitsHash,
+      buildings: buildingsHash,
+      economy: economyHash,
+      rng: rngHash,
+      flow: flowHash,
+    });
+  }
+
+  public serialize(): Uint8Array {
+    const state = this.getState();
+    const versionLen = this.simVersion.length;
+    const versionPaddedLen = align4(versionLen);
+    const prefixBytes = 8 + versionPaddedLen; // magic(4) + formatVersion(2) + versionLen(2) + version bytes
+    const headerBytes = prefixBytes + SNAPSHOT_SCALAR_I32_COUNT * 4;
+
+    const mapSize = state.mapSize;
+    const active = state.activeUnits;
+    const worldBytes = mapSize * 6; // tiles(1) + buildings(1) + buildingHp(2) + buildingMaxHp(2)
+    const unitBytes = active * 31; // 6*i32(24) + 2*u16(4) + 3*u8(3)
+    const totalBytes = headerBytes + worldBytes + unitBytes;
+
+    const out = new Uint8Array(totalBytes);
+    const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    let off = 0;
+
+    view.setUint32(off, SNAPSHOT_MAGIC, true);
+    off += 4;
+    view.setUint16(off, SNAPSHOT_FORMAT_VERSION, true);
+    off += 2;
+    view.setUint16(off, versionLen, true);
+    off += 2;
+    for (let i = 0; i < versionLen; i++) {
+      out[off + i] = this.simVersion.charCodeAt(i) & 0xff;
+    }
+    off += versionPaddedLen;
+
+    const c = state.config;
+    const prngState = state.prng.getState();
+    const scalars: readonly number[] = [
+      state.seed >>> 0,
+      state.tick >>> 0,
+      state.branchId >>> 0,
+      state.worldVersion >>> 0,
+      c.width | 0,
+      c.height | 0,
+      c.maxUnits | 0,
+      c.presetId | 0,
+      c.coreHalfExtent | 0,
+      c.startingCredits | 0,
+      c.wallBuildCost | 0,
+      c.wallRefundCredits | 0,
+      c.wallMaxHp | 0,
+      c.coreMaxHp | 0,
+      c.passiveIncomePerSec | 0,
+      c.unitSpeedQ10 | 0,
+      c.unitMaxHp | 0,
+      c.unitAttackDamage | 0,
+      c.unitAttackCooldownTicks | 0,
+      c.steeringKeepQ10 | 0,
+      c.separationRadiusQ10 | 0,
+      c.separationWeightQ10 | 0,
+      c.separationMaxNeighbors | 0,
+      c.unitCollisionRadiusQ10 | 0,
+      c.initialSwarmCount | 0,
+      state.coreTileX | 0,
+      state.coreTileY | 0,
+      state.coreHp | 0,
+      state.coreMaxHp | 0,
+      state.credits | 0,
+      state.incomeAccumTicks | 0,
+      state.totalSpawned >>> 0,
+      state.totalKilled >>> 0,
+      state.wallsBuilt >>> 0,
+      state.wallsDestroyed >>> 0,
+      active >>> 0,
+      prngState[0] >>> 0,
+      prngState[1] >>> 0,
+      prngState[2] >>> 0,
+      prngState[3] >>> 0,
+    ];
+
+    for (let i = 0; i < scalars.length; i++) {
+      view.setInt32(off, (scalars[i] ?? 0) | 0, true);
+      off += 4;
+    }
+
+    // World arrays
+    out.set(state.tiles, off);
+    off += mapSize;
+    out.set(state.buildings, off);
+    off += mapSize;
+    off = writeU16SliceLE(out, view, off, state.buildingHp, mapSize);
+    off = writeU16SliceLE(out, view, off, state.buildingMaxHp, mapSize);
+
+    // Active unit SoA slices [0 .. active - 1]
+    if (active > 0) {
+      off = writeI32SliceLE(out, view, off, state.prevX, active);
+      off = writeI32SliceLE(out, view, off, state.prevY, active);
+      off = writeI32SliceLE(out, view, off, state.currX, active);
+      off = writeI32SliceLE(out, view, off, state.currY, active);
+      off = writeI32SliceLE(out, view, off, state.vx, active);
+      off = writeI32SliceLE(out, view, off, state.vy, active);
+      off = writeU16SliceLE(out, view, off, state.hp, active);
+      off = writeU16SliceLE(out, view, off, state.maxHp, active);
+      out.set(state.kind.subarray(0, active), off);
+      off += active;
+      out.set(state.flags.subarray(0, active), off);
+      off += active;
+      out.set(state.attackCooldown.subarray(0, active), off);
+      off += active;
+    }
+
+    if (off !== totalBytes) {
+      throw new Error(`SwarmSim.serialize size mismatch: wrote ${off}, expected ${totalBytes}`);
+    }
+
+    return out;
+  }
+
+  public deserialize(bytes: Uint8Array): void {
+    if (bytes.byteLength < 8) {
+      throw new Error(`SwarmSim.deserialize: snapshot too short (${bytes.byteLength} bytes)`);
+    }
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let off = 0;
+
+    const magic = view.getUint32(off, true);
+    off += 4;
+    if (magic !== SNAPSHOT_MAGIC) {
+      throw new Error(`SwarmSim.deserialize: invalid magic 0x${magic.toString(16)}`);
+    }
+
+    const formatVersion = view.getUint16(off, true);
+    off += 2;
+    if (formatVersion !== SNAPSHOT_FORMAT_VERSION) {
+      throw new Error(
+        `SwarmSim.deserialize: unsupported formatVersion ${formatVersion} (expected ${SNAPSHOT_FORMAT_VERSION})`,
+      );
+    }
+
+    const versionLen = view.getUint16(off, true);
+    off += 2;
+    const versionPaddedLen = align4(versionLen);
+    const headerBytes = 8 + versionPaddedLen + SNAPSHOT_SCALAR_I32_COUNT * 4;
+    if (bytes.byteLength < headerBytes) {
+      throw new Error(
+        `SwarmSim.deserialize: truncated header (${bytes.byteLength} < ${headerBytes} bytes)`,
+      );
+    }
+
+    let decodedVersion = '';
+    for (let i = 0; i < versionLen; i++) {
+      decodedVersion += String.fromCharCode(bytes[off + i] ?? 0);
+    }
+    if (decodedVersion !== this.simVersion) {
+      throw new Error(
+        `SwarmSim.deserialize: simVersion mismatch "${decodedVersion}" !== "${this.simVersion}"`,
+      );
+    }
+    off += versionPaddedLen;
+
+    const readU32 = (): number => {
+      const val = view.getUint32(off, true);
+      off += 4;
+      return val;
+    };
+    const readI32 = (): number => {
+      const val = view.getInt32(off, true);
+      off += 4;
+      return val;
+    };
+
+    const seed = readU32();
+    const tick = readU32();
+    const branchId = readU32();
+    const worldVersion = readU32();
+
+    const config: SwarmSimConfig = {
+      width: readI32(),
+      height: readI32(),
+      maxUnits: readI32(),
+      presetId: readI32(),
+      coreHalfExtent: readI32(),
+      startingCredits: readI32(),
+      wallBuildCost: readI32(),
+      wallRefundCredits: readI32(),
+      wallMaxHp: readI32(),
+      coreMaxHp: readI32(),
+      passiveIncomePerSec: readI32(),
+      unitSpeedQ10: readI32(),
+      unitMaxHp: readI32(),
+      unitAttackDamage: readI32(),
+      unitAttackCooldownTicks: readI32(),
+      steeringKeepQ10: readI32(),
+      separationRadiusQ10: readI32(),
+      separationWeightQ10: readI32(),
+      separationMaxNeighbors: readI32(),
+      unitCollisionRadiusQ10: readI32(),
+      initialSwarmCount: readI32(),
+    };
+    validateSwarmConfig(config);
+
+    const coreTileX = readI32();
+    const coreTileY = readI32();
+    const coreHp = readI32();
+    const coreMaxHp = readI32();
+    const credits = readI32();
+    const incomeAccumTicks = readI32();
+    const totalSpawned = readU32();
+    const totalKilled = readU32();
+    const wallsBuilt = readU32();
+    const wallsDestroyed = readU32();
+    const active = readU32();
+    const s0 = readU32();
+    const s1 = readU32();
+    const s2 = readU32();
+    const s3 = readU32();
+
+    if (active > config.maxUnits) {
+      throw new Error(
+        `SwarmSim.deserialize: activeUnits (${active}) exceeds maxUnits (${config.maxUnits})`,
+      );
+    }
+
+    const mapSize = config.width * config.height;
+    const expectedTotalBytes = headerBytes + mapSize * 6 + active * 31;
+    if (bytes.byteLength !== expectedTotalBytes) {
+      throw new Error(
+        `SwarmSim.deserialize: payload length mismatch (${bytes.byteLength} !== ${expectedTotalBytes})`,
+      );
+    }
+
+    let state = this.state;
+    if (
+      state === null ||
+      state.width !== config.width ||
+      state.height !== config.height ||
+      state.maxUnits !== config.maxUnits
+    ) {
+      state = createSwarmState(seed, config);
+      this.state = state;
+    } else {
+      state.config = { ...config };
+    }
+
+    state.seed = seed;
+    state.tick = tick;
+    state.branchId = branchId;
+    state.worldVersion = worldVersion;
+    state.coreTileX = coreTileX;
+    state.coreTileY = coreTileY;
+    state.coreHp = coreHp;
+    state.coreMaxHp = coreMaxHp;
+    state.credits = credits;
+    state.incomeAccumTicks = incomeAccumTicks;
+    state.totalSpawned = totalSpawned;
+    state.totalKilled = totalKilled;
+    state.wallsBuilt = wallsBuilt;
+    state.wallsDestroyed = wallsDestroyed;
+    state.activeUnits = active;
+    state.prng.setState(s0, s1, s2, s3);
+
+    // Restore world layers
+    state.tiles.set(bytes.subarray(off, off + mapSize));
+    off += mapSize;
+    state.buildings.set(bytes.subarray(off, off + mapSize));
+    off += mapSize;
+    off = readU16SliceLE(bytes, view, off, state.buildingHp, mapSize);
+    off = readU16SliceLE(bytes, view, off, state.buildingMaxHp, mapSize);
+
+    // Restore active unit SoA slices [0 .. active - 1]
+    if (active > 0) {
+      off = readI32SliceLE(bytes, view, off, state.prevX, active);
+      off = readI32SliceLE(bytes, view, off, state.prevY, active);
+      off = readI32SliceLE(bytes, view, off, state.currX, active);
+      off = readI32SliceLE(bytes, view, off, state.currY, active);
+      off = readI32SliceLE(bytes, view, off, state.vx, active);
+      off = readI32SliceLE(bytes, view, off, state.vy, active);
+      off = readU16SliceLE(bytes, view, off, state.hp, active);
+      off = readU16SliceLE(bytes, view, off, state.maxHp, active);
+      state.kind.set(bytes.subarray(off, off + active));
+      off += active;
+      state.flags.set(bytes.subarray(off, off + active));
+      off += active;
+      state.attackCooldown.set(bytes.subarray(off, off + active));
+      off += active;
+    }
+
+    // Recompute derived flow field deterministically from restored tiles & buildings
+    rebuildFlowField(state);
+  }
+
+  public packRenderFrame(
+    unitBuf: ArrayBuffer,
+    lastWorldVersion: number,
+  ): PackedFrameMeta<SwarmWorldDelta> {
+    const state = this.getState();
+    const activeUnits = state.activeUnits;
+    const requiredBytes = activeUnits * UNIT_STRIDE_BYTES;
+    if (unitBuf.byteLength < requiredBytes) {
+      throw new RangeError(
+        `packRenderFrame buffer too small: need ${requiredBytes} bytes for ${activeUnits} units, got ${unitBuf.byteLength}`,
+      );
+    }
+
+    if (activeUnits > 0) {
+      const view = new Int32Array(unitBuf, 0, activeUnits * UNIT_STRIDE_I32);
+      const prevX = state.prevX;
+      const prevY = state.prevY;
+      const currX = state.currX;
+      const currY = state.currY;
+      const kind = state.kind;
+      const flags = state.flags;
+      const hp = state.hp;
+      const maxHp = state.maxHp;
+
+      for (let i = 0; i < activeUnits; i++) {
+        const base = i * UNIT_STRIDE_I32;
+        view[base] = prevX[i] ?? 0;
+        view[base + 1] = prevY[i] ?? 0;
+        view[base + 2] = currX[i] ?? 0;
+        view[base + 3] = currY[i] ?? 0;
+        view[base + 4] = ((kind[i] ?? 0) & 0xff) | (((flags[i] ?? 0) & 0xff) << 8);
+        view[base + 5] = ((hp[i] ?? 0) & 0xffff) | (((maxHp[i] ?? 0) & 0xffff) << 16);
+      }
+    }
+
+    const worldDelta: SwarmWorldDelta | null =
+      lastWorldVersion !== state.worldVersion
+        ? {
+            width: state.width,
+            height: state.height,
+            worldVersion: state.worldVersion,
+            tiles: state.tiles.slice(),
+            buildings: state.buildings.slice(),
+            buildingHp: state.buildingHp.slice(),
+            coreHp: state.coreHp,
+            coreMaxHp: state.coreMaxHp,
+            credits: state.credits,
+            totalSpawned: state.totalSpawned,
+            totalKilled: state.totalKilled,
+            wallsBuilt: state.wallsBuilt,
+            wallsDestroyed: state.wallsDestroyed,
+          }
+        : null;
+
+    return {
+      tick: state.tick,
+      branchId: state.branchId,
+      activeUnits,
+      worldVersion: state.worldVersion,
+      worldDelta,
+      hashes: this.hash(),
+    };
+  }
+}
+
+export function createSwarmSim(): SwarmSim {
+  return new SwarmSim();
+}
