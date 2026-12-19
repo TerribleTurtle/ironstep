@@ -1,0 +1,424 @@
+import { describe, expect, it } from 'vitest';
+import { tileCenterQ10 } from '../../engine/sim/fixed.ts';
+import { SIM_TICK_HZ } from '../../engine/sim/types.ts';
+import {
+  BUILDING_CORE,
+  BUILDING_DEFS,
+  BUILDING_EXTRACTOR,
+  BUILDING_PYLON,
+  BUILDING_TURRET_LASER,
+  BUILDING_TURRET_MORTAR,
+  COMBAT_TUNING,
+  LARGE_CONFIG,
+  MATCH_CONFIG,
+  POWER_STATE_UNPOWERED,
+  STANDARD_CONFIG,
+  TILE_CLIFF,
+  TILE_DEFS,
+  TILE_OPEN,
+  TILE_ORE,
+  TILE_ORE_RICH,
+  TURRET_DEFS,
+  UNIT_DEFS,
+  UNIT_KIND_BREAKER,
+  UNIT_KIND_RUNNER,
+  UNIT_KIND_SWARMER,
+  WAVE_SPAWN_BURSTS,
+  computeTurretHitDamage,
+  createPlaceBuildingCmd,
+  createRemoveBuildingCmd,
+} from './config.ts';
+import type { SwarmSimConfig } from './config.ts';
+import { rebuildTopology, spawnUnit } from './state.ts';
+import { SwarmSim, createSwarmSim } from './swarmSim.ts';
+
+const BALANCE_FIXTURES = {
+  seed: 0x30b00001,
+  seedStride: 0x9e3779b1,
+  reachabilitySeedCount: 8,
+  playerId: 1,
+  highCredits: 10_000,
+  corridorHalfWidth: 2,
+  corridorLength: 34,
+  turretOffsetX: 4,
+  turretOffsetY: 1,
+  breakerSpawnOffsetX: 12,
+  breakerClusterCounts: [1, 4, 8] as const,
+  singleBreakerMaxTtkTicks: 26,
+  eightBreakerMaxLaserTicks: 380,
+  corridorMaxTicks: 900,
+  starterMinPaybackSec: 18,
+  richPocketTileCount: 4,
+  richPocketPylonCount: 2,
+  richPocketMinPaybackSec: 13,
+  richPocketMaxPaybackSec: 16,
+  decoyOffsetX: 32,
+  decoyOffsetY: 0,
+  runnerSpawnOffsetX: 8,
+  runnerTrackTicks: 40,
+  bridgePylonOffsetX: 10,
+  outerPylonOffsetX: 18,
+  richOreMaxPylonHops: 2,
+  largeExpectedPortalInset: 24,
+  climaxBreakerTicks: [5200, 5400] as const,
+  climaxSwarmerTick: 5560,
+} as const;
+
+function prepareCorridorSim(config: SwarmSimConfig): SwarmSim {
+  const sim = createSwarmSim();
+  sim.init(BALANCE_FIXTURES.seed, config);
+  const st = sim.getState();
+  const cx = st.coreTileX;
+  const cy = st.coreTileY;
+  const wallDy = BALANCE_FIXTURES.corridorHalfWidth + 1;
+
+  st.tiles.fill(TILE_CLIFF);
+  for (let dy = -st.config.coreHalfExtent; dy <= st.config.coreHalfExtent; dy++) {
+    for (let dx = -st.config.coreHalfExtent; dx <= st.config.coreHalfExtent; dx++) {
+      st.tiles[(cy + dy) * st.width + (cx + dx)] = TILE_OPEN;
+    }
+  }
+  for (let dx = 1; dx <= BALANCE_FIXTURES.corridorLength; dx++) {
+    for (
+      let dy = -BALANCE_FIXTURES.corridorHalfWidth;
+      dy <= BALANCE_FIXTURES.corridorHalfWidth;
+      dy++
+    ) {
+      st.tiles[(cy + dy) * st.width + (cx + dx)] = TILE_OPEN;
+    }
+    st.tiles[(cy - wallDy) * st.width + (cx + dx)] = TILE_CLIFF;
+    st.tiles[(cy + wallDy) * st.width + (cx + dx)] = TILE_CLIFF;
+  }
+  rebuildTopology(st);
+  return sim;
+}
+
+describe('Wave 3.0b Candidate v7 balance invariants', () => {
+  it('restores Laser anti-armor dominance over Mortar against 22-armor Breakers while keeping Mortar AoE effective vs Swarmers', () => {
+    const laser = TURRET_DEFS[BUILDING_TURRET_LASER];
+    const mortar = TURRET_DEFS[BUILDING_TURRET_MORTAR];
+    const breaker = UNIT_DEFS[UNIT_KIND_BREAKER];
+    const swarmer = UNIT_DEFS[UNIT_KIND_SWARMER];
+
+    const laserBreakerDmg = computeTurretHitDamage(laser.damage, laser.armorPierce, breaker.armor);
+    const mortarBreakerDmg = computeTurretHitDamage(
+      mortar.damage,
+      mortar.armorPierce,
+      breaker.armor,
+    );
+    const mortarSwarmerDmg = computeTurretHitDamage(
+      mortar.damage,
+      mortar.armorPierce,
+      swarmer.armor,
+    );
+
+    expect(laserBreakerDmg).toBe(112);
+    expect(mortarBreakerDmg).toBe(COMBAT_TUNING.minHitDamage);
+    expect(mortarSwarmerDmg).toBe(22);
+    expect(Math.ceil(breaker.maxHp / laserBreakerDmg)).toBe(2);
+    expect(Math.ceil(swarmer.maxHp / mortarSwarmerDmg)).toBe(2);
+
+    const config: SwarmSimConfig = {
+      ...STANDARD_CONFIG,
+      startingCredits: BALANCE_FIXTURES.highCredits,
+      waveDirectorEnabled: false,
+    };
+
+    const runDuel = (
+      turretId: typeof BUILDING_TURRET_LASER | typeof BUILDING_TURRET_MORTAR,
+      count: number,
+    ): { readonly clearedTick: number; readonly coreDamage: number } => {
+      const sim = prepareCorridorSim(config);
+      const st = sim.getState();
+      const cx = st.coreTileX;
+      const cy = st.coreTileY;
+
+      sim.step(1, [
+        createPlaceBuildingCmd(
+          1,
+          1,
+          BALANCE_FIXTURES.playerId,
+          cx + BALANCE_FIXTURES.turretOffsetX,
+          cy + BALANCE_FIXTURES.turretOffsetY,
+          turretId,
+        ),
+      ]);
+
+      for (let i = 0; i < count; i++) {
+        spawnUnit(
+          st,
+          tileCenterQ10(cx + BALANCE_FIXTURES.breakerSpawnOffsetX + Math.trunc(i / 2)),
+          tileCenterQ10(cy - (i % 2)),
+          UNIT_KIND_BREAKER,
+          breaker.maxHp,
+        );
+      }
+
+      for (let t = 2; t <= BALANCE_FIXTURES.corridorMaxTicks; t++) {
+        sim.step(t, []);
+        if (st.activeUnits === 0) {
+          return { clearedTick: t, coreDamage: st.coreDamageTaken };
+        }
+        if (st.coreHp === 0) {
+          return { clearedTick: -1, coreDamage: st.coreDamageTaken };
+        }
+      }
+      return { clearedTick: -1, coreDamage: st.coreDamageTaken };
+    };
+
+    const singleLaser = runDuel(BUILDING_TURRET_LASER, BALANCE_FIXTURES.breakerClusterCounts[0]);
+    const singleMortar = runDuel(BUILDING_TURRET_MORTAR, BALANCE_FIXTURES.breakerClusterCounts[0]);
+    expect(singleLaser.clearedTick).toBeGreaterThan(0);
+    expect(singleLaser.clearedTick).toBeLessThanOrEqual(BALANCE_FIXTURES.singleBreakerMaxTtkTicks);
+    expect(singleLaser.coreDamage).toBe(0);
+    expect(singleMortar.clearedTick).toBe(-1);
+
+    const fourLaser = runDuel(BUILDING_TURRET_LASER, BALANCE_FIXTURES.breakerClusterCounts[1]);
+    const fourMortar = runDuel(BUILDING_TURRET_MORTAR, BALANCE_FIXTURES.breakerClusterCounts[1]);
+    expect(fourLaser.clearedTick).toBeGreaterThan(0);
+    expect(fourLaser.coreDamage).toBeLessThan(fourMortar.coreDamage);
+    expect(fourMortar.clearedTick).toBe(-1);
+
+    const eightLaser = runDuel(BUILDING_TURRET_LASER, BALANCE_FIXTURES.breakerClusterCounts[2]);
+    const eightMortar = runDuel(BUILDING_TURRET_MORTAR, BALANCE_FIXTURES.breakerClusterCounts[2]);
+    expect(eightLaser.clearedTick).toBeGreaterThan(0);
+    expect(eightLaser.clearedTick).toBeLessThanOrEqual(BALANCE_FIXTURES.eightBreakerMaxLaserTicks);
+    expect(eightLaser.coreDamage).toBeLessThan(config.coreMaxHp);
+    expect(eightMortar.clearedTick).toBe(-1);
+    expect(eightMortar.coreDamage).toBe(config.coreMaxHp);
+  });
+
+  it('enforces 20s starter payback, 14.4s 2-pylon Rich-Ore payback, and reachable outer Rich Ore pockets', () => {
+    const extractorCost = BUILDING_DEFS[BUILDING_EXTRACTOR].buildCost;
+    const pylonCost = BUILDING_DEFS[BUILDING_PYLON].buildCost;
+    const starterIncome = TILE_DEFS[TILE_ORE].extractorIncomePerSec;
+    const richIncome = TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec;
+
+    const starterPaybackSec = extractorCost / starterIncome;
+    expect(starterPaybackSec).toBe(20);
+    expect(starterPaybackSec).toBeGreaterThanOrEqual(BALANCE_FIXTURES.starterMinPaybackSec);
+
+    const richPocketCost =
+      extractorCost * BALANCE_FIXTURES.richPocketTileCount +
+      pylonCost * BALANCE_FIXTURES.richPocketPylonCount;
+    const richPocketIncome = richIncome * BALANCE_FIXTURES.richPocketTileCount;
+    const richPaybackSec = richPocketCost / richPocketIncome;
+    expect(richPocketIncome).toBe(32);
+    expect(richPaybackSec).toBeGreaterThanOrEqual(BALANCE_FIXTURES.richPocketMinPaybackSec);
+    expect(richPaybackSec).toBeLessThanOrEqual(BALANCE_FIXTURES.richPocketMaxPaybackSec);
+
+    // Simulate actual credit payback from a 2x2 Rich-Ore pocket linked by 2 Relay Pylons
+    const config: SwarmSimConfig = {
+      ...STANDARD_CONFIG,
+      startingCredits: BALANCE_FIXTURES.highCredits,
+      passiveIncomePerSec: 0,
+      waveDirectorEnabled: false,
+    };
+    const sim = createSwarmSim();
+    sim.init(BALANCE_FIXTURES.seed, config);
+    const st = sim.getState();
+    const cx = st.coreTileX;
+    const cy = st.coreTileY;
+
+    const oreCoords: readonly (readonly [number, number])[] = [
+      [cx + 16, cy],
+      [cx + 17, cy],
+      [cx + 16, cy + 1],
+      [cx + 17, cy + 1],
+    ];
+    for (const [tx, ty] of oreCoords) {
+      st.tiles[ty * st.width + tx] = TILE_ORE_RICH;
+    }
+    st.tiles[cy * st.width + (cx + 10)] = TILE_OPEN;
+    st.tiles[cy * st.width + (cx + 15)] = TILE_OPEN;
+    rebuildTopology(st);
+
+    let seq = 1;
+    sim.step(1, [
+      createPlaceBuildingCmd(1, seq++, BALANCE_FIXTURES.playerId, cx + 10, cy, BUILDING_PYLON),
+      createPlaceBuildingCmd(1, seq++, BALANCE_FIXTURES.playerId, cx + 15, cy, BUILDING_PYLON),
+      ...oreCoords.map(([tx, ty]) =>
+        createPlaceBuildingCmd(1, seq++, BALANCE_FIXTURES.playerId, tx, ty, BUILDING_EXTRACTOR),
+      ),
+    ]);
+    expect(st.incomePerSec).toBe(richPocketIncome);
+    const creditsAfterBuild = st.credits;
+    expect(creditsAfterBuild).toBe(BALANCE_FIXTURES.highCredits - richPocketCost);
+
+    const expectedPaybackTicks = Math.ceil(richPaybackSec) * SIM_TICK_HZ;
+    for (let t = 2; t <= expectedPaybackTicks + 1; t++) {
+      sim.step(t, []);
+    }
+    expect(st.credits).toBeGreaterThanOrEqual(BALANCE_FIXTURES.highCredits);
+
+    // Every Rich-Ore tile on 80x80 and 128x128 lies outside Core reach (12) and within 2 pylon hops (32)
+    const coreRelay = BUILDING_DEFS[BUILDING_CORE].relayRangeTiles;
+    const maxRichReach =
+      coreRelay + BUILDING_DEFS[BUILDING_PYLON].relayRangeTiles * BALANCE_FIXTURES.richOreMaxPylonHops;
+    for (const presetCfg of [STANDARD_CONFIG, LARGE_CONFIG]) {
+      for (let s = 0; s < BALANCE_FIXTURES.reachabilitySeedCount; s++) {
+        const seed = (BALANCE_FIXTURES.seed + Math.imul(s, BALANCE_FIXTURES.seedStride)) >>> 0;
+        const mapSim = createSwarmSim();
+        mapSim.init(seed, presetCfg);
+        const mapSt = mapSim.getState();
+        for (let ty = 0; ty < mapSt.height; ty++) {
+          for (let tx = 0; tx < mapSt.width; tx++) {
+            if (mapSt.tiles[ty * mapSt.width + tx] !== TILE_ORE_RICH) continue;
+            const dx = tx - mapSt.coreTileX;
+            const dy = ty - mapSt.coreTileY;
+            const dSq = dx * dx + dy * dy;
+            expect(dSq).toBeGreaterThan(coreRelay * coreRelay);
+            expect(dSq).toBeLessThanOrEqual(maxRichReach * maxRichReach);
+          }
+        }
+      }
+    }
+  });
+
+  it('ignores unpowered decoy pylons in pylonFlowField, drops severed relays, and keeps Runners aimed at Core', () => {
+    const config: SwarmSimConfig = {
+      ...STANDARD_CONFIG,
+      startingCredits: BALANCE_FIXTURES.highCredits,
+      waveDirectorEnabled: false,
+    };
+    const sim = prepareCorridorSim(config);
+    const st = sim.getState();
+    const cx = st.coreTileX;
+    const cy = st.coreTileY;
+    const decoyX = cx + BALANCE_FIXTURES.decoyOffsetX;
+    const decoyY = cy + BALANCE_FIXTURES.decoyOffsetY;
+
+    // Unpowered decoy placed far past Core relay reach (25 > 12)
+    sim.step(1, [
+      createPlaceBuildingCmd(1, 1, BALANCE_FIXTURES.playerId, decoyX, decoyY, BUILDING_PYLON),
+    ]);
+    const decoyCell = decoyY * st.width + decoyX;
+    expect(st.buildings[decoyCell]).toBe(BUILDING_PYLON);
+    expect(st.buildingConnected[decoyCell]).toBe(0);
+    expect(st.buildingPowerState[decoyCell]).toBe(POWER_STATE_UNPOWERED);
+    expect(st.hasPylonFlowField).toBe(false);
+    expect(st.pylonGoalCells.length).toBe(0);
+
+    // Snapshot round-trip preserves decoy immunity
+    const restored = new SwarmSim();
+    restored.deserialize(sim.serialize());
+    expect(restored.getState().hasPylonFlowField).toBe(false);
+    expect(restored.getState().pylonGoalCells.length).toBe(0);
+
+    // Runner spawned between Core and decoy must move WEST toward Core, never EAST toward decoy
+    const runnerIdx = spawnUnit(
+      st,
+      tileCenterQ10(cx + BALANCE_FIXTURES.runnerSpawnOffsetX),
+      tileCenterQ10(cy),
+      UNIT_KIND_RUNNER,
+      UNIT_DEFS[UNIT_KIND_RUNNER].maxHp,
+    );
+    const startX = st.currX[runnerIdx] ?? 0;
+    for (let t = 2; t <= BALANCE_FIXTURES.runnerTrackTicks; t++) {
+      sim.step(t, []);
+    }
+    expect(st.currX[runnerIdx] ?? startX).toBeLessThan(startX);
+
+    // Powered pylon chain enables pylonFlowField; severing the bridge drops the outer pylon goal
+    const bridgeX = cx + BALANCE_FIXTURES.bridgePylonOffsetX;
+    const outerX = cx + BALANCE_FIXTURES.outerPylonOffsetX;
+    sim.step(BALANCE_FIXTURES.runnerTrackTicks + 1, [
+      createPlaceBuildingCmd(
+        BALANCE_FIXTURES.runnerTrackTicks + 1,
+        1,
+        BALANCE_FIXTURES.playerId,
+        bridgeX,
+        cy,
+        BUILDING_PYLON,
+      ),
+      createPlaceBuildingCmd(
+        BALANCE_FIXTURES.runnerTrackTicks + 1,
+        2,
+        BALANCE_FIXTURES.playerId,
+        outerX,
+        cy,
+        BUILDING_PYLON,
+      ),
+    ]);
+    expect(st.hasPylonFlowField).toBe(true);
+    expect(st.pylonGoalCells.length).toBe(2);
+
+    sim.step(BALANCE_FIXTURES.runnerTrackTicks + 2, [
+      createRemoveBuildingCmd(
+        BALANCE_FIXTURES.runnerTrackTicks + 2,
+        1,
+        BALANCE_FIXTURES.playerId,
+        bridgeX,
+        cy,
+      ),
+    ]);
+    expect(st.buildingConnected[cy * st.width + outerX]).toBe(0);
+    expect(st.hasPylonFlowField).toBe(false);
+    expect(st.pylonGoalCells.length).toBe(0);
+  });
+
+  it('guarantees 32/32 Climax portal-to-Core reachability on 128x128 (LARGE_CONFIG) before tick 6000', () => {
+    const config: SwarmSimConfig = {
+      ...LARGE_CONFIG,
+      waveDirectorEnabled: false,
+    };
+
+    const burstTicks = new Set(WAVE_SPAWN_BURSTS.map((b) => b.triggerTick));
+    for (const tick of BALANCE_FIXTURES.climaxBreakerTicks) {
+      expect(burstTicks.has(tick)).toBe(true);
+    }
+    expect(burstTicks.has(BALANCE_FIXTURES.climaxSwarmerTick)).toBe(true);
+
+    const checkArrival = (
+      seed: number,
+      portalIdx: number,
+      spawnTick: number,
+      unitKind: typeof UNIT_KIND_BREAKER | typeof UNIT_KIND_SWARMER,
+    ): boolean => {
+      const sim = createSwarmSim();
+      sim.init(seed, config);
+      const st = sim.getState();
+      const px = st.portalCoords[portalIdx * 2] ?? 0;
+      const py = st.portalCoords[portalIdx * 2 + 1] ?? 0;
+      const distToBorder = Math.min(px, py, st.width - 1 - px, st.height - 1 - py);
+      expect(distToBorder).toBe(BALANCE_FIXTURES.largeExpectedPortalInset);
+
+      spawnUnit(st, tileCenterQ10(px), tileCenterQ10(py), unitKind, UNIT_DEFS[unitKind].maxHp);
+      for (let t = spawnTick + 1; t <= MATCH_CONFIG.durationTicks; t++) {
+        sim.step(t, []);
+        if (st.coreDamageTaken > 0) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    let breaker5200Reached = 0;
+    let breaker5400Reached = 0;
+    let swarmer5560Reached = 0;
+    const totalPortals = BALANCE_FIXTURES.reachabilitySeedCount * 4;
+
+    for (let s = 0; s < BALANCE_FIXTURES.reachabilitySeedCount; s++) {
+      const seed = (BALANCE_FIXTURES.seed + Math.imul(s, BALANCE_FIXTURES.seedStride)) >>> 0;
+      for (let p = 0; p < 4; p++) {
+        if (
+          checkArrival(seed, p, BALANCE_FIXTURES.climaxBreakerTicks[0], UNIT_KIND_BREAKER)
+        ) {
+          breaker5200Reached++;
+        }
+        if (
+          checkArrival(seed, p, BALANCE_FIXTURES.climaxBreakerTicks[1], UNIT_KIND_BREAKER)
+        ) {
+          breaker5400Reached++;
+        }
+        if (checkArrival(seed, p, BALANCE_FIXTURES.climaxSwarmerTick, UNIT_KIND_SWARMER)) {
+          swarmer5560Reached++;
+        }
+      }
+    }
+
+    expect(breaker5200Reached).toBe(totalPortals);
+    expect(breaker5400Reached).toBe(totalPortals);
+    expect(swarmer5560Reached).toBe(totalPortals);
+  });
+});

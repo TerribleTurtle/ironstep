@@ -24,6 +24,7 @@ import {
   MATCH_STATUS_VICTORY,
   SPAWN_FRONT_EDGES,
   STANDARD_CONFIG,
+  TILE_DEFS,
   TILE_OPEN,
   TILE_ORE_RICH,
   UNIT_KIND_BREAKER,
@@ -131,8 +132,36 @@ const MATCH_FIXTURES = {
   reinforceLayout: [
     { dx: 6, dy: -4, id: BUILDING_TURRET_MORTAR },
     { dx: -6, dy: 4, id: BUILDING_TURRET_MORTAR },
+    { dx: 6, dy: 2, id: BUILDING_TURRET_MORTAR },
+    { dx: -6, dy: -2, id: BUILDING_TURRET_MORTAR },
+    { dx: 2, dy: -6, id: BUILDING_TURRET_MORTAR },
+    { dx: -2, dy: 6, id: BUILDING_TURRET_MORTAR },
     { dx: 6, dy: 4, id: BUILDING_TURRET_LASER },
     { dx: -6, dy: -4, id: BUILDING_TURRET_LASER },
+    { dx: 4, dy: -6, id: BUILDING_TURRET_LASER },
+    { dx: -4, dy: 6, id: BUILDING_TURRET_LASER },
+    { dx: 4, dy: 6, id: BUILDING_TURRET_LASER },
+    { dx: -4, dy: -6, id: BUILDING_TURRET_LASER },
+    { dx: 7, dy: -3, id: BUILDING_TURRET_LASER },
+    { dx: -7, dy: 3, id: BUILDING_TURRET_LASER },
+    { dx: 3, dy: 7, id: BUILDING_TURRET_LASER },
+    { dx: -3, dy: -7, id: BUILDING_TURRET_LASER },
+    { dx: 7, dy: 3, id: BUILDING_TURRET_LASER },
+    { dx: -7, dy: -3, id: BUILDING_TURRET_LASER },
+    { dx: -3, dy: 7, id: BUILDING_TURRET_LASER },
+    { dx: 3, dy: -7, id: BUILDING_TURRET_LASER },
+    { dx: 6, dy: -2, id: BUILDING_TURRET_GATLING },
+    { dx: -6, dy: 2, id: BUILDING_TURRET_GATLING },
+    { dx: 2, dy: 6, id: BUILDING_TURRET_GATLING },
+    { dx: -2, dy: -6, id: BUILDING_TURRET_GATLING },
+    { dx: 8, dy: 0, id: BUILDING_TURRET_GATLING },
+    { dx: -8, dy: 0, id: BUILDING_TURRET_GATLING },
+    { dx: 0, dy: 8, id: BUILDING_TURRET_GATLING },
+    { dx: 0, dy: -8, id: BUILDING_TURRET_GATLING },
+    { dx: 5, dy: -5, id: BUILDING_TURRET_ARC },
+    { dx: -5, dy: 5, id: BUILDING_TURRET_ARC },
+    { dx: 5, dy: 5, id: BUILDING_TURRET_ARC },
+    { dx: -5, dy: -5, id: BUILDING_TURRET_ARC },
   ] satisfies readonly DefensePlacement[],
 } as const;
 
@@ -484,7 +513,8 @@ describe('Wave 2.1c declarative 5-minute Wave Director & match loop', () => {
     sim.step(1, [
       createPlaceBuildingCmd(1, 1, MATCH_FIXTURES.playerId, oreX, oreY, BUILDING_EXTRACTOR),
     ]);
-    const expectedPeak = config.passiveIncomePerSec + 10;
+    const expectedPeak =
+      config.passiveIncomePerSec + TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec;
     expect(st.incomePerSec).toBe(expectedPeak);
     expect(st.peakIncomePerSec).toBe(expectedPeak);
 

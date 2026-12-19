@@ -121,8 +121,8 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
       expect(def).toBe(TILE_DEFS[tileId]);
       expect(def.id).toBe(tileId);
     }
-    expect(TILE_DEFS[TILE_ORE].extractorIncomePerSec).toBe(6);
-    expect(TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec).toBe(10);
+    expect(TILE_DEFS[TILE_ORE].extractorIncomePerSec).toBe(5);
+    expect(TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec).toBe(8);
     expect(TILE_DEFS[TILE_ROUGH].moveSpeedScaleQ10).toBe(717);
     expect(TILE_DEFS[TILE_PORTAL].buildable).toBe(false);
     expect(TILE_DEFS[TILE_PORTAL].blocksMovement).toBe(false);
@@ -130,14 +130,14 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
     expect(TILE_DEFS[TILE_CLIFF].blocksMovement).toBe(true);
     expect(TELEGRAPH_CONFIG.leadTicks).toBe(15 * SIM_TICK_HZ);
 
-    // Wave pacing invariants: 0:30 Calm, pure-Swarmer Burst 1, no unreachable 5920 climax burst
+    // Wave pacing invariants: 0:30 Calm, pure-Swarmer Burst 1, reachable Climax final burst
     expect(WAVE_PHASE_DEFS[0].endTick).toBe(600);
     expect(WAVE_SPAWN_BURSTS[0]?.triggerTick).toBe(600);
     expect(WAVE_SPAWN_BURSTS[0]?.groups).toEqual([
       { unitKind: UNIT_KIND_SWARMER, count: 32 },
     ]);
     const lastBurst = WAVE_SPAWN_BURSTS[WAVE_SPAWN_BURSTS.length - 1];
-    expect(lastBurst?.triggerTick).toBe(5700);
+    expect(lastBurst?.triggerTick).toBe(5560);
   });
 
   it('satisfies fairness, reachability, starter-ore cap, outer rich ore, cliff border, and rough choke invariants across 20 seeds', () => {
@@ -231,7 +231,7 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
     }
   });
 
-  it('enforces tile-driven Extractor yields (+6/s TILE_ORE vs +10/s TILE_ORE_RICH) and blocks building on TILE_PORTAL', () => {
+  it('enforces tile-driven Extractor yields (+5/s TILE_ORE vs +8/s TILE_ORE_RICH) and blocks building on TILE_PORTAL', () => {
     const config: SwarmSimConfig = {
       ...STANDARD_CONFIG,
       startingCredits: MAP_TEST_FIXTURES.highCredits,
@@ -262,7 +262,7 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
     expect(st.buildings[portalCell]).toBe(BUILDING_NONE);
     expect(st.credits).toBe(creditsBeforePortal);
 
-    // Place Extractor on TILE_ORE -> +6/s above passive
+    // Place Extractor on TILE_ORE -> +5/s above passive
     sim.step(2, [
       createPlaceBuildingCmd(
         2,
@@ -278,7 +278,7 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
       config.passiveIncomePerSec + TILE_DEFS[TILE_ORE].extractorIncomePerSec,
     );
 
-    // Place second Extractor on TILE_ORE_RICH -> additional +10/s
+    // Place second Extractor on TILE_ORE_RICH -> additional +8/s
     sim.step(3, [
       createPlaceBuildingCmd(
         3,

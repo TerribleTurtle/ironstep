@@ -1066,6 +1066,8 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   // 3. Pick a clean open terrain coordinate and verify click-to-wall pixel alignment
   const openCandidates = [
     { x: Math.round(width * 0.58), y: Math.round(height * 0.50) },
+    { x: Math.round(width * 0.54), y: Math.round(height * 0.50) },
+    { x: Math.round(width * 0.46), y: Math.round(height * 0.50) },
     { x: Math.round(width * 0.42), y: Math.round(height * 0.55) },
     { x: Math.round(width * 0.56), y: Math.round(height * 0.58) },
     { x: Math.round(width * 0.45), y: Math.round(height * 0.44) },

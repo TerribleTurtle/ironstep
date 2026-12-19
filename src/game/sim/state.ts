@@ -597,7 +597,7 @@ export function rebuildFlowField(state: SwarmState): void {
       costField[i] = def.flowCost;
       if (def.isPowerSource) {
         goalCount++;
-      } else if (def.category === 'pylon') {
+      } else if (def.category === 'pylon' && (state.buildingConnected[i] ?? 0) !== 0) {
         pylonGoalCount++;
       }
     } else {
@@ -621,7 +621,7 @@ export function rebuildFlowField(state: SwarmState): void {
     if (def.isPowerSource) {
       state.goalCells[g] = i;
       g++;
-    } else if (def.category === 'pylon') {
+    } else if (def.category === 'pylon' && (state.buildingConnected[i] ?? 0) !== 0) {
       state.pylonGoalCells[p] = i;
       p++;
     }
@@ -639,11 +639,12 @@ export function rebuildFlowField(state: SwarmState): void {
 }
 
 /**
- * Flush all topology-dependent derived structures (flow fields + BFS power network + turrets)
+ * Flush all topology-dependent derived structures (BFS power network + turrets + flow fields)
  * on the shared `topologyDirty` flag or after `deserialize()`.
+ * Power connectivity runs first so unpowered decoy pylons never attract Pylon Runners.
  */
 export function rebuildTopology(state: SwarmState): void {
-  rebuildFlowField(state);
   rebuildPowerNetwork(state);
+  rebuildFlowField(state);
   state.topologyDirty = false;
 }

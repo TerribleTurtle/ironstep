@@ -474,6 +474,23 @@ describe('Wave 2.1b combat registries, turret targeting, effects, flanking & det
     addCmd(createPlaceBuildingCmd(1, seq++, COMBAT_FIXTURES.playerId, cx, cy - 5, BUILDING_TURRET_ARC));
     addCmd(createPlaceBuildingCmd(1, seq++, COMBAT_FIXTURES.playerId, cx + 5, cy - 1, BUILDING_WALL));
     addCmd(createPlaceBuildingCmd(1, seq++, COMBAT_FIXTURES.playerId, cx + 5, cy + 1, BUILDING_WALL));
+    // Reinforce under Candidate v7 combined-arms tuning so Core survives past the tick-250 split
+    const reinforcements: readonly (readonly [number, number, typeof BUILDING_TURRET_PULSE | typeof BUILDING_TURRET_GATLING | typeof BUILDING_TURRET_MORTAR | typeof BUILDING_TURRET_LASER | typeof BUILDING_TURRET_ARC])[] = [
+      [4, 0, BUILDING_TURRET_MORTAR],
+      [3, -3, BUILDING_TURRET_GATLING],
+      [-4, 0, BUILDING_TURRET_LASER],
+      [-3, -3, BUILDING_TURRET_LASER],
+      [-2, -4, BUILDING_TURRET_PULSE],
+      [2, -4, BUILDING_TURRET_GATLING],
+      [3, 3, BUILDING_TURRET_LASER],
+      [-3, 3, BUILDING_TURRET_MORTAR],
+      [0, 4, BUILDING_TURRET_GATLING],
+      [2, 4, BUILDING_TURRET_PULSE],
+      [-2, 4, BUILDING_TURRET_ARC],
+    ];
+    for (const [dx, dy, id] of reinforcements) {
+      addCmd(createPlaceBuildingCmd(1, seq++, COMBAT_FIXTURES.playerId, cx + dx, cy + dy, id));
+    }
 
     // Mixed archetype waves before & after the snapshot split at tick 250
     addCmd(createSpawnSwarmCmd(10, seq++, COMBAT_FIXTURES.playerId, 60, cx + 11, cy, UNIT_KIND_SWARMER));

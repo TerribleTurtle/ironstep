@@ -287,6 +287,7 @@ function placeRichOrePockets(
   state: SwarmState,
   lanes: readonly CanyonLanePlan[],
   borderWidth: number,
+  portalInset: number,
 ): void {
   const { width, height, tiles, prng } = state;
   const cx = state.coreTileX;
@@ -294,14 +295,15 @@ function placeRichOrePockets(
   const halfMin = Math.min(cx, cy);
   const coreRelayRange = BUILDING_DEFS[BUILDING_CORE].relayRangeTiles;
   const coreRelayRangeSq = coreRelayRange * coreRelayRange;
+  const basinSpan = Math.max(coreRelayRange + 8, halfMin - portalInset);
 
   const minRichDist = Math.max(
-    coreRelayRange + 3,
-    Math.trunc((halfMin * MAP_GEN_CONFIG.richOreMinSpanPct) / 100),
+    coreRelayRange + 4,
+    Math.trunc((basinSpan * MAP_GEN_CONFIG.richOreMinSpanPct) / 100),
   );
   const maxRichDist = Math.max(
-    minRichDist + 4,
-    Math.trunc((halfMin * MAP_GEN_CONFIG.richOreMaxSpanPct) / 100),
+    minRichDist + 5,
+    Math.trunc((basinSpan * MAP_GEN_CONFIG.richOreMaxSpanPct) / 100),
   );
   const minRichDistSq = minRichDist * minRichDist;
   const maxRichDistSq = maxRichDist * maxRichDist;
@@ -490,9 +492,17 @@ function generateCanyonMap(state: SwarmState): void {
   carveDisk(state, cx, cy, plazaRadius * 2 + 1, borderWidth);
 
   // 3. Plan 4 asymmetric cardinal Spawn Portals & 2-tier winding canyon lanes
+  const extraLargeInset = Math.trunc(
+    (Math.max(0, minDim - MAP_GEN_CONFIG.canyonBaseDimension) *
+      MAP_GEN_CONFIG.canyonLargeInsetScaleNum) /
+      MAP_GEN_CONFIG.canyonLargeInsetScaleDen,
+  );
   const portalInset = Math.max(
     borderWidth + 1,
-    Math.min(borderWidth + MAP_GEN_CONFIG.canyonPortalInsetPadding, halfMin - coreHalf - 3),
+    Math.min(
+      borderWidth + MAP_GEN_CONFIG.canyonPortalInsetPadding + extraLargeInset,
+      halfMin - coreHalf - 3,
+    ),
   );
   const maxLat = clampInt(
     Math.trunc(
@@ -513,6 +523,7 @@ function generateCanyonMap(state: SwarmState): void {
     768,
     1792,
   );
+  const chokeScaleQ10 = Math.min(widthScaleQ10, MAP_GEN_CONFIG.canyonMaxChokeScaleQ10);
 
   // Guarantee asymmetric choke widths across the 4 lanes (mix of narrow 4-5 & wider 6-7)
   const baseChokeWidths = [
@@ -565,7 +576,7 @@ function generateCanyonMap(state: SwarmState): void {
     const baseChokeW = baseChokeWidths[k] ?? 5;
     const chokeW = Math.max(
       MAP_GEN_CONFIG.canyonChokeWidthMinBase,
-      mulQ10(baseChokeW, widthScaleQ10),
+      mulQ10(baseChokeW, chokeScaleQ10),
     );
     const baseBowlW = prng.nextRange(
       MAP_GEN_CONFIG.canyonBowlWidthMinBase,
@@ -662,7 +673,7 @@ function generateCanyonMap(state: SwarmState): void {
 
   // 5. Place guaranteed starter ore (2 x 1x2 = 4 tiles within Core relay reach) & outer Rich Ore pockets
   placeStarterOreVeins(state, borderWidth);
-  placeRichOrePockets(state, lanes, borderWidth);
+  placeRichOrePockets(state, lanes, borderWidth, portalInset);
 
   // 6. Stamp 3x3 TILE_PORTAL pads and central BUILDING_CORE
   stampPortalPads(state);
