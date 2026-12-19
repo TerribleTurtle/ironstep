@@ -7,6 +7,7 @@ import {
   MAP_LAYOUT_CANYON,
   MAP_LAYOUT_OPEN,
   MAX_PLAYER_COUNT,
+  SIM_VERSION,
   SYSTEM_PLAYER_ID,
   isCommandAllowedInConfig,
   validateSwarmConfig,
@@ -20,6 +21,48 @@ export const MAX_VARINT_U32_BYTES = 5 as const;
 export const MAX_COMMANDS_PER_TICK = 4096 as const;
 export const MAX_REPLAY_TICK_GROUPS = 262144 as const;
 export const MAX_REPLAY_TOTAL_COMMANDS = 262144 as const;
+
+/** Binary replay magic "SWMR" (Swarm Replay) in little-endian u32. */
+export const SWMR_MAGIC = 0x524d5753 as const;
+export const SWMR_FORMAT_VERSION = 1 as const;
+export const SWMR_MAX_SIM_VERSION_BYTES = 64 as const;
+export const MAX_SWMR_FINAL_TICK = 262144 as const;
+export const MAX_SWMR_REPLAY_BYTES = 524288 as const;
+
+const SWMR_FIXED_PREFIX_BYTES = 8 as const; // magic(4) + formatVersion(2) + versionByteLen(2)
+const SWMR_FIXED_TRAILER_HEADER_BYTES =
+  4 + SWARM_CONFIG_BYTE_LENGTH + 12; // seed(4) + config(100) + branchId(4) + finalTick(4) + claimedRootHash(4)
+
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+export interface SwmrReplayHeader {
+  readonly magic: number;
+  readonly formatVersion: number;
+  readonly simVersion: string;
+  readonly headerByteLength: number;
+  readonly seed: number;
+  readonly config: SwarmSimConfig;
+  readonly branchId: number;
+  readonly finalTick: number;
+  readonly claimedRootHash: number;
+}
+
+export interface SwmrReplay extends SwmrReplayHeader {
+  readonly commands: readonly SwarmCommand[];
+}
+
+export interface EncodeSwmrReplayInput {
+  readonly simVersion?: string;
+  readonly seed: number;
+  readonly config: SwarmSimConfig;
+  readonly branchId?: number;
+  readonly finalTick: number;
+  readonly claimedRootHash: number;
+  readonly commands: readonly SwarmCommand[];
+}
 
 const CTRL_KIND_MASK = 0x07 as const;
 const CTRL_HAS_COORDS = 0x08 as const;
@@ -754,4 +797,220 @@ export function decodeReplayCommandStream(
     );
   }
   return out;
+}
+
+/**
+ * Validate a strict SemVer 2.0 identifier (`1..64` ASCII bytes, zero path-traversal characters).
+ */
+export function isValidSemver(version: string): boolean {
+  if (
+    version.length === 0 ||
+    version.length > SWMR_MAX_SIM_VERSION_BYTES ||
+    !SEMVER_RE.test(version)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Parse and validate an `SWMR` binary replay header without decoding the command stream body.
+ */
+export function inspectSwmrHeader(bytes: Uint8Array): SwmrReplayHeader {
+  if (bytes.byteLength < SWMR_FIXED_PREFIX_BYTES) {
+    throw new RangeError(
+      `SWMR replay too short (${bytes.byteLength} < ${SWMR_FIXED_PREFIX_BYTES} bytes)`,
+    );
+  }
+  if (bytes.byteLength > MAX_SWMR_REPLAY_BYTES) {
+    throw new RangeError(
+      `SWMR replay exceeds MAX_SWMR_REPLAY_BYTES (${bytes.byteLength} > ${MAX_SWMR_REPLAY_BYTES})`,
+    );
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = view.getUint32(0, true);
+  if (magic !== SWMR_MAGIC) {
+    throw new RangeError(
+      `Invalid SWMR magic: 0x${magic.toString(16).padStart(8, '0')} (expected 0x${SWMR_MAGIC.toString(16)})`,
+    );
+  }
+
+  const formatVersion = view.getUint16(4, true);
+  if (formatVersion !== SWMR_FORMAT_VERSION) {
+    throw new RangeError(
+      `Unsupported SWMR formatVersion: ${formatVersion} (expected ${SWMR_FORMAT_VERSION})`,
+    );
+  }
+
+  const versionByteLen = view.getUint16(6, true);
+  if (versionByteLen === 0 || versionByteLen > SWMR_MAX_SIM_VERSION_BYTES) {
+    throw new RangeError(`Invalid SWMR simVersion byte length: ${versionByteLen}`);
+  }
+
+  const headerByteLength =
+    SWMR_FIXED_PREFIX_BYTES + versionByteLen + SWMR_FIXED_TRAILER_HEADER_BYTES;
+  // Body always contains at least 1 byte for `tickGroupCount` varint
+  if (bytes.byteLength < headerByteLength + 1) {
+    throw new RangeError(
+      `Truncated SWMR replay header/body (${bytes.byteLength} < ${headerByteLength + 1} bytes)`,
+    );
+  }
+
+  let simVersion: string;
+  try {
+    simVersion = UTF8_DECODER.decode(
+      bytes.subarray(SWMR_FIXED_PREFIX_BYTES, SWMR_FIXED_PREFIX_BYTES + versionByteLen),
+    );
+  } catch {
+    throw new RangeError('Invalid UTF-8 in SWMR simVersion field');
+  }
+  if (!isValidSemver(simVersion)) {
+    throw new RangeError(`Invalid SWMR SemVer simVersion: "${simVersion}"`);
+  }
+
+  let off = SWMR_FIXED_PREFIX_BYTES + versionByteLen;
+  const seed = view.getUint32(off, true);
+  off += 4;
+
+  const config = readSwarmConfigLE(bytes, off);
+  off += SWARM_CONFIG_BYTE_LENGTH;
+
+  const branchId = view.getUint32(off, true);
+  off += 4;
+
+  const finalTick = view.getUint32(off, true);
+  off += 4;
+  if (finalTick > MAX_SWMR_FINAL_TICK) {
+    throw new RangeError(
+      `SWMR finalTick (${finalTick}) exceeds MAX_SWMR_FINAL_TICK (${MAX_SWMR_FINAL_TICK})`,
+    );
+  }
+
+  const claimedRootHash = view.getUint32(off, true);
+
+  return {
+    magic,
+    formatVersion,
+    simVersion,
+    headerByteLength,
+    seed,
+    config,
+    branchId,
+    finalTick,
+    claimedRootHash,
+  };
+}
+
+/**
+ * Encode an `SWMR` binary replay embedding the 100-byte `SwarmSimConfig` header block
+ * and flattened `0..finalTick` varint command stream.
+ */
+export function encodeSwmrReplay(input: EncodeSwmrReplayInput): Uint8Array {
+  const simVersion = input.simVersion ?? SIM_VERSION;
+  if (!isValidSemver(simVersion)) {
+    throw new RangeError(`Invalid SWMR SemVer simVersion: "${simVersion}"`);
+  }
+  const versionBytes = UTF8_ENCODER.encode(simVersion);
+  if (versionBytes.byteLength === 0 || versionBytes.byteLength > SWMR_MAX_SIM_VERSION_BYTES) {
+    throw new RangeError(`Invalid SWMR simVersion byte length: ${versionBytes.byteLength}`);
+  }
+
+  assertU32(input.seed, 'replay.seed');
+  const branchId = input.branchId ?? 0;
+  assertU32(branchId, 'replay.branchId');
+  assertU32(input.finalTick, 'replay.finalTick');
+  if (input.finalTick > MAX_SWMR_FINAL_TICK) {
+    throw new RangeError(
+      `SWMR finalTick (${input.finalTick}) exceeds MAX_SWMR_FINAL_TICK (${MAX_SWMR_FINAL_TICK})`,
+    );
+  }
+  assertU32(input.claimedRootHash, 'replay.claimedRootHash');
+
+  for (let i = 0; i < input.commands.length; i++) {
+    const cmd = input.commands[i];
+    if (cmd === undefined) {
+      throw new RangeError(`Undefined command at replay index ${i}`);
+    }
+    assertU32(cmd.tick, 'command.tick');
+    const cmdTick = cmd.tick >>> 0;
+    if (cmdTick < 1 || cmdTick > (input.finalTick >>> 0)) {
+      throw new RangeError(
+        `SWMR replay command tick (${cmdTick}) outside valid step range 1..${input.finalTick}`,
+      );
+    }
+  }
+
+  const commandStream = encodeReplayCommandStream(input.commands, input.config);
+  const headerByteLength =
+    SWMR_FIXED_PREFIX_BYTES + versionBytes.byteLength + SWMR_FIXED_TRAILER_HEADER_BYTES;
+  const totalBytes = headerByteLength + commandStream.byteLength;
+  if (totalBytes > MAX_SWMR_REPLAY_BYTES) {
+    throw new RangeError(
+      `Encoded SWMR replay (${totalBytes} bytes) exceeds MAX_SWMR_REPLAY_BYTES (${MAX_SWMR_REPLAY_BYTES})`,
+    );
+  }
+
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+
+  view.setUint32(0, SWMR_MAGIC, true);
+  view.setUint16(4, SWMR_FORMAT_VERSION, true);
+  view.setUint16(6, versionBytes.byteLength, true);
+  out.set(versionBytes, SWMR_FIXED_PREFIX_BYTES);
+
+  let off = SWMR_FIXED_PREFIX_BYTES + versionBytes.byteLength;
+  view.setUint32(off, input.seed >>> 0, true);
+  off += 4;
+
+  writeSwarmConfigLE(input.config, out, off);
+  off += SWARM_CONFIG_BYTE_LENGTH;
+
+  view.setUint32(off, branchId >>> 0, true);
+  off += 4;
+  view.setUint32(off, input.finalTick >>> 0, true);
+  off += 4;
+  view.setUint32(off, input.claimedRootHash >>> 0, true);
+  off += 4;
+
+  out.set(commandStream, off);
+  return out;
+}
+
+/**
+ * Decode and validate a complete `SWMR` binary replay, enforcing `expectedConfig`
+ * (including `rulesFlags` command filtering) when supplied.
+ */
+export function decodeSwmrReplay(
+  bytes: Uint8Array,
+  expectedConfig?: SwarmSimConfig,
+): SwmrReplay {
+  const header = inspectSwmrHeader(bytes);
+  if (expectedConfig !== undefined && !swarmConfigsEqual(header.config, expectedConfig)) {
+    throw new RangeError('SWMR replay SwarmSimConfig does not match expected config');
+  }
+
+  const effectiveConfig = expectedConfig ?? header.config;
+  const bodyBytes = bytes.subarray(header.headerByteLength);
+  const commands = decodeReplayCommandStream(bodyBytes, effectiveConfig);
+
+  if (commands.length > 0) {
+    const firstTick = (commands[0]?.tick ?? 0) >>> 0;
+    const lastTick = (commands[commands.length - 1]?.tick ?? 0) >>> 0;
+    if (firstTick < 1) {
+      throw new RangeError(
+        `SWMR replay contains invalid tick-0 command (commands must be in 1..${header.finalTick})`,
+      );
+    }
+    if (lastTick > header.finalTick) {
+      throw new RangeError(
+        `SWMR replay command tick (${lastTick}) exceeds finalTick (${header.finalTick})`,
+      );
+    }
+  }
+
+  return {
+    ...header,
+    commands,
+  };
 }

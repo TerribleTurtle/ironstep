@@ -13,6 +13,12 @@ import {
 const SRC_ROOT = resolve(import.meta.dirname, '..');
 const ENGINE_ROOT = join(SRC_ROOT, 'engine');
 const SIM_DIRS = [join(SRC_ROOT, 'engine', 'sim'), join(SRC_ROOT, 'game', 'sim')];
+const CLIENT_UI_FILES = [
+  join(SRC_ROOT, 'main.ts'),
+  ...collectProductionTsFiles(join(SRC_ROOT, 'ui')),
+  ...collectProductionTsFiles(join(SRC_ROOT, 'game', 'render')),
+  ...collectProductionTsFiles(join(SRC_ROOT, 'game', 'audio')),
+];
 
 function collectProductionTsFiles(dir: string): string[] {
   let entries: string[];
@@ -81,6 +87,28 @@ describe('engine/game architecture boundary & sim purity', () => {
       for (const { label, re } of FORBIDDEN_SIM_PATTERNS) {
         if (re.test(content)) {
           violations.push(`${relative(SRC_ROOT, file)} uses forbidden ${label}`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('forbids main-thread UI, renderer, and audio modules from loading archived headless sim bundles', () => {
+    expect(CLIENT_UI_FILES.length).toBeGreaterThan(0);
+
+    const forbiddenArchiveRefs: readonly { readonly label: string; readonly re: RegExp }[] = [
+      { label: 'archiveEntry import', re: /\barchiveEntry\b/ },
+      { label: 'dist/sim/ bundle path', re: /\bdist\/sim\/v/ },
+      { label: '/sim/v<semver>.js dynamic load', re: /['"`]\/?sim\/v/ },
+    ];
+
+    const violations: string[] = [];
+    for (const file of CLIENT_UI_FILES) {
+      const content = readFileSync(file, 'utf8');
+      for (const { label, re } of forbiddenArchiveRefs) {
+        if (re.test(content)) {
+          violations.push(`${relative(SRC_ROOT, file)} references ${label}`);
         }
       }
     }

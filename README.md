@@ -15,8 +15,9 @@ Open the local Vite URL in your browser to start a 5-minute solo defense match, 
 
 ```bash
 npm run verify        # strict tsc (client + server), eslint boundary/purity rules, Vitest unit + workerd DO suites, Vite build
+npm run build:sim     # standalone pure headless dist/sim/v<semver>.js ES archive bundle (--freeze for write-once release checks)
 npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0, 1.5, and 2.0
-npx cf build          # Cloudflare cf 1.0 Worker + Static Assets production bundle
+npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle
 ```
 
 ## Controls
@@ -24,24 +25,30 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets production bund
 - **Pan camera:** `W A S D` / Arrow keys, Middle-mouse drag, or `Shift` + Left-drag
 - **Zoom:** Mouse wheel, trackpad pinch, or two-finger touch pinch
 - **Select & place buildings (`1–8`):** Left-click or Left-drag continuous placement
-  - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+6/s` basic ore, `+10/s` rich ore)
+  - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+5/s` basic ore, `+8/s` rich ore)
   - `4` Pulse · `5` Gatling · `6` Mortar (AoE splash) · `7` Laser (armor-piercing) · `8` Arc (chain slow)
 - **Erase buildings:** Right-click / Right-drag, `Alt` + Left-drag, or `X`
 - **Pause / Play:** `Space`
 - **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
 - **Toggle camera shake:** Click **Shake** in the top bar (auto-disabled under `prefers-reduced-motion`)
 - **Center camera on Core:** `C`
-- **Developer telemetry, co-op room controls, sandbox spawners & rewind scrubber:** Press `` ` `` (Backquote) or click **Dev** to expand FPS/sim/hash metrics, **Join Co-op** / **Leave Co-op** room controls (with one-click **Approve Rewind** voting, disconnect **Safe-Spot** bookmarks, and **Export Bug Bundle** diagnostics), **Step +1**, map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms), and the timeline scrubber (**Branch Here** forks or proposes a room rewind)
+- **Developer telemetry, co-op room controls, replays, sandbox spawners & rewind scrubber:** Press `` ` `` (Backquote) or click **Dev** to expand FPS/sim/hash metrics, **Join Co-op** / **Leave Co-op** room controls (with one-click **Approve Rewind** voting, disconnect **Safe-Spot** bookmarks, and **Export Bug Bundle** diagnostics), **Step +1**, map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms), and the timeline scrubber (**Branch Here** forks or proposes a room rewind, **Jump Live** returns to the latest tick, and **Export Replay** / **Import Replay** saves or loads compact `.swmr` binary replays)
 - **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`) and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, or **Continue Sandbox**
 
 ## Architecture
 
 ```text
-cloudflare.config.ts  # cf 1.0 typed Worker + SQLite RoomDO + SPA Static Assets config
+cloudflare.config.ts  # cf 1.0 typed Worker + SQLite RoomDO & LeaderboardDO + R2 sim archive + SPA Assets
+scripts/
+├── build-sim-archive.mjs # Standalone single-chunk headless sim/v<semver>.js ES bundle builder (--freeze)
+└── verify-browser.mjs    # Zero-dep CDP real-Chrome pixel-truth, audio, a11y & heap verification harness
 server/
-├── index.ts          # Edge HTTP & WebSocket upgrade router (/api/health, /api/rooms/:roomId/*)
-└── roomDO.ts         # Stateful SQLite Durable Object command-relay (50 ms active metronome,
-                      # 0 setAlarm() hibernation, verified Snapshot v6 ledger, atomic rewind)
+├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/challenges/*,
+│                     # /api/leaderboards/:challengeId/*, /api/rooms/:roomId/*)
+├── leaderboardDO.ts  # Per-challenge SQLite Durable Object competitive verifier & leaderboard rankings
+├── roomDO.ts         # Stateful SQLite Durable Object command-relay (50 ms active metronome,
+│                     # 0 setAlarm() hibernation, verified Snapshot v6 ledger, atomic rewind)
+└── simArchive.ts     # Immutable Workers Static Assets + R2 headless sim archive hosting & UTC challenges
 src/
 ├── engine/
 │   ├── sim/        # 100% pure deterministic core (Q10 fixed-point, PRNG, FNV-1a hashes,
@@ -55,16 +62,18 @@ src/
 │   │               # coordinator (2-tick jitter buffer, snapshot fallback, pending blueprints)
 │   ├── sim/        # Data-driven TILE_DEFS / PRESET_DEFS / BUILDING_DEFS / TURRET_DEFS /
 │   │               # UNIT_DEFS / WAVE_PHASE_DEFS registries, pluggable canyon/open mapGen.ts,
-│   │               # shared placement.ts oracle, codec.ts (100-byte LE config & LEB128/ZigZag
-│   │               # varint command streams), SoA state, BFS Relay Pylon power, Snapshot v6
+│   │               # shared placement.ts oracle, codec.ts (100-byte LE config, LEB128/ZigZag
+│   │               # varint command streams & SWMR binary replays), replay.ts (headless runner,
+│   │               # Daily/Weekly challenges & competitive verifier), archiveEntry.ts, SoA state,
+│   │               # BFS Relay Pylon power, and Snapshot v6
 │   ├── render/     # PixiJS v8 renderer (3 pre-allocated ParticleContainers sharing 1 atlas,
 │   │               # exhaustive TILE_THEMES / BUILDING_THEMES / FX_THEMES, pulsing portals,
 │   │               # threat chevrons, hover + pending blueprint ghosts, FX ring pool, shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   └── DevHud.ts   # Accessible build hotbar, directional wave forecast HUD, placement & relay
-│                   # alert badges, co-op controls, Mute/Shake/Dev toggles, and 7-metric scorecard
-└── main.ts         # App lifecycle, RoomClient wiring, coalesceWorldDelta, RAF loop & HMR cleanup
+│                   # alert badges, co-op & replay controls, Mute/Shake/Dev toggles, 7-metric scorecard
+└── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
 ### Core Guarantees
@@ -75,6 +84,7 @@ src/
 - **Data-driven arena, combat juice & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second directional wave forecasts and flow-path threat chevrons, priority-budgeted combat FX (kill pops, breach sparks, Core-hit vignette, `"RELAY SEVERED!"` alerts, `trauma^2` camera shake), zero-asset procedural Web Audio synth SFX gated on live forward ticks, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), a 7-metric "One More Run" scorecard (`Retry Same Seed` / `New Seed` / `Rewind 15s & Retry` / `Continue Sandbox`), and exact `0->6000` Snapshot v6 round-trip parity.
 - **Fast rewind, late-join floor pinning & compact wire codecs:** Periodic Snapshot v6 checkpoints (hashing `seed` plus all 25 `SwarmSimConfig` fields, zero-allocation header inspection, and atomic ID/HP pre-validation before state mutation) plus pinned `minReplayableTick` floor snapshots and bounded LEB128/ZigZag varint command streams (`< 20 KB` for 2,000 commands, with `rulesFlags` blocking debug commands in competitive configurations) enable 100x+ rewind seeking and single-pack remote catch-up without intermediate render-frame packs.
 - **Hibernation-safe SQLite Durable Object co-op relay:** `RoomDO` authenticates WebSocket upgrades via `Sec-WebSocket-Protocol` and Web Crypto SHA-256 `timingSafeEqual` session tokens, stamps authoritative player slots `1..8` at ingress, drives 20 Hz ticks with an in-memory 50 ms metronome (zero 20 Hz `setAlarm()` calls) that clears immediately on pause, empty room, desync, or Victory/Defeat consensus for zero-idle-cost WebSocket Hibernation, pins disconnect Safe-Spots, corroborates designated-uploader Snapshot v6 `rootHash` values across peers (with automatic tick-0 replay fallback on mismatch), and executes majority-vote rewinds via synchronous `transactionSync` truncation (`0` copied rows) paired with a 2-tick client jitter buffer and instant pending blueprint ghosts.
+- **Compact `SWMR` binary replays, immutable headless sim archives & Daily/Weekly leaderboards:** Replays embed a SemVer-checked simulation version, 32-bit map seed, full 100-byte `SwarmSimConfig` header, `branchId`, `finalTick`, `claimedRootHash`, and flattened `0..finalTick` varint command stream (`~10–25 KB` per match). Pure `src/engine/sim/` + `src/game/sim/` modules bundle into standalone single-chunk `dist/sim/v<semver>.js` ES archives hosted with immutable caching on Workers Static Assets and R2 (strictly isolated from main-thread UI and renderers), while per-challenge SQLite `LeaderboardDO` instances enforce `createCompetitiveConfig()` (`rulesFlags === 0`), reject tampered tuning scalars or debug commands, verify `0..finalTick` `rootHash` and score headlessly, archive winning `.swmr` runs in R2 under content-addressed keys, and rank best scores atomically.
 
 ## Roadmap
 
@@ -91,4 +101,5 @@ src/
   - [x] Pre-relay hardening: Snapshot v6 (`25`-field config + seed hashing, 0-sim `inspectSnapshotHeader`, atomic Core/ID/zombie-HP pre-validation), 100-byte LE config & bounded LEB128/ZigZag varint command codecs (`< 20 KB` per 2,000 commands, competitive `rulesFlags`), pinned `minReplayableTick` floor snapshots, and `WorkerRuntime`/`WorkerHost` remote snapshot hydration & zero-copy `exportState` (Wave 3.0)
   - [x] Quantitative multi-archetype Monte Carlo balance tuning (`78.1%` combined-arms target on `80×80` & `128×128`, powered-only pylon flow targeting, and `32/32` Climax Core reachability invariants) (Wave 3.0b)
   - [x] Hybrid active-metronome `RoomDO`, SQLite command ledger, WebSocket hibernation, peer-corroborated headless rejoin catch-up, pending blueprint ghosts, and `transactionSync` truncate-on-rewind branching (Wave 3.1)
-- [ ] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles
+- [x] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles
+  - [x] `SWMR` binary replay export/import (`exportState` + Dev Drawer timeline controls), standalone single-chunk `dist/sim/v<semver>.js` headless ES archive builder (`--freeze` + Workers Static Assets & R2 immutable hosting), and deterministic Daily/Weekly `LeaderboardDO` competitive replay verifier (Wave 4.1)

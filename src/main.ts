@@ -6,8 +6,13 @@ import { RoomClient } from './game/net/roomClient.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
 import type { PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
+  decodeSwmrReplay,
+  inspectSwmrHeader,
+} from './game/sim/codec.ts';
+import {
   MATCH_STATUS_ACTIVE,
   PRESET_STANDARD,
+  SIM_VERSION,
   UNIT_KIND_BREAKER,
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
@@ -26,6 +31,7 @@ import type {
   SwarmSimConfig,
   SwarmWorldDelta,
 } from './game/sim/config.ts';
+import { exportSwmrReplayFromState } from './game/sim/replay.ts';
 import { DevHud } from './ui/DevHud.ts';
 
 const APP_CONFIG = {
@@ -69,6 +75,24 @@ function writeStoredRoomToken(roomId: string, token: string): void {
 function downloadJsonFile(filename: string, data: unknown): void {
   const blob = new Blob([JSON.stringify(data, null, 2)], {
     type: 'application/json',
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => {
+    URL.revokeObjectURL(objectUrl);
+  }, 1000);
+}
+
+function downloadBinaryFile(filename: string, bytes: Uint8Array): void {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], {
+    type: 'application/octet-stream',
   });
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -508,6 +532,86 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
           const msg = err instanceof Error ? err.message : String(err);
           hud.showError(msg);
         });
+    },
+    onExportReplay() {
+      hud.showError(null);
+      void host
+        .exportState({ includeCommands: true })
+        .then((exported) => {
+          const replayBytes = exportSwmrReplayFromState(exported);
+          downloadBinaryFile(
+            `pylonfall-replay-s${currentSeed}-t${exported.tick}.swmr`,
+            replayBytes,
+          );
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          hud.showError(msg);
+        });
+    },
+    onImportReplayBytes(bytes) {
+      hud.showError(null);
+      try {
+        const header = inspectSwmrHeader(bytes);
+        if (header.simVersion !== SIM_VERSION) {
+          hud.showError(
+            `Replay uses archived sim v${header.simVersion} (active UI is v${SIM_VERSION}); archived sim bundles run headlessly only`,
+          );
+          return;
+        }
+        const replay = decodeSwmrReplay(bytes);
+        if (roomClient.isActiveOrConnecting()) {
+          roomClient.disconnect();
+        }
+
+        currentPresetId = replay.config.presetId;
+        currentSeed = replay.seed >>> 0;
+        currentConfig = replay.config;
+        latestHud = createInitialHudTelemetry(currentConfig);
+        latestRootHash = 0;
+        pendingSeekTick = null;
+        pendingWorldDelta = null;
+
+        soundEngine.resetSession();
+        hud.setPlacementFeedback(null);
+        hud.resetMatchOverlay();
+        renderer.setSessionConfig(currentConfig);
+
+        host.init(currentSeed, currentConfig, {
+          clockMode: 'local',
+          paused: true,
+        });
+        if (replay.finalTick > 0) {
+          host.pushRemoteCatchup(0, [
+            {
+              tick: replay.finalTick,
+              commands: replay.commands,
+            },
+          ]);
+        }
+        void host
+          .exportState()
+          .then((exported) => {
+            if ((exported.hashes.root >>> 0) !== (replay.claimedRootHash >>> 0)) {
+              const actualHex = (exported.hashes.root >>> 0)
+                .toString(16)
+                .padStart(8, '0');
+              const claimedHex = (replay.claimedRootHash >>> 0)
+                .toString(16)
+                .padStart(8, '0');
+              hud.showError(
+                `Imported replay rootHash mismatch at tick ${replay.finalTick} (got 0x${actualHex}, claimed 0x${claimedHex})`,
+              );
+            }
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            hud.showError(msg);
+          });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        hud.showError(msg);
+      }
     },
   });
   hudRef = hud;

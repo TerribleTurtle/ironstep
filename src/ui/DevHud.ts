@@ -60,6 +60,8 @@ export interface DevHudCallbacks {
   readonly onLeaveCoopRoom?: () => void;
   readonly onApproveCoopRewind?: () => void;
   readonly onExportBugBundle?: () => void;
+  readonly onExportReplay?: () => void;
+  readonly onImportReplayBytes?: (bytes: Uint8Array) => void;
 }
 
 export interface DevHudSnapshot {
@@ -290,6 +292,8 @@ export class DevHud {
   private readonly seekInfoReadout: HTMLSpanElement;
   private readonly branchHereBtn: HTMLButtonElement;
   private readonly jumpLiveBtn: HTMLButtonElement;
+  private readonly exportReplayBtn: HTMLButtonElement;
+  private readonly importReplayBtn: HTMLButtonElement;
 
   private readonly coopRoomInput: HTMLInputElement;
   private readonly coopConnectBtn: HTMLButtonElement;
@@ -566,7 +570,24 @@ export class DevHud {
     );
     this.jumpLiveBtn.disabled = true;
 
-    scrubberRow.append(this.scrubber, this.branchHereBtn, this.jumpLiveBtn);
+    this.exportReplayBtn = createButton(
+      'Export Replay',
+      undefined,
+      'Download compact SWMR binary replay (0..currentTick)',
+    );
+    this.importReplayBtn = createButton(
+      'Import Replay',
+      undefined,
+      'Load a local same-version SWMR binary replay for timeline inspection',
+    );
+
+    scrubberRow.append(
+      this.scrubber,
+      this.branchHereBtn,
+      this.jumpLiveBtn,
+      this.exportReplayBtn,
+      this.importReplayBtn,
+    );
     timelineWrap.append(timelineHeader, scrubberRow);
 
     const coopWrap = createEl('div', 'pf-timeline-section');
@@ -1268,6 +1289,13 @@ export class DevHud {
     if (this.jumpLiveBtn.disabled !== jumpDisabled) {
       this.jumpLiveBtn.disabled = jumpDisabled;
     }
+    const exportDisabled = minTick > 0;
+    if (this.exportReplayBtn.disabled !== exportDisabled) {
+      this.exportReplayBtn.disabled = exportDisabled;
+    }
+    if (this.importReplayBtn.disabled !== isRemote) {
+      this.importReplayBtn.disabled = isRemote;
+    }
 
     if (coop !== undefined) {
       const activeOrConnecting =
@@ -1517,6 +1545,31 @@ export class DevHud {
       if (this.lastKnownTick < this.lastKnownMaxTick) {
         this.callbacks.onJumpLive();
       }
+    });
+
+    this.exportReplayBtn.addEventListener('click', () => {
+      this.callbacks.onExportReplay?.();
+    });
+
+    this.importReplayBtn.addEventListener('click', () => {
+      if (this.callbacks.onImportReplayBytes === undefined) {
+        return;
+      }
+      const picker = document.createElement('input');
+      picker.type = 'file';
+      picker.accept = '.swmr,application/octet-stream';
+      picker.addEventListener(
+        'change',
+        () => {
+          const file = picker.files?.[0];
+          if (file === undefined) return;
+          void file.arrayBuffer().then((buf) => {
+            this.callbacks.onImportReplayBytes?.(new Uint8Array(buf));
+          });
+        },
+        { once: true },
+      );
+      picker.click();
     });
 
     this.coopConnectBtn.addEventListener('click', () => {
