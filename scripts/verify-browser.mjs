@@ -7,12 +7,12 @@
  * invariants across DPR 1.0, 1.5, and 2.0, zoom, pan, dynamic resize, and rewind:
  *   1. Zero console errors, uncaught page exceptions, or >=400 network responses
  *   2. Core visibly centered at viewport center on startup across DPRs
- *   3. Swarm units visibly rendered on canvas (catches ParticleContainer upload bugs)
- *   4. Left-click places a wall at the EXACT clicked CSS coordinate (catches HiDPI drift)
- *   5. Right-click erases the wall at the EXACT clicked CSS coordinate
- *   6. Mouse-wheel zoom keeps the wall anchored directly under the cursor
- *   7. WASD pan + dynamic viewport resize preserve exact click-to-wall alignment
- *   8. Rewind scrubber visually removes placed walls and Branch Here bumps branchId
+ *   3. Wave 1 Calm 5:00 timer HUD, 8-button build hotbar & toggleable Dev telemetry drawer
+ *   4. All 3 enemy archetypes visibly rendered on canvas (catches ParticleContainer upload bugs)
+ *   5. Left-click places a wall and right-click erases it at the EXACT clicked CSS coordinate
+ *   6. Relay Pylon BFS power-link HUD/pixels, wheel-zoom cursor anchoring, WASD pan & resize
+ *   7. Rewind scrubber visually removes placed walls and Branch Here bumps branchId
+ *   8. Live turret fire/kills + emerald FX, followed by Core breach -> Defeat modal -> Play Again
  *
  * Usage:
  *   npm run test:browser
