@@ -8,15 +8,19 @@ import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   PLACEABLE_BUILDING_IDS,
-  PRESET_STANDARD,
-  PRESET_STRESS,
+  PRESET_DEFS,
+  PRESET_DISPLAY_ORDER,
+  TILE_DEFS,
+  TILE_ORE,
+  TILE_ORE_RICH,
   WAVE_PHASE_COUNT,
   formatMatchClock,
+  getNextWavePhaseStartTick,
   getTurretDef,
   getWavePhaseById,
   getWavePhaseForTick,
 } from '../game/sim/config.ts';
-import type { MatchStatus, PlaceableBuildingId } from '../game/sim/config.ts';
+import type { MatchStatus, PlaceableBuildingId, PresetId } from '../game/sim/config.ts';
 
 const HUD_CONFIG = {
   spawnBatchSmall: 1000,
@@ -237,8 +241,10 @@ export class DevHud {
 
   private readonly pauseBtn: HTMLButtonElement;
   private readonly stepBtn: HTMLButtonElement;
-  private readonly stdPresetBtn: HTMLButtonElement;
-  private readonly stressPresetBtn: HTMLButtonElement;
+  private readonly presetButtons: ReadonlyArray<{
+    readonly id: PresetId;
+    readonly btn: HTMLButtonElement;
+  }>;
   private readonly resetBtn: HTMLButtonElement;
   private readonly spawn1kBtn: HTMLButtonElement;
   private readonly spawn5kBtn: HTMLButtonElement;
@@ -313,7 +319,11 @@ export class DevHud {
       'pf-wave-timer',
       `0:00 / ${formatMatchClock(MATCH_CONFIG.durationTicks)}`,
     );
-    this.waveCountdownVal = createEl('span', 'pf-wave-countdown', 'Scout in 0:45');
+    this.waveCountdownVal = createEl(
+      'span',
+      'pf-wave-countdown',
+      `Scout in ${formatMatchClock(getNextWavePhaseStartTick(0))}`,
+    );
     waveHeader.append(this.waveBadge, this.waveTimerVal, this.waveCountdownVal);
 
     const waveProgress = createEl('div', 'pf-wave-progress');
@@ -400,22 +410,25 @@ export class DevHud {
     stepGroup.appendChild(this.stepBtn);
 
     const presetGroup = createEl('div', 'pf-btn-group');
-    this.stdPresetBtn = createButton(
-      '128×128 (8k)',
-      undefined,
-      'Standard preset: 128x128 map, 8,192 max units',
-    );
-    this.stressPresetBtn = createButton(
-      '192×192 (16k)',
-      undefined,
-      'Stress preset: 192x192 map, 16,384 max units',
-    );
+    const presetButtons: Array<{
+      readonly id: PresetId;
+      readonly btn: HTMLButtonElement;
+    }> = [];
+    for (let i = 0; i < PRESET_DISPLAY_ORDER.length; i++) {
+      const presetId = PRESET_DISPLAY_ORDER[i];
+      if (presetId === undefined) continue;
+      const presetDef = PRESET_DEFS[presetId];
+      const btn = createButton(presetDef.label, undefined, presetDef.title);
+      presetGroup.appendChild(btn);
+      presetButtons.push({ id: presetId, btn });
+    }
+    this.presetButtons = presetButtons;
     this.resetBtn = createButton(
       'New Seed',
       undefined,
       'Generate a fresh deterministic map seed',
     );
-    presetGroup.append(this.stdPresetBtn, this.stressPresetBtn, this.resetBtn);
+    presetGroup.appendChild(this.resetBtn);
 
     const spawnGroup = createEl('div', 'pf-btn-group');
     this.spawn1kBtn = createButton(
@@ -511,8 +524,12 @@ export class DevHud {
       if (id === undefined) continue;
       const def = BUILDING_DEFS[id];
       const theme = BUILDING_THEMES[id];
-      const oreHint = def.requiresOreTile ? ' (place on ore veins)' : '';
-      const incomeHint = def.incomePerSec > 0 ? ` · +${def.incomePerSec}/s` : '';
+      const oreHint = def.requiresOreTile ? ' (place on ore or rich ore veins)' : '';
+      const incomeHint = def.requiresOreTile
+        ? ` · +${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/+${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec}/s`
+        : def.incomePerSec > 0
+          ? ` · +${def.incomePerSec}/s`
+          : '';
       const rangeHint = def.relayRangeTiles > 0 ? ` · relay ${def.relayRangeTiles}` : '';
       const turretDef = getTurretDef(id);
       const turretHint =
@@ -841,16 +858,15 @@ export class DevHud {
       `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`,
     );
 
-    setAttrIfChanged(
-      this.stdPresetBtn,
-      'aria-pressed',
-      snapshot.presetId === PRESET_STANDARD ? 'true' : 'false',
-    );
-    setAttrIfChanged(
-      this.stressPresetBtn,
-      'aria-pressed',
-      snapshot.presetId === PRESET_STRESS ? 'true' : 'false',
-    );
+    for (let i = 0; i < this.presetButtons.length; i++) {
+      const entry = this.presetButtons[i];
+      if (entry === undefined) continue;
+      setAttrIfChanged(
+        entry.btn,
+        'aria-pressed',
+        snapshot.presetId === entry.id ? 'true' : 'false',
+      );
+    }
 
     const maxStr = String(maxTick);
     if (this.scrubber.max !== maxStr) {
@@ -963,12 +979,11 @@ export class DevHud {
     this.pauseBtn.addEventListener('click', () => this.callbacks.onTogglePause());
     this.devToggleBtn.addEventListener('click', () => this.toggleDevDrawer());
     this.stepBtn.addEventListener('click', () => this.callbacks.onStepOnce());
-    this.stdPresetBtn.addEventListener('click', () =>
-      this.callbacks.onSelectPreset(PRESET_STANDARD),
-    );
-    this.stressPresetBtn.addEventListener('click', () =>
-      this.callbacks.onSelectPreset(PRESET_STRESS),
-    );
+    for (let i = 0; i < this.presetButtons.length; i++) {
+      const entry = this.presetButtons[i];
+      if (entry === undefined) continue;
+      entry.btn.addEventListener('click', () => this.callbacks.onSelectPreset(entry.id));
+    }
     this.resetBtn.addEventListener('click', () => this.callbacks.onResetMap());
     this.spawn1kBtn.addEventListener('click', () =>
       this.callbacks.onSpawnUnits(HUD_CONFIG.spawnBatchSmall),

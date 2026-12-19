@@ -2,22 +2,20 @@ import { WorkerHost } from './engine/runtime/workerHost.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
 import type { PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
-  MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
   PRESET_STANDARD,
   UNIT_KIND_BREAKER,
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
-  WAVE_PHASE_COUNT,
+  coalesceWorldDelta,
   createClearUnitsCmd,
+  createInitialHudTelemetry,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
   createSpawnSwarmCmd,
-  getNextWavePhaseStartTick,
   getPresetConfig,
 } from './game/sim/config.ts';
 import type {
-  MatchStatus,
   PlaceableBuildingId,
   SwarmCommand,
   SwarmHudTelemetry,
@@ -102,23 +100,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let currentSeed: number = APP_CONFIG.defaultSeed;
   let currentConfig: SwarmSimConfig = getPresetConfig(currentPresetId);
 
-  let latestCredits = currentConfig.startingCredits;
-  let latestIncomePerSec = currentConfig.passiveIncomePerSec;
-  let latestCoreHp = currentConfig.coreMaxHp;
-  let latestCoreMaxHp = currentConfig.coreMaxHp;
-  let latestPoweredBuildings = 0;
-  let latestDrainingBuildings = 0;
-  let latestUnpoweredBuildings = 0;
-  let latestWallsBuilt = 0;
-  let latestWallsDestroyed = 0;
-  let latestTotalKilled = 0;
-  let latestWave = 1;
-  let latestWaveCount = WAVE_PHASE_COUNT;
-  let latestMatchStatus: MatchStatus = MATCH_STATUS_ACTIVE;
-  let latestMatchEndTick = 0;
-  let latestMatchDurationTicks: number = MATCH_CONFIG.durationTicks;
-  let latestNextWaveTick = getNextWavePhaseStartTick(0);
-  let latestNextBurstTick = 0;
+  let latestHud: SwarmHudTelemetry = createInitialHudTelemetry(currentConfig);
   let latestRootHash = 0;
 
   let pendingSeekTick: number | null = null;
@@ -143,42 +125,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       latestRootHash = frame.meta.hashes.root;
       const incomingDelta = frame.meta.worldDelta;
       if (incomingDelta !== null) {
-        if (
-          pendingWorldDelta !== null &&
-          pendingWorldDelta.tiles !== null &&
-          incomingDelta.tiles === null
-        ) {
-          pendingWorldDelta = {
-            ...incomingDelta,
-            tiles: pendingWorldDelta.tiles,
-            hasStructuralChange:
-              pendingWorldDelta.hasStructuralChange ||
-              incomingDelta.hasStructuralChange,
-          };
-        } else {
-          pendingWorldDelta = incomingDelta;
-        }
+        pendingWorldDelta = coalesceWorldDelta(pendingWorldDelta, incomingDelta);
       }
       const hudData = frame.meta.hud;
       if (hudData !== undefined) {
-        const prevStatus = latestMatchStatus;
-        latestCredits = hudData.credits;
-        latestIncomePerSec = hudData.incomePerSec;
-        latestCoreHp = hudData.coreHp;
-        latestCoreMaxHp = hudData.coreMaxHp;
-        latestPoweredBuildings = hudData.poweredBuildings;
-        latestDrainingBuildings = hudData.drainingBuildings;
-        latestUnpoweredBuildings = hudData.unpoweredBuildings;
-        latestWallsBuilt = hudData.wallsBuilt;
-        latestWallsDestroyed = hudData.wallsDestroyed;
-        latestTotalKilled = hudData.totalKilled;
-        latestWave = hudData.wave;
-        latestWaveCount = hudData.waveCount;
-        latestMatchStatus = hudData.matchStatus;
-        latestMatchEndTick = hudData.matchEndTick;
-        latestMatchDurationTicks = hudData.matchDurationTicks;
-        latestNextWaveTick = hudData.nextWaveTick;
-        latestNextBurstTick = hudData.nextBurstTick;
+        const prevStatus = latestHud.matchStatus;
+        latestHud = hudData;
 
         // Auto-pause cleanly on live transition into Victory or Defeat
         if (
@@ -234,23 +186,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     currentSeed = seed >>> 0;
     currentConfig = getPresetConfig(presetId);
 
-    latestCredits = currentConfig.startingCredits;
-    latestIncomePerSec = currentConfig.passiveIncomePerSec;
-    latestCoreHp = currentConfig.coreMaxHp;
-    latestCoreMaxHp = currentConfig.coreMaxHp;
-    latestPoweredBuildings = 0;
-    latestDrainingBuildings = 0;
-    latestUnpoweredBuildings = 0;
-    latestWallsBuilt = 0;
-    latestWallsDestroyed = 0;
-    latestTotalKilled = 0;
-    latestWave = 1;
-    latestWaveCount = WAVE_PHASE_COUNT;
-    latestMatchStatus = MATCH_STATUS_ACTIVE;
-    latestMatchEndTick = 0;
-    latestMatchDurationTicks = MATCH_CONFIG.durationTicks;
-    latestNextWaveTick = getNextWavePhaseStartTick(0);
-    latestNextBurstTick = 0;
+    latestHud = createInitialHudTelemetry(currentConfig);
     latestRootHash = 0;
     pendingSeekTick = null;
     pendingWorldDelta = null;
@@ -406,23 +342,23 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       seed: currentSeed,
       activeTool: renderer.getTool(),
       selectedBuildingId: renderer.getSelectedBuilding(),
-      credits: latestCredits,
-      incomePerSec: latestIncomePerSec,
-      coreHp: latestCoreHp,
-      coreMaxHp: latestCoreMaxHp,
-      poweredBuildings: latestPoweredBuildings,
-      drainingBuildings: latestDrainingBuildings,
-      unpoweredBuildings: latestUnpoweredBuildings,
-      wallsBuilt: latestWallsBuilt,
-      wallsDestroyed: latestWallsDestroyed,
-      totalKilled: latestTotalKilled,
-      wave: latestWave,
-      waveCount: latestWaveCount,
-      matchStatus: latestMatchStatus,
-      matchEndTick: latestMatchEndTick,
-      matchDurationTicks: latestMatchDurationTicks,
-      nextWaveTick: latestNextWaveTick,
-      nextBurstTick: latestNextBurstTick,
+      credits: latestHud.credits,
+      incomePerSec: latestHud.incomePerSec,
+      coreHp: latestHud.coreHp,
+      coreMaxHp: latestHud.coreMaxHp,
+      poweredBuildings: latestHud.poweredBuildings,
+      drainingBuildings: latestHud.drainingBuildings,
+      unpoweredBuildings: latestHud.unpoweredBuildings,
+      wallsBuilt: latestHud.wallsBuilt,
+      wallsDestroyed: latestHud.wallsDestroyed,
+      totalKilled: latestHud.totalKilled,
+      wave: latestHud.wave,
+      waveCount: latestHud.waveCount,
+      matchStatus: latestHud.matchStatus,
+      matchEndTick: latestHud.matchEndTick,
+      matchDurationTicks: latestHud.matchDurationTicks,
+      nextWaveTick: latestHud.nextWaveTick,
+      nextBurstTick: latestHud.nextBurstTick,
       rootHash: latestRootHash,
       telemetry: host.getTelemetry(),
     });

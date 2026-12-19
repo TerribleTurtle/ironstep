@@ -1,15 +1,11 @@
-import {
-  COST_IMPASSABLE,
-  COST_OPEN,
-  COST_ROUGH,
-  FlowField,
-} from '../../engine/sim/flowField.ts';
+import { FlowField } from '../../engine/sim/flowField.ts';
 import { Prng } from '../../engine/sim/prng.ts';
 import { SpatialGrid } from '../../engine/sim/spatialGrid.ts';
 import { FX_STRIDE_I32, Q10_SHIFT } from '../../engine/sim/types.ts';
 import {
   BUILDING_NONE,
   COMBAT_TUNING,
+  MAP_GEN_CONFIG,
   MATCH_STATUS_ACTIVE,
   POWER_STATE_DRAINING,
   POWER_STATE_NONE,
@@ -17,9 +13,9 @@ import {
   POWER_STATE_UNPOWERED,
   SIM_TUNING,
   TILE_CLIFF,
-  TILE_ROUGH,
   UNIT_FLAG_NONE,
   getBuildingDef,
+  getTileDef,
   validateSwarmConfig,
 } from './config.ts';
 import type { MatchStatus, SwarmSimConfig } from './config.ts';
@@ -78,6 +74,13 @@ export interface SwarmState {
   coreMaxHp: number;
   topologyDirty: boolean;
 
+  // Authoritative Spawn Portals (variable-length, serialized in Snapshot v5)
+  portalCount: number;
+  /** Flat pairs [px0, py0, px1, py1, ...] of Spawn Portal center tiles. */
+  portalCoords: Int32Array;
+  /** Per-portal cardinal front bitmask (N=1, E=2, S=4, W=8). */
+  portalFrontMask: Uint8Array;
+
   // Economy, wave director & match status counters
   credits: number;
   incomeAccumTicks: number;
@@ -91,6 +94,9 @@ export interface SwarmState {
   buildingsDestroyed: number;
   wallsBuilt: number;
   wallsDestroyed: number;
+  peakIncomePerSec: number;
+  coreDamageTaken: number;
+  pylonsLost: number;
 
   // Authoritative PRNG
   readonly prng: Prng;
@@ -179,6 +185,10 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     coreMaxHp: config.coreMaxHp | 0,
     topologyDirty: true,
 
+    portalCount: 0,
+    portalCoords: new Int32Array(MAP_GEN_CONFIG.maxPortals * 2),
+    portalFrontMask: new Uint8Array(MAP_GEN_CONFIG.maxPortals),
+
     credits: config.startingCredits | 0,
     incomeAccumTicks: 0,
     wave: 1,
@@ -191,6 +201,9 @@ export function createSwarmState(seed: number, config: SwarmSimConfig): SwarmSta
     buildingsDestroyed: 0,
     wallsBuilt: 0,
     wallsDestroyed: 0,
+    peakIncomePerSec: config.passiveIncomePerSec | 0,
+    coreDamageTaken: 0,
+    pylonsLost: 0,
 
     prng: new Prng(seed >>> 0),
 
@@ -231,8 +244,8 @@ export function inMapBounds(state: SwarmState, tx: number, ty: number): boolean 
 
 /** Check whether a tile blocks unit body movement (natural cliff or blocking building). */
 export function isSolidCell(state: SwarmState, cell: number): boolean {
-  const tile = state.tiles[cell] ?? TILE_CLIFF;
-  if (tile === TILE_CLIFF) return true;
+  const tileDef = getTileDef(state.tiles[cell] ?? TILE_CLIFF);
+  if (tileDef.blocksMovement) return true;
   const building = state.buildings[cell] ?? BUILDING_NONE;
   return getBuildingDef(building).blocksMovement;
 }
@@ -346,7 +359,7 @@ function growInt32Array(arr: Int32Array, minCapacity: number): Int32Array {
  * buildingConnected + buildingCapacitor without re-running BFS.
  */
 export function refreshPowerCounters(state: SwarmState): void {
-  const { buildings, buildingConnected, buildingCapacitor, buildingPowerState } = state;
+  const { tiles, buildings, buildingConnected, buildingCapacitor, buildingPowerState } = state;
   const nodeCells = state.powerNodeCells;
   const nodeCount = state.powerNodeCount;
 
@@ -359,19 +372,22 @@ export function refreshPowerCounters(state: SwarmState): void {
   for (let i = 0; i < nodeCount; i++) {
     const cell = nodeCells[i] ?? 0;
     const def = getBuildingDef(buildings[cell] ?? BUILDING_NONE);
+    const tileIncome = def.requiresOreTile
+      ? getTileDef(tiles[cell] ?? TILE_CLIFF).extractorIncomePerSec
+      : 0;
     if ((buildingConnected[cell] ?? 0) !== 0) {
       buildingPowerState[cell] = POWER_STATE_POWERED;
       powered++;
-      if (def.incomePerSec > 0) {
+      if (tileIncome > 0) {
         activeExtractors++;
-        extraIncome = (extraIncome + def.incomePerSec) | 0;
+        extraIncome = (extraIncome + tileIncome) | 0;
       }
     } else if ((buildingCapacitor[cell] ?? 0) > 0) {
       buildingPowerState[cell] = POWER_STATE_DRAINING;
       draining++;
-      if (def.incomePerSec > 0) {
+      if (tileIncome > 0) {
         activeExtractors++;
-        extraIncome = (extraIncome + def.incomePerSec) | 0;
+        extraIncome = (extraIncome + tileIncome) | 0;
       }
     } else {
       buildingPowerState[cell] = POWER_STATE_UNPOWERED;
@@ -498,10 +514,10 @@ export function rebuildFlowField(state: SwarmState): void {
   let pylonGoalCount = 0;
   for (let i = 0; i < size; i++) {
     const b = buildings[i] ?? BUILDING_NONE;
-    const t = tiles[i] ?? TILE_CLIFF;
+    const tileDef = getTileDef(tiles[i] ?? TILE_CLIFF);
 
-    if (t === TILE_CLIFF) {
-      costField[i] = COST_IMPASSABLE;
+    if (tileDef.blocksMovement) {
+      costField[i] = tileDef.flowCost;
     } else if (b !== BUILDING_NONE) {
       const def = getBuildingDef(b);
       costField[i] = def.flowCost;
@@ -510,10 +526,8 @@ export function rebuildFlowField(state: SwarmState): void {
       } else if (def.category === 'pylon') {
         pylonGoalCount++;
       }
-    } else if (t === TILE_ROUGH) {
-      costField[i] = COST_ROUGH;
     } else {
-      costField[i] = COST_OPEN;
+      costField[i] = tileDef.flowCost;
     }
   }
 

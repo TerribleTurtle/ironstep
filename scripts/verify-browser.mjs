@@ -149,6 +149,9 @@ const isUnitBreaker = ({ r, g, b }) => r >= 165 && g <= 65 && b <= 75 && r - g >
 const isUnitRunner = ({ r, g, b }) =>
   r >= 155 && b >= 165 && g <= 140 && r - g >= 45 && b - g >= 55;
 const isOpenTerrain = ({ r, g, b }) => r <= 36 && g <= 46 && b <= 58;
+const isRoughTerrain = ({ r, g, b }) =>
+  r >= 20 && r <= 82 && g >= 35 && g <= 112 && b >= 25 && b <= 92 && g > b && g > r;
+const isBuildableFloor = (px) => isOpenTerrain(px) || isRoughTerrain(px);
 
 function countPixelsNearCss(png, cssX, cssY, cssW, cssH, radiusCssPx, predicate) {
   const scaleX = png.width / cssW;
@@ -190,9 +193,9 @@ function countPixelsInBoxCss(png, x0, y0, x1, y1, cssW, cssH, predicate) {
   return matches;
 }
 
-function findOpenTerrainPoint(png, cssW, cssH, candidates) {
+function findOpenTerrainPoint(png, cssW, cssH, candidates, predicate = isOpenTerrain) {
   for (const pt of candidates) {
-    const res = countPixelsNearCss(png, pt.x, pt.y, cssW, cssH, 8, isOpenTerrain);
+    const res = countPixelsNearCss(png, pt.x, pt.y, cssW, cssH, 8, predicate);
     if (res.total > 0 && res.matches / res.total >= 0.92) {
       return pt;
     }
@@ -1063,39 +1066,74 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     await ensurePaused(cdp);
     const combatBasePng = await capturePng(cdp);
 
-    // Build a 6-hop Relay Pylon chain east from Core toward the eastern perimeter spawn ring
+    // Build a 4-hop Relay Pylon chain east from Core into the eastern canyon outer bowl
+    // (~11 tiles west of the East Spawn Portal so turrets engage approaching waves cleanly)
     await clickButtonByPrefix(cdp, '2: Relay Pylon');
     const centerX = Math.round(width * 0.5);
     const centerY = Math.round(height * 0.5);
-    const hopOffsets = [44, 88, 132, 176, 220, 264];
+    const hopOffsets = [44, 88, 132, 176];
+    const dyScanOffsets = [0, -10, 10, -20, 20, -32, 32, -44, 44, -56, 56, -64, 64];
+    let chainY = centerY;
+    let lastHop = { x: centerX, y: centerY };
     for (const dx of hopOffsets) {
-      const hopPt = findOpenTerrainPoint(combatBasePng, width, height, [
-        { x: centerX + dx, y: centerY },
-        { x: centerX + dx, y: centerY - 12 },
-        { x: centerX + dx, y: centerY + 12 },
-        { x: centerX + dx, y: centerY - 22 },
-        { x: centerX + dx, y: centerY + 22 },
-      ]);
-      assert(hopPt !== null, `Could not find open tile for Relay Pylon hop dx=${dx}`);
+      const hopCandidates = dyScanOffsets.map((dy) => ({
+        x: centerX + dx,
+        y: Math.max(120, Math.min(height - 130, chainY + dy)),
+      }));
+      const hopPt = findOpenTerrainPoint(
+        combatBasePng,
+        width,
+        height,
+        hopCandidates,
+        isBuildableFloor,
+      );
+      assert(hopPt !== null, `Could not find buildable canyon tile for Relay Pylon hop dx=${dx}`);
       await mouseClick(cdp, hopPt.x, hopPt.y, 'left');
+      chainY = hopPt.y;
+      lastHop = hopPt;
     }
 
     // Place a Pulse turret & Mortar turret at the end of the Relay Pylon chain
-    const pulsePt = findOpenTerrainPoint(combatBasePng, width, height, [
-      { x: centerX + 294, y: centerY - 10 },
-      { x: centerX + 290, y: centerY - 20 },
-      { x: centerX + 286, y: centerY + 14 },
-    ]);
-    assert(pulsePt !== null, 'Could not find open tile for Pulse turret');
+    const pulseCandidates = [];
+    for (const dxOff of [26, 18, 10, -14]) {
+      for (const dyOff of [-12, -22, 12, 22, -32, 32, 0]) {
+        pulseCandidates.push({
+          x: Math.min(width - 40, lastHop.x + dxOff),
+          y: Math.max(120, Math.min(height - 130, lastHop.y + dyOff)),
+        });
+      }
+    }
+    const pulsePt = findOpenTerrainPoint(
+      combatBasePng,
+      width,
+      height,
+      pulseCandidates,
+      isBuildableFloor,
+    );
+    assert(pulsePt !== null, 'Could not find buildable tile for Pulse turret');
     await clickButtonByPrefix(cdp, '4: Pulse');
     await mouseClick(cdp, pulsePt.x, pulsePt.y, 'left');
 
-    const mortarPt = findOpenTerrainPoint(combatBasePng, width, height, [
-      { x: centerX + 294, y: centerY + 12 },
-      { x: centerX + 290, y: centerY + 22 },
-      { x: centerX + 286, y: centerY - 18 },
-    ]);
-    assert(mortarPt !== null, 'Could not find open tile for Mortar turret');
+    const mortarCandidates = [];
+    for (const dxOff of [26, 18, 10, -14]) {
+      for (const dyOff of [14, 24, -14, -24, 34, -34]) {
+        const cand = {
+          x: Math.min(width - 40, lastHop.x + dxOff),
+          y: Math.max(120, Math.min(height - 130, lastHop.y + dyOff)),
+        };
+        if (Math.hypot(cand.x - pulsePt.x, cand.y - pulsePt.y) >= 14) {
+          mortarCandidates.push(cand);
+        }
+      }
+    }
+    const mortarPt = findOpenTerrainPoint(
+      combatBasePng,
+      width,
+      height,
+      mortarCandidates,
+      isBuildableFloor,
+    );
+    assert(mortarPt !== null, 'Could not find buildable tile for Mortar turret');
     await clickButtonByPrefix(cdp, '6: Mortar');
     await mouseClick(cdp, mortarPt.x, mortarPt.y, 'left');
 
@@ -1127,10 +1165,10 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
         const fxPng = await capturePng(cdp);
         maxPulseFxPx = countPixelsInBoxCss(
           fxPng,
-          centerX + 240,
-          centerY - 80,
-          Math.min(width - 20, centerX + 350),
-          centerY + 80,
+          Math.max(20, pulsePt.x - 60),
+          Math.max(100, pulsePt.y - 80),
+          Math.min(width - 20, pulsePt.x + 60),
+          Math.min(height - 100, pulsePt.y + 80),
           width,
           height,
           isPulseEmerald,

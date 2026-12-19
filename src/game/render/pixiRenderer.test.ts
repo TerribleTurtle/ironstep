@@ -22,6 +22,7 @@ import {
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
   FX_KIND_IDS,
+  TILE_IDS,
   UNIT_KIND_COUNT,
   UNIT_KIND_IDS,
 } from '../sim/config.ts';
@@ -36,10 +37,12 @@ import {
   BUILDING_THEMES,
   FX_THEMES,
   RENDER_TIMING,
+  TILE_THEMES,
   UNIT_ARCHETYPE_THEMES,
   UNIT_ATLAS_THEME,
   getBuildingTheme,
   getFxTheme,
+  getTileTheme,
   getUnitArchetypeTheme,
 } from './theme.ts';
 
@@ -314,6 +317,13 @@ describe('Theme registry & throttled building canvas upload guard', () => {
       expect(fxTheme).toBe(FX_THEMES[fxId]);
       expect(fxTheme.durationMs).toBeGreaterThan(0);
       expect(fxTheme.lineWidth).toBeGreaterThan(0);
+    }
+
+    for (const tileId of TILE_IDS) {
+      const tTheme = getTileTheme(tileId);
+      expect(tTheme).toBe(TILE_THEMES[tileId]);
+      expect(tTheme.baseFill).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(tTheme.accentFill).toMatch(/^#[0-9a-f]{6}$/i);
     }
   });
 

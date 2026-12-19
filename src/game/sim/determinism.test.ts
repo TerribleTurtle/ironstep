@@ -5,6 +5,7 @@ import { UNIT_STRIDE_BYTES, UNIT_STRIDE_I32 } from '../../engine/sim/types.ts';
 import {
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  LARGE_CONFIG,
   PRESET_STRESS,
   STANDARD_CONFIG,
   STRESS_CONFIG,
@@ -18,7 +19,7 @@ import {
   getPresetConfig,
 } from './config.ts';
 
-const SNAPSHOT_SCALAR_COUNT = 49 as const;
+const SNAPSHOT_SCALAR_COUNT = 54 as const;
 const SNAPSHOT_PRNG_SCALAR_INDEX = 45 as const;
 
 function getSnapshotOffsets(bytes: Uint8Array): {
@@ -244,7 +245,7 @@ describe('SwarmSim Day-1 determinism gate', () => {
 
   it('runs 5,000 units on 128x128 well under 50 ms/tick (target < 15 ms)', () => {
     const config: SwarmSimConfig = {
-      ...STANDARD_CONFIG,
+      ...LARGE_CONFIG,
       initialSwarmCount: 5000,
     };
     const sim = createSwarmSim();

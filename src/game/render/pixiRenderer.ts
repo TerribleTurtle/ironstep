@@ -33,9 +33,8 @@ import {
   PLACEABLE_BUILDING_IDS,
   POWER_STATE_DRAINING,
   POWER_STATE_UNPOWERED,
-  TILE_CLIFF,
-  TILE_ORE,
-  TILE_ROUGH,
+  STANDARD_CONFIG,
+  TILE_OPEN,
   UNIT_FLAG_SLOWED,
   UNIT_KIND_BREAKER,
   UNIT_KIND_COUNT,
@@ -43,6 +42,7 @@ import {
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
   getBuildingDef,
+  getTileDef,
   getTurretDef,
 } from '../sim/config.ts';
 import type {
@@ -64,12 +64,14 @@ import {
   OFF_SCREEN_COORD,
   POWER_OVERLAY_THEME,
   RENDER_TIMING,
-  TERRAIN_THEME,
+  TERRAIN_FRAME_THEME,
   TILE_PX,
+  TILE_THEMES,
   UNIT_ARCHETYPE_THEMES,
   UNIT_ATLAS_THEME,
   getBuildingTheme,
   getFxTheme,
+  getTileTheme,
   getUnitArchetypeTheme,
 } from './theme.ts';
 import type { BuildingPalette } from './theme.ts';
@@ -574,8 +576,8 @@ export class PixiSwarmRenderer
   private readonly int32ViewCache = new WeakMap<ArrayBuffer, Int32Array>();
   private readonly hotkeyToBuilding: ReadonlyMap<string, PlaceableBuildingId>;
 
-  private mapWidth = 128;
-  private mapHeight = 128;
+  private mapWidth = STANDARD_CONFIG.width;
+  private mapHeight = STANDARD_CONFIG.height;
   private lastAppliedWorldDelta: SwarmWorldDelta | null = null;
   private pendingBuildingsDelta: SwarmWorldDelta | null = null;
   private lastBuildingsUploadMs = -1;
@@ -587,8 +589,8 @@ export class PixiSwarmRenderer
   private buildingsUploadCount = 0;
   private powerLinksRedrawCount = 0;
 
-  private camX = 128 * TILE_PX * 0.5;
-  private camY = 128 * TILE_PX * 0.5;
+  private camX = STANDARD_CONFIG.width * TILE_PX * 0.5;
+  private camY = STANDARD_CONFIG.height * TILE_PX * 0.5;
   private zoom: number = CAMERA_THEME.defaultZoom;
   private hasAutoCentered = false;
 
@@ -1337,60 +1339,99 @@ export class PixiSwarmRenderer
     const pxW = width * TILE_PX;
     const pxH = height * TILE_PX;
 
-    ctx.fillStyle = TERRAIN_THEME.openOddFill;
+    const openTheme = TILE_THEMES[TILE_OPEN];
+    ctx.fillStyle = openTheme.baseFill;
     ctx.fillRect(0, 0, pxW, pxH);
-
-    const cliff = TERRAIN_THEME.cliff;
-    const ore = TERRAIN_THEME.ore;
-    const rough = TERRAIN_THEME.rough;
 
     for (let ty = 0; ty < height; ty++) {
       const py = ty * TILE_PX;
       const rowOff = ty * width;
       for (let tx = 0; tx < width; tx++) {
         const px = tx * TILE_PX;
-        const tile = tiles[rowOff + tx] ?? 0;
+        const tile = tiles[rowOff + tx] ?? TILE_OPEN;
+        const theme = getTileTheme(tile);
 
-        if (tile === TILE_CLIFF) {
-          ctx.fillStyle = cliff.baseFill;
-          ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = cliff.topHighlight;
-          ctx.fillRect(px + 1, py + 1, TILE_PX - 2, cliff.topHeightPx);
-          ctx.fillStyle = cliff.bottomShadow;
-          ctx.fillRect(
-            px,
-            py + TILE_PX - cliff.bottomHeightPx,
-            TILE_PX,
-            cliff.bottomHeightPx,
-          );
-        } else if (tile === TILE_ORE) {
-          ctx.fillStyle = ore.baseFill;
-          ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = ore.veinFill;
-          ctx.fillRect(
-            px + ore.veinInsetPx,
-            py + ore.veinInsetPx,
-            TILE_PX - ore.veinInsetPx * 2,
-            TILE_PX - ore.veinInsetPx * 2,
-          );
-          ctx.fillStyle = ore.glintFill;
-          ctx.fillRect(px + 5, py + 5, 4, 4);
-          ctx.fillRect(px + 9, py + 8, 3, 3);
-        } else if (tile === TILE_ROUGH) {
-          ctx.fillStyle = rough.baseFill;
-          ctx.fillRect(px, py, TILE_PX, TILE_PX);
-          ctx.fillStyle = rough.patchFill;
-          ctx.fillRect(px + 2, py + 2, 5, 4);
-          ctx.fillRect(px + 9, py + 9, 4, 4);
-        } else if (((tx + ty) & 1) === 0) {
-          ctx.fillStyle = TERRAIN_THEME.openEvenFill;
-          ctx.fillRect(px, py, TILE_PX, TILE_PX);
+        switch (theme.renderKind) {
+          case 'cliff': {
+            ctx.fillStyle = theme.baseFill;
+            ctx.fillRect(px, py, TILE_PX, TILE_PX);
+            ctx.fillStyle = theme.accentFill;
+            ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TERRAIN_FRAME_THEME.cliffTopHeightPx);
+            ctx.fillStyle = theme.highlightFill;
+            ctx.fillRect(
+              px,
+              py + TILE_PX - TERRAIN_FRAME_THEME.cliffBottomHeightPx,
+              TILE_PX,
+              TERRAIN_FRAME_THEME.cliffBottomHeightPx,
+            );
+            break;
+          }
+          case 'ore': {
+            const inset = TERRAIN_FRAME_THEME.oreVeinInsetPx;
+            ctx.fillStyle = theme.baseFill;
+            ctx.fillRect(px, py, TILE_PX, TILE_PX);
+            ctx.fillStyle = theme.accentFill;
+            ctx.fillRect(px + inset, py + inset, TILE_PX - inset * 2, TILE_PX - inset * 2);
+            ctx.fillStyle = theme.highlightFill;
+            ctx.fillRect(px + 5, py + 5, 4, 4);
+            ctx.fillRect(px + 9, py + 8, 3, 3);
+            break;
+          }
+          case 'ore_rich': {
+            const inset = TERRAIN_FRAME_THEME.richOreInsetPx;
+            ctx.fillStyle = theme.baseFill;
+            ctx.fillRect(px, py, TILE_PX, TILE_PX);
+            ctx.fillStyle = theme.altFill;
+            ctx.fillRect(px + inset, py + inset, TILE_PX - inset * 2, TILE_PX - inset * 2);
+            ctx.fillStyle = theme.accentFill;
+            ctx.fillRect(px + 4, py + 3, 4, 5);
+            ctx.fillRect(px + 8, py + 7, 5, 5);
+            ctx.fillStyle = theme.highlightFill;
+            ctx.fillRect(px + 5, py + 4, 3, 3);
+            ctx.fillRect(px + 9, py + 8, 3, 3);
+            break;
+          }
+          case 'rough': {
+            ctx.fillStyle = theme.baseFill;
+            ctx.fillRect(px, py, TILE_PX, TILE_PX);
+            ctx.fillStyle = theme.altFill;
+            ctx.fillRect(px + 1, py + 2, 6, 4);
+            ctx.fillRect(px + 8, py + 8, 6, 5);
+            ctx.fillStyle = theme.accentFill;
+            ctx.fillRect(px + 2, py + 10, 4, 3);
+            ctx.fillRect(px + 10, py + 3, 4, 3);
+            ctx.fillStyle = theme.highlightFill;
+            ctx.fillRect(px + 4, py + 4, 2, 2);
+            ctx.fillRect(px + 10, py + 10, 2, 2);
+            break;
+          }
+          case 'portal': {
+            const rim = TERRAIN_FRAME_THEME.portalRimInsetPx;
+            const core = TERRAIN_FRAME_THEME.portalCoreInsetPx;
+            ctx.fillStyle = theme.baseFill;
+            ctx.fillRect(px, py, TILE_PX, TILE_PX);
+            ctx.fillStyle = theme.altFill;
+            ctx.fillRect(px + rim, py + rim, TILE_PX - rim * 2, TILE_PX - rim * 2);
+            ctx.fillStyle = theme.accentFill;
+            ctx.fillRect(px + core - 1, py + core - 1, TILE_PX - (core - 1) * 2, TILE_PX - (core - 1) * 2);
+            ctx.fillStyle = theme.highlightFill;
+            ctx.fillRect(px + core + 1, py + core + 1, TILE_PX - (core + 1) * 2, TILE_PX - (core + 1) * 2);
+            break;
+          }
+          case 'open':
+          default: {
+            if (((tx + ty) & 1) === 0) {
+              ctx.fillStyle = theme.altFill;
+              ctx.fillRect(px, py, TILE_PX, TILE_PX);
+            }
+            break;
+          }
         }
       }
     }
 
-    ctx.strokeStyle = TERRAIN_THEME.borderStroke;
-    ctx.lineWidth = TERRAIN_THEME.borderWidth;
+    ctx.strokeStyle = TERRAIN_FRAME_THEME.borderStroke;
+    ctx.lineWidth = TERRAIN_FRAME_THEME.borderWidth;
     ctx.strokeRect(1, 1, pxW - 2, pxH - 2);
 
     this.terrainSource.update();
@@ -1512,10 +1553,11 @@ export class PixiSwarmRenderer
         : CURSOR_THEME.removeInvalidColor;
     } else {
       const placeDef = getBuildingDef(this.selectedBuildingId);
+      const tileDef = getTileDef(tile);
       const invalidTile =
-        tile === TILE_CLIFF ||
+        !tileDef.buildable ||
         bld !== BUILDING_NONE ||
-        (placeDef.requiresOreTile && tile !== TILE_ORE);
+        (placeDef.requiresOreTile && !tileDef.isOre);
       strokeColor = invalidTile
         ? CURSOR_THEME.placeInvalidColor
         : CURSOR_THEME.placeValidColor;

@@ -14,11 +14,17 @@ import {
   FX_KIND_LASER,
   FX_KIND_MORTAR,
   FX_KIND_PULSE,
+  TILE_CLIFF,
+  TILE_OPEN,
+  TILE_ORE,
+  TILE_ORE_RICH,
+  TILE_PORTAL,
+  TILE_ROUGH,
   UNIT_KIND_BREAKER,
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
 } from '../sim/config.ts';
-import type { BuildingId, FxKindId, UnitKindId } from '../sim/config.ts';
+import type { BuildingId, FxKindId, TileId, UnitKindId } from '../sim/config.ts';
 
 export const TILE_PX = 16 as const;
 export const OFF_SCREEN_COORD = -1_000_000 as const;
@@ -131,28 +137,96 @@ export function getUnitArchetypeTheme(kind: number): UnitArchetypeTheme {
   return UNIT_ARCHETYPE_THEME_BY_ID[kind] ?? UNIT_ARCHETYPE_THEMES[UNIT_KIND_SWARMER];
 }
 
-export const TERRAIN_THEME = {
-  openEvenFill: '#131b26',
-  openOddFill: '#101620',
+export type TileRenderKind =
+  | 'open'
+  | 'rough'
+  | 'ore'
+  | 'cliff'
+  | 'ore_rich'
+  | 'portal';
+
+export interface TileTheme {
+  readonly id: TileId;
+  readonly renderKind: TileRenderKind;
+  readonly baseFill: string;
+  readonly altFill: string;
+  readonly accentFill: string;
+  readonly highlightFill: string;
+}
+
+export const TILE_THEMES = {
+  [TILE_OPEN]: {
+    id: TILE_OPEN,
+    renderKind: 'open',
+    baseFill: '#101620',
+    altFill: '#131b26',
+    accentFill: '#131b26',
+    highlightFill: '#182230',
+  },
+  [TILE_ROUGH]: {
+    id: TILE_ROUGH,
+    renderKind: 'rough',
+    baseFill: '#1d2b23',
+    altFill: '#293c31',
+    accentFill: '#375041',
+    highlightFill: '#4a6855',
+  },
+  [TILE_ORE]: {
+    id: TILE_ORE,
+    renderKind: 'ore',
+    baseFill: '#18202c',
+    altFill: '#925e10',
+    accentFill: '#b47b19',
+    highlightFill: '#f5c451',
+  },
+  [TILE_CLIFF]: {
+    id: TILE_CLIFF,
+    renderKind: 'cliff',
+    baseFill: '#252f3f',
+    altFill: '#1b2330',
+    accentFill: '#38465d',
+    highlightFill: '#0c1118',
+  },
+  [TILE_ORE_RICH]: {
+    id: TILE_ORE_RICH,
+    renderKind: 'ore_rich',
+    baseFill: '#112430',
+    altFill: '#0e7490',
+    accentFill: '#22d3ee',
+    highlightFill: '#fde047',
+  },
+  [TILE_PORTAL]: {
+    id: TILE_PORTAL,
+    renderKind: 'portal',
+    baseFill: '#190a22',
+    altFill: '#4c1d95',
+    accentFill: '#a855f7',
+    highlightFill: '#f43f5e',
+  },
+} as const satisfies Record<TileId, TileTheme>;
+
+const TILE_THEME_BY_ID: readonly TileTheme[] = [
+  TILE_THEMES[TILE_OPEN],
+  TILE_THEMES[TILE_ROUGH],
+  TILE_THEMES[TILE_ORE],
+  TILE_THEMES[TILE_CLIFF],
+  TILE_THEMES[TILE_ORE_RICH],
+  TILE_THEMES[TILE_PORTAL],
+];
+
+export function getTileTheme(tileId: number): TileTheme {
+  return TILE_THEME_BY_ID[tileId] ?? TILE_THEMES[TILE_CLIFF];
+}
+
+export const TERRAIN_FRAME_THEME = {
   borderStroke: '#263549',
   borderWidth: 2,
-  cliff: {
-    baseFill: '#252f3f',
-    topHighlight: '#38465d',
-    bottomShadow: '#0c1118',
-    topHeightPx: 4,
-    bottomHeightPx: 3,
-  },
-  ore: {
-    baseFill: '#18202c',
-    veinFill: '#b47b19',
-    glintFill: '#f5c451',
-    veinInsetPx: 3,
-  },
-  rough: {
-    baseFill: '#18221e',
-    patchFill: '#23312b',
-  },
+  cliffTopHeightPx: 4,
+  cliffBottomHeightPx: 3,
+  oreVeinInsetPx: 3,
+  richOreInsetPx: 2,
+  portalRimInsetPx: 2,
+  portalCoreInsetPx: 5,
 } as const;
 
 export type BuildingShapeKind =

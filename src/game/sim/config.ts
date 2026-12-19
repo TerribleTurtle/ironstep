@@ -1,7 +1,9 @@
 import { mulQ10 } from '../../engine/sim/fixed.ts';
 import {
   COST_BUILDING,
+  COST_IMPASSABLE,
   COST_OPEN,
+  COST_ROUGH,
   COST_WALL,
 } from '../../engine/sim/flowField.ts';
 import { Q10_SCALE, SIM_TICK_HZ } from '../../engine/sim/types.ts';
@@ -10,12 +12,164 @@ import type { BaseSimCommand, BaseSimConfig } from '../../engine/sim/types.ts';
 export const SIM_VERSION = '0.2.0' as const;
 
 export const PRESET_STANDARD = 0 as const;
+/** Preserved stable wire ID for 192x192 stress preset. */
 export const PRESET_STRESS = 1 as const;
+export const PRESET_LARGE = 2 as const;
+
+export type PresetId =
+  | typeof PRESET_STANDARD
+  | typeof PRESET_STRESS
+  | typeof PRESET_LARGE;
+
+export const MAP_LAYOUT_CANYON = 0 as const;
+export const MAP_LAYOUT_OPEN = 1 as const;
+
+export type MapLayoutId = typeof MAP_LAYOUT_CANYON | typeof MAP_LAYOUT_OPEN;
+
+export interface MapLayoutDef {
+  readonly id: MapLayoutId;
+  readonly key: 'canyon' | 'open';
+  readonly label: string;
+}
+
+export const MAP_LAYOUT_DEFS = {
+  [MAP_LAYOUT_CANYON]: {
+    id: MAP_LAYOUT_CANYON,
+    key: 'canyon',
+    label: 'Sculpted Canyon',
+  },
+  [MAP_LAYOUT_OPEN]: {
+    id: MAP_LAYOUT_OPEN,
+    key: 'open',
+    label: 'Open Basin',
+  },
+} as const satisfies Record<MapLayoutId, MapLayoutDef>;
+
+export const MAP_LAYOUT_IDS = [
+  MAP_LAYOUT_CANYON,
+  MAP_LAYOUT_OPEN,
+] as const satisfies readonly MapLayoutId[];
 
 export const TILE_OPEN = 0 as const;
 export const TILE_ROUGH = 1 as const;
 export const TILE_ORE = 2 as const;
 export const TILE_CLIFF = 3 as const;
+export const TILE_ORE_RICH = 4 as const;
+export const TILE_PORTAL = 5 as const;
+
+export type TileId =
+  | typeof TILE_OPEN
+  | typeof TILE_ROUGH
+  | typeof TILE_ORE
+  | typeof TILE_CLIFF
+  | typeof TILE_ORE_RICH
+  | typeof TILE_PORTAL;
+
+export const TILE_IDS = [
+  TILE_OPEN,
+  TILE_ROUGH,
+  TILE_ORE,
+  TILE_CLIFF,
+  TILE_ORE_RICH,
+  TILE_PORTAL,
+] as const satisfies readonly TileId[];
+
+export interface TileDef {
+  readonly id: TileId;
+  readonly key: 'open' | 'rough' | 'ore' | 'cliff' | 'ore_rich' | 'portal';
+  readonly label: string;
+  /** Flow-field traversal cost (255 = impassable). */
+  readonly flowCost: number;
+  /** Q10 movement speed multiplier (1024 = 100%, 717 ≈ 70%, 0 = impassable). */
+  readonly moveSpeedScaleQ10: number;
+  /** Extractor credits/sec generated when an operational Extractor sits on this tile. */
+  readonly extractorIncomePerSec: number;
+  readonly buildable: boolean;
+  readonly blocksMovement: boolean;
+  readonly isOre: boolean;
+}
+
+export const TILE_DEFS = {
+  [TILE_OPEN]: {
+    id: TILE_OPEN,
+    key: 'open',
+    label: 'Open Ground',
+    flowCost: COST_OPEN,
+    moveSpeedScaleQ10: Q10_SCALE,
+    extractorIncomePerSec: 0,
+    buildable: true,
+    blocksMovement: false,
+    isOre: false,
+  },
+  [TILE_ROUGH]: {
+    id: TILE_ROUGH,
+    key: 'rough',
+    label: 'Rough Ground',
+    flowCost: COST_ROUGH,
+    moveSpeedScaleQ10: 717,
+    extractorIncomePerSec: 0,
+    buildable: true,
+    blocksMovement: false,
+    isOre: false,
+  },
+  [TILE_ORE]: {
+    id: TILE_ORE,
+    key: 'ore',
+    label: 'Ore Vein',
+    flowCost: COST_OPEN,
+    moveSpeedScaleQ10: Q10_SCALE,
+    extractorIncomePerSec: 6,
+    buildable: true,
+    blocksMovement: false,
+    isOre: true,
+  },
+  [TILE_CLIFF]: {
+    id: TILE_CLIFF,
+    key: 'cliff',
+    label: 'Cliff',
+    flowCost: COST_IMPASSABLE,
+    moveSpeedScaleQ10: 0,
+    extractorIncomePerSec: 0,
+    buildable: false,
+    blocksMovement: true,
+    isOre: false,
+  },
+  [TILE_ORE_RICH]: {
+    id: TILE_ORE_RICH,
+    key: 'ore_rich',
+    label: 'Rich Ore Vein',
+    flowCost: COST_OPEN,
+    moveSpeedScaleQ10: Q10_SCALE,
+    extractorIncomePerSec: 10,
+    buildable: true,
+    blocksMovement: false,
+    isOre: true,
+  },
+  [TILE_PORTAL]: {
+    id: TILE_PORTAL,
+    key: 'portal',
+    label: 'Spawn Portal',
+    flowCost: COST_OPEN,
+    moveSpeedScaleQ10: Q10_SCALE,
+    extractorIncomePerSec: 0,
+    buildable: false,
+    blocksMovement: false,
+    isOre: false,
+  },
+} as const satisfies Record<TileId, TileDef>;
+
+export const TILE_DEF_BY_ID: readonly TileDef[] = [
+  TILE_DEFS[TILE_OPEN],
+  TILE_DEFS[TILE_ROUGH],
+  TILE_DEFS[TILE_ORE],
+  TILE_DEFS[TILE_CLIFF],
+  TILE_DEFS[TILE_ORE_RICH],
+  TILE_DEFS[TILE_PORTAL],
+];
+
+export function getTileDef(tileId: number): TileDef {
+  return TILE_DEF_BY_ID[tileId] ?? TILE_DEFS[TILE_CLIFF];
+}
 
 export const BUILDING_NONE = 0 as const;
 export const BUILDING_CORE = 1 as const;
@@ -274,7 +428,7 @@ export const BUILDING_DEFS = {
     isTurret: false,
     relayRangeTiles: 0,
     capacitorTicks: 60,
-    incomePerSec: 6,
+    incomePerSec: TILE_DEFS[TILE_ORE].extractorIncomePerSec,
   },
   [BUILDING_TURRET_PULSE]: {
     id: BUILDING_TURRET_PULSE,
@@ -726,6 +880,7 @@ export function getUnitAttackCooldownTicks(config: SwarmSimConfig, kind: number)
 }
 
 export const MAP_GEN_CONFIG = {
+  // Open-basin layout parameters
   coreSafeRadiusPadding: 8,
   edgeMargin: 4,
   roughTileDivisor: 512,
@@ -749,6 +904,49 @@ export const MAP_GEN_CONFIG = {
   oreEdgePadding: 2,
   oreCoreMinDistPadding: 3,
   oreVeinSpan: 1,
+
+  // Sculpted canyon layout parameters (scaled proportionally from 80x80 base)
+  canyonBaseDimension: 80,
+  canyonLargeBorderThreshold: 112,
+  canyonBorderMin: 2,
+  canyonBorderMax: 3,
+  canyonPortalInsetPadding: 2,
+  canyonPortalPadHalf: 1,
+  canyonPortalRoomRadius: 4,
+  canyonPlazaBasePadding: 6,
+  canyonPlazaScaleDivisor: 24,
+  canyonPlazaMaxPadding: 10,
+  canyonLaneCount: 4,
+  canyonLatOffsetNum: 3,
+  canyonLatOffsetDen: 10,
+  canyonLatOffsetMin: 2,
+  canyonLatOffsetMax: 24,
+  canyonLatMinRatioDen: 10,
+  canyonLatMinFloor: 1,
+  canyonLatMinCeil: 8,
+  canyonBowlProgressNum: 38,
+  canyonBowlProgressDen: 100,
+  canyonChokeProgressNum: 68,
+  canyonChokeProgressDen: 100,
+  canyonChokeWidthMinBase: 4,
+  canyonChokeWidthMaxBase: 7,
+  canyonBowlWidthMinBase: 8,
+  canyonBowlWidthMaxBase: 11,
+  canyonRoughBandHalfLen: 2,
+  canyonRoughSweepExtra: 4,
+  canyonFallbackCorridorWidth: 4,
+  starterOreVeinCount: 2,
+  starterOreTilesPerVein: 2,
+  starterOreTotalCap: 4,
+  starterOreMinDist: 6,
+  starterOreMaxDist: 10,
+  starterOreFallbackDist: 7,
+  richOrePocketMin: 4,
+  richOrePocketMax: 6,
+  richOreMinSpanPct: 40,
+  richOreMaxSpanPct: 70,
+  richOreVeinSpan: 1,
+  maxPortals: 16,
 } as const;
 
 export const SPAWN_CONFIG = {
@@ -758,8 +956,21 @@ export const SPAWN_CONFIG = {
   perimeterDepthMax: 2,
   perimeterEdgeMargin: 2,
   clusterSpreadTiles: 3,
+  portalSpawnSpreadTiles: 2,
+  portalLargeBatchThreshold: 500,
+  portalLargeBatchSpreadTiles: 4,
   tileJitterMinQ10: -256,
   tileJitterMaxQ10: 255,
+} as const;
+
+export const PORTAL_FRONT_MASK_NORTH = 1 as const;
+export const PORTAL_FRONT_MASK_EAST = 2 as const;
+export const PORTAL_FRONT_MASK_SOUTH = 4 as const;
+export const PORTAL_FRONT_MASK_WEST = 8 as const;
+
+export const TELEGRAPH_CONFIG = {
+  /** Pre-burst directional telegraph lead window (15 s * 20 Hz = 300 ticks). */
+  leadTicks: 15 * SIM_TICK_HZ,
 } as const;
 
 export const SPAWN_FRONT_ALL = 0 as const;
@@ -789,6 +1000,21 @@ export const SPAWN_FRONT_EDGES = {
   [SPAWN_FRONT_EAST_WEST]: [1, 3],
   [SPAWN_FRONT_NORTH_SOUTH]: [0, 2],
 } as const satisfies Record<SpawnFrontId, readonly number[]>;
+
+/** Portal bitmask (N=1, E=2, S=4, W=8) matching each spawn front. */
+export const SPAWN_FRONT_PORTAL_MASKS = {
+  [SPAWN_FRONT_ALL]:
+    PORTAL_FRONT_MASK_NORTH |
+    PORTAL_FRONT_MASK_EAST |
+    PORTAL_FRONT_MASK_SOUTH |
+    PORTAL_FRONT_MASK_WEST,
+  [SPAWN_FRONT_NORTH]: PORTAL_FRONT_MASK_NORTH,
+  [SPAWN_FRONT_EAST]: PORTAL_FRONT_MASK_EAST,
+  [SPAWN_FRONT_SOUTH]: PORTAL_FRONT_MASK_SOUTH,
+  [SPAWN_FRONT_WEST]: PORTAL_FRONT_MASK_WEST,
+  [SPAWN_FRONT_EAST_WEST]: PORTAL_FRONT_MASK_EAST | PORTAL_FRONT_MASK_WEST,
+  [SPAWN_FRONT_NORTH_SOUTH]: PORTAL_FRONT_MASK_NORTH | PORTAL_FRONT_MASK_SOUTH,
+} as const satisfies Record<SpawnFrontId, number>;
 
 export const MATCH_STATUS_ACTIVE = 0 as const;
 export const MATCH_STATUS_VICTORY = 1 as const;
@@ -835,64 +1061,61 @@ export interface WavePhaseDef {
 
 /**
  * Declarative 5-minute (6,000-tick @ 20 Hz) wave schedule:
- *   0:00-0:45 Calm            -> build economy, relay pylons, and opening defenses
- *   0:45-2:15 Scout           -> escalating perimeter probes across rotating fronts
- *   2:15-3:45 Armored         -> heavy Armored Wall-Breakers pushing perimeter choke points
+ *   0:00-0:30 Calm            -> build starter Extractors, Relay Pylons, and opening choke defense
+ *   0:30-2:00 Scout           -> pure-Swarmer opener then escalating probes with Pylon Runners
+ *   2:00-3:45 Armored         -> heavy Armored Wall-Breakers pushing canyon choke points
  *   3:45-4:30 Two-Front Probe -> dual opposite-front Runner + Swarmer strikes testing relays
- *   4:30-5:00 Climax          -> all-front mega-swarm surge to the 5:00 victory line
+ *   4:30-5:00 Climax          -> front-loaded Breakers (5400/5550) + fast 5700 finale surge to 5:00
  */
 export const WAVE_PHASE_DEFS = [
   {
     id: 1,
     key: 'calm',
     label: 'Calm',
-    summary: 'Build Extractors, Relay Pylons, and opening defenses.',
+    summary: 'Build Extractors, Relay Pylons, and opening choke defenses.',
     startTick: 0,
-    endTick: 900,
+    endTick: 600,
     bursts: [],
   },
   {
     id: 2,
     key: 'scout',
     label: 'Scout',
-    summary: 'Swarmers and fast Runners probing rotating perimeter edges.',
-    startTick: 900,
-    endTick: 2700,
+    summary: 'Swarmers followed by fast Pylon Runners probing rotating portals.',
+    startTick: 600,
+    endTick: 2400,
     bursts: [
       {
         phaseId: 2,
-        triggerTick: 900,
+        triggerTick: 600,
         front: SPAWN_FRONT_NORTH,
-        groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 36 },
-          { unitKind: UNIT_KIND_RUNNER, count: 6 },
-        ],
+        groups: [{ unitKind: UNIT_KIND_SWARMER, count: 32 }],
       },
       {
         phaseId: 2,
-        triggerTick: 1350,
+        triggerTick: 1050,
         front: SPAWN_FRONT_EAST,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 48 },
-          { unitKind: UNIT_KIND_RUNNER, count: 10 },
+          { unitKind: UNIT_KIND_SWARMER, count: 44 },
+          { unitKind: UNIT_KIND_RUNNER, count: 8 },
         ],
       },
       {
         phaseId: 2,
-        triggerTick: 1800,
+        triggerTick: 1500,
         front: SPAWN_FRONT_SOUTH,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 64 },
+          { unitKind: UNIT_KIND_SWARMER, count: 58 },
           { unitKind: UNIT_KIND_BREAKER, count: 6 },
           { unitKind: UNIT_KIND_RUNNER, count: 12 },
         ],
       },
       {
         phaseId: 2,
-        triggerTick: 2250,
+        triggerTick: 1950,
         front: SPAWN_FRONT_WEST,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 80 },
+          { unitKind: UNIT_KIND_SWARMER, count: 72 },
           { unitKind: UNIT_KIND_BREAKER, count: 10 },
           { unitKind: UNIT_KIND_RUNNER, count: 16 },
         ],
@@ -903,13 +1126,13 @@ export const WAVE_PHASE_DEFS = [
     id: 3,
     key: 'armored',
     label: 'Armored',
-    summary: 'Armored Wall-Breakers pushing perimeter fortifications.',
-    startTick: 2700,
+    summary: 'Armored Wall-Breakers pushing canyon fortifications.',
+    startTick: 2400,
     endTick: 4500,
     bursts: [
       {
         phaseId: 3,
-        triggerTick: 2700,
+        triggerTick: 2400,
         front: SPAWN_FRONT_NORTH,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 70 },
@@ -919,7 +1142,7 @@ export const WAVE_PHASE_DEFS = [
       },
       {
         phaseId: 3,
-        triggerTick: 3150,
+        triggerTick: 2925,
         front: SPAWN_FRONT_WEST,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 90 },
@@ -929,7 +1152,7 @@ export const WAVE_PHASE_DEFS = [
       },
       {
         phaseId: 3,
-        triggerTick: 3600,
+        triggerTick: 3450,
         front: SPAWN_FRONT_SOUTH,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 110 },
@@ -939,7 +1162,7 @@ export const WAVE_PHASE_DEFS = [
       },
       {
         phaseId: 3,
-        triggerTick: 4050,
+        triggerTick: 3975,
         front: SPAWN_FRONT_EAST,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 120 },
@@ -1002,39 +1225,28 @@ export const WAVE_PHASE_DEFS = [
         triggerTick: 5400,
         front: SPAWN_FRONT_ALL,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 320 },
-          { unitKind: UNIT_KIND_BREAKER, count: 64 },
-          { unitKind: UNIT_KIND_RUNNER, count: 96 },
+          { unitKind: UNIT_KIND_SWARMER, count: 180 },
+          { unitKind: UNIT_KIND_BREAKER, count: 44 },
+          { unitKind: UNIT_KIND_RUNNER, count: 64 },
         ],
       },
       {
         phaseId: 5,
-        triggerTick: 5600,
+        triggerTick: 5550,
         front: SPAWN_FRONT_ALL,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 420 },
-          { unitKind: UNIT_KIND_BREAKER, count: 80 },
-          { unitKind: UNIT_KIND_RUNNER, count: 110 },
-        ],
-      },
-      {
-        phaseId: 5,
-        triggerTick: 5800,
-        front: SPAWN_FRONT_ALL,
-        groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 560 },
-          { unitKind: UNIT_KIND_BREAKER, count: 100 },
-          { unitKind: UNIT_KIND_RUNNER, count: 140 },
-        ],
-      },
-      {
-        phaseId: 5,
-        triggerTick: 5920,
-        front: SPAWN_FRONT_ALL,
-        groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 360 },
-          { unitKind: UNIT_KIND_BREAKER, count: 60 },
+          { unitKind: UNIT_KIND_SWARMER, count: 220 },
+          { unitKind: UNIT_KIND_BREAKER, count: 56 },
           { unitKind: UNIT_KIND_RUNNER, count: 80 },
+        ],
+      },
+      {
+        phaseId: 5,
+        triggerTick: 5700,
+        front: SPAWN_FRONT_ALL,
+        groups: [
+          { unitKind: UNIT_KIND_SWARMER, count: 300 },
+          { unitKind: UNIT_KIND_RUNNER, count: 100 },
         ],
       },
     ],
@@ -1138,6 +1350,8 @@ export interface SwarmSimConfig extends BaseSimConfig {
   readonly initialSwarmCount: number;
   /** Whether the 5-minute deterministic Wave Director spawns waves and checks 5:00 victory. */
   readonly waveDirectorEnabled: boolean;
+  /** Pluggable deterministic map layout identifier (0 = Canyon, 1 = Open Basin). */
+  readonly mapLayoutId: MapLayoutId;
 }
 
 export interface SwarmCommand extends BaseSimCommand {
@@ -1171,12 +1385,48 @@ export interface SwarmHudTelemetry {
   readonly matchDurationTicks: number;
   readonly nextWaveTick: number;
   readonly nextBurstTick: number;
+  /** Index into WAVE_SPAWN_BURSTS for the next scheduled burst, or -1 if none. */
+  readonly nextBurstIndex: number;
   readonly totalSpawned: number;
   readonly totalKilled: number;
   readonly buildingsBuilt: number;
   readonly buildingsDestroyed: number;
   readonly wallsBuilt: number;
   readonly wallsDestroyed: number;
+  readonly peakIncomePerSec: number;
+  readonly coreDamageTaken: number;
+  readonly pylonsLost: number;
+}
+
+export function createInitialHudTelemetry(config: SwarmSimConfig): SwarmHudTelemetry {
+  const hasBurst = config.waveDirectorEnabled && WAVE_SPAWN_BURSTS.length > 0;
+  return {
+    credits: config.startingCredits,
+    incomePerSec: config.passiveIncomePerSec,
+    coreHp: config.coreMaxHp,
+    coreMaxHp: config.coreMaxHp,
+    poweredBuildings: 0,
+    drainingBuildings: 0,
+    unpoweredBuildings: 0,
+    activeExtractors: 0,
+    wave: 1,
+    waveCount: WAVE_PHASE_COUNT,
+    matchStatus: MATCH_STATUS_ACTIVE,
+    matchEndTick: 0,
+    matchDurationTicks: MATCH_CONFIG.durationTicks,
+    nextWaveTick: getNextWavePhaseStartTick(0),
+    nextBurstTick: hasBurst ? (WAVE_SPAWN_BURSTS[0]?.triggerTick ?? 0) : 0,
+    nextBurstIndex: hasBurst ? 0 : -1,
+    totalSpawned: 0,
+    totalKilled: 0,
+    buildingsBuilt: 0,
+    buildingsDestroyed: 0,
+    wallsBuilt: 0,
+    wallsDestroyed: 0,
+    peakIncomePerSec: config.passiveIncomePerSec,
+    coreDamageTaken: 0,
+    pylonsLost: 0,
+  };
 }
 
 /**
@@ -1197,8 +1447,54 @@ export interface SwarmWorldDelta {
   readonly buildingCapacitor: Uint16Array;
   /** Flat pairs [fromCell0, toCell0, ...] of active BFS relay power links. */
   readonly powerLinks: Int32Array;
+  /** Compact flat pairs [px0, py0, ...] of active Spawn Portals (always present). */
+  readonly portalCoords: Int32Array;
+  /** Optional structural-only portal-to-Core flow paths preserved across damage deltas. */
+  readonly portalPaths?: Int32Array | null;
   readonly coreHp: number;
   readonly coreMaxHp: number;
+}
+
+/**
+ * Coalesce consecutive worker world deltas that arrive before the next RAF render
+ * so static `tiles`, structural `portalPaths`, and `hasStructuralChange` never drop.
+ */
+export function coalesceWorldDelta(
+  prev: SwarmWorldDelta | null,
+  next: SwarmWorldDelta,
+): SwarmWorldDelta {
+  if (prev === null) {
+    return next;
+  }
+  const sameTerrain =
+    prev.width === next.width &&
+    prev.height === next.height &&
+    prev.terrainVersion === next.terrainVersion;
+  if (!sameTerrain) {
+    return next;
+  }
+
+  const preserveTiles = prev.tiles !== null && next.tiles === null;
+  const preservePortalPaths =
+    prev.portalPaths !== undefined &&
+    prev.portalPaths !== null &&
+    (next.portalPaths === undefined || next.portalPaths === null);
+  const mergedStructural = prev.hasStructuralChange || next.hasStructuralChange;
+
+  if (
+    !preserveTiles &&
+    !preservePortalPaths &&
+    mergedStructural === next.hasStructuralChange
+  ) {
+    return next;
+  }
+
+  return {
+    ...next,
+    hasStructuralChange: mergedStructural,
+    tiles: preserveTiles ? prev.tiles : next.tiles,
+    ...(preservePortalPaths ? { portalPaths: prev.portalPaths } : {}),
+  };
 }
 
 export function getBuildingBuildCost(config: SwarmSimConfig, id: BuildingId): number {
@@ -1244,13 +1540,22 @@ const SHARED_SANDBOX_DEFAULTS = {
   unitCollisionRadiusQ10: 256,
   initialSwarmCount: 0,
   waveDirectorEnabled: true,
+  mapLayoutId: MAP_LAYOUT_CANYON,
 } as const;
 
 export const STANDARD_CONFIG: SwarmSimConfig = Object.freeze({
+  width: 80,
+  height: 80,
+  maxUnits: 8192,
+  presetId: PRESET_STANDARD,
+  ...SHARED_SANDBOX_DEFAULTS,
+});
+
+export const LARGE_CONFIG: SwarmSimConfig = Object.freeze({
   width: 128,
   height: 128,
   maxUnits: 8192,
-  presetId: PRESET_STANDARD,
+  presetId: PRESET_LARGE,
   ...SHARED_SANDBOX_DEFAULTS,
 });
 
@@ -1262,11 +1567,48 @@ export const STRESS_CONFIG: SwarmSimConfig = Object.freeze({
   ...SHARED_SANDBOX_DEFAULTS,
 });
 
+export interface PresetDef {
+  readonly id: PresetId;
+  readonly label: string;
+  readonly title: string;
+  readonly config: SwarmSimConfig;
+}
+
+export const PRESET_DEFS = {
+  [PRESET_STANDARD]: {
+    id: PRESET_STANDARD,
+    label: '80×80 (8k)',
+    title: 'Standard Canyon preset: 80x80 map, 8,192 max units',
+    config: STANDARD_CONFIG,
+  },
+  [PRESET_STRESS]: {
+    id: PRESET_STRESS,
+    label: '192×192 (16k)',
+    title: 'Stress Canyon preset: 192x192 map, 16,384 max units',
+    config: STRESS_CONFIG,
+  },
+  [PRESET_LARGE]: {
+    id: PRESET_LARGE,
+    label: '128×128 (8k)',
+    title: 'Large Canyon preset: 128x128 map, 8,192 max units',
+    config: LARGE_CONFIG,
+  },
+} as const satisfies Record<PresetId, PresetDef>;
+
+export const PRESET_DISPLAY_ORDER = [
+  PRESET_STANDARD,
+  PRESET_LARGE,
+  PRESET_STRESS,
+] as const satisfies readonly PresetId[];
+
+const PRESET_DEF_BY_ID: readonly PresetDef[] = [
+  PRESET_DEFS[PRESET_STANDARD],
+  PRESET_DEFS[PRESET_STRESS],
+  PRESET_DEFS[PRESET_LARGE],
+];
+
 export function getPresetConfig(presetId: number): SwarmSimConfig {
-  if (presetId === PRESET_STRESS) {
-    return STRESS_CONFIG;
-  }
-  return STANDARD_CONFIG;
+  return PRESET_DEF_BY_ID[presetId]?.config ?? STANDARD_CONFIG;
 }
 
 export function validateSwarmConfig(config: SwarmSimConfig): void {
@@ -1314,6 +1656,12 @@ export function validateSwarmConfig(config: SwarmSimConfig): void {
   }
   if (typeof config.waveDirectorEnabled !== 'boolean') {
     throw new RangeError(`Invalid waveDirectorEnabled: ${String(config.waveDirectorEnabled)}`);
+  }
+  if (
+    config.mapLayoutId !== MAP_LAYOUT_CANYON &&
+    config.mapLayoutId !== MAP_LAYOUT_OPEN
+  ) {
+    throw new RangeError(`Invalid mapLayoutId: ${String(config.mapLayoutId)}`);
   }
 }
 

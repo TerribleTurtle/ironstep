@@ -56,7 +56,7 @@ const TEST_FIXTURES = {
   midDrainTicks: 25,
   postDrainExtraTicks: 15,
   idleBridgeTicks: 60,
-  breachSwarmCount: 40,
+  breachSwarmCount: 64,
   breachMaxTicks: 120,
 } as const;
 
@@ -86,7 +86,7 @@ function prepareRelayTestCorridor(sim: SwarmSim): {
   const turretX = cx + TEST_FIXTURES.turretOffsetX;
   const turretY = cy + TEST_FIXTURES.turretOffsetY;
 
-  for (let dy = -2; dy <= 4; dy++) {
+  for (let dy = -3; dy <= 4; dy++) {
     for (let dx = 3; dx <= TEST_FIXTURES.extractorOffsetX + 2; dx++) {
       const cell = (cy + dy) * st.width + (cx + dx);
       st.tiles[cell] = TILE_OPEN;

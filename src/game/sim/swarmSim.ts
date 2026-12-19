@@ -34,7 +34,6 @@ import type {
   SubsystemHashes,
 } from '../../engine/sim/types.ts';
 import {
-  BUILDING_CORE,
   BUILDING_NONE,
   BUILDING_WALL,
   CMD_CLEAR_UNITS,
@@ -42,7 +41,8 @@ import {
   CMD_REMOVE_BUILDING,
   CMD_SPAWN_SWARM,
   COMBAT_TUNING,
-  MAP_GEN_CONFIG,
+  MAP_LAYOUT_CANYON,
+  MAP_LAYOUT_OPEN,
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
@@ -55,10 +55,8 @@ import {
   SPAWN_CONFIG,
   SPAWN_FRONT_ALL,
   SPAWN_FRONT_EDGES,
+  SPAWN_FRONT_PORTAL_MASKS,
   TILE_CLIFF,
-  TILE_OPEN,
-  TILE_ORE,
-  TILE_ROUGH,
   UNIT_FLAG_ATTACKING,
   UNIT_FLAG_BLOCKED,
   UNIT_FLAG_NONE,
@@ -73,6 +71,7 @@ import {
   getBuildingMaxHp,
   getBuildingRefundCredits,
   getNextWavePhaseStartTick,
+  getTileDef,
   getTurretDef,
   getUnitAttackCooldownTicks,
   getUnitAttackDamage,
@@ -83,6 +82,7 @@ import {
   validateSwarmConfig,
 } from './config.ts';
 import type {
+  MapLayoutId,
   MatchStatus,
   SpawnFrontId,
   SwarmCommand,
@@ -92,6 +92,7 @@ import type {
   TurretDef,
   TurretTargetPriority,
 } from './config.ts';
+import { generateDeterministicMap } from './mapGen.ts';
 import {
   createSwarmState,
   inMapBounds,
@@ -106,12 +107,14 @@ import type { SwarmState } from './state.ts';
 
 /** Snapshot magic "PFSS" (Pylon Fall Sim Snapshot) in little-endian u32. */
 const SNAPSHOT_MAGIC = 0x53534650 as const;
-const SNAPSHOT_FORMAT_VERSION = 4 as const;
+const SNAPSHOT_FORMAT_VERSION = 5 as const;
 
 /** Number of 32-bit scalar header fields after the aligned version prefix. */
-const SNAPSHOT_SCALAR_I32_COUNT = 49 as const;
+const SNAPSHOT_SCALAR_I32_COUNT = 54 as const;
 const SNAPSHOT_WORLD_BYTES_PER_CELL = 8 as const;
 const SNAPSHOT_UNIT_BYTES = 32 as const;
+/** Bytes per serialized portal: 2 x Int32 coords (8) + 1 x Uint8 frontMask (1). */
+const SNAPSHOT_PORTAL_BYTES = 9 as const;
 
 /** Host endianness check so little-endian CPUs can use bulk typed-array copies safely. */
 const IS_HOST_LITTLE_ENDIAN =
@@ -222,161 +225,46 @@ function readI32SliceLE(
   return byteOffset + byteLen;
 }
 
-function generateDeterministicMap(state: SwarmState): void {
-  const {
-    width,
-    height,
-    mapSize,
-    tiles,
-    buildings,
-    buildingHp,
-    buildingMaxHp,
-    buildingCapacitor,
-    buildingCooldown,
-    prng,
-  } = state;
-  const cx = state.coreTileX;
-  const cy = state.coreTileY;
-  const coreHalf = state.config.coreHalfExtent;
-  const coreSafeRadius = coreHalf + MAP_GEN_CONFIG.coreSafeRadiusPadding;
-  const edgeMargin = MAP_GEN_CONFIG.edgeMargin;
-
-  tiles.fill(TILE_OPEN);
-  buildings.fill(BUILDING_NONE);
-  buildingHp.fill(0);
-  buildingMaxHp.fill(0);
-  buildingCapacitor.fill(0);
-  buildingCooldown.fill(0);
-  state.fxCount = 0;
-
-  // 1. Rough terrain clusters (cost = 2)
-  const roughClusters = clampInt(
-    Math.trunc(mapSize / MAP_GEN_CONFIG.roughTileDivisor),
-    MAP_GEN_CONFIG.roughClusterMin,
-    MAP_GEN_CONFIG.roughClusterMax,
-  );
-  for (let c = 0; c < roughClusters; c++) {
-    const centerX = prng.nextRange(edgeMargin, width - 1 - edgeMargin);
-    const centerY = prng.nextRange(edgeMargin, height - 1 - edgeMargin);
-    const radius = prng.nextRange(
-      MAP_GEN_CONFIG.roughRadiusMin,
-      MAP_GEN_CONFIG.roughRadiusMax,
-    );
-    const radiusSq = radius * radius;
-    for (let dy = -radius; dy <= radius; dy++) {
-      for (let dx = -radius; dx <= radius; dx++) {
-        if (dx * dx + dy * dy > radiusSq) continue;
-        const tx = centerX + dx;
-        const ty = centerY + dy;
-        if (!inMapBounds(state, tx, ty)) continue;
-        if (
-          Math.abs(tx - cx) <= coreHalf + MAP_GEN_CONFIG.roughCoreBuffer &&
-          Math.abs(ty - cy) <= coreHalf + MAP_GEN_CONFIG.roughCoreBuffer
-        ) {
-          continue;
-        }
-        if (
-          prng.chance(
-            MAP_GEN_CONFIG.roughFillChanceNum,
-            MAP_GEN_CONFIG.roughFillChanceDen,
-          )
-        ) {
-          tiles[ty * width + tx] = TILE_ROUGH;
-        }
-      }
-    }
-  }
-
-  // 2. Natural cliff outcrops (cost = 255), kept away from core safe zone & perimeter spawn ring
-  const cliffClusters = clampInt(
-    Math.trunc(mapSize / MAP_GEN_CONFIG.cliffTileDivisor),
-    MAP_GEN_CONFIG.cliffClusterMin,
-    MAP_GEN_CONFIG.cliffClusterMax,
-  );
-  const cliffMin = edgeMargin + MAP_GEN_CONFIG.cliffEdgePadding;
-  for (let c = 0; c < cliffClusters; c++) {
-    const centerX = prng.nextRange(cliffMin, width - 1 - cliffMin);
-    const centerY = prng.nextRange(cliffMin, height - 1 - cliffMin);
-    if (
-      Math.abs(centerX - cx) <= coreSafeRadius &&
-      Math.abs(centerY - cy) <= coreSafeRadius
-    ) {
-      continue;
-    }
-
-    const steps = prng.nextRange(
-      MAP_GEN_CONFIG.cliffWalkMinSteps,
-      MAP_GEN_CONFIG.cliffWalkMaxSteps,
-    );
-    let rx = centerX;
-    let ry = centerY;
-    for (let s = 0; s < steps; s++) {
-      if (
-        rx >= edgeMargin &&
-        rx < width - edgeMargin &&
-        ry >= edgeMargin &&
-        ry < height - edgeMargin &&
-        (Math.abs(rx - cx) > coreSafeRadius || Math.abs(ry - cy) > coreSafeRadius)
-      ) {
-        tiles[ry * width + rx] = TILE_CLIFF;
-      }
-      const dir = prng.nextInt(MAP_GEN_CONFIG.cliffCardinalDirs);
-      rx += DIR8_DX[dir] ?? 0;
-      ry += DIR8_DY[dir] ?? 0;
-    }
-  }
-
-  // 3. Seeded ore veins (for Ore Extractors)
-  const oreVeins = clampInt(
-    Math.trunc(mapSize / MAP_GEN_CONFIG.oreTileDivisor),
-    MAP_GEN_CONFIG.oreVeinMin,
-    MAP_GEN_CONFIG.oreVeinMax,
-  );
-  const oreMin = edgeMargin + MAP_GEN_CONFIG.oreEdgePadding;
-  for (let v = 0; v < oreVeins; v++) {
-    const ox = prng.nextRange(oreMin, width - 1 - oreMin);
-    const oy = prng.nextRange(oreMin, height - 1 - oreMin);
-    const distFromCore = Math.max(Math.abs(ox - cx), Math.abs(oy - cy));
-    if (distFromCore <= coreHalf + MAP_GEN_CONFIG.oreCoreMinDistPadding) continue;
-
-    for (let dy = 0; dy <= MAP_GEN_CONFIG.oreVeinSpan; dy++) {
-      for (let dx = 0; dx <= MAP_GEN_CONFIG.oreVeinSpan; dx++) {
-        const tx = ox + dx;
-        const ty = oy + dy;
-        if (!inMapBounds(state, tx, ty)) continue;
-        const cell = ty * width + tx;
-        if ((tiles[cell] ?? TILE_CLIFF) !== TILE_CLIFF) {
-          tiles[cell] = TILE_ORE;
-        }
-      }
-    }
-  }
-
-  // 4. Stamp central Core footprint (always clear open ground)
-  const coreMaxHp = state.coreMaxHp > 0xffff ? 0xffff : state.coreMaxHp;
-  for (let dy = -coreHalf; dy <= coreHalf; dy++) {
-    for (let dx = -coreHalf; dx <= coreHalf; dx++) {
-      const tx = cx + dx;
-      const ty = cy + dy;
-      if (!inMapBounds(state, tx, ty)) continue;
-      const cell = ty * width + tx;
-      tiles[cell] = TILE_OPEN;
-      buildings[cell] = BUILDING_CORE;
-      buildingHp[cell] = coreMaxHp;
-      buildingMaxHp[cell] = coreMaxHp;
-    }
-  }
-
-  state.terrainVersion = (state.terrainVersion + 1) >>> 0 || 1;
-  state.hasStructuralWorldChange = true;
-  rebuildTopology(state);
-}
-
 function decodeMatchStatus(raw: number): MatchStatus {
   if (raw === MATCH_STATUS_ACTIVE) return MATCH_STATUS_ACTIVE;
   if (raw === MATCH_STATUS_VICTORY) return MATCH_STATUS_VICTORY;
   if (raw === MATCH_STATUS_DEFEAT) return MATCH_STATUS_DEFEAT;
   throw new Error(`SwarmSim.deserialize: invalid matchStatus ${raw}`);
+}
+
+function decodeMapLayoutId(raw: number): MapLayoutId {
+  if (raw === MAP_LAYOUT_CANYON) return MAP_LAYOUT_CANYON;
+  if (raw === MAP_LAYOUT_OPEN) return MAP_LAYOUT_OPEN;
+  throw new Error(`SwarmSim.deserialize: invalid mapLayoutId ${raw}`);
+}
+
+function countMatchingPortals(state: SwarmState, frontMask: number): number {
+  let count = 0;
+  for (let p = 0; p < state.portalCount; p++) {
+    if (((state.portalFrontMask[p] ?? 0) & frontMask) !== 0) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function pickMatchingPortalIndex(
+  state: SwarmState,
+  frontMask: number,
+  matchCount: number,
+  pick: number,
+): number {
+  if (matchCount <= 0) {
+    return pick % state.portalCount;
+  }
+  let remaining = pick % matchCount;
+  for (let p = 0; p < state.portalCount; p++) {
+    if (((state.portalFrontMask[p] ?? 0) & frontMask) !== 0) {
+      if (remaining === 0) return p;
+      remaining--;
+    }
+  }
+  return 0;
 }
 
 function findEdgeFallbackTile(
@@ -420,11 +308,18 @@ function spawnSwarmBatch(
     return 0;
   }
 
-  const { width, height, prng, config } = state;
+  const { width, height, prng, config, portalCount, portalCoords } = state;
   const unitDef = getUnitDef(rawUnitKind);
   const unitKind = unitDef.id;
   const unitHp = getUnitMaxHp(config, unitKind);
   const perimeterMode = tileX < 0 || tileY < 0;
+  const usePortals = perimeterMode && portalCount > 0;
+  const frontMask = SPAWN_FRONT_PORTAL_MASKS[spawnFront];
+  const matchingPortalCount = usePortals ? countMatchingPortals(state, frontMask) : 0;
+  const portalSpread =
+    count >= SPAWN_CONFIG.portalLargeBatchThreshold
+      ? SPAWN_CONFIG.portalLargeBatchSpreadTiles
+      : SPAWN_CONFIG.portalSpawnSpreadTiles;
   const frontEdges = SPAWN_FRONT_EDGES[spawnFront];
   const frontEdgeCount = frontEdges.length;
   let spawned = 0;
@@ -433,12 +328,27 @@ function spawnSwarmBatch(
     let chosenTx = -1;
     let chosenTy = -1;
     let lastEdge = frontEdges[0] ?? 0;
+    let lastPortalIdx = 0;
 
     for (let attempt = 0; attempt < SPAWN_CONFIG.placementAttempts; attempt++) {
       let tx: number;
       let ty: number;
 
-      if (perimeterMode) {
+      if (usePortals) {
+        const poolCount = matchingPortalCount > 0 ? matchingPortalCount : portalCount;
+        const pick = poolCount === 1 ? 0 : prng.nextInt(poolCount);
+        const portalIdx = pickMatchingPortalIndex(
+          state,
+          frontMask,
+          matchingPortalCount,
+          pick,
+        );
+        lastPortalIdx = portalIdx;
+        const px = portalCoords[portalIdx * 2] ?? 1;
+        const py = portalCoords[portalIdx * 2 + 1] ?? 1;
+        tx = clampInt(px + prng.nextRange(-portalSpread, portalSpread), 1, width - 2);
+        ty = clampInt(py + prng.nextRange(-portalSpread, portalSpread), 1, height - 2);
+      } else if (perimeterMode) {
         const edge =
           frontEdgeCount === 1
             ? (frontEdges[0] ?? 0)
@@ -477,19 +387,30 @@ function spawnSwarmBatch(
     }
 
     if (chosenTx === -1) {
-      const edgeFallback = perimeterMode
-        ? findEdgeFallbackTile(state, lastEdge)
-        : null;
-      if (edgeFallback !== null) {
-        chosenTx = edgeFallback.tx;
-        chosenTy = edgeFallback.ty;
-      } else {
-        // Deterministic fallback along top perimeter row
-        for (let tx = 1; tx < width - 1; tx++) {
-          if (!isSolidCell(state, width + tx)) {
-            chosenTx = tx;
-            chosenTy = 1;
-            break;
+      if (portalCount > 0) {
+        const fallbackIdx = usePortals ? lastPortalIdx : 0;
+        const px = portalCoords[fallbackIdx * 2] ?? -1;
+        const py = portalCoords[fallbackIdx * 2 + 1] ?? -1;
+        if (inMapBounds(state, px, py) && !isSolidCell(state, py * width + px)) {
+          chosenTx = px;
+          chosenTy = py;
+        }
+      }
+      if (chosenTx === -1) {
+        const edgeFallback = perimeterMode
+          ? findEdgeFallbackTile(state, lastEdge)
+          : null;
+        if (edgeFallback !== null) {
+          chosenTx = edgeFallback.tx;
+          chosenTy = edgeFallback.ty;
+        } else {
+          // Deterministic fallback along top perimeter row
+          for (let tx = 1; tx < width - 1; tx++) {
+            if (!isSolidCell(state, width + tx)) {
+              chosenTx = tx;
+              chosenTy = 1;
+              break;
+            }
           }
         }
       }
@@ -597,10 +518,10 @@ function applyCommand(state: SwarmState, cmd: SwarmCommand): void {
       if (!def.placeable) return;
 
       const cell = cmd.tileY * width + cmd.tileX;
-      const tile = tiles[cell] ?? TILE_CLIFF;
-      if (tile === TILE_CLIFF) return;
+      const tileDef = getTileDef(tiles[cell] ?? TILE_CLIFF);
+      if (!tileDef.buildable) return;
       if ((buildings[cell] ?? BUILDING_NONE) !== BUILDING_NONE) return;
-      if (def.requiresOreTile && tile !== TILE_ORE) return;
+      if (def.requiresOreTile && !tileDef.isOre) return;
 
       const cost = getBuildingBuildCost(config, def.id);
       if (state.credits < cost) return;
@@ -1221,8 +1142,15 @@ export class SwarmSim
       const unitKind = kindArr[i] ?? UNIT_KIND_SWARMER;
       const unitDef = getUnitDef(unitKind);
 
+      const startTileDef = getTileDef(tiles[cell] ?? TILE_CLIFF);
       let slow = slowArr[i] ?? 0;
       let speedQ10 = getUnitSpeedQ10(config, unitKind);
+      if (
+        startTileDef.moveSpeedScaleQ10 !== Q10_SCALE &&
+        startTileDef.moveSpeedScaleQ10 > 0
+      ) {
+        speedQ10 = mulQ10(speedQ10, startTileDef.moveSpeedScaleQ10);
+      }
       let isSlowed = false;
       if (slow > 0) {
         isSlowed = true;
@@ -1281,9 +1209,8 @@ export class SwarmSim
       let nvx = (mulQ10(vxArr[i] ?? 0, keepQ10) + mulQ10(desiredVx, blendQ10)) | 0;
       let nvy = (mulQ10(vyArr[i] ?? 0, keepQ10) + mulQ10(desiredVy, blendQ10)) | 0;
 
-      const startTile = tiles[cell] ?? TILE_CLIFF;
       const startDef = getBuildingDef(buildings[cell] ?? BUILDING_NONE);
-      const startInSolid = startTile === TILE_CLIFF || startDef.blocksMovement;
+      const startInSolid = startTileDef.blocksMovement || startDef.blocksMovement;
 
       let blockedBuildingCell = -1;
       let blockedX = false;
@@ -1299,9 +1226,9 @@ export class SwarmSim
         const ptx = probeX >> Q10_SHIFT;
         if (ptx !== tx || !startInSolid) {
           const pCell = ty * width + ptx;
-          const pTile = tiles[pCell] ?? TILE_CLIFF;
+          const pTileDef = getTileDef(tiles[pCell] ?? TILE_CLIFF);
           const pDef = getBuildingDef(buildings[pCell] ?? BUILDING_NONE);
-          if (pTile === TILE_CLIFF || pDef.blocksMovement) {
+          if (pTileDef.blocksMovement || pDef.blocksMovement) {
             nextX = x;
             nvx = 0;
             blockedX = true;
@@ -1323,9 +1250,9 @@ export class SwarmSim
         const pty = probeY >> Q10_SHIFT;
         if (pty !== ty || !startInSolid) {
           const pCell = pty * width + resolvedTx;
-          const pTile = tiles[pCell] ?? TILE_CLIFF;
+          const pTileDef = getTileDef(tiles[pCell] ?? TILE_CLIFF);
           const pDef = getBuildingDef(buildings[pCell] ?? BUILDING_NONE);
-          if (pTile === TILE_CLIFF || pDef.blocksMovement) {
+          if (pTileDef.blocksMovement || pDef.blocksMovement) {
             nextY = y;
             nvy = 0;
             blockedY = true;
@@ -1475,6 +1402,20 @@ export class SwarmSim
     buildingsHash = fnv1aU32(buildingsHash, state.powerLinkCount);
     buildingsHash = fnv1aI32Array(state.powerLinks, state.powerLinkCount * 2, buildingsHash);
     buildingsHash = fnv1aU32(buildingsHash, state.turretCount);
+    buildingsHash = fnv1aU32(buildingsHash, state.portalCount);
+    if (state.portalCount > 0) {
+      buildingsHash = fnv1aI32Array(
+        state.portalCoords,
+        state.portalCount * 2,
+        buildingsHash,
+      );
+      buildingsHash = fnv1aBytes(
+        state.portalFrontMask,
+        0,
+        state.portalCount,
+        buildingsHash,
+      );
+    }
 
     let economyHash: number = FNV1A_OFFSET_BASIS;
     economyHash = fnv1aU32(economyHash, state.tick);
@@ -1491,6 +1432,9 @@ export class SwarmSim
     economyHash = fnv1aU32(economyHash, state.buildingsDestroyed);
     economyHash = fnv1aU32(economyHash, state.wallsBuilt);
     economyHash = fnv1aU32(economyHash, state.wallsDestroyed);
+    economyHash = fnv1aI32(economyHash, state.peakIncomePerSec);
+    economyHash = fnv1aU32(economyHash, state.coreDamageTaken);
+    economyHash = fnv1aU32(economyHash, state.pylonsLost);
 
     const rngHash = state.prng.hash();
     let flowHash = state.flowField.hash();
@@ -1518,9 +1462,11 @@ export class SwarmSim
     const mapSize = state.mapSize;
     const turretCount = state.turretCount;
     const active = state.activeUnits;
+    const portalCount = state.portalCount;
     const worldBytes = mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL + turretCount;
     const unitBytes = active * SNAPSHOT_UNIT_BYTES;
-    const totalBytes = headerBytes + worldBytes + unitBytes;
+    const portalBytes = portalCount * SNAPSHOT_PORTAL_BYTES;
+    const totalBytes = headerBytes + worldBytes + unitBytes + portalBytes;
 
     const out = new Uint8Array(totalBytes);
     const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
@@ -1589,6 +1535,11 @@ export class SwarmSim
       prngState[1] >>> 0,
       prngState[2] >>> 0,
       prngState[3] >>> 0,
+      c.mapLayoutId | 0,
+      state.peakIncomePerSec | 0,
+      state.coreDamageTaken >>> 0,
+      state.pylonsLost >>> 0,
+      portalCount >>> 0,
     ];
 
     for (let i = 0; i < scalars.length; i++) {
@@ -1630,6 +1581,13 @@ export class SwarmSim
       off += active;
       out.set(state.slowTicks.subarray(0, active), off);
       off += active;
+    }
+
+    // Variable-length portal arrays
+    if (portalCount > 0) {
+      off = writeI32SliceLE(out, view, off, state.portalCoords, portalCount * 2);
+      out.set(state.portalFrontMask.subarray(0, portalCount), off);
+      off += portalCount;
     }
 
     if (off !== totalBytes) {
@@ -1699,7 +1657,7 @@ export class SwarmSim
     const worldVersion = readU32();
     const terrainVersion = readU32();
 
-    const config: SwarmSimConfig = {
+    const rawConfig = {
       width: readI32(),
       height: readI32(),
       maxUnits: readI32(),
@@ -1723,7 +1681,6 @@ export class SwarmSim
       initialSwarmCount: readI32(),
       waveDirectorEnabled: readI32() !== 0,
     };
-    validateSwarmConfig(config);
 
     const coreTileX = readI32();
     const coreTileY = readI32();
@@ -1747,6 +1704,17 @@ export class SwarmSim
     const s1 = readU32();
     const s2 = readU32();
     const s3 = readU32();
+    const mapLayoutId = decodeMapLayoutId(readI32());
+    const peakIncomePerSec = readI32();
+    const coreDamageTaken = readU32();
+    const pylonsLost = readU32();
+    const serializedPortalCount = readU32();
+
+    const config: SwarmSimConfig = {
+      ...rawConfig,
+      mapLayoutId,
+    };
+    validateSwarmConfig(config);
 
     if (nextWaveBurstIndex > WAVE_SPAWN_BURSTS.length) {
       throw new Error(
@@ -1767,6 +1735,12 @@ export class SwarmSim
       );
     }
 
+    if (serializedPortalCount > mapSize) {
+      throw new Error(
+        `SwarmSim.deserialize: portalCount (${serializedPortalCount}) exceeds mapSize (${mapSize})`,
+      );
+    }
+
     if (((s0 | s1 | s2 | s3) >>> 0) === 0) {
       throw new RangeError(
         'SwarmSim.deserialize: all-zero PRNG state is invalid for xoshiro128**',
@@ -1777,14 +1751,15 @@ export class SwarmSim
       headerBytes +
       mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL +
       serializedTurretCount +
-      active * SNAPSHOT_UNIT_BYTES;
+      active * SNAPSHOT_UNIT_BYTES +
+      serializedPortalCount * SNAPSHOT_PORTAL_BYTES;
     if (bytes.byteLength !== expectedTotalBytes) {
       throw new Error(
         `SwarmSim.deserialize: payload length mismatch (${bytes.byteLength} !== ${expectedTotalBytes})`,
       );
     }
 
-    // Pre-validate turret count from the serialized buildings layer before mutating this.state
+    // Pre-validate turret count & portal coordinates before mutating this.state
     const buildingsOff = off + mapSize;
     let countedTurrets = 0;
     for (let cell = 0; cell < mapSize; cell++) {
@@ -1797,6 +1772,21 @@ export class SwarmSim
       throw new Error(
         `SwarmSim.deserialize: turretCount mismatch (${countedTurrets} !== ${serializedTurretCount})`,
       );
+    }
+
+    const portalOff =
+      off +
+      mapSize * SNAPSHOT_WORLD_BYTES_PER_CELL +
+      serializedTurretCount +
+      active * SNAPSHOT_UNIT_BYTES;
+    for (let p = 0; p < serializedPortalCount; p++) {
+      const px = view.getInt32(portalOff + p * 8, true);
+      const py = view.getInt32(portalOff + p * 8 + 4, true);
+      if (px < 0 || px >= config.width || py < 0 || py >= config.height) {
+        throw new RangeError(
+          `SwarmSim.deserialize: portal #${p} (${px},${py}) out of bounds (${config.width}x${config.height})`,
+        );
+      }
     }
 
     let state = this.state;
@@ -1834,6 +1824,9 @@ export class SwarmSim
     state.buildingsDestroyed = buildingsDestroyed;
     state.wallsBuilt = wallsBuilt;
     state.wallsDestroyed = wallsDestroyed;
+    state.peakIncomePerSec = peakIncomePerSec;
+    state.coreDamageTaken = coreDamageTaken;
+    state.pylonsLost = pylonsLost;
     state.activeUnits = active;
     state.fxCount = 0;
     state.prng.setState(s0, s1, s2, s3);
@@ -1868,6 +1861,20 @@ export class SwarmSim
       off += active;
       state.slowTicks.set(bytes.subarray(off, off + active));
       off += active;
+    }
+
+    // Restore variable-length portal arrays
+    state.portalCount = serializedPortalCount;
+    if (serializedPortalCount > 0) {
+      if (state.portalCoords.length < serializedPortalCount * 2) {
+        state.portalCoords = new Int32Array(serializedPortalCount * 2);
+      }
+      if (state.portalFrontMask.length < serializedPortalCount) {
+        state.portalFrontMask = new Uint8Array(serializedPortalCount);
+      }
+      off = readI32SliceLE(bytes, view, off, state.portalCoords, serializedPortalCount * 2);
+      state.portalFrontMask.set(bytes.subarray(off, off + serializedPortalCount));
+      off += serializedPortalCount;
     }
 
     // Recompute derived flow fields, BFS power network, and canonical turretCells order
@@ -1945,6 +1952,7 @@ export class SwarmSim
         buildingPowerState: state.buildingPowerState.slice(),
         buildingCapacitor: state.buildingCapacitor.slice(),
         powerLinks: state.powerLinks.slice(0, state.powerLinkCount * 2),
+        portalCoords: state.portalCoords.slice(0, state.portalCount * 2),
         coreHp: state.coreHp,
         coreMaxHp: state.coreMaxHp,
       };
@@ -1954,10 +1962,14 @@ export class SwarmSim
     const fxEvents =
       state.fxCount > 0 ? state.fxBuffer.slice(0, state.fxCount * FX_STRIDE_I32) : null;
 
-    const nextBurstTick =
-      state.config.waveDirectorEnabled && state.matchStatus === MATCH_STATUS_ACTIVE
-        ? (WAVE_SPAWN_BURSTS[state.nextWaveBurstIndex]?.triggerTick ?? 0)
-        : 0;
+    const hasNextBurst =
+      state.config.waveDirectorEnabled &&
+      state.matchStatus === MATCH_STATUS_ACTIVE &&
+      state.nextWaveBurstIndex < WAVE_SPAWN_BURSTS.length;
+    const nextBurstIndex = hasNextBurst ? state.nextWaveBurstIndex : -1;
+    const nextBurstTick = hasNextBurst
+      ? (WAVE_SPAWN_BURSTS[state.nextWaveBurstIndex]?.triggerTick ?? 0)
+      : 0;
 
     const hud: SwarmHudTelemetry = {
       credits: state.credits,
@@ -1975,12 +1987,16 @@ export class SwarmSim
       matchDurationTicks: MATCH_CONFIG.durationTicks,
       nextWaveTick: getNextWavePhaseStartTick(state.tick),
       nextBurstTick,
+      nextBurstIndex,
       totalSpawned: state.totalSpawned,
       totalKilled: state.totalKilled,
       buildingsBuilt: state.buildingsBuilt,
       buildingsDestroyed: state.buildingsDestroyed,
       wallsBuilt: state.wallsBuilt,
       wallsDestroyed: state.wallsDestroyed,
+      peakIncomePerSec: state.peakIncomePerSec,
+      coreDamageTaken: state.coreDamageTaken,
+      pylonsLost: state.pylonsLost,
     };
 
     return {
