@@ -2,7 +2,10 @@ import { DurableObject } from 'cloudflare:workers';
 import { SIM_TICK_MS } from '../src/engine/sim/types.ts';
 import type { SubsystemHashes } from '../src/engine/sim/types.ts';
 import {
+  CLOSE_REASON_SUPERSEDED,
+  HEX_TOKEN_RE,
   NET_TUNING,
+  WS_C2S_COMMANDS,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
   WS_ERR_INVALID_REWIND,
@@ -13,6 +16,7 @@ import {
   WS_SUBPROTOCOL_V1,
   bytesToHex,
   coerceBinaryPayload,
+  countMaskBits,
   decodeClientWsFrame,
   decodeRewindReasonCode,
   encodeCatchupBundle,
@@ -35,6 +39,7 @@ import {
   extractWsSessionToken,
   findFirstDivergingSubsystem,
   formatDefaultPlayerName,
+  formatDisconnectSafeSpotReason,
   sanitizeDisplayName,
   toUint8Array,
 } from '../src/game/net/protocol.ts';
@@ -58,148 +63,72 @@ import {
   MAX_COMMANDS_PER_TICK,
   decodeTickCommands,
   encodeReplayCommandStream,
-  encodeTickCommands,
   readSwarmConfigLE,
   swarmConfigsEqual,
   writeSwarmConfigLE,
 } from '../src/game/sim/codec.ts';
 import {
-  BUILDING_DEF_BY_ID,
-  CMD_CLEAR_UNITS,
   CMD_PLACE_BUILDING,
   CMD_REMOVE_BUILDING,
-  CMD_SPAWN_SWARM,
-  MAP_LAYOUT_CANYON,
-  MAP_LAYOUT_OPEN,
   MATCH_STATUS_ACTIVE,
-  MATCH_STATUS_DEFEAT,
-  MATCH_STATUS_VICTORY,
   MAX_PLAYER_COUNT,
-  MIN_PLAYER_COUNT,
-  PRESET_STANDARD,
   RULE_FLAG_ALLOW_DEBUG_COMMANDS,
   SIM_VERSION,
-  UNIT_KIND_COUNT,
-  createCompetitiveConfig,
-  getPresetConfig,
-  isCommandAllowedInConfig,
-  validateSwarmConfig,
 } from '../src/game/sim/config.ts';
 import type { MatchStatus, SwarmCommand, SwarmSimConfig } from '../src/game/sim/config.ts';
 import { inspectSnapshotHeader } from '../src/game/sim/swarmSim.ts';
+import {
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
+  assertValidIngressCommand,
+  buildRoomSimConfig,
+  computeMajorityVotesRequired,
+  computePeerConsensusTarget,
+  createRoomFullError,
+  createRoomNotInitializedError,
+  createSyntheticRootHashes,
+  decodeStoredMatchStatus,
+  decodeStoredPauseCode,
+  decodeStoredRole,
+  encodeBoundedPendingCommandsBlob,
+  encodeStoredPauseCode,
+  extractBearerToken,
+  generateSeedU32,
+  generateSessionTokenHex,
+  isActivePlayerAttachment,
+  isSendableCloseCode,
+  maskToSlotSet,
+  parseSocketAttachment,
+  resolvePausedBySlot,
+  sha256TokenBytes,
+  slotSetToMask,
+  timingSafeEqualBytes,
+} from './roomHelpers.ts';
+import type { SocketAttachment } from './roomHelpers.ts';
+import {
+  clearAllSnapshotsSync,
+  clearRoomDesyncSync,
+  deleteSnapshotAtTickSync,
+  ensureRoomSchema,
+  hasRoomMetaTable,
+  promoteSoleSurvivorSnapshotsSync,
+  pruneSnapshotsSync,
+  readLatestVerifiedSnapshotSync,
+  readMaxVerifiedSnapshotTickSync,
+  readRoomDesyncSync,
+  readSnapshotVerificationSync,
+  readVerifiedSnapshotTicksSync,
+  truncateAndRebranchSnapshotsSync,
+  updateSnapshotVerificationSync,
+  upsertRoomDesyncSync,
+  upsertSnapshotSync,
+} from './roomSchema.ts';
 
-const UTF8_ENCODER = new TextEncoder();
-const HEX_TOKEN_RE = /^[0-9a-f]{32,128}$/;
+export { MAX_PENDING_COMMANDS_BLOB_BYTES, encodeBoundedPendingCommandsBlob };
+export type { SocketAttachment };
+
 const WS_READY_STATE_OPEN = 1 as const;
 const CURSOR_MIN_RELAY_INTERVAL_MS = 90 as const;
 const MAX_RETAINED_SPECTATORS = 64 as const;
-
-export const MAX_PENDING_COMMANDS_BLOB_BYTES =
-  NET_TUNING.maxCommandPacketBytes - 16;
-
-export function encodeBoundedPendingCommandsBlob(
-  commands: readonly SwarmCommand[],
-  config: SwarmSimConfig,
-  maxBytes: number = MAX_PENDING_COMMANDS_BLOB_BYTES,
-): Uint8Array {
-  const blob = encodeTickCommands(commands, config);
-  if (blob.byteLength > maxBytes) {
-    throw new RangeError(
-      `Pending tick commands (${blob.byteLength} B) exceed max byte budget (${maxBytes} B)`,
-    );
-  }
-  return blob;
-}
-
-function assertValidIngressCommand(
-  config: SwarmSimConfig,
-  cmd: SwarmCommand,
-): void {
-  if (!isCommandAllowedInConfig(config, cmd)) {
-    throw new RangeError(
-      `Command kind ${cmd.kind} disallowed for slot ${cmd.playerId}`,
-    );
-  }
-  switch (cmd.kind) {
-    case CMD_PLACE_BUILDING: {
-      if (
-        cmd.tileX < 0 ||
-        cmd.tileX >= config.width ||
-        cmd.tileY < 0 ||
-        cmd.tileY >= config.height
-      ) {
-        throw new RangeError(
-          `Place command tile (${cmd.tileX}, ${cmd.tileY}) out of map bounds (${config.width}x${config.height})`,
-        );
-      }
-      const buildingDef = BUILDING_DEF_BY_ID[cmd.arg0];
-      if (buildingDef === undefined || !buildingDef.placeable) {
-        throw new RangeError(`Invalid placeable buildingId: ${cmd.arg0}`);
-      }
-      if (cmd.arg1 !== 0) {
-        throw new RangeError(`Unexpected place command arg1: ${cmd.arg1}`);
-      }
-      return;
-    }
-    case CMD_REMOVE_BUILDING: {
-      if (
-        cmd.tileX < 0 ||
-        cmd.tileX >= config.width ||
-        cmd.tileY < 0 ||
-        cmd.tileY >= config.height
-      ) {
-        throw new RangeError(
-          `Remove command tile (${cmd.tileX}, ${cmd.tileY}) out of map bounds (${config.width}x${config.height})`,
-        );
-      }
-      if (cmd.arg0 !== 0 || cmd.arg1 !== 0) {
-        throw new RangeError(
-          `Unexpected remove command args (${cmd.arg0}, ${cmd.arg1})`,
-        );
-      }
-      return;
-    }
-    case CMD_SPAWN_SWARM: {
-      const inBounds =
-        cmd.tileX >= 0 &&
-        cmd.tileX < config.width &&
-        cmd.tileY >= 0 &&
-        cmd.tileY < config.height;
-      const perimeterSpawn = cmd.tileX === -1 && cmd.tileY === -1;
-      if (!inBounds && !perimeterSpawn) {
-        throw new RangeError(
-          `Spawn command tile (${cmd.tileX}, ${cmd.tileY}) out of map bounds`,
-        );
-      }
-      if (cmd.arg0 < 1 || cmd.arg0 > config.maxUnits) {
-        throw new RangeError(`Invalid spawn count: ${cmd.arg0}`);
-      }
-      if (cmd.arg1 < 0 || cmd.arg1 >= UNIT_KIND_COUNT) {
-        throw new RangeError(`Invalid spawn unitKind: ${cmd.arg1}`);
-      }
-      return;
-    }
-    case CMD_CLEAR_UNITS: {
-      if (
-        cmd.tileX !== -1 ||
-        cmd.tileY !== -1 ||
-        cmd.arg0 !== 0 ||
-        cmd.arg1 !== 0
-      ) {
-        throw new RangeError('Unexpected clearUnits command arguments');
-      }
-      return;
-    }
-    default:
-      throw new RangeError(`Unknown command kind: ${cmd.kind}`);
-  }
-}
-
-export interface SocketAttachment {
-  readonly slot: number;
-  readonly playerUid: string;
-  readonly role: RoomRole;
-}
 
 export interface CatchupQueryOptions {
   readonly ignoreSnapshots?: boolean;
@@ -229,14 +158,6 @@ export interface UploadSnapshotRpcResult {
   readonly reason?: string;
 }
 
-export interface RewindRpcResult {
-  readonly committed: boolean;
-  readonly branchId: number;
-  readonly targetTick: number;
-  readonly votesRequired: number;
-  readonly votedCount: number;
-}
-
 interface ActiveRewindProposal {
   readonly branchId: number;
   readonly targetTick: number;
@@ -251,10 +172,6 @@ interface PeerHeartbeatReport {
   readonly hashes: SubsystemHashes;
   readonly matchStatus: MatchStatus;
 }
-
-type TableInfoSqlRow = {
-  name: string;
-};
 
 type RoomMetaRow = {
   sim_version: string;
@@ -306,44 +223,6 @@ type CountRow = {
   cnt: number;
 };
 
-type SnapshotSqlRow = {
-  tick: number;
-  branch_id: number;
-  root_hash: number;
-  state_blob: ArrayBuffer;
-};
-
-type SnapshotVerificationRow = {
-  uploader_slot: number;
-  voter_mask: number;
-  verified: number;
-  root_hash: number;
-};
-
-type DesyncSqlRow = {
-  branch_id: number;
-  tick: number;
-  slot_a: number;
-  slot_b: number;
-  subsystem: string;
-  units_a: number;
-  buildings_a: number;
-  economy_a: number;
-  rng_a: number;
-  flow_a: number;
-  root_a: number;
-  units_b: number;
-  buildings_b: number;
-  economy_b: number;
-  rng_b: number;
-  flow_b: number;
-  root_b: number;
-};
-
-type SnapshotTickRow = {
-  tick: number;
-};
-
 type TickCommandSqlRow = {
   tick: number;
   commands_blob: ArrayBuffer;
@@ -361,154 +240,14 @@ type InsertedIdRow = {
   id: number;
 };
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function parseSocketAttachment(raw: unknown): SocketAttachment | null {
-  if (!isPlainRecord(raw)) {
-    return null;
-  }
-  const slot = raw['slot'];
-  const playerUid = raw['playerUid'];
-  const role = raw['role'];
-  if (
-    typeof slot !== 'number' ||
-    !Number.isInteger(slot) ||
-    slot < 0 ||
-    slot > MAX_PLAYER_COUNT ||
-    typeof playerUid !== 'string' ||
-    playerUid.length === 0 ||
-    (role !== 'host' && role !== 'guest' && role !== 'spectator')
-  ) {
-    return null;
-  }
-  return { slot, playerUid, role };
-}
-
-function decodeStoredRole(raw: string): RoomRole {
-  if (raw === 'host') return 'host';
-  if (raw === 'guest') return 'guest';
-  return 'spectator';
-}
-
-function decodeStoredMatchStatus(raw: number): MatchStatus {
-  if (raw === MATCH_STATUS_VICTORY) return MATCH_STATUS_VICTORY;
-  if (raw === MATCH_STATUS_DEFEAT) return MATCH_STATUS_DEFEAT;
-  return MATCH_STATUS_ACTIVE;
-}
-
-function decodeStoredSubsystem(raw: string): DesyncSubsystemName {
-  if (
-    raw === 'units' ||
-    raw === 'buildings' ||
-    raw === 'economy' ||
-    raw === 'rng' ||
-    raw === 'flow' ||
-    raw === 'root'
-  ) {
-    return raw;
-  }
-  return 'root';
-}
-
-function countMaskBits(mask: number): number {
-  let m = mask >>> 0;
-  let c = 0;
-  while (m !== 0) {
-    c += m & 1;
-    m >>>= 1;
-  }
-  return c;
-}
-
-function slotSetToMask(slots: ReadonlySet<number>): number {
-  let mask = 0;
-  for (const s of slots) {
-    if (s >= 1 && s <= MAX_PLAYER_COUNT) {
-      mask |= 1 << (s - 1);
-    }
-  }
-  return mask;
-}
-
-function maskToSlotSet(mask: number): Set<number> {
-  const out = new Set<number>();
-  for (let slot = 1; slot <= MAX_PLAYER_COUNT; slot++) {
-    if ((mask & (1 << (slot - 1))) !== 0) {
-      out.add(slot);
-    }
-  }
-  return out;
-}
-
-function encodeStoredPauseCode(pause: boolean | undefined): number {
-  if (pause === undefined) return 2;
-  return pause ? 1 : 0;
-}
-
-function decodeStoredPauseCode(code: number): boolean | undefined {
-  if (code === 1) return true;
-  if (code === 0) return false;
-  return undefined;
-}
-
-function generateSessionTokenHex(): string {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return bytesToHex(bytes);
-}
-
-function generateSeedU32(): number {
-  const words = new Uint32Array(1);
-  crypto.getRandomValues(words);
-  const candidate = (words[0] ?? 1337) >>> 0;
-  return candidate !== 0 ? candidate : 1337;
-}
-
-async function sha256TokenBytes(sessionToken: string): Promise<Uint8Array> {
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    UTF8_ENCODER.encode(sessionToken.toLowerCase()),
-  );
-  return new Uint8Array(digest);
-}
-
-function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) {
-    return false;
-  }
-  return crypto.subtle.timingSafeEqual(a, b);
-}
-
-function extractBearerToken(authHeader: string | null): string | null {
-  if (authHeader === null) return null;
-  const trimmed = authHeader.trim();
-  if (!trimmed.toLowerCase().startsWith('bearer ')) {
-    return null;
-  }
-  const token = trimmed.slice(7).trim().toLowerCase();
-  return HEX_TOKEN_RE.test(token) ? token : null;
-}
-
-function isSendableCloseCode(code: number): boolean {
-  return (
-    code >= 1000 &&
-    code < 5000 &&
-    code !== 1004 &&
-    code !== 1005 &&
-    code !== 1006 &&
-    code !== 1015
-  );
-}
-
 /**
  * Stateful SQLite-backed Cloudflare Durable Object implementing Pylon Fall's
  * deterministic Command-Relay with Hybrid Active Metronome + Clean Hibernation:
  * - Zero 20Hz `setAlarm()` loops (uses an in-memory 50 ms drift-corrected timer only
  *   while active & unpaused, clearing immediately on pause, empty room, desync, or match end).
+ * - Lazy SQLite schema creation on first validated room write (`0` rows on unopened probes).
  * - Synchronous `transactionSync` truncate-on-rewind (`DELETE WHERE tick > K`, `0` copied rows).
- * - 0-sim `inspectSnapshotHeader` validation on uploaded Snapshot v6 blobs.
+ * - 0-sim `inspectSnapshotHeader` validation on uploaded Snapshot blobs.
  * - Automatic disconnect Safe-Spot bookmarks in `webSocketClose`.
  */
 export class RoomDO extends DurableObject<Env> {
@@ -516,10 +255,7 @@ export class RoomDO extends DurableObject<Env> {
   private roomIdLabel = 'room';
   private simVersion: string = SIM_VERSION;
   private seed = 1337;
-  private roomConfig: SwarmSimConfig = createCompetitiveConfig(
-    getPresetConfig(PRESET_STANDARD),
-    2,
-  );
+  private roomConfig: SwarmSimConfig = buildRoomSimConfig();
   private branchId = 0;
   private currentTick = 0;
   private paused = false;
@@ -547,252 +283,107 @@ export class RoomDO extends DurableObject<Env> {
       new WebSocketRequestResponsePair(WS_KEEPALIVE_PING, WS_KEEPALIVE_PONG),
     );
     ctx.blockConcurrencyWhile(async () => {
-      this.initializeSchemaAndRehydrateSync();
+      this.rehydrateFromStorageSync();
     });
   }
 
-  private initializeSchemaAndRehydrateSync(): void {
+  private rehydrateFromStorageSync(): void {
     const sql = this.ctx.storage.sql;
-    sql.exec(`
-      CREATE TABLE IF NOT EXISTS room_meta (
-        id INTEGER PRIMARY KEY CHECK(id = 1),
-        sim_version TEXT NOT NULL,
-        seed INTEGER NOT NULL,
-        config_blob BLOB NOT NULL,
-        branch_id INTEGER NOT NULL,
-        current_tick INTEGER NOT NULL,
-        paused INTEGER NOT NULL,
-        paused_by_slot INTEGER NOT NULL DEFAULT 0,
-        match_status INTEGER NOT NULL DEFAULT 0,
-        sandbox_continue INTEGER NOT NULL DEFAULT 0,
-        pending_commands_blob BLOB DEFAULT NULL
-      );
-      CREATE TABLE IF NOT EXISTS room_players (
-        slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 8),
-        player_uid TEXT NOT NULL UNIQUE,
-        role TEXT NOT NULL,
-        token_sha256 BLOB NOT NULL,
-        display_name TEXT NOT NULL DEFAULT ''
-      );
-      CREATE TABLE IF NOT EXISTS room_spectators (
-        player_uid TEXT PRIMARY KEY,
-        token_sha256 BLOB NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_room_spectators_token
-        ON room_spectators(token_sha256);
-      CREATE TABLE IF NOT EXISTS tick_commands (
-        tick INTEGER PRIMARY KEY,
-        commands_blob BLOB NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS snapshots (
-        tick INTEGER PRIMARY KEY,
-        branch_id INTEGER NOT NULL,
-        uploader_slot INTEGER NOT NULL DEFAULT 1,
-        voter_mask INTEGER NOT NULL DEFAULT 1,
-        verified INTEGER NOT NULL DEFAULT 0,
-        root_hash INTEGER NOT NULL,
-        state_blob BLOB NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS safe_spots (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        branch_id INTEGER NOT NULL,
-        tick INTEGER NOT NULL,
-        reason TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS room_desync (
-        id INTEGER PRIMARY KEY CHECK(id = 1),
-        branch_id INTEGER NOT NULL,
-        tick INTEGER NOT NULL,
-        slot_a INTEGER NOT NULL,
-        slot_b INTEGER NOT NULL,
-        subsystem TEXT NOT NULL,
-        units_a INTEGER NOT NULL,
-        buildings_a INTEGER NOT NULL,
-        economy_a INTEGER NOT NULL,
-        rng_a INTEGER NOT NULL,
-        flow_a INTEGER NOT NULL,
-        root_a INTEGER NOT NULL,
-        units_b INTEGER NOT NULL,
-        buildings_b INTEGER NOT NULL,
-        economy_b INTEGER NOT NULL,
-        rng_b INTEGER NOT NULL,
-        flow_b INTEGER NOT NULL,
-        root_b INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS room_rewind_proposal (
-        id INTEGER PRIMARY KEY CHECK(id = 1),
-        branch_id INTEGER NOT NULL,
-        target_tick INTEGER NOT NULL,
-        proposer_slot INTEGER NOT NULL,
-        pause_code INTEGER NOT NULL,
-        reason_code INTEGER NOT NULL DEFAULT 0,
-        voted_mask INTEGER NOT NULL,
-        declined_mask INTEGER NOT NULL DEFAULT 0
-      );
-    `);
-
-    const metaCols = new Set(
-      sql
-        .exec<TableInfoSqlRow>('PRAGMA table_info(room_meta)')
-        .toArray()
-        .map((r) => r.name),
-    );
-    if (!metaCols.has('paused_by_slot')) {
-      sql.exec(
-        'ALTER TABLE room_meta ADD COLUMN paused_by_slot INTEGER NOT NULL DEFAULT 0',
-      );
-    }
-
-    const playerCols = new Set(
-      sql
-        .exec<TableInfoSqlRow>('PRAGMA table_info(room_players)')
-        .toArray()
-        .map((r) => r.name),
-    );
-    if (!playerCols.has('display_name')) {
-      sql.exec(
-        "ALTER TABLE room_players ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
-      );
-    }
-
-    const metaRows = sql
-      .exec<RoomMetaRow>(
-        `SELECT sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
-                match_status, sandbox_continue, pending_commands_blob
-         FROM room_meta WHERE id = 1`,
-      )
-      .toArray();
-    const meta = metaRows[0];
-    if (meta !== undefined) {
-      const config = readSwarmConfigLE(toUint8Array(meta.config_blob));
-      const branchId = meta.branch_id >>> 0;
-      const maxCmdRow = sql
-        .exec<MaxTickRow>('SELECT MAX(tick) AS max_tick FROM tick_commands')
-        .toArray()[0];
-      const maxSnapRow = sql
-        .exec<MaxTickRow>(
-          'SELECT MAX(tick) AS max_tick FROM snapshots WHERE branch_id = ? AND verified = 1',
-          branchId,
+    if (hasRoomMetaTable(sql)) {
+      const meta = sql
+        .exec<RoomMetaRow>(
+          `SELECT sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
+                  match_status, sandbox_continue, pending_commands_blob
+           FROM room_meta WHERE id = 1`,
         )
         .toArray()[0];
-      const maxPersistedTick = Math.max(
-        meta.current_tick >>> 0,
-        (maxCmdRow?.max_tick ?? 0) >>> 0,
-        (maxSnapRow?.max_tick ?? 0) >>> 0,
-      ) >>> 0;
+      if (meta !== undefined) {
+        const config = readSwarmConfigLE(toUint8Array(meta.config_blob));
+        const branchId = meta.branch_id >>> 0;
+        const maxCmdRow = sql
+          .exec<MaxTickRow>('SELECT MAX(tick) AS max_tick FROM tick_commands')
+          .toArray()[0];
+        const maxSnapTick = readMaxVerifiedSnapshotTickSync(sql, branchId);
+        const maxPersistedTick = Math.max(
+          meta.current_tick >>> 0,
+          (maxCmdRow?.max_tick ?? 0) >>> 0,
+          maxSnapTick,
+        ) >>> 0;
 
-      this.initialized = true;
-      this.simVersion = meta.sim_version;
-      this.seed = meta.seed >>> 0;
-      this.roomConfig = config;
-      this.branchId = branchId;
-      this.currentTick = maxPersistedTick;
-      this.paused = meta.paused !== 0;
-      const rawPausedBy = meta.paused_by_slot >>> 0;
-      this.pausedBySlot =
-        this.paused && rawPausedBy >= 1 && rawPausedBy <= MAX_PLAYER_COUNT
-          ? rawPausedBy
-          : 0;
-      this.matchStatus = decodeStoredMatchStatus(meta.match_status);
-      this.sandboxContinueEnabled = meta.sandbox_continue !== 0;
+        this.initialized = true;
+        this.simVersion = meta.sim_version;
+        this.seed = meta.seed >>> 0;
+        this.roomConfig = config;
+        this.branchId = branchId;
+        this.currentTick = maxPersistedTick;
+        this.paused = meta.paused !== 0;
+        this.pausedBySlot = resolvePausedBySlot(this.paused, meta.paused_by_slot >>> 0);
+        this.matchStatus = decodeStoredMatchStatus(meta.match_status);
+        this.sandboxContinueEnabled = meta.sandbox_continue !== 0;
 
-      if (meta.pending_commands_blob !== null) {
-        const restored = decodeTickCommands(
-          toUint8Array(meta.pending_commands_blob),
-          (maxPersistedTick + 1) >>> 0,
-          config,
-        );
-        this.pendingCommands = restored;
-        this.nextPendingSeq = restored.length >>> 0;
-      } else {
-        this.pendingCommands = [];
-        this.nextPendingSeq = 0;
-      }
-
-      const desyncRow = sql
-        .exec<DesyncSqlRow>(
-          `SELECT branch_id, tick, slot_a, slot_b, subsystem,
-                  units_a, buildings_a, economy_a, rng_a, flow_a, root_a,
-                  units_b, buildings_b, economy_b, rng_b, flow_b, root_b
-           FROM room_desync WHERE id = 1`,
-        )
-        .toArray()[0];
-      if (desyncRow !== undefined && (desyncRow.branch_id >>> 0) === branchId) {
-        this.activeDesync = {
-          branchId: desyncRow.branch_id >>> 0,
-          tick: desyncRow.tick >>> 0,
-          slotA: desyncRow.slot_a,
-          slotB: desyncRow.slot_b,
-          subsystem: decodeStoredSubsystem(desyncRow.subsystem),
-          hashesA: {
-            units: desyncRow.units_a >>> 0,
-            buildings: desyncRow.buildings_a >>> 0,
-            economy: desyncRow.economy_a >>> 0,
-            rng: desyncRow.rng_a >>> 0,
-            flow: desyncRow.flow_a >>> 0,
-            root: desyncRow.root_a >>> 0,
-          },
-          hashesB: {
-            units: desyncRow.units_b >>> 0,
-            buildings: desyncRow.buildings_b >>> 0,
-            economy: desyncRow.economy_b >>> 0,
-            rng: desyncRow.rng_b >>> 0,
-            flow: desyncRow.flow_b >>> 0,
-            root: desyncRow.root_b >>> 0,
-          },
-        };
-      } else {
-        this.activeDesync = null;
-      }
-
-      const rewindRow = sql
-        .exec<RewindProposalSqlRow>(
-          `SELECT branch_id, target_tick, proposer_slot, pause_code, reason_code,
-                  voted_mask, declined_mask
-           FROM room_rewind_proposal WHERE id = 1`,
-        )
-        .toArray()[0];
-      if (
-        rewindRow !== undefined &&
-        (rewindRow.branch_id >>> 0) === branchId &&
-        (rewindRow.target_tick >>> 0) <= maxPersistedTick &&
-        rewindRow.proposer_slot >= 1 &&
-        rewindRow.proposer_slot <= MAX_PLAYER_COUNT
-      ) {
-        let parsedReason: RewindProposalReason | undefined;
-        try {
-          parsedReason = decodeRewindReasonCode(rewindRow.reason_code);
-        } catch {
-          parsedReason = undefined;
-        }
-        const votedSlots = maskToSlotSet(rewindRow.voted_mask);
-        if (votedSlots.size === 0) {
-          this.rewindProposal = null;
-          sql.exec('DELETE FROM room_rewind_proposal');
+        if (meta.pending_commands_blob !== null) {
+          const restored = decodeTickCommands(
+            toUint8Array(meta.pending_commands_blob),
+            (maxPersistedTick + 1) >>> 0,
+            config,
+          );
+          this.pendingCommands = restored;
+          this.nextPendingSeq = restored.length >>> 0;
         } else {
-          this.rewindProposal = {
-            branchId,
-            targetTick: rewindRow.target_tick >>> 0,
-            proposerSlot: rewindRow.proposer_slot,
-            pause: decodeStoredPauseCode(rewindRow.pause_code),
-            reason: parsedReason,
-            votedSlots,
-            declinedSlots: maskToSlotSet(rewindRow.declined_mask),
-          };
+          this.pendingCommands = [];
+          this.nextPendingSeq = 0;
         }
-      } else {
-        this.rewindProposal = null;
-        if (rewindRow !== undefined) {
-          sql.exec('DELETE FROM room_rewind_proposal');
-        }
-      }
 
-      if (maxPersistedTick !== (meta.current_tick >>> 0)) {
-        sql.exec(
-          'UPDATE room_meta SET current_tick = ? WHERE id = 1',
-          maxPersistedTick,
-        );
+        this.activeDesync = readRoomDesyncSync(sql, branchId);
+
+        const rewindRow = sql
+          .exec<RewindProposalSqlRow>(
+            `SELECT branch_id, target_tick, proposer_slot, pause_code, reason_code,
+                    voted_mask, declined_mask
+             FROM room_rewind_proposal WHERE id = 1`,
+          )
+          .toArray()[0];
+        if (
+          rewindRow !== undefined &&
+          (rewindRow.branch_id >>> 0) === branchId &&
+          (rewindRow.target_tick >>> 0) <= maxPersistedTick &&
+          rewindRow.proposer_slot >= 1 &&
+          rewindRow.proposer_slot <= MAX_PLAYER_COUNT
+        ) {
+          let parsedReason: RewindProposalReason | undefined;
+          try {
+            parsedReason = decodeRewindReasonCode(rewindRow.reason_code);
+          } catch {
+            parsedReason = undefined;
+          }
+          const votedSlots = maskToSlotSet(rewindRow.voted_mask);
+          if (votedSlots.size === 0) {
+            this.rewindProposal = null;
+            sql.exec('DELETE FROM room_rewind_proposal');
+          } else {
+            this.rewindProposal = {
+              branchId,
+              targetTick: rewindRow.target_tick >>> 0,
+              proposerSlot: rewindRow.proposer_slot,
+              pause: decodeStoredPauseCode(rewindRow.pause_code),
+              reason: parsedReason,
+              votedSlots,
+              declinedSlots: maskToSlotSet(rewindRow.declined_mask),
+            };
+          }
+        } else {
+          this.rewindProposal = null;
+          if (rewindRow !== undefined) {
+            sql.exec('DELETE FROM room_rewind_proposal');
+          }
+        }
+
+        if (maxPersistedTick !== (meta.current_tick >>> 0)) {
+          sql.exec(
+            'UPDATE room_meta SET current_tick = ? WHERE id = 1',
+            maxPersistedTick,
+          );
+        }
       }
     }
 
@@ -847,54 +438,40 @@ export class RoomDO extends DurableObject<Env> {
       }
     }
 
-    // 2. Initialize room_meta on first creator join (spectators cannot initialize a nonexistent room)
+    // 2. Initialize schema + room_meta on first creator join ONLY after spectator/layout/config validation
     if (!this.initialized) {
       if (request.spectator === true) {
-        throw new Error(
+        throw createRoomNotInitializedError(
           `Room "${roomId}" has not been initialized yet; a player must create it first`,
         );
       }
-      const presetId = request.presetId ?? PRESET_STANDARD;
-      const basePreset = getPresetConfig(presetId);
-      let baseWithLayout: SwarmSimConfig = basePreset;
-      if (request.mapLayoutId !== undefined) {
-        if (
-          request.mapLayoutId !== MAP_LAYOUT_CANYON &&
-          request.mapLayoutId !== MAP_LAYOUT_OPEN
-        ) {
-          throw new RangeError(`Invalid mapLayoutId: ${request.mapLayoutId}`);
-        }
-        if (request.mapLayoutId !== basePreset.mapLayoutId) {
-          baseWithLayout = Object.freeze({
-            ...basePreset,
-            mapLayoutId: request.mapLayoutId,
-          });
-        }
-      }
-      const requestedPlayers = request.playerCount ?? 2;
-      const clampedPlayers = Math.max(
-        MIN_PLAYER_COUNT,
-        Math.min(MAX_PLAYER_COUNT, requestedPlayers),
-      );
-      let config = createCompetitiveConfig(baseWithLayout, clampedPlayers);
-      if (request.allowDebugCommands === true) {
-        config = Object.freeze({
-          ...config,
-          rulesFlags: RULE_FLAG_ALLOW_DEBUG_COMMANDS,
-        });
-        validateSwarmConfig(config);
-      }
+      const config = buildRoomSimConfig({
+        ...(request.presetId !== undefined ? { presetId: request.presetId } : {}),
+        ...(request.mapLayoutId !== undefined
+          ? { mapLayoutId: request.mapLayoutId }
+          : {}),
+        ...(request.playerCount !== undefined
+          ? { playerCount: request.playerCount }
+          : {}),
+        ...(request.allowDebugCommands === true
+          ? { rulesFlags: RULE_FLAG_ALLOW_DEBUG_COMMANDS }
+          : {}),
+      });
       const seed = request.seed !== undefined ? request.seed >>> 0 : generateSeedU32();
       const configBlob = writeSwarmConfigLE(config);
 
-      this.ctx.storage.sql.exec(
-        `INSERT INTO room_meta (
-           id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot, match_status
-         ) VALUES (1, ?, ?, ?, 0, 0, 0, 0, 0)`,
-        SIM_VERSION,
-        seed,
-        configBlob,
-      );
+      this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        ensureRoomSchema(sql);
+        sql.exec(
+          `INSERT INTO room_meta (
+             id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot, match_status
+           ) VALUES (1, ?, ?, ?, 0, 0, 0, 0, 0)`,
+          SIM_VERSION,
+          seed,
+          configBlob,
+        );
+      });
 
       this.initialized = true;
       this.simVersion = SIM_VERSION;
@@ -943,9 +520,7 @@ export class RoomDO extends DurableObject<Env> {
     }
 
     if (assignedSlot === 0) {
-      throw new Error(
-        `Room "${roomId}" is full (${this.roomConfig.playerCount}/${this.roomConfig.playerCount} player slots claimed)`,
-      );
+      throw createRoomFullError(roomId, this.roomConfig.playerCount);
     }
 
     const role: RoomRole = assignedSlot === 1 ? 'host' : 'guest';
@@ -975,16 +550,30 @@ export class RoomDO extends DurableObject<Env> {
   }
 
   public async getRoomInspection(): Promise<RoomInspectionSummary> {
+    if (!this.initialized) {
+      return {
+        initialized: false,
+        simVersion: this.simVersion,
+        seed: this.seed,
+        branchId: this.branchId,
+        currentTick: this.currentTick,
+        paused: this.paused,
+        matchStatus: this.matchStatus,
+        activeTimer: this.metronomeTimer !== null,
+        connectedSockets: this.getOpenSockets().length,
+        connectedPlayerMask: 0,
+        uploaderSlot: 0,
+        tickCommandRowCount: 0,
+        snapshotTicks: [],
+        safeSpots: [],
+        desync: null,
+      };
+    }
+
     const sql = this.ctx.storage.sql;
     const cmdCountRow = sql
       .exec<CountRow>('SELECT COUNT(*) AS cnt FROM tick_commands')
       .toArray()[0];
-    const snapRows = sql
-      .exec<SnapshotTickRow>(
-        'SELECT tick FROM snapshots WHERE verified = 1 ORDER BY tick ASC',
-      )
-      .toArray();
-    const safeSpots = this.readSafeSpotsSync();
 
     return {
       initialized: this.initialized,
@@ -999,8 +588,8 @@ export class RoomDO extends DurableObject<Env> {
       connectedPlayerMask: this.getConnectedPlayerMask(),
       uploaderSlot: this.getDesignatedUploaderSlot(),
       tickCommandRowCount: cmdCountRow?.cnt ?? 0,
-      snapshotTicks: snapRows.map((r) => r.tick >>> 0),
-      safeSpots,
+      snapshotTicks: readVerifiedSnapshotTicksSync(sql),
+      safeSpots: this.readSafeSpotsSync(),
       desync: this.activeDesync,
     };
   }
@@ -1014,24 +603,10 @@ export class RoomDO extends DurableObject<Env> {
   ): Promise<UploadSnapshotRpcResult> {
     this.assertInitialized();
     const auth = await this.authenticateSessionToken(sessionToken);
-    if (auth === null || auth.slot < 1 || auth.role === 'spectator') {
+    if (auth === null || !isActivePlayerAttachment(auth, this.roomConfig.playerCount)) {
       return { accepted: false, reason: 'Unauthorized snapshot uploader' };
     }
     return this.acceptPeerSnapshotSync(auth.slot, branchId, tick, rootHash, stateBlob);
-  }
-
-  public async rewindToTick(
-    sessionToken: string,
-    branchId: number,
-    targetTick: number,
-    pause?: boolean,
-  ): Promise<RewindRpcResult> {
-    this.assertInitialized();
-    const auth = await this.authenticateSessionToken(sessionToken);
-    if (auth === null || auth.slot < 1 || auth.role === 'spectator') {
-      throw new Error('Unauthorized rewind voter');
-    }
-    return this.processRewindVoteSync(auth.slot, branchId, targetTick, pause);
   }
 
   public async exportBugBundle(roomId = this.roomIdLabel): Promise<RoomBugBundle> {
@@ -1127,7 +702,7 @@ export class RoomDO extends DurableObject<Env> {
         this.supersededSockets.add(prevWs);
         this.clearSocketAttachment(prevWs);
         try {
-          prevWs.close(1000, 'Superseded by reconnect');
+          prevWs.close(1000, CLOSE_REASON_SUPERSEDED);
         } catch {
           // Ignore already-closing socket
         }
@@ -1255,7 +830,7 @@ export class RoomDO extends DurableObject<Env> {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       const code =
-        frameTag === 0x01 && msg.includes('disallowed')
+        frameTag === WS_C2S_COMMANDS && msg.includes('disallowed')
           ? WS_ERR_DISALLOWED_CMD
           : WS_ERR_BAD_FRAME;
       this.sendBinarySafe(ws, encodeServerErrorFrame(code, msg));
@@ -1265,17 +840,12 @@ export class RoomDO extends DurableObject<Env> {
     switch (decoded.type) {
       case 'commands': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Spectators cannot enqueue simulation commands',
-            ),
-          );
+            attachment,
+            'Spectators cannot enqueue simulation commands',
+          )
+        ) {
           return;
         }
         // Silently drop packets belonging to a superseded branchId
@@ -1301,17 +871,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'heartbeat': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Spectators cannot report simulation heartbeats',
-            ),
-          );
+            attachment,
+            'Spectators cannot report simulation heartbeats',
+          )
+        ) {
           return;
         }
         if (decoded.branchId !== this.branchId || decoded.tick > this.currentTick) {
@@ -1328,14 +893,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'snapshotUpload': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(WS_ERR_UNAUTHORIZED, 'Spectators cannot upload snapshots'),
-          );
+            attachment,
+            'Spectators cannot upload snapshots',
+          )
+        ) {
           return;
         }
         const res = this.acceptPeerSnapshotSync(
@@ -1356,14 +919,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'pause': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(WS_ERR_UNAUTHORIZED, 'Spectators cannot toggle pause'),
-          );
+            attachment,
+            'Spectators cannot toggle pause',
+          )
+        ) {
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1399,14 +960,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'rewindVote': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(WS_ERR_UNAUTHORIZED, 'Spectators cannot vote to rewind'),
-          );
+            attachment,
+            'Spectators cannot vote to rewind',
+          )
+        ) {
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1429,17 +988,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'continueSandbox': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Spectators cannot continue sandbox',
-            ),
-          );
+            attachment,
+            'Spectators cannot continue sandbox',
+          )
+        ) {
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1472,17 +1026,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'rewindCancel': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Spectators cannot cancel or decline rewinds',
-            ),
-          );
+            attachment,
+            'Spectators cannot cancel or decline rewinds',
+          )
+        ) {
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1494,17 +1043,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'dismissSafeSpot': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Spectators cannot dismiss Safe-Spots',
-            ),
-          );
+            attachment,
+            'Spectators cannot dismiss Safe-Spots',
+          )
+        ) {
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1536,17 +1080,12 @@ export class RoomDO extends DurableObject<Env> {
 
       case 'cursor': {
         if (
-          attachment.slot < 1 ||
-          attachment.slot > this.roomConfig.playerCount ||
-          attachment.role === 'spectator'
-        ) {
-          this.sendBinarySafe(
+          !this.requirePlayerRole(
             ws,
-            encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Spectators cannot broadcast cursors',
-            ),
-          );
+            attachment,
+            'Spectators cannot broadcast cursors',
+          )
+        ) {
           return;
         }
         this.relayPeerCursorEphemeral(ws, attachment.slot, decoded);
@@ -1603,8 +1142,7 @@ export class RoomDO extends DurableObject<Env> {
         prop.declinedSlots.delete(attachment.slot);
         const remainingPlayers = this.getConnectedPlayerCount(ws);
         const remainingMask = this.getConnectedPlayerMask(ws);
-        const votesRequired =
-          remainingPlayers > 0 ? Math.floor(remainingPlayers / 2) + 1 : 1;
+        const votesRequired = computeMajorityVotesRequired(remainingPlayers);
         const declinedRemaining = countMaskBits(
           remainingMask & slotSetToMask(prop.declinedSlots),
         );
@@ -1659,7 +1197,7 @@ export class RoomDO extends DurableObject<Env> {
            RETURNING id`,
           this.branchId,
           this.currentTick,
-          `disconnect:slot-${attachment.slot}`,
+          formatDisconnectSafeSpotReason(attachment.slot),
           Date.now(),
         )
         .one();
@@ -1679,10 +1217,7 @@ export class RoomDO extends DurableObject<Env> {
 
     const connectedMask = this.getConnectedPlayerMask(ws);
     if (countMaskBits(connectedMask) === 1) {
-      this.ctx.storage.sql.exec(
-        'UPDATE snapshots SET verified = 1 WHERE verified = 0 AND (voter_mask & ?) != 0',
-        connectedMask,
-      );
+      promoteSoleSurvivorSnapshotsSync(this.ctx.storage.sql, connectedMask);
     }
     const uploaderSlot = this.getDesignatedUploaderSlot(ws);
     this.broadcastBinary(
@@ -1713,8 +1248,23 @@ export class RoomDO extends DurableObject<Env> {
 
   private assertInitialized(): void {
     if (!this.initialized) {
-      throw new Error('RoomDO has not been initialized');
+      throw createRoomNotInitializedError();
     }
+  }
+
+  private requirePlayerRole(
+    ws: WebSocket,
+    attachment: SocketAttachment,
+    unauthorizedMessage: string,
+  ): boolean {
+    if (!isActivePlayerAttachment(attachment, this.roomConfig.playerCount)) {
+      this.sendBinarySafe(
+        ws,
+        encodeServerErrorFrame(WS_ERR_UNAUTHORIZED, unauthorizedMessage),
+      );
+      return false;
+    }
+    return true;
   }
 
   private buildJoinResponse(
@@ -1743,6 +1293,9 @@ export class RoomDO extends DurableObject<Env> {
   private async authenticateSessionToken(
     sessionToken: string,
   ): Promise<SocketAttachment | null> {
+    if (!this.initialized) {
+      return null;
+    }
     const normalized = sessionToken.trim().toLowerCase();
     if (!HEX_TOKEN_RE.test(normalized)) {
       return null;
@@ -1835,13 +1388,7 @@ export class RoomDO extends DurableObject<Env> {
   }
 
   private getConnectedPlayerCount(excludeWs?: WebSocket): number {
-    let mask = this.getConnectedPlayerMask(excludeWs);
-    let count = 0;
-    while (mask !== 0) {
-      count += mask & 1;
-      mask >>>= 1;
-    }
-    return count;
+    return countMaskBits(this.getConnectedPlayerMask(excludeWs));
   }
 
   private getDesignatedUploaderSlot(excludeWs?: WebSocket): number {
@@ -2190,8 +1737,7 @@ export class RoomDO extends DurableObject<Env> {
       return;
     }
     this.paused = nextPaused;
-    this.pausedBySlot =
-      nextPaused && actorSlot >= 1 && actorSlot <= MAX_PLAYER_COUNT ? actorSlot : 0;
+    this.pausedBySlot = resolvePausedBySlot(nextPaused, actorSlot);
     this.syncMetronome();
     this.persistRoomMetaSync();
     this.broadcastBinary(
@@ -2218,7 +1764,7 @@ export class RoomDO extends DurableObject<Env> {
     hashA: number,
     hashB: number,
   ): void {
-    this.activeDesync = {
+    const desyncRecord: RoomDesyncRecord = {
       branchId: this.branchId,
       tick,
       slotA,
@@ -2227,33 +1773,11 @@ export class RoomDO extends DurableObject<Env> {
       hashesA,
       hashesB,
     };
+    this.activeDesync = desyncRecord;
     this.paused = true;
     this.pausedBySlot = 0;
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO room_desync (
-           id, branch_id, tick, slot_a, slot_b, subsystem,
-           units_a, buildings_a, economy_a, rng_a, flow_a, root_a,
-           units_b, buildings_b, economy_b, rng_b, flow_b, root_b
-         ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        this.branchId,
-        tick,
-        slotA,
-        slotB,
-        subsystem,
-        hashesA.units >>> 0,
-        hashesA.buildings >>> 0,
-        hashesA.economy >>> 0,
-        hashesA.rng >>> 0,
-        hashesA.flow >>> 0,
-        hashesA.root >>> 0,
-        hashesB.units >>> 0,
-        hashesB.buildings >>> 0,
-        hashesB.economy >>> 0,
-        hashesB.rng >>> 0,
-        hashesB.flow >>> 0,
-        hashesB.root >>> 0,
-      );
+      upsertRoomDesyncSync(this.ctx.storage.sql, desyncRecord);
       this.persistRoomMetaSync();
     });
     this.stopMetronome(false);
@@ -2285,6 +1809,7 @@ export class RoomDO extends DurableObject<Env> {
     hashes: SubsystemHashes,
     reportedStatus: MatchStatus,
   ): void {
+    const sql = this.ctx.storage.sql;
     let reportsAtTick = this.tickHeartbeats.get(tick);
     if (reportsAtTick === undefined) {
       reportsAtTick = new Map<number, PeerHeartbeatReport>();
@@ -2301,7 +1826,7 @@ export class RoomDO extends DurableObject<Env> {
       if (otherSlot === slot) continue;
       const diff = findFirstDivergingSubsystem(otherReport.hashes, hashes);
       if (diff !== null) {
-        this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE tick = ?', tick);
+        deleteSnapshotAtTickSync(sql, tick);
         this.recordDesyncAndHaltSync(
           tick,
           otherSlot,
@@ -2316,27 +1841,20 @@ export class RoomDO extends DurableObject<Env> {
       }
     }
 
-    // Corroborate or refute any uploaded Snapshot v6 stored at `tick`
-    const snapRow = this.ctx.storage.sql
-      .exec<SnapshotVerificationRow>(
-        `SELECT uploader_slot, voter_mask, verified, root_hash
-         FROM snapshots WHERE tick = ? AND branch_id = ?`,
-        tick,
-        this.branchId,
-      )
-      .toArray()[0];
-    if (snapRow !== undefined) {
-      const snapRoot = snapRow.root_hash >>> 0;
+    // Corroborate or refute any uploaded snapshot stored at `tick`
+    const snapRow = readSnapshotVerificationSync(sql, this.branchId, tick);
+    if (snapRow !== null) {
+      const snapRoot = snapRow.rootHash;
       const peerRoot = hashes.root >>> 0;
       if (snapRoot !== peerRoot) {
-        this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE tick = ?', tick);
-        const uploaderRep = reportsAtTick.get(snapRow.uploader_slot);
+        deleteSnapshotAtTickSync(sql, tick);
+        const uploaderRep = reportsAtTick.get(snapRow.uploaderSlot);
         if (uploaderRep !== undefined) {
           const diff = findFirstDivergingSubsystem(uploaderRep.hashes, hashes);
           if (diff !== null) {
             this.recordDesyncAndHaltSync(
               tick,
-              snapRow.uploader_slot,
+              snapRow.uploaderSlot,
               slot,
               diff.name,
               uploaderRep.hashes,
@@ -2347,20 +1865,12 @@ export class RoomDO extends DurableObject<Env> {
             return;
           }
         }
-        const syntheticUploaderHashes: SubsystemHashes = {
-          units: snapRoot,
-          buildings: snapRoot,
-          economy: snapRoot,
-          rng: snapRoot,
-          flow: snapRoot,
-          root: snapRoot,
-        };
         this.recordDesyncAndHaltSync(
           tick,
-          snapRow.uploader_slot,
+          snapRow.uploaderSlot,
           slot,
           'root',
-          syntheticUploaderHashes,
+          createSyntheticRootHashes(snapRoot),
           hashes,
           snapRoot,
           peerRoot,
@@ -2368,17 +1878,12 @@ export class RoomDO extends DurableObject<Env> {
         return;
       }
 
-      const nextMask = snapRow.voter_mask | (1 << (slot - 1));
-      const neededVotes = Math.min(2, Math.max(1, this.getConnectedPlayerCount()));
+      const nextMask = snapRow.voterMask | (1 << (slot - 1));
+      const neededVotes = computePeerConsensusTarget(this.getConnectedPlayerCount());
       const nextVerified =
         snapRow.verified !== 0 || countMaskBits(nextMask) >= neededVotes ? 1 : 0;
-      if (nextMask !== snapRow.voter_mask || nextVerified !== snapRow.verified) {
-        this.ctx.storage.sql.exec(
-          'UPDATE snapshots SET voter_mask = ?, verified = ? WHERE tick = ?',
-          nextMask,
-          nextVerified,
-          tick,
-        );
+      if (nextMask !== snapRow.voterMask || nextVerified !== snapRow.verified) {
+        updateSnapshotVerificationSync(sql, tick, nextMask, nextVerified);
       }
     }
 
@@ -2390,8 +1895,7 @@ export class RoomDO extends DurableObject<Env> {
       !this.sandboxContinueEnabled &&
       this.activeDesync === null
     ) {
-      const connectedPlayers = this.getConnectedPlayerCount();
-      const needed = Math.min(Math.max(1, connectedPlayers), 2);
+      const needed = computePeerConsensusTarget(this.getConnectedPlayerCount());
       let agreeing = 0;
       for (const [, rep] of reportsAtTick.entries()) {
         if (
@@ -2426,6 +1930,7 @@ export class RoomDO extends DurableObject<Env> {
     rootHash: number,
     stateBlob: Uint8Array,
   ): UploadSnapshotRpcResult {
+    const sql = this.ctx.storage.sql;
     if ((branchId >>> 0) !== this.branchId) {
       return { accepted: false, reason: 'stale_branch' };
     }
@@ -2452,7 +1957,7 @@ export class RoomDO extends DurableObject<Env> {
       header = inspectSnapshotHeader(stateBlob, this.simVersion);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      return { accepted: false, reason: `Snapshot v6 header rejected: ${msg}` };
+      return { accepted: false, reason: `Snapshot header rejected: ${msg}` };
     }
 
     if ((header.seed >>> 0) !== this.seed) {
@@ -2481,22 +1986,14 @@ export class RoomDO extends DurableObject<Env> {
       for (const [peerSlot, rep] of reportsAtTick.entries()) {
         if ((rep.hashes.root >>> 0) !== (rootHash >>> 0)) {
           if (peerSlot !== uploaderSlot) {
-            this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE tick = ?', targetTick);
-            const syntheticUploaderHashes: SubsystemHashes = {
-              units: rootHash >>> 0,
-              buildings: rootHash >>> 0,
-              economy: rootHash >>> 0,
-              rng: rootHash >>> 0,
-              flow: rootHash >>> 0,
-              root: rootHash >>> 0,
-            };
+            deleteSnapshotAtTickSync(sql, targetTick);
             this.recordDesyncAndHaltSync(
               targetTick,
               peerSlot,
               uploaderSlot,
               'root',
               rep.hashes,
-              syntheticUploaderHashes,
+              createSyntheticRootHashes(rootHash),
               rep.hashes.root >>> 0,
               rootHash >>> 0,
             );
@@ -2510,28 +2007,25 @@ export class RoomDO extends DurableObject<Env> {
       }
     }
 
-    const neededVotes = Math.min(2, Math.max(1, this.getConnectedPlayerCount()));
+    const neededVotes = computePeerConsensusTarget(this.getConnectedPlayerCount());
     const verified = countMaskBits(voterMask) >= neededVotes ? 1 : 0;
 
     // Persist snapshot & checkpoint room_meta atomically
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO snapshots (
-           tick, branch_id, uploader_slot, voter_mask, verified, root_hash, state_blob
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        targetTick,
-        this.branchId,
+      upsertSnapshotSync(sql, {
+        tick: targetTick,
+        branchId: this.branchId,
         uploaderSlot,
         voterMask,
         verified,
-        rootHash >>> 0,
+        rootHash: rootHash >>> 0,
         stateBlob,
-      );
-      this.ctx.storage.sql.exec(
+      });
+      sql.exec(
         'UPDATE room_meta SET current_tick = ? WHERE id = 1',
         this.currentTick,
       );
-      this.pruneSnapshotsSync();
+      pruneSnapshotsSync(sql);
     });
 
     if (verified === 0) {
@@ -2567,7 +2061,7 @@ export class RoomDO extends DurableObject<Env> {
     if (prop === null) {
       throw new Error('No active rewindProposal');
     }
-    const votesRequired = Math.floor(Math.max(1, activePlayers) / 2) + 1;
+    const votesRequired = computeMajorityVotesRequired(activePlayers);
     const votedMask = slotSetToMask(prop.votedSlots);
     const declinedMask = slotSetToMask(prop.declinedSlots);
     return encodeServerRewindProposalFrame({
@@ -2588,15 +2082,9 @@ export class RoomDO extends DurableObject<Env> {
     rawTargetTick: number,
     pause?: boolean,
     reason?: RewindProposalReason,
-  ): RewindRpcResult {
+  ): void {
     if ((branchId >>> 0) !== this.branchId) {
-      return {
-        committed: false,
-        branchId: this.branchId,
-        targetTick: this.currentTick,
-        votesRequired: 0,
-        votedCount: 0,
-      };
+      return;
     }
     if (
       !Number.isInteger(rawTargetTick) ||
@@ -2610,7 +2098,7 @@ export class RoomDO extends DurableObject<Env> {
 
     const targetTick = rawTargetTick >>> 0;
     const activePlayers = Math.max(1, this.getConnectedPlayerCount());
-    const votesRequired = Math.floor(activePlayers / 2) + 1;
+    const votesRequired = computeMajorityVotesRequired(activePlayers);
 
     if (
       this.rewindProposal === null ||
@@ -2637,28 +2125,14 @@ export class RoomDO extends DurableObject<Env> {
       }
     }
 
-    const votedCount = this.rewindProposal.votedSlots.size;
-    if (votedCount < votesRequired) {
+    if (this.rewindProposal.votedSlots.size < votesRequired) {
       this.persistRewindProposalSync();
       this.broadcastBinary(this.encodeActiveRewindProposalFrameSync(activePlayers));
-      return {
-        committed: false,
-        branchId: this.branchId,
-        targetTick,
-        votesRequired,
-        votedCount,
-      };
+      return;
     }
 
     const nextPaused = this.rewindProposal.pause ?? true;
-    const nextBranchId = this.commitRewindSync(targetTick, nextPaused, voterSlot);
-    return {
-      committed: true,
-      branchId: nextBranchId,
-      targetTick,
-      votesRequired,
-      votedCount,
-    };
+    this.commitRewindSync(targetTick, nextPaused, voterSlot);
   }
 
   private processRewindCancelSync(actorSlot: number, branchId: number): void {
@@ -2671,7 +2145,7 @@ export class RoomDO extends DurableObject<Env> {
     }
     const prop = this.rewindProposal;
     const activePlayers = Math.max(1, this.getConnectedPlayerCount());
-    const votesRequired = Math.floor(activePlayers / 2) + 1;
+    const votesRequired = computeMajorityVotesRequired(activePlayers);
 
     if (actorSlot === prop.proposerSlot) {
       this.rewindProposal = null;
@@ -2736,42 +2210,23 @@ export class RoomDO extends DurableObject<Env> {
     actorSlot: number,
     payload: ClientHostResetPayload,
   ): void {
-    const basePreset = getPresetConfig(payload.presetId);
-    if (
-      payload.mapLayoutId !== MAP_LAYOUT_CANYON &&
-      payload.mapLayoutId !== MAP_LAYOUT_OPEN
-    ) {
-      throw new RangeError(`Invalid hostReset mapLayoutId: ${payload.mapLayoutId}`);
-    }
-    const baseWithLayout: SwarmSimConfig =
-      payload.mapLayoutId === basePreset.mapLayoutId
-        ? basePreset
-        : Object.freeze({
-            ...basePreset,
-            mapLayoutId: payload.mapLayoutId,
-          });
-    let nextConfig = createCompetitiveConfig(
-      baseWithLayout,
-      this.roomConfig.playerCount,
-    );
-    if (this.roomConfig.rulesFlags !== nextConfig.rulesFlags) {
-      nextConfig = Object.freeze({
-        ...nextConfig,
-        rulesFlags: this.roomConfig.rulesFlags,
-      });
-    }
-    validateSwarmConfig(nextConfig);
+    const nextConfig = buildRoomSimConfig({
+      presetId: payload.presetId,
+      mapLayoutId: payload.mapLayoutId,
+      playerCount: this.roomConfig.playerCount,
+      rulesFlags: this.roomConfig.rulesFlags,
+    });
 
     const nextSeed =
       (payload.seed >>> 0) !== 0 ? payload.seed >>> 0 : generateSeedU32();
     const nextBranchId = (this.branchId + 1) >>> 0;
     const nextPaused = payload.paused;
-    const nextPausedBySlot =
-      nextPaused && actorSlot >= 1 && actorSlot <= MAX_PLAYER_COUNT ? actorSlot : 0;
+    const nextPausedBySlot = resolvePausedBySlot(nextPaused, actorSlot);
     const nextConfigBlob = writeSwarmConfigLE(nextConfig);
 
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
+      const sql = this.ctx.storage.sql;
+      sql.exec(
         `UPDATE room_meta
          SET seed = ?, config_blob = ?, branch_id = ?, current_tick = 0,
              paused = ?, paused_by_slot = ?, match_status = ?,
@@ -2784,11 +2239,11 @@ export class RoomDO extends DurableObject<Env> {
         nextPausedBySlot,
         MATCH_STATUS_ACTIVE,
       );
-      this.ctx.storage.sql.exec('DELETE FROM room_desync');
-      this.ctx.storage.sql.exec('DELETE FROM room_rewind_proposal');
-      this.ctx.storage.sql.exec('DELETE FROM tick_commands');
-      this.ctx.storage.sql.exec('DELETE FROM snapshots');
-      this.ctx.storage.sql.exec('DELETE FROM safe_spots');
+      clearRoomDesyncSync(sql);
+      sql.exec('DELETE FROM room_rewind_proposal');
+      sql.exec('DELETE FROM tick_commands');
+      clearAllSnapshotsSync(sql);
+      sql.exec('DELETE FROM safe_spots');
     });
 
     this.seed = nextSeed;
@@ -2877,11 +2332,11 @@ export class RoomDO extends DurableObject<Env> {
     excludeWs?: WebSocket,
   ): number {
     const nextBranchId = (this.branchId + 1) >>> 0;
-    const nextPausedBySlot =
-      nextPaused && actorSlot >= 1 && actorSlot <= MAX_PLAYER_COUNT ? actorSlot : 0;
+    const nextPausedBySlot = resolvePausedBySlot(nextPaused, actorSlot);
 
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
+      const sql = this.ctx.storage.sql;
+      sql.exec(
         `UPDATE room_meta
          SET branch_id = ?, current_tick = ?, paused = ?, paused_by_slot = ?,
              match_status = ?, sandbox_continue = 0, pending_commands_blob = NULL
@@ -2892,20 +2347,15 @@ export class RoomDO extends DurableObject<Env> {
         nextPausedBySlot,
         MATCH_STATUS_ACTIVE,
       );
-      this.ctx.storage.sql.exec('DELETE FROM room_desync');
-      this.ctx.storage.sql.exec('DELETE FROM room_rewind_proposal');
-      this.ctx.storage.sql.exec(
+      clearRoomDesyncSync(sql);
+      sql.exec('DELETE FROM room_rewind_proposal');
+      sql.exec(
         'DELETE FROM tick_commands WHERE tick > ?',
         targetTick,
       );
-      this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE tick > ?', targetTick);
-      this.ctx.storage.sql.exec('DELETE FROM safe_spots WHERE tick >= ?', targetTick);
-      this.ctx.storage.sql.exec(
-        'UPDATE snapshots SET branch_id = ? WHERE tick <= ?',
-        nextBranchId,
-        targetTick,
-      );
-      this.ctx.storage.sql.exec(
+      truncateAndRebranchSnapshotsSync(sql, targetTick, nextBranchId);
+      sql.exec('DELETE FROM safe_spots WHERE tick >= ?', targetTick);
+      sql.exec(
         'UPDATE safe_spots SET branch_id = ? WHERE tick < ?',
         nextBranchId,
         targetTick,
@@ -2941,29 +2391,10 @@ export class RoomDO extends DurableObject<Env> {
 
   private readCatchupBundleSync(options: CatchupQueryOptions): RoomCatchupBundle {
     const sql = this.ctx.storage.sql;
-    let snapshot: RoomSnapshotRecord | null = null;
-
-    if (options.ignoreSnapshots !== true && options.fromTick !== 0) {
-      const snapRows = sql
-        .exec<SnapshotSqlRow>(
-          `SELECT tick, branch_id, root_hash, state_blob
-           FROM snapshots
-           WHERE tick <= ? AND verified = 1
-           ORDER BY tick DESC
-           LIMIT 1`,
-          this.currentTick,
-        )
-        .toArray();
-      const nearest = snapRows[0];
-      if (nearest !== undefined) {
-        snapshot = {
-          tick: nearest.tick >>> 0,
-          branchId: nearest.branch_id >>> 0,
-          rootHash: nearest.root_hash >>> 0,
-          stateBlob: toUint8Array(nearest.state_blob),
-        };
-      }
-    }
+    const snapshot: RoomSnapshotRecord | null =
+      options.ignoreSnapshots !== true && options.fromTick !== 0
+        ? readLatestVerifiedSnapshotSync(sql, this.currentTick)
+        : null;
 
     const startAfterTick =
       options.fromTick !== undefined
@@ -2978,9 +2409,7 @@ export class RoomDO extends DurableObject<Env> {
          FROM tick_commands
          WHERE tick > ? AND tick <= ?
          ORDER BY tick ASC`,
-        snapshot !== null && options.fromTick === undefined
-          ? snapshot.tick
-          : startAfterTick,
+        startAfterTick,
         this.currentTick,
       )
       .toArray();
@@ -2999,7 +2428,7 @@ export class RoomDO extends DurableObject<Env> {
     ) {
       rewindProposal = {
         proposerSlot: this.rewindProposal.proposerSlot,
-        votesRequired: Math.floor(activePlayers / 2) + 1,
+        votesRequired: computeMajorityVotesRequired(activePlayers),
         votedMask: slotSetToMask(this.rewindProposal.votedSlots),
         declinedMask: slotSetToMask(this.rewindProposal.declinedSlots),
         ...(this.rewindProposal.pause !== undefined
@@ -3053,21 +2482,6 @@ export class RoomDO extends DurableObject<Env> {
       reason: row.reason,
       createdAt: row.created_at,
     }));
-  }
-
-  private pruneSnapshotsSync(): void {
-    this.ctx.storage.sql.exec(
-      `DELETE FROM snapshots
-       WHERE tick NOT IN (
-         SELECT tick FROM snapshots
-         ORDER BY tick DESC
-         LIMIT ?
-       )
-       AND tick NOT IN (
-         SELECT tick FROM safe_spots
-       )`,
-      NET_TUNING.maxRetainedSnapshots,
-    );
   }
 
   private pruneSafeSpotsSync(): void {

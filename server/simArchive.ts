@@ -1,3 +1,4 @@
+import { bytesToHex } from '../src/game/net/protocol.ts';
 import {
   CURRENT_HEADLESS_SIM_BUNDLE,
   SIM_VERSION,
@@ -13,13 +14,11 @@ import type {
 
 const SIM_ARCHIVE_ROUTE_RE = /^\/sim\/v([^/]+)\.js$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-export const SIM_ARCHIVE_BUCKET_NAME = 'pylonfall-sim-archive' as const;
 const IMMUTABLE_SIM_HEADERS = {
   'Content-Type': 'application/javascript; charset=utf-8',
   'Cache-Control': 'public, max-age=31536000, immutable',
   'X-Content-Type-Options': 'nosniff',
 } as const;
-export const SIM_ARCHIVE_HEADERS = IMMUTABLE_SIM_HEADERS;
 const MS_PER_DAY = 86_400_000 as const;
 
 const BUILTIN_WORKER_SIM_BUNDLES: ReadonlyMap<string, HeadlessSimBundle> = new Map([
@@ -39,28 +38,11 @@ export interface FreezeSimBundleResult {
   readonly sha256Hex: string;
 }
 
-export interface FrozenSimBundleInfo {
-  readonly exists: boolean;
-  readonly key: string;
-  readonly simVersion: string;
-  readonly size: number | null;
-  readonly etag: string | null;
-  readonly sha256Hex: string | null;
-}
-
-function bytesToHexLower(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
 async function sha256HexOfBytes(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
-  return bytesToHexLower(new Uint8Array(digest));
+  return bytesToHex(new Uint8Array(digest));
 }
 
 function extractObjectSha256Hex(obj: R2Object): string | null {
@@ -70,7 +52,7 @@ function extractObjectSha256Hex(obj: R2Object): string | null {
   }
   const checksumSha = obj.checksums.sha256;
   if (checksumSha !== undefined) {
-    return bytesToHexLower(new Uint8Array(checksumSha));
+    return bytesToHex(new Uint8Array(checksumSha));
   }
   return null;
 }
@@ -110,6 +92,24 @@ function matchesIfNoneMatch(
     }
   }
   return false;
+}
+
+async function buildConditionalBundleResponse(
+  method: string,
+  ifNoneMatch: string | null,
+  etag: string | null,
+  headers: Headers,
+  body: ReadableStream | null,
+): Promise<Response> {
+  if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+    await body?.cancel();
+    return new Response(null, { status: 304, headers });
+  }
+  if (method === 'HEAD') {
+    await body?.cancel();
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(body, { status: 200, headers });
 }
 
 async function verifyExistingFrozenBundle(
@@ -156,7 +156,7 @@ export function getSimArchiveObjectKey(simVersion: string): string {
 /**
  * Create a Worker-safe headless sim bundle resolver (zero dynamic eval / URL imports).
  */
-export function createWorkerSimBundleResolver(
+function createWorkerSimBundleResolver(
   extraBundles: readonly HeadlessSimBundle[] = [],
 ): HeadlessSimBundleResolver {
   const registry = new Map<string, HeadlessSimBundle>(BUILTIN_WORKER_SIM_BUNDLES);
@@ -171,60 +171,6 @@ export function createWorkerSimBundleResolver(
 
 export const resolveWorkerSimBundle: HeadlessSimBundleResolver =
   createWorkerSimBundleResolver();
-
-/**
- * Read-only inspection of a frozen `sim/v<semver>.js` object in R2 (never mutates storage).
- */
-export async function inspectFrozenSimBundleInR2(
-  bucket: R2Bucket,
-  simVersion: string,
-  options?: { readonly computeSha256?: boolean },
-): Promise<FrozenSimBundleInfo> {
-  const key = getSimArchiveObjectKey(simVersion);
-  if (options?.computeSha256 === true) {
-    const obj = await bucket.get(key);
-    if (obj === null) {
-      return {
-        exists: false,
-        key,
-        simVersion,
-        size: null,
-        etag: null,
-        sha256Hex: null,
-      };
-    }
-    const bytes = new Uint8Array(await obj.arrayBuffer());
-    const sha256Hex = await sha256HexOfBytes(bytes);
-    return {
-      exists: true,
-      key,
-      simVersion,
-      size: obj.size,
-      etag: obj.httpEtag,
-      sha256Hex,
-    };
-  }
-
-  const headObj = await bucket.head(key);
-  if (headObj === null) {
-    return {
-      exists: false,
-      key,
-      simVersion,
-      size: null,
-      etag: null,
-      sha256Hex: null,
-    };
-  }
-  return {
-    exists: true,
-    key,
-    simVersion,
-    size: headObj.size,
-    etag: headObj.httpEtag,
-    sha256Hex: extractObjectSha256Hex(headObj),
-  };
-}
 
 /**
  * Freeze a published `sim/v<semver>.js` ES bundle into R2 with write-once immutability:
@@ -309,18 +255,13 @@ export async function serveArchivedSimBundle(
         headers.set('ETag', etag);
       }
       headers.set('X-Sim-Source', 'assets');
-      if (matchesIfNoneMatch(ifNoneMatch, etag)) {
-        await assetRes.body?.cancel();
-        return new Response(null, { status: 304, headers });
-      }
-      if (request.method === 'HEAD') {
-        await assetRes.body?.cancel();
-        return new Response(null, { status: 200, headers });
-      }
-      return new Response(assetRes.body, {
-        status: 200,
+      return buildConditionalBundleResponse(
+        request.method,
+        ifNoneMatch,
+        etag,
         headers,
-      });
+        assetRes.body,
+      );
     }
     await assetRes.body?.cancel();
   }
@@ -328,37 +269,30 @@ export async function serveArchivedSimBundle(
   // 2. Fallback to immutable R2 archive bucket for retired season simVersions
   if ('SIM_ARCHIVE_BUCKET' in env && env.SIM_ARCHIVE_BUCKET !== undefined) {
     const key = getSimArchiveObjectKey(simVersion);
+    let r2Obj: R2Object | null;
+    let r2Body: ReadableStream | null = null;
     if (request.method === 'HEAD') {
-      const headObj = await env.SIM_ARCHIVE_BUCKET.head(key);
-      if (headObj !== null) {
-        headers.set('ETag', headObj.httpEtag);
-        headers.set('Content-Length', String(headObj.size));
-        headers.set('X-Sim-Source', 'r2');
-        const sha256 = extractObjectSha256Hex(headObj);
-        if (sha256 !== null) {
-          headers.set('X-Sim-Sha256', sha256);
-        }
-        if (matchesIfNoneMatch(ifNoneMatch, headObj.httpEtag)) {
-          return new Response(null, { status: 304, headers });
-        }
-        return new Response(null, { status: 200, headers });
-      }
+      r2Obj = await env.SIM_ARCHIVE_BUCKET.head(key);
     } else {
-      const r2Obj = await env.SIM_ARCHIVE_BUCKET.get(key);
-      if (r2Obj !== null) {
-        headers.set('ETag', r2Obj.httpEtag);
-        headers.set('Content-Length', String(r2Obj.size));
-        headers.set('X-Sim-Source', 'r2');
-        const sha256 = extractObjectSha256Hex(r2Obj);
-        if (sha256 !== null) {
-          headers.set('X-Sim-Sha256', sha256);
-        }
-        if (matchesIfNoneMatch(ifNoneMatch, r2Obj.httpEtag)) {
-          await r2Obj.body.cancel();
-          return new Response(null, { status: 304, headers });
-        }
-        return new Response(r2Obj.body, { status: 200, headers });
+      const getObj = await env.SIM_ARCHIVE_BUCKET.get(key);
+      r2Obj = getObj;
+      r2Body = getObj?.body ?? null;
+    }
+    if (r2Obj !== null) {
+      headers.set('ETag', r2Obj.httpEtag);
+      headers.set('Content-Length', String(r2Obj.size));
+      headers.set('X-Sim-Source', 'r2');
+      const sha256 = extractObjectSha256Hex(r2Obj);
+      if (sha256 !== null) {
+        headers.set('X-Sim-Sha256', sha256);
       }
+      return buildConditionalBundleResponse(
+        request.method,
+        ifNoneMatch,
+        r2Obj.httpEtag,
+        headers,
+        r2Body,
+      );
     }
   }
 

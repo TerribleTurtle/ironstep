@@ -57,6 +57,13 @@ import {
   RoomDO,
   encodeBoundedPendingCommandsBlob,
 } from './roomDO.ts';
+import {
+  ROOM_ERR_TAG_FULL,
+  ROOM_ERR_TAG_NOT_INITIALIZED,
+  createRoomFullError,
+  createRoomNotInitializedError,
+  parseRoomRpcError,
+} from './roomHelpers.ts';
 
 const DO_FIXTURES = {
   baseOrigin: 'http://relay.pylonfall.test',
@@ -632,7 +639,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
         wrongSeedSnap,
       );
       expect(badHeaderRes.accepted).toBe(false);
-      expect(badHeaderRes.reason).toContain('Snapshot v6 header rejected');
+      expect(badHeaderRes.reason).toContain('Snapshot header rejected');
 
       // Advance 6 more ticks with new commands while Client 2 is offline (Client 1 never stalls!)
       rig1.client.sendTileAction('place', 43, 33, BUILDING_WALL);
@@ -1100,7 +1107,19 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       },
     );
     expect(prematureSpecRes.status).toBe(404);
+    const prematureSpecErr: unknown = await prematureSpecRes.json();
+    expect(prematureSpecErr).toEqual({
+      error: `Room "${roomId}" has not been initialized yet; a player must create it first`,
+    });
     expect((await stub.getRoomInspection()).initialized).toBe(false);
+    await runInDurableObject(stub, async (_inst, state) => {
+      const roomTables = state.storage.sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+        )
+        .toArray();
+      expect(roomTables).toEqual([]);
+    });
 
     const rigHost = createHeadlessClientRig();
     const rigGuest = createHeadlessClientRig();
@@ -1959,5 +1978,147 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       rigGuest.dispose();
       rigSpec.dispose();
     }
+  });
+
+  it('keeps sqlite_master at 0 room tables on uninitialized probes, strips RPC error tags on 404 /catchup & /bug-bundle and 409 full-room joins, and preserves reconnects on full rooms', async () => {
+    // 1. Direct tag-stripping unit contract
+    const fullParsed = parseRoomRpcError(createRoomFullError('alpha-room', 2));
+    expect(fullParsed).toEqual({
+      code: 'ROOM_FULL',
+      status: 409,
+      message: 'Room "alpha-room" is full (2/2 player slots claimed)',
+    });
+    const uninitParsed = parseRoomRpcError(createRoomNotInitializedError());
+    expect(uninitParsed).toEqual({
+      code: 'ROOM_NOT_INITIALIZED',
+      status: 404,
+      message: 'RoomDO has not been initialized',
+    });
+
+    // 2. Uninitialized room HTTP probes (/status, /catchup, /bug-bundle, invalid /join with stale token)
+    const uninitRoomId = 'coop-r5b-uninitialized';
+    const uninitStub = env.ROOM_DO.getByName(uninitRoomId);
+
+    const statusRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${uninitRoomId}/status`,
+    );
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toMatchObject({
+      initialized: false,
+      tickCommandRowCount: 0,
+      snapshotTicks: [],
+      safeSpots: [],
+      desync: null,
+    });
+
+    const catchupRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${uninitRoomId}/catchup`,
+    );
+    expect(catchupRes.status).toBe(404);
+    const catchupJson: { error: string } = await catchupRes.json();
+    expect(catchupJson.error).toBe('RoomDO has not been initialized');
+    expect(catchupJson.error).not.toContain(ROOM_ERR_TAG_NOT_INITIALIZED);
+
+    const bugBundleRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${uninitRoomId}/bug-bundle`,
+    );
+    expect(bugBundleRes.status).toBe(404);
+    const bugBundleJson: { error: string } = await bugBundleRes.json();
+    expect(bugBundleJson.error).toBe('RoomDO has not been initialized');
+    expect(bugBundleJson.error).not.toContain(ROOM_ERR_TAG_NOT_INITIALIZED);
+
+    const invalidCreateRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${uninitRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionToken: 'a'.repeat(64),
+          mapLayoutId: 99,
+        }),
+      },
+    );
+    expect(invalidCreateRes.status).toBe(400);
+
+    await runInDurableObject(uninitStub, async (_inst, state) => {
+      const roomTables = state.storage.sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+        )
+        .toArray();
+      expect(roomTables).toEqual([]);
+    });
+
+    // 3. Full 2-player room returns 409 with [ROOM_FULL] stripped, while reconnects & spectators still pass
+    const fullRoomId = 'coop-r5b-full-room';
+    const hostJoinRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${fullRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          seed: DO_FIXTURES.seed + 105,
+          playerCount: 2,
+          sessionToken: 'b'.repeat(64),
+          displayName: 'Host',
+        }),
+      },
+    );
+    expect(hostJoinRes.status).toBe(200);
+    const hostJoin: { slot: number; sessionToken: string } = await hostJoinRes.json();
+    expect(hostJoin.slot).toBe(1);
+
+    const guestJoinRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${fullRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Guest' }),
+      },
+    );
+    expect(guestJoinRes.status).toBe(200);
+    const guestJoin: { slot: number } = await guestJoinRes.json();
+    expect(guestJoin.slot).toBe(2);
+
+    const overflowJoinRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${fullRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'ThirdPlayer' }),
+      },
+    );
+    expect(overflowJoinRes.status).toBe(409);
+    const overflowJson: { error: string } = await overflowJoinRes.json();
+    expect(overflowJson.error).toBe(
+      `Room "${fullRoomId}" is full (2/2 player slots claimed)`,
+    );
+    expect(overflowJson.error).not.toContain(ROOM_ERR_TAG_FULL);
+
+    const hostReconnectRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${fullRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionToken: hostJoin.sessionToken }),
+      },
+    );
+    expect(hostReconnectRes.status).toBe(200);
+    const hostReconnect: { slot: number; role: string } = await hostReconnectRes.json();
+    expect(hostReconnect.slot).toBe(1);
+    expect(hostReconnect.role).toBe('host');
+
+    const fullRoomSpecRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${fullRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spectator: true }),
+      },
+    );
+    expect(fullRoomSpecRes.status).toBe(200);
+    const fullRoomSpec: { slot: number; role: string } = await fullRoomSpecRes.json();
+    expect(fullRoomSpec.slot).toBe(0);
+    expect(fullRoomSpec.role).toBe('spectator');
   });
 });

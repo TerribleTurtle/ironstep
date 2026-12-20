@@ -1,5 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
+  MAX_DISPLAY_NAME_LEN,
+  sanitizeDisplayName,
+} from '../src/game/net/protocol.ts';
+import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   isValidChallengeId,
@@ -14,7 +18,6 @@ import type {
 import { resolveWorkerSimBundle } from './simArchive.ts';
 
 const PLAYER_UID_RE = /^[A-Za-z0-9_-]{3,64}$/;
-const MAX_DISPLAY_NAME_LEN = 32 as const;
 const DEFAULT_LEADERBOARD_LIMIT = 50 as const;
 const MAX_LEADERBOARD_LIMIT = 100 as const;
 
@@ -85,21 +88,6 @@ type LeaderboardSqlRow = {
 type CountSqlRow = {
   cnt: number;
 };
-
-function sanitizeDisplayName(raw: string): string | null {
-  let stripped = '';
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      stripped += raw[i] ?? '';
-    }
-  }
-  const cleaned = stripped.trim();
-  if (cleaned.length === 0 || cleaned.length > MAX_DISPLAY_NAME_LEN) {
-    return null;
-  }
-  return cleaned;
-}
 
 function decodeStoredOutcome(raw: number): MatchStatus {
   return raw === MATCH_STATUS_VICTORY ? MATCH_STATUS_VICTORY : MATCH_STATUS_DEFEAT;

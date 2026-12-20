@@ -181,7 +181,34 @@ describe('Daily/Weekly LeaderboardDO, competitive verifier & immutable R2 sim ar
       'public, max-age=31536000, immutable',
     );
     expect(getRes.headers.get('X-Sim-Version')).toBe('0.1.0');
+    const etag = getRes.headers.get('ETag');
+    expect(etag).not.toBeNull();
     expect(await getRes.text()).toBe(retiredSource);
+
+    // HEAD and conditional If-None-Match 304 responses share headers without leaking body streams
+    const headRes = await workerExports.default.fetch(
+      new Request(`${LB_FIXTURES.baseOrigin}/sim/v0.1.0.js`, { method: 'HEAD' }),
+    );
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('ETag')).toBe(etag);
+    expect(headRes.headers.get('X-Sim-Source')).toBe('r2');
+    expect(await headRes.text()).toBe('');
+
+    const get304Res = await workerExports.default.fetch(
+      new Request(`${LB_FIXTURES.baseOrigin}/sim/v0.1.0.js`, {
+        headers: { 'If-None-Match': etag ?? '*' },
+      }),
+    );
+    expect(get304Res.status).toBe(304);
+    expect(await get304Res.text()).toBe('');
+
+    const head304Res = await workerExports.default.fetch(
+      new Request(`${LB_FIXTURES.baseOrigin}/sim/v0.1.0.js`, {
+        method: 'HEAD',
+        headers: { 'If-None-Match': etag ?? '*' },
+      }),
+    );
+    expect(head304Res.status).toBe(304);
 
     // Missing archived version returns 404 JSON, never SPA index.html
     const missingRes = await workerExports.default.fetch(

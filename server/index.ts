@@ -9,6 +9,7 @@ import {
 import { LeaderboardDO } from './leaderboardDO.ts';
 import type { CatchupQueryOptions } from './roomDO.ts';
 import { RoomDO } from './roomDO.ts';
+import { parseRoomRpcError } from './roomHelpers.ts';
 import {
   getActiveChallenges,
   parseSimArchivePathname,
@@ -352,17 +353,15 @@ export default {
 
         return Response.json({ error: 'Not Found' }, { status: 404 });
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        const isFull = message.includes('is full');
-        const isNotInit = message.includes('not been initialized');
-        const status = isFull ? 409 : isNotInit ? 404 : 400;
+        const rpcErr = parseRoomRpcError(err);
         console.error({
           event: 'room_do_rpc_error',
           roomId: parsed.roomId,
           action: parsed.action,
-          error: message,
+          code: rpcErr.code,
+          error: rpcErr.message,
         });
-        return Response.json({ error: message }, { status });
+        return Response.json({ error: rpcErr.message }, { status: rpcErr.status });
       }
     }
 
