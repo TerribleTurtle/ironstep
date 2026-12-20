@@ -32,7 +32,7 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim 
 - **Inspect tiles & structures:** Hover any tile, ore vein, portal, or building to view live integrity, power state (`3–6s` backup battery countdown when draining), yield/stats, and existing range rings in the rail-docked inspector; hover or focus build-deck items for anchored spec cards (`INFRA`, `TURRETS`, `TOOLS`); press `Esc` with all panels closed to cancel active drags/reticle and disarm the build brush into neutral **Inspect Mode**
 - **Field Guide & Map Legend:** `L` or click **Legend** for the non-overlapping 2-column guide (auto-pauses solo live matches while reading and restores focus on close; `Esc` closes overlays in order `<dialog> -> Popover -> Hotbar Card -> Legend -> Timeline -> Dev -> disarm brush`)
 - **Shortcut reference:** Click **? Controls** on the build dock
-- **Start / Pause / Play:** `Space` (starts the solo Ready Gate timer on a fresh map, or pauses/resumes live matches; **Retry Same Seed** restarts live immediately while **New Seed**, layout, and preset switches open in **READY**)
+- **Start / Pause / Play:** `Space` (starts the solo Ready Gate timer on a fresh map, or pauses/resumes live matches; **Retry Same Seed** restarts live immediately while **New Seed**, layout, and preset switches open in **READY**; clicking to build while solo **READY** or **PAUSED** stages visible blueprints with soft-reserved credits and `0%`-burn right-click undo that flush cleanly on start, resume, or **Step +1**)
 - **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
 - **Game Menu & Co-op Controls:** Click **Menu** in the top rail for map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), **Retry Seed** / **New Seed** (Host-only atomic room reset while in co-op), co-op room setup (**Callsign**, `2–8` **Team Size**, **Join as Spectator**, **Copy Invite Link**, **Join Co-op** / **Watch Co-op** / **Leave Co-op**), **Export Replay** / **Import Replay** (`.swmr`, including full tick-0 export for mid-match co-op late joiners), camera **Shake** toggle (auto-disabled under `prefers-reduced-motion`), and **Dev Tools**. While connected to co-op, the subrail shows the slot-colored player roster & watcher count, the state pill shows `"Paused by <Name>"`, paused builds sync across all peers as hover-inspectable blueprints (`"Planned by <Name>"`) with soft-reserved credits and `0%`-burn right-click undo, and named rewind-vote (`Approve Rewind` / `Decline` / `Cancel Rewind`), Safe-Spot (`Rewind` / `Dismiss`), disconnect recovery, and desync **Export Bug Bundle** bars stay visible on the top rail even while the Menu is closed
 - **Center camera on Core:** `C` (pans back onto the Core inside the HUD-safe arena while preserving your current zoom level)
@@ -79,9 +79,10 @@ src/
 │   │               # static basalt backdrop, edge-only cliff bevels, vector Core HP rim bar,
 │   │               # 3 pre-allocated ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX
 │   │               # themes, pulsing portals, opening North-lane preview, starter-ore rings, threat
-│   │               # chevrons, neutral inspect cursor, focusable keyboard canvas reticle,
-│   │               # hover + slot-outlined paused blueprint ghosts, teammate cursors, placement
-│   │               # flashes, FX ring pool, trauma^2 shake)
+│   │               # chevrons, neutral inspect cursor, focusable keyboard canvas reticle with
+│   │               # spectator & modal dialog hotkey guards, effectiveCredits hover previews,
+│   │               # slot-outlined paused blueprint ghosts, teammate cursors, placement flashes,
+│   │               # FX ring pool, trauma^2 shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
@@ -96,7 +97,8 @@ src/
 │                   # cards + ARIA affordability hints, ? Controls popover, docked hover & aria-live
 │                   # tile/blueprint inspector, non-colliding 2-column Field Guide, collapsible Dev
 │                   # drawer, and 7-metric scorecard
-└── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
+└── main.ts         # App lifecycle (init-failure cleanup & Escape isolation), solo paused blueprints,
+                    # RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
 ### Core Guarantees
@@ -134,4 +136,5 @@ src/
   - [x] Duplicate-tab `BroadcastChannel` session isolation, co-op disconnect recovery, uncropped `128×128`/`192×192` map rendering, zoom-preserving `Center (C)`, 1440p HUD & `1680px` rail alignment, centered Ready-Up setup (`Seed`/`Randomize`/Size/`Canyon`–`Open`), promoted linear Timeline pill with bookmarks & pause-on-rewind, anchored hotbar spec cards, and late-joiner tick-0 `.swmr` export
   - [x] Co-op room sizing (`2–8`), read-only spectators (`?spectator=1`), atomic Host room reset, rewind/Safe-Spot hardening (named vote/cancel/dismiss bars, hibernation persistence, exact-tick cleanup), shared paused blueprints with `0%`-burn undo & `"Planned by <Name>"` hover inspection, ephemeral teammate cursors, placement flashes, and slot-colored player roster (Wave 5.2c)
   - [x] Co-op relay & lockstep hardening: atomic `65,520 B` cumulative command budget & map/building ingress bounds, `transactionSync` tick closes, `ws.serializeAttachment(null)` supersede/close hygiene, indexed/capped `room_spectators` & all-opcode spectator guards, `(branchId, tick)`-tagged Worker hash verification, and epoch-safe client reconnects (Wave 5.2c.1a)
-  - [ ] Co-op UI/input polish, deterministic co-op team wave scaling (`1..8`), landscape mobile compact HUD & touch controls, engine boundary lint tightening, and Cloudflare production deploy prep (Waves 5.2c.1b–5.2e)
+  - [x] UI, input & browser-gate polish: spectator & open `<dialog>` canvas hotkey guards, solo `READY`/`PAUSED` blueprints with `0%`-burn cancel & config-aware `effectiveCredits` previews, `Escape` propagation isolation, `mountApp()` init-failure cleanup, safe pointer capture & replay-import error handling, and hardened CDP assertions (Wave 5.2c.1b)
+  - [ ] Deterministic co-op team wave scaling (`1..8`), landscape mobile compact HUD & touch controls, engine boundary lint tightening, and Cloudflare production deploy prep (Waves 5.2d–5.2e)
