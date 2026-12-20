@@ -215,7 +215,7 @@ function decodeBoolFlagChecked(raw: number, label: string): boolean {
   throw new RangeError(`Invalid binary SwarmSimConfig ${label}: ${raw} (expected 0 or 1)`);
 }
 
-function sortCommandsIfNeeded(commands: readonly SwarmCommand[]): readonly SwarmCommand[] {
+export function sortCommandsIfNeeded(commands: readonly SwarmCommand[]): readonly SwarmCommand[] {
   for (let i = 1; i < commands.length; i++) {
     const prev = commands[i - 1];
     const curr = commands[i];

@@ -30,8 +30,9 @@ import {
   scaleWaveGroupCount,
 } from './config.ts';
 
+const SNAPSHOT_FIXED_PREFIX_BYTES = 12 as const;
 const SNAPSHOT_SCALAR_COUNT = 56 as const;
-const SNAPSHOT_PRNG_SCALAR_INDEX = 45 as const;
+const SNAPSHOT_PRNG_SCALAR_INDEX = 52 as const;
 
 function getSnapshotOffsets(bytes: Uint8Array): {
   readonly scalarBase: number;
@@ -45,17 +46,17 @@ function getSnapshotOffsets(bytes: Uint8Array): {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const versionLen = view.getUint16(6, true);
   const versionPaddedLen = (versionLen + 3) & ~3;
-  const scalarBase = 8 + versionPaddedLen;
-  const width = view.getInt32(scalarBase + 5 * 4, true);
-  const height = view.getInt32(scalarBase + 6 * 4, true);
-  const turretCount = view.getUint32(scalarBase + 43 * 4, true);
-  const activeUnits = view.getUint32(scalarBase + 44 * 4, true);
-  const portalCount = view.getUint32(scalarBase + 53 * 4, true);
+  const scalarBase = SNAPSHOT_FIXED_PREFIX_BYTES + versionPaddedLen;
+  const width = view.getInt32(scalarBase + 2 * 4, true);
+  const height = view.getInt32(scalarBase + 3 * 4, true);
+  const portalCount = view.getUint32(scalarBase + 30 * 4, true);
+  const turretCount = view.getUint32(scalarBase + 50 * 4, true);
+  const activeUnits = view.getUint32(scalarBase + 51 * 4, true);
   const mapSize = width * height;
   const tilesBase = scalarBase + SNAPSHOT_SCALAR_COUNT * 4;
-  const buildingsBase = tilesBase + mapSize;
-  const unitsBase = tilesBase + mapSize * 8 + turretCount;
-  const portalsBase = unitsBase + activeUnits * 32;
+  const portalsBase = tilesBase + mapSize;
+  const buildingsBase = portalsBase + portalCount * 9;
+  const unitsBase = buildingsBase + mapSize * 7 + turretCount;
   return {
     scalarBase,
     tilesBase,
@@ -627,7 +628,7 @@ describe('SwarmSim Day-1 determinism gate', () => {
     }
   });
 
-  it('validates Snapshot v6 headers via 0-sim inspectSnapshotHeader and rejects 0-HP zombie units, invalid IDs, bad Core bounds/HP, and bad portalFrontMask without mutating state', () => {
+  it('validates Snapshot v7 headers via 0-sim inspectSnapshotHeader and rejects 0-HP zombie units, invalid IDs, bad Core bounds/HP, and bad portalFrontMask without mutating state', () => {
     const srcSim = createSwarmSim();
     const comp4 = createCompetitiveConfig(STANDARD_CONFIG, 4);
     srcSim.init(0x3060, comp4);
@@ -640,7 +641,7 @@ describe('SwarmSim Day-1 determinism gate', () => {
 
     const header = inspectSnapshotHeader(validSnap);
     expect(header.formatVersion).toBe(SNAPSHOT_FORMAT_VERSION);
-    expect(header.formatVersion).toBe(6);
+    expect(header.formatVersion).toBe(7);
     expect(header.seed).toBe(0x3060);
     expect(header.tick).toBe(605);
     expect(header.config).toEqual(comp4);
@@ -676,9 +677,9 @@ describe('SwarmSim Day-1 determinism gate', () => {
       view.setInt32(offsets.scalarBase + 27 * 4, 0, true);
     });
 
-    // 3. Invalid coreHp > coreMaxHp (scalar index 29)
+    // 3. Invalid coreHp > coreMaxHp (scalar index 34)
     assertRejectedWithoutMutation((_buf, view) => {
-      view.setInt32(offsets.scalarBase + 29 * 4, comp4.coreMaxHp + 1, true);
+      view.setInt32(offsets.scalarBase + 34 * 4, comp4.coreMaxHp + 1, true);
     });
 
     // 4. Invalid tile ID (255)
