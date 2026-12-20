@@ -1,4 +1,5 @@
 import {
+  extractWsSessionToken,
   isValidRoomId,
   parseJoinRoomRequest,
 } from '../src/game/net/protocol.ts';
@@ -9,7 +10,7 @@ import {
 import { LeaderboardDO } from './leaderboardDO.ts';
 import type { CatchupQueryOptions } from './roomDO.ts';
 import { RoomDO } from './roomDO.ts';
-import { parseRoomRpcError } from './roomHelpers.ts';
+import { extractBearerToken, parseRoomRpcError } from './roomHelpers.ts';
 import {
   getActiveChallenges,
   parseSimArchivePathname,
@@ -20,6 +21,53 @@ export { LeaderboardDO, RoomDO };
 
 const MAX_REPLAY_UPLOAD_BYTES = 256 * 1024;
 const MAX_JOIN_JSON_BYTES = 16 * 1024;
+const NO_INDEX_ROBOTS_TAG = 'noindex, nofollow, noarchive';
+
+function withEdgeSecurityHeaders(response: Response): Response {
+  if (response.status === 101) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set('X-Robots-Tag', NO_INDEX_ROBOTS_TAG);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  const body =
+    response.status === 204 ||
+    response.status === 205 ||
+    response.status === 304
+      ? null
+      : response.body;
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function jsonNoStore(payload: unknown, status = 200): Response {
+  return Response.json(payload, {
+    status,
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
+
+function isJsonContentType(contentTypeHeader: string | null): boolean {
+  if (contentTypeHeader === null) {
+    return false;
+  }
+  const mediaType = (contentTypeHeader.split(';', 1)[0] ?? '')
+    .trim()
+    .toLowerCase();
+  return mediaType === 'application/json';
+}
+
+function isChallengeOrLeaderboardPath(pathname: string): boolean {
+  return (
+    pathname === '/api/challenges' ||
+    pathname.startsWith('/api/challenges/') ||
+    pathname === '/api/leaderboards' ||
+    pathname.startsWith('/api/leaderboards/')
+  );
+}
 
 function parseRoomApiRoute(pathname: string): {
   readonly roomId: string;
@@ -130,244 +178,309 @@ function getLeaderboardStub(
   return env.LEADERBOARD_DO.getByName(challengeId);
 }
 
-export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
+async function handleFetch(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
 
-    // 1. Immutable headless sim ES archive bundles (`/sim/v<semver>.js`)
-    if (url.pathname.startsWith('/sim/')) {
-      const simVersion = parseSimArchivePathname(url.pathname);
-      if (simVersion === null) {
-        return Response.json(
-          { error: 'Invalid headless sim archive route (expected /sim/v<semver>.js)' },
-          { status: 400 },
-        );
-      }
-      return serveArchivedSimBundle(request, env, simVersion);
+  // 1. Immutable headless sim ES archive bundles (`/sim/v<semver>.js`)
+  if (url.pathname.startsWith('/sim/')) {
+    const simVersion = parseSimArchivePathname(url.pathname);
+    if (simVersion === null) {
+      return jsonNoStore(
+        {
+          error:
+            'Invalid headless sim archive route (expected /sim/v<semver>.js)',
+        },
+        400,
+      );
+    }
+    return serveArchivedSimBundle(request, env, simVersion);
+  }
+
+  if (url.pathname === '/api/health' && request.method === 'GET') {
+    return jsonNoStore({ ok: true, service: 'pylonfall-relay' });
+  }
+
+  // Park `/api/challenges/*` and `/api/leaderboards/*` when disabled (default in production live-dev)
+  if (!env.ENABLE_LEADERBOARDS && isChallengeOrLeaderboardPath(url.pathname)) {
+    return jsonNoStore({ error: 'Not Found' }, 404);
+  }
+
+  // 2. Deterministic Daily & Weekly competitive challenge endpoints
+  if (url.pathname === '/api/challenges/active' && request.method === 'GET') {
+    return jsonNoStore(getActiveChallenges());
+  }
+
+  if (
+    url.pathname.startsWith('/api/challenges/') &&
+    request.method === 'GET'
+  ) {
+    const challengeId = url.pathname.slice('/api/challenges/'.length);
+    if (!isValidChallengeId(challengeId)) {
+      return jsonNoStore(
+        {
+          error:
+            'Invalid challengeId (expected daily-YYYY-MM-DD or weekly-YYYY-Www)',
+        },
+        400,
+      );
+    }
+    return Response.json(resolveChallengeDefinition(challengeId), {
+      headers: { 'Cache-Control': 'public, max-age=3600' },
+    });
+  }
+
+  // 3. Daily & Weekly competitive leaderboard verification & rankings
+  if (url.pathname.startsWith('/api/leaderboards/')) {
+    const lbRoute = parseLeaderboardApiRoute(url.pathname);
+    if (lbRoute === null) {
+      return jsonNoStore(
+        {
+          error:
+            'Invalid leaderboard route or challengeId (expected /api/leaderboards/<daily-YYYY-MM-DD|weekly-YYYY-Www>[/submit])',
+        },
+        400,
+      );
     }
 
-    if (url.pathname === '/api/health' && request.method === 'GET') {
-      return Response.json({ ok: true, service: 'pylonfall-relay' });
-    }
+    const lbStub = getLeaderboardStub(env, lbRoute.challengeId);
 
-    // 2. Deterministic Daily & Weekly competitive challenge endpoints
-    if (url.pathname === '/api/challenges/active' && request.method === 'GET') {
-      return Response.json(getActiveChallenges(), {
-        headers: { 'Cache-Control': 'no-store' },
-      });
-    }
-
-    if (url.pathname.startsWith('/api/challenges/') && request.method === 'GET') {
-      const challengeId = url.pathname.slice('/api/challenges/'.length);
-      if (!isValidChallengeId(challengeId)) {
-        return Response.json(
-          {
-            error:
-              'Invalid challengeId (expected daily-YYYY-MM-DD or weekly-YYYY-Www)',
-          },
-          { status: 400 },
-        );
-      }
-      return Response.json(resolveChallengeDefinition(challengeId), {
-        headers: { 'Cache-Control': 'public, max-age=3600' },
-      });
-    }
-
-    // 3. Daily & Weekly competitive leaderboard verification & rankings
-    if (url.pathname.startsWith('/api/leaderboards/')) {
-      const lbRoute = parseLeaderboardApiRoute(url.pathname);
-      if (lbRoute === null) {
-        return Response.json(
-          {
-            error:
-              'Invalid leaderboard route or challengeId (expected /api/leaderboards/<daily-YYYY-MM-DD|weekly-YYYY-Www>[/submit])',
-          },
-          { status: 400 },
-        );
-      }
-
-      const lbStub = getLeaderboardStub(env, lbRoute.challengeId);
-
-      try {
-        if (lbRoute.action === 'list') {
-          if (request.method !== 'GET') {
-            return Response.json({ error: 'Method Not Allowed' }, { status: 405 });
-          }
-          const rawLimit = url.searchParams.get('limit');
-          const limit =
-            rawLimit !== null && /^\d+$/.test(rawLimit)
-              ? Number.parseInt(rawLimit, 10)
-              : undefined;
-          const board = await lbStub.getLeaderboard(lbRoute.challengeId, limit);
-          return Response.json(board, {
-            headers: { 'Cache-Control': 'no-store' },
-          });
-        }
-
-        if (request.method !== 'POST') {
-          return Response.json({ error: 'Method Not Allowed' }, { status: 405 });
-        }
-
-        const playerUid =
-          request.headers.get('X-Player-Uid') ??
-          url.searchParams.get('playerUid') ??
-          '';
-        const displayName =
-          request.headers.get('X-Player-Name') ??
-          url.searchParams.get('displayName') ??
-          playerUid;
-        const rawClaimedScore =
-          request.headers.get('X-Claimed-Score') ??
-          url.searchParams.get('claimedScore');
-        const claimedScore =
-          rawClaimedScore !== null && /^\d+$/.test(rawClaimedScore)
-            ? Number.parseInt(rawClaimedScore, 10)
-            : undefined;
-
-        const replayBytes = await readBoundedBytes(request, MAX_REPLAY_UPLOAD_BYTES);
-        if (replayBytes === 'too_large') {
-          return Response.json(
-            {
-              verified: false,
-              reason: 'invalid_replay',
-              message: `Replay payload exceeds ${MAX_REPLAY_UPLOAD_BYTES} byte limit`,
-            },
-            { status: 413 },
-          );
-        }
-        if (replayBytes.byteLength === 0) {
-          return Response.json(
-            {
-              verified: false,
-              reason: 'invalid_replay',
-              message: 'Empty SWMR replay upload body',
-            },
-            { status: 400 },
-          );
-        }
-
-        const result = await lbStub.submitReplay(lbRoute.challengeId, {
-          playerUid,
-          displayName,
-          replayBytes,
-          ...(claimedScore !== undefined ? { claimedScore } : {}),
-        });
-        return Response.json(result, {
-          status: result.verified ? 200 : 422,
-          headers: { 'Cache-Control': 'no-store' },
-        });
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error({
-          event: 'leaderboard_do_rpc_error',
-          challengeId: lbRoute.challengeId,
-          action: lbRoute.action,
-          error: message,
-        });
-        return Response.json({ error: message }, { status: 400 });
-      }
-    }
-
-    // 4. Co-op RoomDO relay routes
-    if (url.pathname.startsWith('/api/rooms/')) {
-      const parsed = parseRoomApiRoute(url.pathname);
-      if (parsed === null) {
-        return Response.json(
-          { error: 'Invalid room route or roomId (expected 3..32 [A-Za-z0-9_-] chars)' },
-          { status: 400 },
-        );
-      }
-
-      // Validate WebSocket upgrades at the Worker edge before waking a Durable Object
-      if (parsed.action === 'ws') {
+    try {
+      if (lbRoute.action === 'list') {
         if (request.method !== 'GET') {
-          return Response.json({ error: 'Method Not Allowed' }, { status: 405 });
+          return jsonNoStore({ error: 'Method Not Allowed' }, 405);
         }
-        if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-          return Response.json(
-            { error: 'Expected Upgrade: websocket header' },
-            { status: 426 },
+        const rawLimit = url.searchParams.get('limit');
+        const limit =
+          rawLimit !== null && /^\d+$/.test(rawLimit)
+            ? Number.parseInt(rawLimit, 10)
+            : undefined;
+        const board = await lbStub.getLeaderboard(lbRoute.challengeId, limit);
+        return jsonNoStore(board);
+      }
+
+      if (request.method !== 'POST') {
+        return jsonNoStore({ error: 'Method Not Allowed' }, 405);
+      }
+
+      const playerUid =
+        request.headers.get('X-Player-Uid') ??
+        url.searchParams.get('playerUid') ??
+        '';
+      const displayName =
+        request.headers.get('X-Player-Name') ??
+        url.searchParams.get('displayName') ??
+        playerUid;
+      const rawClaimedScore =
+        request.headers.get('X-Claimed-Score') ??
+        url.searchParams.get('claimedScore');
+      const claimedScore =
+        rawClaimedScore !== null && /^\d+$/.test(rawClaimedScore)
+          ? Number.parseInt(rawClaimedScore, 10)
+          : undefined;
+
+      const replayBytes = await readBoundedBytes(
+        request,
+        MAX_REPLAY_UPLOAD_BYTES,
+      );
+      if (replayBytes === 'too_large') {
+        return jsonNoStore(
+          {
+            verified: false,
+            reason: 'invalid_replay',
+            message: `Replay payload exceeds ${MAX_REPLAY_UPLOAD_BYTES} byte limit`,
+          },
+          413,
+        );
+      }
+      if (replayBytes.byteLength === 0) {
+        return jsonNoStore(
+          {
+            verified: false,
+            reason: 'invalid_replay',
+            message: 'Empty SWMR replay upload body',
+          },
+          400,
+        );
+      }
+
+      const result = await lbStub.submitReplay(lbRoute.challengeId, {
+        playerUid,
+        displayName,
+        replayBytes,
+        ...(claimedScore !== undefined ? { claimedScore } : {}),
+      });
+      return jsonNoStore(result, result.verified ? 200 : 422);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error({
+        event: 'leaderboard_do_rpc_error',
+        challengeId: lbRoute.challengeId,
+        action: lbRoute.action,
+        error: message,
+      });
+      return jsonNoStore({ error: message }, 400);
+    }
+  }
+
+  // 4. Co-op RoomDO relay routes
+  if (url.pathname.startsWith('/api/rooms/')) {
+    const parsed = parseRoomApiRoute(url.pathname);
+    if (parsed === null) {
+      return jsonNoStore(
+        {
+          error:
+            'Invalid room route or roomId (expected 3..32 [A-Za-z0-9_-] chars)',
+        },
+        400,
+      );
+    }
+
+    // Validate WebSocket upgrades at the Worker edge before waking a Durable Object
+    if (parsed.action === 'ws') {
+      if (request.method !== 'GET') {
+        return jsonNoStore({ error: 'Method Not Allowed' }, 405);
+      }
+      if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+        return jsonNoStore(
+          { error: 'Expected Upgrade: websocket header' },
+          426,
+        );
+      }
+      if (request.headers.get('Origin') !== url.origin) {
+        return jsonNoStore(
+          { error: 'Cross-origin WebSocket upgrade rejected' },
+          403,
+        );
+      }
+      const sessionToken =
+        extractWsSessionToken(
+          request.headers.get('Sec-WebSocket-Protocol'),
+        ) ?? extractBearerToken(request.headers.get('Authorization'));
+      if (sessionToken === null) {
+        return jsonNoStore(
+          { error: 'Missing or malformed session token' },
+          401,
+        );
+      }
+      const stub = getRoomStub(env, parsed.roomId);
+      return stub.fetch(request);
+    }
+
+    try {
+      if (parsed.action === 'join' && request.method === 'POST') {
+        const origin = request.headers.get('Origin');
+        if (origin !== null && origin !== url.origin) {
+          return jsonNoStore(
+            { error: 'Cross-origin join request rejected' },
+            403,
           );
         }
+        const secFetchSite = request.headers
+          .get('Sec-Fetch-Site')
+          ?.trim()
+          .toLowerCase();
+        if (
+          secFetchSite !== undefined &&
+          secFetchSite !== 'same-origin' &&
+          secFetchSite !== 'none'
+        ) {
+          return jsonNoStore(
+            { error: 'Cross-site join request rejected' },
+            403,
+          );
+        }
+        if (!isJsonContentType(request.headers.get('Content-Type'))) {
+          return jsonNoStore(
+            { error: 'Expected Content-Type: application/json' },
+            415,
+          );
+        }
+
+        let body: unknown = {};
+        const joinBytes = await readBoundedBytes(request, MAX_JOIN_JSON_BYTES);
+        if (joinBytes === 'too_large') {
+          return jsonNoStore(
+            { error: 'Join request payload too large' },
+            413,
+          );
+        }
+        if (joinBytes.byteLength > 0) {
+          const text = new TextDecoder().decode(joinBytes);
+          if (text.trim().length > 0) {
+            body = JSON.parse(text);
+          }
+        }
+        const joinReq = parseJoinRoomRequest(body);
         const stub = getRoomStub(env, parsed.roomId);
-        return stub.fetch(request);
+        const joined = await stub.createOrJoinRoom(parsed.roomId, joinReq);
+        return jsonNoStore(joined);
       }
 
-      const stub = getRoomStub(env, parsed.roomId);
-
-      try {
-        if (parsed.action === 'join' && request.method === 'POST') {
-          let body: unknown = {};
-          const joinBytes = await readBoundedBytes(request, MAX_JOIN_JSON_BYTES);
-          if (joinBytes === 'too_large') {
-            return Response.json(
-              { error: 'Join request payload too large' },
-              { status: 413 },
-            );
-          }
-          if (joinBytes.byteLength > 0) {
-            const text = new TextDecoder().decode(joinBytes);
-            if (text.trim().length > 0) {
-              body = JSON.parse(text);
-            }
-          }
-          const joinReq = parseJoinRoomRequest(body);
-          const joined = await stub.createOrJoinRoom(parsed.roomId, joinReq);
-          return Response.json(joined);
-        }
-
-        if (parsed.action === 'catchup' && request.method === 'GET') {
-          const ignoreSnapshots = url.searchParams.get('ignoreSnapshots') === '1';
-          const rawFrom = url.searchParams.get('fromTick');
-          const parsedFrom =
-            rawFrom !== null && /^\d+$/.test(rawFrom)
-              ? Number.parseInt(rawFrom, 10)
-              : undefined;
-          const options: CatchupQueryOptions = {
-            ...(ignoreSnapshots ? { ignoreSnapshots: true } : {}),
-            ...(parsedFrom !== undefined ? { fromTick: parsedFrom } : {}),
-          };
-          const bytes = await stub.getCatchupBundleBytes(options);
-          return new Response(bytes, {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Cache-Control': 'no-store',
-            },
-          });
-        }
-
-        if (parsed.action === 'status' && request.method === 'GET') {
-          const summary = await stub.getRoomInspection();
-          return Response.json(summary);
-        }
-
-        if (parsed.action === 'bug-bundle' && request.method === 'GET') {
-          const bugBundle = await stub.exportBugBundle(parsed.roomId);
-          return Response.json(bugBundle, {
-            headers: {
-              'Cache-Control': 'no-store',
-            },
-          });
-        }
-
-        return Response.json({ error: 'Not Found' }, { status: 404 });
-      } catch (err: unknown) {
-        const rpcErr = parseRoomRpcError(err);
-        console.error({
-          event: 'room_do_rpc_error',
-          roomId: parsed.roomId,
-          action: parsed.action,
-          code: rpcErr.code,
-          error: rpcErr.message,
+      if (parsed.action === 'catchup' && request.method === 'GET') {
+        const ignoreSnapshots = url.searchParams.get('ignoreSnapshots') === '1';
+        const rawFrom = url.searchParams.get('fromTick');
+        const parsedFrom =
+          rawFrom !== null && /^\d+$/.test(rawFrom)
+            ? Number.parseInt(rawFrom, 10)
+            : undefined;
+        const options: CatchupQueryOptions = {
+          ...(ignoreSnapshots ? { ignoreSnapshots: true } : {}),
+          ...(parsedFrom !== undefined ? { fromTick: parsedFrom } : {}),
+        };
+        const stub = getRoomStub(env, parsed.roomId);
+        const bytes = await stub.getCatchupBundleBytes(options);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Cache-Control': 'no-store',
+          },
         });
-        return Response.json({ error: rpcErr.message }, { status: rpcErr.status });
       }
-    }
 
-    if ('ASSETS' in env && env.ASSETS !== undefined) {
-      return env.ASSETS.fetch(request);
+      if (parsed.action === 'status' && request.method === 'GET') {
+        const stub = getRoomStub(env, parsed.roomId);
+        const summary = await stub.getRoomInspection();
+        return jsonNoStore(summary);
+      }
+
+      if (parsed.action === 'bug-bundle' && request.method === 'GET') {
+        const stub = getRoomStub(env, parsed.roomId);
+        const bugBundle = await stub.exportBugBundle(parsed.roomId);
+        return jsonNoStore(bugBundle);
+      }
+
+      return jsonNoStore({ error: 'Not Found' }, 404);
+    } catch (err: unknown) {
+      const rpcErr = parseRoomRpcError(err);
+      console.error({
+        event: 'room_do_rpc_error',
+        roomId: parsed.roomId,
+        action: parsed.action,
+        code: rpcErr.code,
+        error: rpcErr.message,
+      });
+      return jsonNoStore({ error: rpcErr.message }, rpcErr.status);
     }
-    return Response.json({ error: 'Not Found' }, { status: 404 });
+  }
+
+  // Seal all unmatched `/api` and `/api/*` paths/methods before SPA static asset fallback
+  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+    return jsonNoStore({ error: 'Not Found' }, 404);
+  }
+
+  if ('ASSETS' in env && env.ASSETS !== undefined) {
+    return env.ASSETS.fetch(request);
+  }
+  return jsonNoStore({ error: 'Not Found' }, 404);
+}
+
+export default {
+  async fetch(
+    request: Request,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<Response> {
+    return withEdgeSecurityHeaders(await handleFetch(request, env));
   },
 } satisfies ExportedHandler<Env>;

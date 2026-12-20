@@ -5,6 +5,11 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       config: true,
+      miniflare: {
+        bindings: {
+          ENABLE_LEADERBOARDS: true,
+        },
+      },
     }),
   ],
   test: {

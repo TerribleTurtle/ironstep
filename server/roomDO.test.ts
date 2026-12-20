@@ -1,5 +1,6 @@
 import {
   evictDurableObject,
+  listDurableObjectIds,
   runDurableObjectAlarm,
   runInDurableObject,
 } from 'cloudflare:test';
@@ -280,6 +281,7 @@ function createHeadlessClientRig(options: {
     const httpUrl = wsUrl.replace(/^ws:\/\//, 'http://').replace(/^wss:\/\//, 'https://');
     const res = await workerExports.default.fetch(httpUrl, {
       headers: {
+        Origin: DO_FIXTURES.baseOrigin,
         Upgrade: 'websocket',
         'Sec-WebSocket-Protocol': protocols.join(', '),
       },
@@ -1951,6 +1953,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
           `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/ws`,
           {
             headers: {
+              Origin: DO_FIXTURES.baseOrigin,
               Upgrade: 'websocket',
               Authorization: `Bearer ${firstSpecJoin.sessionToken}`,
             },
@@ -1962,6 +1965,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
           `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/ws`,
           {
             headers: {
+              Origin: DO_FIXTURES.baseOrigin,
               Upgrade: 'websocket',
               Authorization: `Bearer ${latestSpecToken}`,
             },
@@ -2120,5 +2124,267 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
     const fullRoomSpec: { slot: number; role: string } = await fullRoomSpecRes.json();
     expect(fullRoomSpec.slot).toBe(0);
     expect(fullRoomSpec.role).toBe('spectator');
+  });
+
+  it('enforces Worker edge Origin/CSRF/Content-Type/token pre-checks before waking RoomDO, wraps non-101 HTTP responses with X-Robots-Tag & nosniff (skipping 101 WS upgrades), sets Cache-Control: no-store, and seals unmatched /api/* routes with 404 JSON', async () => {
+    const edgeRoomId = 'coop-wave2-edge-guard';
+    const beforeRoomDoIds = new Set(
+      (await listDurableObjectIds(env.ROOM_DO)).map((id) => id.toString()),
+    );
+    const expectEdgeSecurityHeaders = (
+      res: Response,
+      expectNoStore = true,
+    ): void => {
+      expect(res.headers.get('X-Robots-Tag')).toBe(
+        'noindex, nofollow, noarchive',
+      );
+      expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      if (expectNoStore) {
+        expect(res.headers.get('Cache-Control')).toBe('no-store');
+      }
+    };
+
+    // 1. /ws pre-checks at Worker edge: missing/cross-origin/null Origin (403) and missing/malformed token (401)
+    const fakeHexToken = 'c'.repeat(64);
+    const wsMissingOrigin = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/ws`,
+      {
+        headers: {
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Protocol': `pylonfall.v1, token.${fakeHexToken}`,
+        },
+      },
+    );
+    expect(wsMissingOrigin.status).toBe(403);
+    expectEdgeSecurityHeaders(wsMissingOrigin);
+
+    const wsCrossOrigin = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/ws`,
+      {
+        headers: {
+          Origin: 'https://evil.example',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Protocol': `pylonfall.v1, token.${fakeHexToken}`,
+        },
+      },
+    );
+    expect(wsCrossOrigin.status).toBe(403);
+    expectEdgeSecurityHeaders(wsCrossOrigin);
+
+    const wsNullOrigin = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/ws`,
+      {
+        headers: {
+          Origin: 'null',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Protocol': `pylonfall.v1, token.${fakeHexToken}`,
+        },
+      },
+    );
+    expect(wsNullOrigin.status).toBe(403);
+    expectEdgeSecurityHeaders(wsNullOrigin);
+
+    const wsMissingToken = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/ws`,
+      {
+        headers: {
+          Origin: DO_FIXTURES.baseOrigin,
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Protocol': 'pylonfall.v1',
+        },
+      },
+    );
+    expect(wsMissingToken.status).toBe(401);
+    expectEdgeSecurityHeaders(wsMissingToken);
+
+    const wsMalformedSubprotoToken = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/ws`,
+      {
+        headers: {
+          Origin: DO_FIXTURES.baseOrigin,
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Protocol': 'pylonfall.v1, token.not-a-hex-token',
+        },
+      },
+    );
+    expect(wsMalformedSubprotoToken.status).toBe(401);
+    expectEdgeSecurityHeaders(wsMalformedSubprotoToken);
+
+    const wsMalformedBearerToken = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/ws`,
+      {
+        headers: {
+          Origin: DO_FIXTURES.baseOrigin,
+          Upgrade: 'websocket',
+          Authorization: 'Bearer not-valid-64-hex',
+        },
+      },
+    );
+    expect(wsMalformedBearerToken.status).toBe(401);
+    expectEdgeSecurityHeaders(wsMalformedBearerToken);
+
+    // 2. POST /join pre-checks at Worker edge: Content-Type (415) and Origin / Sec-Fetch-Site CSRF (403)
+    const joinNoContentType = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+      },
+    );
+    expect(joinNoContentType.status).toBe(415);
+    expectEdgeSecurityHeaders(joinNoContentType);
+
+    const joinTextPlain = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ playerCount: 2 }),
+      },
+    );
+    expect(joinTextPlain.status).toBe(415);
+    expectEdgeSecurityHeaders(joinTextPlain);
+
+    const joinFormEncoded = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'playerCount=2',
+      },
+    );
+    expect(joinFormEncoded.status).toBe(415);
+    expectEdgeSecurityHeaders(joinFormEncoded);
+
+    const joinCrossOrigin = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ playerCount: 2 }),
+      },
+    );
+    expect(joinCrossOrigin.status).toBe(403);
+    expectEdgeSecurityHeaders(joinCrossOrigin);
+
+    const joinNullOrigin = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'null',
+        },
+        body: JSON.stringify({ playerCount: 2 }),
+      },
+    );
+    expect(joinNullOrigin.status).toBe(403);
+    expectEdgeSecurityHeaders(joinNullOrigin);
+
+    const joinCrossSite = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Site': 'cross-site',
+        },
+        body: JSON.stringify({ playerCount: 2 }),
+      },
+    );
+    expect(joinCrossSite.status).toBe(403);
+    expectEdgeSecurityHeaders(joinCrossSite);
+
+    const joinSameSiteCrossSubdomain = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Site': 'same-site',
+        },
+        body: JSON.stringify({ playerCount: 2 }),
+      },
+    );
+    expect(joinSameSiteCrossSubdomain.status).toBe(403);
+    expectEdgeSecurityHeaders(joinSameSiteCrossSubdomain);
+
+    // Zero RoomDO instances were woken or created across all rejected edge requests
+    const afterRejectIds = (await listDurableObjectIds(env.ROOM_DO))
+      .map((id) => id.toString())
+      .filter((id) => !beforeRoomDoIds.has(id));
+    expect(afterRejectIds).toEqual([]);
+
+    // 3. Valid same-origin browser POST /join (with charset parameter), 101 /ws skip-wrap, /status, /api/health, and /api/* 404 seal
+    const validJoinRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/join`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+          Origin: DO_FIXTURES.baseOrigin,
+          'Sec-Fetch-Site': 'same-origin',
+        },
+        body: JSON.stringify({
+          seed: DO_FIXTURES.seed + 220,
+          playerCount: 2,
+          displayName: 'EdgeHost',
+        }),
+      },
+    );
+    expect(validJoinRes.status).toBe(200);
+    expectEdgeSecurityHeaders(validJoinRes);
+    const joined: { sessionToken: string; slot: number } =
+      await validJoinRes.json();
+    expect(joined.slot).toBe(1);
+
+    const validWsRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/ws`,
+      {
+        headers: {
+          Origin: DO_FIXTURES.baseOrigin,
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Protocol': `pylonfall.v1, token.${joined.sessionToken}`,
+        },
+      },
+    );
+    expect(validWsRes.status).toBe(101);
+    expect(validWsRes.webSocket).toBeDefined();
+    validWsRes.webSocket?.accept();
+    validWsRes.webSocket?.close(1000, 'edge-guard-verified');
+
+    const statusRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${edgeRoomId}/status`,
+    );
+    expect(statusRes.status).toBe(200);
+    expectEdgeSecurityHeaders(statusRes);
+
+    const healthRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/health`,
+    );
+    expect(healthRes.status).toBe(200);
+    expectEdgeSecurityHeaders(healthRes);
+    expect(await healthRes.json()).toEqual({
+      ok: true,
+      service: 'pylonfall-relay',
+    });
+
+    const sealedProbes: readonly (readonly [string, RequestInit?])[] = [
+      [`${DO_FIXTURES.baseOrigin}/api`],
+      [`${DO_FIXTURES.baseOrigin}/api/`],
+      [`${DO_FIXTURES.baseOrigin}/api/unknown`],
+      [`${DO_FIXTURES.baseOrigin}/api/health`, { method: 'POST' }],
+    ];
+    for (const [probeUrl, probeInit] of sealedProbes) {
+      const sealedRes = await workerFetch(probeUrl, probeInit);
+      expect(sealedRes.status).toBe(404);
+      expect(sealedRes.headers.get('Content-Type')).toContain(
+        'application/json',
+      );
+      expectEdgeSecurityHeaders(sealedRes);
+      expect(await sealedRes.json()).toEqual({ error: 'Not Found' });
+    }
   });
 });

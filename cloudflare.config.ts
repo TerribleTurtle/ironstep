@@ -49,6 +49,7 @@ export default defineConfig({
       SIM_ARCHIVE_BUCKET: bindings.r2({
         name: 'pylonfall-sim-archive',
       }),
+      ENABLE_LEADERBOARDS: bindings.json<boolean>(false),
     },
   },
 });

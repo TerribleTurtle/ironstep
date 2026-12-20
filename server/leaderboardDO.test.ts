@@ -1,5 +1,11 @@
+import {
+  createExecutionContext,
+  listDurableObjectIds,
+  waitOnExecutionContext,
+} from 'cloudflare:test';
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
+import workerHandler from './index.ts';
 import {
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
@@ -428,5 +434,88 @@ describe('Daily/Weekly LeaderboardDO, competitive verifier & immutable R2 sim ar
     expect(board.entries[0]?.rank).toBe(1);
     expect(board.entries[1]?.rank).toBe(2);
     expect(board.entries[2]?.rank).toBe(3);
+  });
+
+  it('parks /api/challenges/* and /api/leaderboards/* with 404 no-store JSON (0 DO wakes, 0 R2 writes) when ENABLE_LEADERBOARDS is false and sets X-Robots-Tag + nosniff on Worker HTTP responses', async () => {
+    expect(env.ENABLE_LEADERBOARDS).toBe(true);
+
+    const activeWhenEnabled = await workerExports.default.fetch(
+      new Request(`${LB_FIXTURES.baseOrigin}/api/challenges/active`),
+    );
+    expect(activeWhenEnabled.status).toBe(200);
+    expect(activeWhenEnabled.headers.get('X-Robots-Tag')).toBe(
+      'noindex, nofollow, noarchive',
+    );
+    expect(activeWhenEnabled.headers.get('X-Content-Type-Options')).toBe(
+      'nosniff',
+    );
+
+    const missingSimRes = await workerExports.default.fetch(
+      new Request(`${LB_FIXTURES.baseOrigin}/sim/v9.9.9.js`),
+    );
+    expect(missingSimRes.status).toBe(404);
+    expect(missingSimRes.headers.get('X-Robots-Tag')).toBe(
+      'noindex, nofollow, noarchive',
+    );
+    expect(missingSimRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+
+    const parkedChallengeId = 'daily-2026-12-20';
+    const parkedEnv: Env = {
+      ...env,
+      ENABLE_LEADERBOARDS: false,
+    };
+    const beforeLbIds = new Set(
+      (await listDurableObjectIds(env.LEADERBOARD_DO)).map((id) =>
+        id.toString(),
+      ),
+    );
+
+    const parkedRequests: readonly Request[] = [
+      new Request(`${LB_FIXTURES.baseOrigin}/api/challenges`),
+      new Request(`${LB_FIXTURES.baseOrigin}/api/challenges/active`),
+      new Request(
+        `${LB_FIXTURES.baseOrigin}/api/challenges/${parkedChallengeId}`,
+      ),
+      new Request(`${LB_FIXTURES.baseOrigin}/api/leaderboards`),
+      new Request(
+        `${LB_FIXTURES.baseOrigin}/api/leaderboards/${parkedChallengeId}`,
+      ),
+      new Request(
+        `${LB_FIXTURES.baseOrigin}/api/leaderboards/${parkedChallengeId}/submit`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Player-Uid': 'player_parked_01',
+          },
+          body: new Uint8Array([1, 2, 3, 4]),
+        },
+      ),
+      new Request(`${LB_FIXTURES.baseOrigin}/api/leaderboards/invalid-id`),
+    ];
+
+    for (const req of parkedRequests) {
+      const ctx = createExecutionContext();
+      const res = await workerHandler.fetch(req, parkedEnv, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(404);
+      expect(res.headers.get('Content-Type')).toContain('application/json');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('X-Robots-Tag')).toBe(
+        'noindex, nofollow, noarchive',
+      );
+      expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      expect(await res.json()).toEqual({ error: 'Not Found' });
+    }
+
+    const newlyWokenLbIds = (await listDurableObjectIds(env.LEADERBOARD_DO))
+      .map((id) => id.toString())
+      .filter((id) => !beforeLbIds.has(id));
+    expect(newlyWokenLbIds).toEqual([]);
+
+    const parkedR2List = await env.SIM_ARCHIVE_BUCKET.list({
+      prefix: `replays/${parkedChallengeId}/`,
+    });
+    expect(parkedR2List.objects).toEqual([]);
   });
 });
