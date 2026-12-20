@@ -8,20 +8,27 @@ import {
   resolveChallengeDefinition,
 } from '../src/game/sim/archiveEntry.ts';
 import { LeaderboardDO } from './leaderboardDO.ts';
+import { QuotaDO, secondsUntilNextUtcDay } from './quotaDO.ts';
 import type { CatchupQueryOptions } from './roomDO.ts';
 import { RoomDO } from './roomDO.ts';
-import { extractBearerToken, parseRoomRpcError } from './roomHelpers.ts';
+import {
+  extractBearerToken,
+  hashClientIp,
+  normalizeClientIpForRateLimit,
+  parseRoomRpcError,
+} from './roomHelpers.ts';
 import {
   getActiveChallenges,
   parseSimArchivePathname,
   serveArchivedSimBundle,
 } from './simArchive.ts';
 
-export { LeaderboardDO, RoomDO };
+export { LeaderboardDO, QuotaDO, RoomDO };
 
 const MAX_REPLAY_UPLOAD_BYTES = 256 * 1024;
 const MAX_JOIN_JSON_BYTES = 16 * 1024;
 const NO_INDEX_ROBOTS_TAG = 'noindex, nofollow, noarchive';
+const EDGE_RATE_LIMIT_RETRY_AFTER_SEC = '60';
 
 function withEdgeSecurityHeaders(response: Response): Response {
   if (response.status === 101) {
@@ -43,11 +50,45 @@ function withEdgeSecurityHeaders(response: Response): Response {
   });
 }
 
-function jsonNoStore(payload: unknown, status = 200): Response {
+function jsonNoStore(
+  payload: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   return Response.json(payload, {
     status,
-    headers: { 'Cache-Control': 'no-store' },
+    headers: {
+      'Cache-Control': 'no-store',
+      ...(extraHeaders ?? {}),
+    },
   });
+}
+
+function resolveClientIpKey(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP')?.trim();
+  if (cfIp !== undefined && cfIp.length > 0) {
+    return normalizeClientIpForRateLimit(cfIp);
+  }
+  return '127.0.0.1';
+}
+
+async function checkEdgeRateLimit(
+  limiter: RateLimit | undefined,
+  key: string,
+): Promise<boolean> {
+  if (limiter === undefined) {
+    return true;
+  }
+  try {
+    const outcome = await limiter.limit({ key });
+    return outcome.success;
+  } catch (err: unknown) {
+    console.error({
+      event: 'edge_rate_limit_error',
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return true;
+  }
 }
 
 function isJsonContentType(contentTypeHeader: string | null): boolean {
@@ -335,6 +376,8 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
       );
     }
 
+    const clientIpKey = resolveClientIpKey(request);
+
     // Validate WebSocket upgrades at the Worker edge before waking a Durable Object
     if (parsed.action === 'ws') {
       if (request.method !== 'GET') {
@@ -360,6 +403,17 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
         return jsonNoStore(
           { error: 'Missing or malformed session token' },
           401,
+        );
+      }
+      const wsAllowed = await checkEdgeRateLimit(
+        env.ROOM_API_RATE_LIMITER,
+        `room-api:${clientIpKey}`,
+      );
+      if (!wsAllowed) {
+        return jsonNoStore(
+          { error: 'Too many room requests; please try again shortly.' },
+          429,
+          { 'Retry-After': EDGE_RATE_LIMIT_RETRY_AFTER_SEC },
         );
       }
       const stub = getRoomStub(env, parsed.roomId);
@@ -396,6 +450,18 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
           );
         }
 
+        const joinAllowed = await checkEdgeRateLimit(
+          env.JOIN_RATE_LIMITER,
+          `join:${clientIpKey}`,
+        );
+        if (!joinAllowed) {
+          return jsonNoStore(
+            { error: 'Too many room join requests; please try again shortly.' },
+            429,
+            { 'Retry-After': EDGE_RATE_LIMIT_RETRY_AFTER_SEC },
+          );
+        }
+
         let body: unknown = {};
         const joinBytes = await readBoundedBytes(request, MAX_JOIN_JSON_BYTES);
         if (joinBytes === 'too_large') {
@@ -411,9 +477,32 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
           }
         }
         const joinReq = parseJoinRoomRequest(body);
+        const ipHash = await hashClientIp(clientIpKey);
+
         const stub = getRoomStub(env, parsed.roomId);
-        const joined = await stub.createOrJoinRoom(parsed.roomId, joinReq);
+        const joined = await stub.createOrJoinRoom(parsed.roomId, joinReq, {
+          creatorIpHash: ipHash,
+        });
         return jsonNoStore(joined);
+      }
+
+      if (
+        (parsed.action === 'catchup' ||
+          parsed.action === 'status' ||
+          parsed.action === 'bug-bundle') &&
+        request.method === 'GET'
+      ) {
+        const apiAllowed = await checkEdgeRateLimit(
+          env.ROOM_API_RATE_LIMITER,
+          `room-api:${clientIpKey}`,
+        );
+        if (!apiAllowed) {
+          return jsonNoStore(
+            { error: 'Too many room requests; please try again shortly.' },
+            429,
+            { 'Retry-After': EDGE_RATE_LIMIT_RETRY_AFTER_SEC },
+          );
+        }
       }
 
       if (parsed.action === 'catchup' && request.method === 'GET') {
@@ -460,7 +549,11 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
         code: rpcErr.code,
         error: rpcErr.message,
       });
-      return jsonNoStore({ error: rpcErr.message }, rpcErr.status);
+      const extraHeaders =
+        rpcErr.status === 429 || rpcErr.status === 503
+          ? { 'Retry-After': String(secondsUntilNextUtcDay()) }
+          : undefined;
+      return jsonNoStore({ error: rpcErr.message }, rpcErr.status, extraHeaders);
     }
   }
 

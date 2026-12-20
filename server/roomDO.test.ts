@@ -5,7 +5,7 @@ import {
   runInDurableObject,
 } from 'cloudflare:test';
 import { env, exports as workerExports } from 'cloudflare:workers';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { Timeline } from '../src/engine/sim/timeline.ts';
 import type { SubsystemHashes } from '../src/engine/sim/types.ts';
 import {
@@ -88,8 +88,18 @@ type HeadlessClientRig = {
   readonly dispose: () => void;
 };
 
+let activeTestIpSeq = 0;
+
+function activeTestClientIp(): string {
+  return `198.51.100.${(activeTestIpSeq % 250) + 1}`;
+}
+
 const workerFetch: RoomFetchFn = async (input, init) => {
-  return workerExports.default.fetch(input, init);
+  const headers = new Headers(init?.headers);
+  if (!headers.has('CF-Connecting-IP')) {
+    headers.set('CF-Connecting-IP', activeTestClientIp());
+  }
+  return workerExports.default.fetch(input, { ...init, headers });
 };
 
 function createHeadlessClientRig(options: {
@@ -284,6 +294,7 @@ function createHeadlessClientRig(options: {
         Origin: DO_FIXTURES.baseOrigin,
         Upgrade: 'websocket',
         'Sec-WebSocket-Protocol': protocols.join(', '),
+        'CF-Connecting-IP': activeTestClientIp(),
       },
     });
     const ws = res.webSocket;
@@ -409,6 +420,9 @@ async function waitUntil(
 }
 
 describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind', () => {
+  beforeEach(() => {
+    activeTestIpSeq++;
+  });
   it('syncs 2+ clients to identical per-tick root hashes, stamps authoritative player slots, and blocks competitive debug commands without setAlarm()', async () => {
     const roomId = 'coop-lockstep-alpha';
     const stub = env.ROOM_DO.getByName(roomId);

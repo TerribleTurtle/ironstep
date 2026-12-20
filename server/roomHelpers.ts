@@ -37,15 +37,19 @@ const UTF8_ENCODER = new TextEncoder();
 
 export const ROOM_ERR_TAG_FULL = '[ROOM_FULL]' as const;
 export const ROOM_ERR_TAG_NOT_INITIALIZED = '[ROOM_NOT_INITIALIZED]' as const;
+export const ROOM_ERR_TAG_RATE_LIMITED = '[ROOM_RATE_LIMITED]' as const;
+export const ROOM_ERR_TAG_CAPACITY_LIMITED = '[ROOM_CAPACITY_LIMITED]' as const;
 
 export type RoomRpcErrorCode =
   | 'ROOM_FULL'
   | 'ROOM_NOT_INITIALIZED'
+  | 'ROOM_RATE_LIMITED'
+  | 'ROOM_CAPACITY_LIMITED'
   | 'BAD_REQUEST';
 
 export interface ParsedRoomRpcError {
   readonly code: RoomRpcErrorCode;
-  readonly status: 400 | 404 | 409;
+  readonly status: 400 | 404 | 409 | 429 | 503;
   readonly message: string;
 }
 
@@ -61,9 +65,22 @@ export function createRoomNotInitializedError(
   return new Error(`${ROOM_ERR_TAG_NOT_INITIALIZED} ${detail}`);
 }
 
+export function createRoomRateLimitedError(
+  detail = 'Daily new-room limit reached for your network; you can still join existing rooms.',
+): Error {
+  return new Error(`${ROOM_ERR_TAG_RATE_LIMITED} ${detail}`);
+}
+
+export function createRoomCapacityLimitedError(
+  detail = 'Server daily capacity reached for new rooms; active rooms and reconnects remain available.',
+): Error {
+  return new Error(`${ROOM_ERR_TAG_CAPACITY_LIMITED} ${detail}`);
+}
+
 /**
- * Decode DO RPC error prefix tags (`[ROOM_FULL]`, `[ROOM_NOT_INITIALIZED]`) across
- * Cloudflare's structured-clone RPC boundary and strip the internal tag prefix before
+ * Decode DO RPC error prefix tags (`[ROOM_FULL]`, `[ROOM_NOT_INITIALIZED]`,
+ * `[ROOM_RATE_LIMITED]`, `[ROOM_CAPACITY_LIMITED]`) across Cloudflare's
+ * structured-clone RPC boundary and strip the internal tag prefix before
  * returning user-facing HTTP `{ error }` payloads.
  */
 export function parseRoomRpcError(err: unknown): ParsedRoomRpcError {
@@ -80,6 +97,20 @@ export function parseRoomRpcError(err: unknown): ParsedRoomRpcError {
       code: 'ROOM_NOT_INITIALIZED',
       status: 404,
       message: raw.slice(ROOM_ERR_TAG_NOT_INITIALIZED.length).trimStart(),
+    };
+  }
+  if (raw.startsWith(ROOM_ERR_TAG_RATE_LIMITED)) {
+    return {
+      code: 'ROOM_RATE_LIMITED',
+      status: 429,
+      message: raw.slice(ROOM_ERR_TAG_RATE_LIMITED.length).trimStart(),
+    };
+  }
+  if (raw.startsWith(ROOM_ERR_TAG_CAPACITY_LIMITED)) {
+    return {
+      code: 'ROOM_CAPACITY_LIMITED',
+      status: 503,
+      message: raw.slice(ROOM_ERR_TAG_CAPACITY_LIMITED.length).trimStart(),
     };
   }
   return {
@@ -355,6 +386,85 @@ export async function sha256TokenBytes(sessionToken: string): Promise<Uint8Array
     UTF8_ENCODER.encode(sessionToken.toLowerCase()),
   );
   return new Uint8Array(digest);
+}
+
+/**
+ * Normalize client IPs for rate-limiting and daily quota buckets:
+ * - IPv6 addresses are normalized to their canonical `/64` prefix so a host
+ *   cannot rotate lower 64-bit interface IDs to bypass per-IP limits.
+ * - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) normalizes to `a.b.c.d`.
+ */
+export function normalizeClientIpForRateLimit(rawIp: string): string {
+  let clean = rawIp.trim().toLowerCase();
+  if (clean.startsWith('[') && clean.endsWith(']')) {
+    clean = clean.slice(1, -1);
+  }
+  const zoneIdx = clean.indexOf('%');
+  if (zoneIdx !== -1) {
+    clean = clean.slice(0, zoneIdx);
+  }
+  if (!clean.includes(':')) {
+    return clean;
+  }
+
+  const ipv4MappedMatch = /^(?:::(?:ffff:)?|(?:0{1,4}:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(
+    clean,
+  );
+  if (ipv4MappedMatch !== null && ipv4MappedMatch[1] !== undefined) {
+    return ipv4MappedMatch[1];
+  }
+
+  const doubleColonParts = clean.split('::');
+  if (doubleColonParts.length > 2) {
+    return clean;
+  }
+  const left =
+    doubleColonParts[0] !== undefined && doubleColonParts[0].length > 0
+      ? doubleColonParts[0].split(':')
+      : [];
+  const right =
+    doubleColonParts.length === 2 &&
+    doubleColonParts[1] !== undefined &&
+    doubleColonParts[1].length > 0
+      ? doubleColonParts[1].split(':')
+      : [];
+
+  let groups: string[];
+  if (doubleColonParts.length === 2) {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) {
+      return clean;
+    }
+    groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  } else {
+    if (left.length !== 8) {
+      return clean;
+    }
+    groups = left;
+  }
+
+  const padded: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const g = groups[i];
+    if (g === undefined || !/^[0-9a-f]{1,4}$/.test(g)) {
+      return clean;
+    }
+    padded.push(g.padStart(4, '0'));
+  }
+  return `${padded[0]}:${padded[1]}:${padded[2]}:${padded[3]}::/64`;
+}
+
+/**
+ * Hash a normalized client IP into a 32-char hex digest (128-bit prefix) so `QuotaDO`
+ * tracks per-network daily room limits without storing raw IP PII in SQLite.
+ */
+export async function hashClientIp(clientIp: string): Promise<string> {
+  const normalized = normalizeClientIpForRateLimit(clientIp);
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    UTF8_ENCODER.encode(`pylonfall-ip:${normalized}`),
+  );
+  return bytesToHex(new Uint8Array(digest, 0, 16));
 }
 
 export function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {

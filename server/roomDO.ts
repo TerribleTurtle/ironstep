@@ -83,8 +83,10 @@ import {
   buildRoomSimConfig,
   computeMajorityVotesRequired,
   computePeerConsensusTarget,
+  createRoomCapacityLimitedError,
   createRoomFullError,
   createRoomNotInitializedError,
+  createRoomRateLimitedError,
   createSyntheticRootHashes,
   decodeStoredMatchStatus,
   decodeStoredPauseCode,
@@ -134,6 +136,13 @@ export interface CatchupQueryOptions {
   readonly ignoreSnapshots?: boolean;
   readonly fromTick?: number;
 }
+
+export interface CreateOrJoinRoomOptions {
+  readonly creatorIpHash?: string;
+}
+
+const QUOTA_WS_FLUSH_THRESHOLD = 200;
+const QUOTA_DIRECT_FLUSH_THRESHOLD = 20;
 
 export interface RoomInspectionSummary {
   readonly initialized: boolean;
@@ -268,6 +277,9 @@ export class RoomDO extends DurableObject<Env> {
 
   private metronomeTimer: ReturnType<typeof setTimeout> | null = null;
   private nextTickDeadlineMs = 0;
+  private unreportedWsMessages = 0;
+  private unreportedDirectRequests = 0;
+  private pendingRoomInit: Promise<void> | null = null;
 
   private readonly socketAttachments = new Map<WebSocket, SocketAttachment>();
   private readonly supersededSockets = new WeakSet<WebSocket>();
@@ -402,8 +414,19 @@ export class RoomDO extends DurableObject<Env> {
   public async createOrJoinRoom(
     roomId: string,
     request: JoinRoomRequest = {},
+    options: CreateOrJoinRoomOptions = {},
   ): Promise<JoinRoomResponse> {
     this.roomIdLabel = roomId;
+
+    // Coalesce concurrent initializations on the same brand-new room so only one
+    // creator consumes a new-room quota slot and initializes SQLite.
+    if (!this.initialized && this.pendingRoomInit !== null) {
+      try {
+        await this.pendingRoomInit;
+      } catch {
+        // Prior creator failed; proceed to evaluate this request cleanly.
+      }
+    }
 
     // 1. Check reconnect via existing Web Crypto sessionToken first (only when requested role matches)
     if (request.sessionToken !== undefined && request.sessionToken.length > 0) {
@@ -414,6 +437,7 @@ export class RoomDO extends DurableObject<Env> {
         this.initialized &&
         (existing.role === 'spectator') === wantsSpectator
       ) {
+        this.recordDirectRequestForQuota();
         if (
           existing.slot >= 1 &&
           existing.role !== 'spectator' &&
@@ -438,7 +462,8 @@ export class RoomDO extends DurableObject<Env> {
       }
     }
 
-    // 2. Initialize schema + room_meta on first creator join ONLY after spectator/layout/config validation
+    // 2. Initialize schema + room_meta on first creator join ONLY after spectator/config/atomic-quota validation
+    let createdNewRoom = false;
     if (!this.initialized) {
       if (request.spectator === true) {
         throw createRoomNotInitializedError(
@@ -460,29 +485,49 @@ export class RoomDO extends DurableObject<Env> {
       const seed = request.seed !== undefined ? request.seed >>> 0 : generateSeedU32();
       const configBlob = writeSwarmConfigLE(config);
 
-      this.ctx.storage.transactionSync(() => {
-        const sql = this.ctx.storage.sql;
-        ensureRoomSchema(sql);
-        sql.exec(
-          `INSERT INTO room_meta (
-             id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot, match_status
-           ) VALUES (1, ?, ?, ?, 0, 0, 0, 0, 0)`,
-          SIM_VERSION,
-          seed,
-          configBlob,
-        );
-      });
+      const initPromise = (async () => {
+        await this.assertAndConsumeNewRoomQuota(options.creatorIpHash);
+        if (this.initialized) {
+          return;
+        }
+        this.ctx.storage.transactionSync(() => {
+          const sql = this.ctx.storage.sql;
+          ensureRoomSchema(sql);
+          sql.exec(
+            `INSERT INTO room_meta (
+               id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot, match_status
+             ) VALUES (1, ?, ?, ?, 0, 0, 0, 0, 0)`,
+            SIM_VERSION,
+            seed,
+            configBlob,
+          );
+        });
 
-      this.initialized = true;
-      this.simVersion = SIM_VERSION;
-      this.seed = seed;
-      this.roomConfig = config;
-      this.branchId = 0;
-      this.currentTick = 0;
-      this.paused = false;
-      this.pausedBySlot = 0;
-      this.matchStatus = MATCH_STATUS_ACTIVE;
-      this.sandboxContinueEnabled = false;
+        this.initialized = true;
+        createdNewRoom = true;
+        this.simVersion = SIM_VERSION;
+        this.seed = seed;
+        this.roomConfig = config;
+        this.branchId = 0;
+        this.currentTick = 0;
+        this.paused = false;
+        this.pausedBySlot = 0;
+        this.matchStatus = MATCH_STATUS_ACTIVE;
+        this.sandboxContinueEnabled = false;
+      })();
+
+      this.pendingRoomInit = initPromise;
+      try {
+        await initPromise;
+      } finally {
+        if (this.pendingRoomInit === initPromise) {
+          this.pendingRoomInit = null;
+        }
+      }
+    }
+
+    if (!createdNewRoom) {
+      this.recordDirectRequestForQuota();
     }
 
     // 3. Explicit spectator join or allocate next open player slot `1..playerCount`
@@ -544,12 +589,14 @@ export class RoomDO extends DurableObject<Env> {
   public async getCatchupBundleBytes(
     options: CatchupQueryOptions = {},
   ): Promise<Uint8Array> {
+    this.recordDirectRequestForQuota();
     this.assertInitialized();
     const bundle = this.readCatchupBundleSync(options);
     return encodeCatchupBundle(bundle);
   }
 
   public async getRoomInspection(): Promise<RoomInspectionSummary> {
+    this.recordDirectRequestForQuota();
     if (!this.initialized) {
       return {
         initialized: false,
@@ -800,6 +847,10 @@ export class RoomDO extends DurableObject<Env> {
   ): Promise<void> {
     if (!this.initialized) {
       return;
+    }
+    this.unreportedWsMessages++;
+    if (this.unreportedWsMessages >= QUOTA_WS_FLUSH_THRESHOLD) {
+      this.flushPendingQuotaUsage();
     }
     if (typeof message === 'string') {
       if (message === WS_KEEPALIVE_PING) {
@@ -1674,14 +1725,14 @@ export class RoomDO extends DurableObject<Env> {
     this.metronomeTimer = setTimeout(() => {
       this.metronomeTimer = null;
       if (!this.shouldRunMetronome()) {
-        this.persistRoomMetaSync();
+        this.stopMetronome(true);
         return;
       }
 
       this.closeNextTickSync();
 
       if (!this.shouldRunMetronome()) {
-        this.persistRoomMetaSync();
+        this.stopMetronome(true);
         return;
       }
 
@@ -1703,6 +1754,73 @@ export class RoomDO extends DurableObject<Env> {
     if (persistMeta && this.initialized) {
       this.persistRoomMetaSync();
     }
+    this.flushPendingQuotaUsage();
+  }
+
+  private async assertAndConsumeNewRoomQuota(
+    creatorIpHash: string | undefined,
+  ): Promise<void> {
+    if (
+      creatorIpHash === undefined ||
+      creatorIpHash.length === 0 ||
+      !('QUOTA_DO' in this.env) ||
+      this.env.QUOTA_DO === undefined
+    ) {
+      return;
+    }
+    let gate;
+    try {
+      gate = await this.env.QUOTA_DO.getByName('global').tryConsumeNewRoom(
+        creatorIpHash,
+      );
+    } catch (err: unknown) {
+      console.error({
+        event: 'quota_gate_check_failed',
+        roomId: this.roomIdLabel,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    if (!gate.allowed) {
+      if (gate.reason === 'ip_daily_limit') {
+        throw createRoomRateLimitedError();
+      }
+      if (gate.reason === 'global_daily_budget') {
+        throw createRoomCapacityLimitedError();
+      }
+    }
+  }
+
+  private recordDirectRequestForQuota(): void {
+    this.unreportedDirectRequests++;
+    if (this.unreportedDirectRequests >= QUOTA_DIRECT_FLUSH_THRESHOLD) {
+      this.flushPendingQuotaUsage();
+    }
+  }
+
+  private flushPendingQuotaUsage(): void {
+    const wsDelta = this.unreportedWsMessages;
+    const directDelta = this.unreportedDirectRequests;
+    if (wsDelta <= 0 && directDelta <= 0) {
+      return;
+    }
+    this.unreportedWsMessages = 0;
+    this.unreportedDirectRequests = 0;
+    if (!('QUOTA_DO' in this.env) || this.env.QUOTA_DO === undefined) {
+      return;
+    }
+    const quotaStub = this.env.QUOTA_DO.getByName('global');
+    this.ctx.waitUntil(
+      quotaStub.recordRoomUsage(wsDelta, directDelta).catch((err: unknown) => {
+        console.error({
+          event: 'quota_usage_report_failed',
+          roomId: this.roomIdLabel,
+          wsMessages: wsDelta,
+          directRequests: directDelta,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }),
+    );
   }
 
   private persistRoomMetaSync(): void {
