@@ -1,5 +1,5 @@
-export const SIM_TICK_HZ = 20 as const;
-export const SIM_TICK_MS = 50 as const;
+export const DEFAULT_TICK_HZ = 20 as const;
+export const DEFAULT_TICK_MS = 50 as const;
 
 /** Fixed-point Q10 scale: 1,024 sub-units per map tile. */
 export const Q10_SHIFT = 10 as const;

@@ -1,4 +1,3 @@
-import { SIM_TICK_HZ } from '../../engine/sim/types.ts';
 import {
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
@@ -6,6 +5,7 @@ import {
   PRESET_LARGE,
   PRESET_STANDARD,
   PRESET_STRESS,
+  SIM_TICK_HZ,
   SPAWN_FRONT_ALL,
   SPAWN_FRONT_EAST,
   SPAWN_FRONT_EAST_WEST,

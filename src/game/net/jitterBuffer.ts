@@ -1,4 +1,4 @@
-import { SIM_TICK_MS } from '../../engine/sim/types.ts';
+import { SIM_TICK_MS } from '../sim/config.ts';
 import type { SwarmCommand } from '../sim/config.ts';
 import type { CatchupTickEntry } from './protocol.ts';
 

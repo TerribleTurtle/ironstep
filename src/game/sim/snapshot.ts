@@ -1,4 +1,4 @@
-import { Q10_SHIFT, SIM_TICK_HZ } from '../../engine/sim/types.ts';
+import { Q10_SHIFT } from '../../engine/sim/types.ts';
 import {
   SWARM_CONFIG_BYTE_LENGTH,
   isValidSemver,
@@ -13,6 +13,7 @@ import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
+  SIM_TICK_HZ,
   SIM_VERSION,
   SPAWN_FRONT_ALL,
   SPAWN_FRONT_PORTAL_MASKS,

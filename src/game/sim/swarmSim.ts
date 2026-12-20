@@ -9,7 +9,6 @@ import {
 } from '../../engine/sim/hash.ts';
 import {
   FX_STRIDE_I32,
-  SIM_TICK_HZ,
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
 } from '../../engine/sim/types.ts';
@@ -32,6 +31,7 @@ import {
   POWER_STATE_DRAINING,
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
+  SIM_TICK_HZ,
   SIM_TUNING,
   SIM_VERSION,
   UNIT_KIND_SWARMER,

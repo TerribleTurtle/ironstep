@@ -1,5 +1,4 @@
 import { DurableObject } from 'cloudflare:workers';
-import { SIM_TICK_MS } from '../src/engine/sim/types.ts';
 import type { SubsystemHashes } from '../src/engine/sim/types.ts';
 import {
   CLOSE_REASON_SUPERSEDED,
@@ -73,6 +72,7 @@ import {
   MATCH_STATUS_ACTIVE,
   MAX_PLAYER_COUNT,
   RULE_FLAG_ALLOW_DEBUG_COMMANDS,
+  SIM_TICK_MS,
   SIM_VERSION,
 } from '../src/game/sim/config.ts';
 import type { MatchStatus, SwarmCommand, SwarmSimConfig } from '../src/game/sim/config.ts';

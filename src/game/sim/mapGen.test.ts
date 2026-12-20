@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { tileCenterQ10 } from '../../engine/sim/fixed.ts';
-import { INTEGRATION_UNREACHABLE } from '../../engine/sim/flowField.ts';
+import { INTEGRATION_UNREACHABLE } from '../../engine/spatial/flowField.ts';
 import { firstDivergingSubsystem } from '../../engine/sim/hash.ts';
-import { Q10_SCALE, SIM_TICK_HZ, UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
+import { Q10_SCALE, UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -18,6 +18,7 @@ import {
   PORTAL_FRONT_MASK_EAST,
   PORTAL_FRONT_MASK_NORTH,
   PORTAL_FRONT_MASK_SOUTH,
+  SIM_TICK_HZ,
   PORTAL_FRONT_MASK_WEST,
   PRESET_DEFS,
   PRESET_LARGE,

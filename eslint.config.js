@@ -184,7 +184,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/engine/sim/**/*.ts'],
+    files: ['src/engine/sim/**/*.ts', 'src/engine/spatial/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -248,7 +248,11 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/engine/sim/**/*.ts', 'src/game/sim/**/*.ts'],
+    files: [
+      'src/engine/sim/**/*.ts',
+      'src/engine/spatial/**/*.ts',
+      'src/game/sim/**/*.ts',
+    ],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-globals': [

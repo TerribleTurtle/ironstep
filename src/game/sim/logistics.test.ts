@@ -6,7 +6,7 @@ import type {
   WorkerToHostMessage,
 } from '../../engine/runtime/workerRuntime.ts';
 import { firstDivergingSubsystem } from '../../engine/sim/hash.ts';
-import { SIM_TICK_HZ, SIM_TICK_MS, UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
+import { UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
 import type { PackedFrameMeta } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
@@ -18,6 +18,8 @@ import {
   BUILDING_WALL,
   PLACEABLE_BUILDING_IDS,
   POWER_STATE_DRAINING,
+  SIM_TICK_HZ,
+  SIM_TICK_MS,
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
   STANDARD_CONFIG,

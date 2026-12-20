@@ -1,6 +1,6 @@
 import { Timeline } from '../sim/timeline.ts';
 import {
-  SIM_TICK_MS,
+  DEFAULT_TICK_MS,
   UNIT_STRIDE_BYTES,
 } from '../sim/types.ts';
 import type {
@@ -772,8 +772,8 @@ export class WorkerRuntime<
     if (!this.initialized || this.disposed || this.paused || this.clockMode !== 'local') {
       return;
     }
-    this.nextTickDeadlineMs = this.scheduler.now() + SIM_TICK_MS;
-    this.scheduleNextPump(SIM_TICK_MS);
+    this.nextTickDeadlineMs = this.scheduler.now() + DEFAULT_TICK_MS;
+    this.scheduleNextPump(DEFAULT_TICK_MS);
   }
 
   private scheduleNextPump(delayMs: number): void {
@@ -793,14 +793,14 @@ export class WorkerRuntime<
     let steps = 0;
     while (now >= this.nextTickDeadlineMs && steps < this.maxStepsPerPump) {
       this.advanceSingleTick();
-      this.nextTickDeadlineMs += SIM_TICK_MS;
+      this.nextTickDeadlineMs += DEFAULT_TICK_MS;
       steps++;
     }
 
     // Clamp drift if the host woke from a long sleep/suspension.
     const afterNow = this.scheduler.now();
-    if (afterNow - this.nextTickDeadlineMs > SIM_TICK_MS * this.maxStepsPerPump) {
-      this.nextTickDeadlineMs = afterNow + SIM_TICK_MS;
+    if (afterNow - this.nextTickDeadlineMs > DEFAULT_TICK_MS * this.maxStepsPerPump) {
+      this.nextTickDeadlineMs = afterNow + DEFAULT_TICK_MS;
     }
 
     if (steps > 0) {

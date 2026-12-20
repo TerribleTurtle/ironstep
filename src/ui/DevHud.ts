@@ -1,5 +1,4 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
-import { SIM_TICK_HZ } from '../engine/sim/types.ts';
 import type { RewindProposalReason } from '../game/net/protocol.ts';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
@@ -18,6 +17,7 @@ import {
   BUILDING_EXTRACTOR,
   BUILDING_PYLON,
   BUILDING_WALL,
+  SIM_TICK_HZ,
   MAP_LAYOUT_DEFS,
   MAP_LAYOUT_IDS,
   MATCH_CONFIG,

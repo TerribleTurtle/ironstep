@@ -1,10 +1,10 @@
-import { SIM_TICK_HZ } from '../engine/sim/types.ts';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import {
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
+  SIM_TICK_HZ,
 } from '../game/sim/config.ts';
 import type { MatchStatus } from '../game/sim/config.ts';
 import { formatMatchClock } from '../game/sim/hudFormat.ts';

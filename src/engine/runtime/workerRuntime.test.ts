@@ -6,7 +6,7 @@ import {
   fnv1aU32,
 } from '../sim/hash.ts';
 import {
-  SIM_TICK_MS,
+  DEFAULT_TICK_MS,
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
 } from '../sim/types.ts';
@@ -429,7 +429,7 @@ describe('WorkerRuntime 3-buffer Transferable recycling', () => {
     expect(lastTick).toBe(0);
 
     // Advance 40 ticks (2,000 ms @ 20Hz)
-    scheduler.advanceBy(40 * SIM_TICK_MS);
+    scheduler.advanceBy(40 * DEFAULT_TICK_MS);
     expect(lastTick).toBe(40);
     expect(host.getTelemetry()?.droppedFrameCount).toBe(0);
     expect(observedBuffers.size).toBeLessThanOrEqual(3);
@@ -502,7 +502,7 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
       command: createCmd(180, CMD_PLACE_WALL, 5),
     });
 
-    scheduler.advanceBy(200 * SIM_TICK_MS);
+    scheduler.advanceBy(200 * DEFAULT_TICK_MS);
     expect(runtime.getTelemetry().tick).toBe(200);
     expect(runtime.getTelemetry().maxRecordedTick).toBe(200);
 
@@ -586,7 +586,7 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
       command: createCmd(90, CMD_PLACE_WALL, 9),
     });
 
-    scheduler.advanceBy(120 * SIM_TICK_MS);
+    scheduler.advanceBy(120 * DEFAULT_TICK_MS);
     expect(runtime.getTelemetry().tick).toBe(120);
     expect(runtime.getTelemetry().branchId).toBe(0);
 
@@ -619,7 +619,7 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
       command: createCmd(70, CMD_PLACE_WALL, 2),
     });
 
-    scheduler.advanceBy(40 * SIM_TICK_MS);
+    scheduler.advanceBy(40 * DEFAULT_TICK_MS);
     expect(runtime.getTelemetry().tick).toBe(100);
     const latestFrame = frames[frames.length - 1];
     expect(latestFrame?.branchId).toBe(1);
@@ -659,7 +659,7 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
       clockMode: 'local',
       paused: false,
     });
-    scheduler.advanceBy(60 * SIM_TICK_MS);
+    scheduler.advanceBy(60 * DEFAULT_TICK_MS);
 
     runtime.handleMessage({ type: 'seek', sessionId: 1, targetTick: 30, pause: true });
     expect(runtime.getTelemetry().branchId).toBe(0);
@@ -767,7 +767,7 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
       clockMode: 'local',
       paused: false,
     });
-    scheduler.advanceBy(60 * SIM_TICK_MS);
+    scheduler.advanceBy(60 * DEFAULT_TICK_MS);
 
     // Seek back to tick 30 while still on branchId=0
     runtime.handleMessage({ type: 'seek', sessionId: 1, targetTick: 30, pause: true });
@@ -843,7 +843,7 @@ describe('WorkerRuntime 100x rewind & branch seeking + pluggable clocks', () => 
     });
 
     // Snapshots saved at ticks 0, 50, 100
-    scheduler.advanceBy(100 * SIM_TICK_MS);
+    scheduler.advanceBy(100 * DEFAULT_TICK_MS);
     expect(runtime.getTelemetry().snapshotCount).toBe(3);
 
     // Seek backward to exact snapshot boundary tick 50

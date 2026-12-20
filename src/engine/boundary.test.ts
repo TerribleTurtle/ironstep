@@ -3,21 +3,23 @@ import { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_TICK_HZ,
+  DEFAULT_TICK_MS,
   Q10_SCALE,
   Q10_SHIFT,
-  SIM_TICK_HZ,
-  SIM_TICK_MS,
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
 } from './sim/types.ts';
+import { SIM_TICK_HZ, SIM_TICK_MS } from '../game/sim/config.ts';
 
 const SRC_ROOT = resolve(import.meta.dirname, '..');
 const REPO_ROOT = resolve(SRC_ROOT, '..');
 const ENGINE_ROOT = join(SRC_ROOT, 'engine');
 const ENGINE_SIM_ROOT = join(ENGINE_ROOT, 'sim');
+const ENGINE_SPATIAL_ROOT = join(ENGINE_ROOT, 'spatial');
 const GAME_SIM_ROOT = join(SRC_ROOT, 'game', 'sim');
 const SERVER_ROOT = join(REPO_ROOT, 'server');
-const SIM_DIRS = [ENGINE_SIM_ROOT, GAME_SIM_ROOT];
+const SIM_DIRS = [ENGINE_SIM_ROOT, ENGINE_SPATIAL_ROOT, GAME_SIM_ROOT];
 const CLIENT_UI_FILES = [
   join(SRC_ROOT, 'main.ts'),
   ...collectProductionTsFiles(join(SRC_ROOT, 'ui')),
@@ -175,6 +177,8 @@ const FORBIDDEN_SIM_PATTERNS: readonly { readonly label: string; readonly re: Re
 
 describe('engine/game architecture boundary & sim purity', () => {
   it('locks core fixed-timestep and packed render-stride constants', () => {
+    expect(DEFAULT_TICK_HZ).toBe(20);
+    expect(DEFAULT_TICK_MS).toBe(50);
     expect(SIM_TICK_HZ).toBe(20);
     expect(SIM_TICK_MS).toBe(50);
     expect(1 << Q10_SHIFT).toBe(Q10_SCALE);
@@ -382,14 +386,16 @@ describe('engine/game architecture boundary & sim purity', () => {
     expect(violations).toEqual([]);
   });
 
-  it('forbids pure sim/** (src/engine/sim/** and src/game/sim/**) from importing runtime, net, worker.ts, pixi.js, ui, render, audio, server, or main.ts', () => {
+  it('forbids pure sim/** and spatial/** (src/engine/sim/**, src/engine/spatial/**, and src/game/sim/**) from importing runtime, net, worker.ts, pixi.js, ui, render, audio, server, or main.ts', () => {
     const engineSimFiles = collectProductionTsFiles(ENGINE_SIM_ROOT);
+    const engineSpatialFiles = collectProductionTsFiles(ENGINE_SPATIAL_ROOT);
     const gameSimFiles = collectProductionTsFiles(GAME_SIM_ROOT);
     expect(engineSimFiles.length).toBeGreaterThan(0);
+    expect(engineSpatialFiles.length).toBeGreaterThan(0);
     expect(gameSimFiles.length).toBeGreaterThan(0);
 
     const violations: string[] = [];
-    for (const file of [...engineSimFiles, ...gameSimFiles]) {
+    for (const file of [...engineSimFiles, ...engineSpatialFiles, ...gameSimFiles]) {
       const content = readFileSync(file, 'utf8');
       for (const spec of extractImportSpecifiers(content)) {
         const target = normalizeSpecifierTarget(file, spec);

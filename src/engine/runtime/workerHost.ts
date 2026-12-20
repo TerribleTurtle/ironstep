@@ -1,4 +1,4 @@
-import { SIM_TICK_MS } from '../sim/types.ts';
+import { DEFAULT_TICK_MS } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
@@ -153,8 +153,8 @@ export class WorkerHost<
     }
     const elapsed = nowMs - this.lastFrameReceivedMs;
     if (elapsed <= 0) return 0;
-    if (elapsed >= SIM_TICK_MS) return 1;
-    return elapsed / SIM_TICK_MS;
+    if (elapsed >= DEFAULT_TICK_MS) return 1;
+    return elapsed / DEFAULT_TICK_MS;
   }
 
   public init(

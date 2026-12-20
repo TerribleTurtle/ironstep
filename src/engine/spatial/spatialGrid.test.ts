@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { Q10_SCALE } from './types.ts';
-import { distSq } from './fixed.ts';
-import { Prng } from './prng.ts';
+import { Q10_SCALE } from '../sim/types.ts';
+import { distSq } from '../sim/fixed.ts';
+import { Prng } from '../sim/prng.ts';
 import { SpatialGrid } from './spatialGrid.ts';
 
 const PBT_GRID_CORPUS = [

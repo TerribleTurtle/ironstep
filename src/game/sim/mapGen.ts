@@ -5,7 +5,7 @@ import {
   isqrt,
   mulQ10,
 } from '../../engine/sim/fixed.ts';
-import { INTEGRATION_UNREACHABLE } from '../../engine/sim/flowField.ts';
+import { INTEGRATION_UNREACHABLE } from '../../engine/spatial/flowField.ts';
 import { Prng } from '../../engine/sim/prng.ts';
 import { Q10_SCALE } from '../../engine/sim/types.ts';
 import {

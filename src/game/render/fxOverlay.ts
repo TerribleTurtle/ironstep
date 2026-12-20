@@ -2,7 +2,6 @@ import type { Graphics } from 'pixi.js';
 import {
   FX_STRIDE_I32,
   Q10_SCALE,
-  SIM_TICK_MS,
 } from '../../engine/sim/types.ts';
 import {
   FX_KIND_BUILDING_DESTROYED,
@@ -14,6 +13,7 @@ import {
   FX_KIND_PULSE,
   FX_KIND_PYLON_SEVERED,
   FX_KIND_WAVE_BURST,
+  SIM_TICK_MS,
 } from '../sim/config.ts';
 import {
   FX_RENDER_CONFIG,

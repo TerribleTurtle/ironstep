@@ -5,13 +5,13 @@ import {
   DIR8_VX_Q10,
   DIR8_VY_Q10,
   DIR_NONE,
-} from './fixed.ts';
+} from '../sim/fixed.ts';
 import {
   FNV1A_OFFSET_BASIS,
   fnv1aBytes,
   fnv1aU32,
   fnv1aU32Array,
-} from './hash.ts';
+} from '../sim/hash.ts';
 
 export const COST_OPEN = 1 as const;
 export const COST_ROUGH = 2 as const;

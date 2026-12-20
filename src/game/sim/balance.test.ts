@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { tileCenterQ10 } from '../../engine/sim/fixed.ts';
-import { Q10_SCALE, SIM_TICK_HZ } from '../../engine/sim/types.ts';
+import { Q10_SCALE } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -15,6 +15,7 @@ import {
   MAX_PLAYER_COUNT,
   MIN_PLAYER_COUNT,
   POWER_STATE_UNPOWERED,
+  SIM_TICK_HZ,
   STANDARD_CONFIG,
   STRESS_CONFIG,
   TILE_CLIFF,

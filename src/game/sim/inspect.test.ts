@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { SIM_TICK_HZ } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -14,6 +13,7 @@ import {
   POWER_STATE_DRAINING,
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
+  SIM_TICK_HZ,
   TELEGRAPH_CONFIG,
   TILE_CLIFF,
   TILE_DEFS,

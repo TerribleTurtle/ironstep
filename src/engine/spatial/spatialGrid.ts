@@ -1,4 +1,4 @@
-import { Q10_SHIFT } from './types.ts';
+import { Q10_SHIFT } from '../sim/types.ts';
 import {
   DIR8_VX_Q10,
   DIR8_VY_Q10,
@@ -6,7 +6,7 @@ import {
   distSq,
   divQ10,
   isqrt,
-} from './fixed.ts';
+} from '../sim/fixed.ts';
 
 /**
  * 0-GC uniform spatial grid built via counting sort and exclusive prefix sum.

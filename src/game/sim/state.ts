@@ -1,6 +1,6 @@
-import { FlowField } from '../../engine/sim/flowField.ts';
+import { FlowField } from '../../engine/spatial/flowField.ts';
 import { Prng } from '../../engine/sim/prng.ts';
-import { SpatialGrid } from '../../engine/sim/spatialGrid.ts';
+import { SpatialGrid } from '../../engine/spatial/spatialGrid.ts';
 import { FX_STRIDE_I32, Q10_SHIFT } from '../../engine/sim/types.ts';
 import {
   BUILDING_NONE,

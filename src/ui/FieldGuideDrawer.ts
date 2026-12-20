@@ -1,4 +1,4 @@
-import { Q10_SCALE, SIM_TICK_HZ } from '../engine/sim/types.ts';
+import { Q10_SCALE } from '../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -9,6 +9,7 @@ import {
   BUILDING_TURRET_MORTAR,
   MATCH_CONFIG,
   PLACEABLE_BUILDING_IDS,
+  SIM_TICK_HZ,
   TELEGRAPH_CONFIG,
   TILE_CLIFF,
   TILE_DEFS,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DIR8_DX, DIR8_DY, DIR8_STEP_COST, DIR_NONE } from './fixed.ts';
+import { DIR8_DX, DIR8_DY, DIR8_STEP_COST, DIR_NONE } from '../sim/fixed.ts';
 import {
   CORNER_BLOCK_COST,
   COST_BUILDING,
@@ -10,7 +10,7 @@ import {
   FlowField,
   INTEGRATION_UNREACHABLE,
 } from './flowField.ts';
-import { Prng } from './prng.ts';
+import { Prng } from '../sim/prng.ts';
 
 const PBT_FLOW_CORPUS = [
   { seed: 101, width: 6, height: 6, goals: 1 },
