@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import {
   Q10_SCALE,
@@ -83,6 +84,10 @@ function isWorkerEntryTarget(target: string): boolean {
   return target === 'src/game/worker' || /^src\/game\/worker\.[^/]+$/.test(target);
 }
 
+function isBrowserNetTarget(target: string): boolean {
+  return /^src\/game\/net\/(?:roomClient|browserSocket|tabTokenLease)(?:\.[^/]+)?$/.test(target);
+}
+
 function isPixiTarget(spec: string, target: string): boolean {
   return matchesPrefix(spec, 'pixi.js') || matchesPrefix(target, 'pixi.js');
 }
@@ -111,12 +116,61 @@ function isForbiddenForPureSim(spec: string, target: string): boolean {
   );
 }
 
+function isForbiddenForClientSrc(_spec: string, target: string): boolean {
+  return matchesPrefix(target, 'server');
+}
+
+function isForbiddenForServer(spec: string, target: string): boolean {
+  return (
+    isPixiTarget(spec, target) ||
+    matchesPrefix(target, 'src/ui') ||
+    matchesPrefix(target, 'src/game/render') ||
+    matchesPrefix(target, 'src/game/audio') ||
+    isMainEntryTarget(target) ||
+    matchesPrefix(target, 'src/engine/runtime') ||
+    isWorkerEntryTarget(target) ||
+    isBrowserNetTarget(target)
+  );
+}
+
+const TS_COMMENT_STRIP_PRINTER = ts.createPrinter({ removeComments: true });
+
+function stripTypeScriptComments(source: string): string {
+  const sourceFile = ts.createSourceFile(
+    'boundary-check.ts',
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+  return TS_COMMENT_STRIP_PRINTER.printFile(sourceFile);
+}
+
+function findForbiddenSimViolations(source: string): string[] {
+  const codeOnly = stripTypeScriptComments(source);
+  const hits: string[] = [];
+  for (const { label, re } of FORBIDDEN_SIM_PATTERNS) {
+    if (re.test(codeOnly)) {
+      hits.push(label);
+    }
+  }
+  return hits;
+}
+
 const FORBIDDEN_SIM_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
   { label: 'Math.random', re: /\bMath\.random\b/ },
   { label: 'Math.sin/cos/tan/atan2/pow/sqrt', re: /\bMath\.(?:sin|cos|tan|asin|acos|atan|atan2|pow|exp|log|log2|log10|sqrt)\b/ },
   { label: 'Date.now / new Date', re: /\b(?:Date\.now|new\s+Date)\b/ },
   { label: 'performance.now', re: /\bperformance\.now\b/ },
   { label: 'JSON.stringify / JSON.parse', re: /\bJSON\.(?:stringify|parse)\b/ },
+  { label: 'window', re: /\bwindow\b/ },
+  { label: 'document', re: /\bdocument\b/ },
+  { label: 'localStorage', re: /\blocalStorage\b/ },
+  { label: 'sessionStorage', re: /\bsessionStorage\b/ },
+  { label: 'fetch', re: /\bfetch\b/ },
+  { label: 'WebSocket', re: /\bWebSocket\b/ },
+  { label: 'XMLHttpRequest', re: /\bXMLHttpRequest\b/ },
+  { label: 'BroadcastChannel', re: /\bBroadcastChannel\b/ },
 ];
 
 describe('engine/game architecture boundary & sim purity', () => {
@@ -199,6 +253,117 @@ describe('engine/game architecture boundary & sim purity', () => {
     );
   });
 
+  it('flags client src/** imports of server/**, server/** imports of browser runtime/net/worker, and browser globals in pure sim', () => {
+    const clientFiles = [
+      join(SRC_ROOT, 'main.ts'),
+      join(SRC_ROOT, 'ui', 'DevHud.ts'),
+      join(SRC_ROOT, 'game', 'net', 'roomClient.ts'),
+      join(SRC_ROOT, 'game', 'worker.ts'),
+    ];
+    for (const file of clientFiles) {
+      const relServerSpec = relative(dirname(file), join(SERVER_ROOT, 'roomDO.ts')).replace(
+        /\\/g,
+        '/',
+      );
+      const spec = relServerSpec.startsWith('.') ? relServerSpec : `./${relServerSpec}`;
+      const target = normalizeSpecifierTarget(file, spec);
+      expect(
+        isForbiddenForClientSrc(spec, target),
+        `expected client ${relative(REPO_ROOT, file)} -> ${spec} (-> ${target}) forbidden`,
+      ).toBe(true);
+    }
+    expect(
+      isForbiddenForClientSrc(
+        './game/net/protocol.ts',
+        normalizeSpecifierTarget(join(SRC_ROOT, 'main.ts'), './game/net/protocol.ts'),
+      ),
+    ).toBe(false);
+
+    const serverFile = join(SERVER_ROOT, 'index.ts');
+    const serverForbiddenSpecs = [
+      '../src/engine/runtime/workerHost.ts',
+      '../src/engine/runtime/workerRuntime.ts',
+      '../src/game/worker.ts',
+      '../src/game/worker',
+      '../src/game/net/roomClient.ts',
+      '../src/game/net/roomClient',
+      '../src/game/net/browserSocket.ts',
+      '../src/game/net/tabTokenLease.ts',
+      '../src/ui/DevHud.ts',
+      '../src/game/render/pixiRenderer.ts',
+      '../src/game/audio/soundEngine.ts',
+      '../src/main.ts',
+      'pixi.js',
+    ];
+    for (const spec of serverForbiddenSpecs) {
+      const target = normalizeSpecifierTarget(serverFile, spec);
+      expect(
+        isForbiddenForServer(spec, target),
+        `expected server -> ${spec} (-> ${target}) forbidden`,
+      ).toBe(true);
+    }
+
+    const serverAllowedSpecs = [
+      '../src/engine/sim/types.ts',
+      '../src/game/sim/archiveEntry.ts',
+      '../src/game/net/protocol.ts',
+      'cloudflare:workers',
+    ];
+    for (const spec of serverAllowedSpecs) {
+      const target = normalizeSpecifierTarget(serverFile, spec);
+      expect(
+        isForbiddenForServer(spec, target),
+        `expected server -> ${spec} (-> ${target}) allowed`,
+      ).toBe(false);
+    }
+
+    const browserGlobalSamples = [
+      'export const x = window.location.href;',
+      'export const x = document.body;',
+      'export const x = localStorage.getItem("a");',
+      'export const x = sessionStorage.getItem("a");',
+      'export const x = fetch("/api/health");',
+      'export const x = new WebSocket("wss://example.com");',
+      'export const x = new XMLHttpRequest();',
+      'export const x = new BroadcastChannel("pf");',
+    ];
+    for (const snippet of browserGlobalSamples) {
+      expect(
+        findForbiddenSimViolations(snippet).length,
+        `expected forbidden sim pattern in: ${snippet}`,
+      ).toBeGreaterThan(0);
+    }
+
+    const commentOnlySample = [
+      '/** Pre-burst directional telegraph lead window (15 s * 20 Hz = 300 ticks). */',
+      '// Encode a client/server WebSocket command packet',
+      'export const LEAD_TICKS = 300;',
+    ].join('\n');
+    expect(findForbiddenSimViolations(commentOnlySample)).toEqual([]);
+  });
+
+  it('forbids all non-server src/** production files (src/main.ts, src/ui/**, src/game/**, src/engine/**) from importing server/**', () => {
+    const srcFiles = collectProductionTsFiles(SRC_ROOT);
+    expect(srcFiles.length).toBeGreaterThan(0);
+    const relPaths = srcFiles.map((f) => relative(REPO_ROOT, f).replace(/\\/g, '/'));
+    expect(relPaths).toContain('src/main.ts');
+    expect(relPaths.some((p) => p.startsWith('src/ui/'))).toBe(true);
+    expect(relPaths.some((p) => p.startsWith('src/game/'))).toBe(true);
+
+    const violations: string[] = [];
+    for (const file of srcFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForClientSrc(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
   it('forbids src/engine/** from importing src/game/**, server/**, src/ui/**, src/main.ts, or pixi.js', () => {
     const engineFiles = collectProductionTsFiles(ENGINE_ROOT);
     expect(engineFiles.length).toBeGreaterThan(0);
@@ -237,7 +402,7 @@ describe('engine/game architecture boundary & sim purity', () => {
     expect(violations).toEqual([]);
   });
 
-  it('keeps server/** strictly headless (forbids pixi.js, src/ui/**, src/game/render/**, src/game/audio/**, and src/main.ts)', () => {
+  it('keeps server/** strictly headless (forbids pixi.js, src/ui/**, src/game/render/**, src/game/audio/**, src/main.ts, src/engine/runtime/**, src/game/worker.ts, and browser-only net clients)', () => {
     const serverFiles = collectProductionTsFiles(SERVER_ROOT);
     expect(serverFiles.length).toBeGreaterThan(0);
 
@@ -246,13 +411,7 @@ describe('engine/game architecture boundary & sim purity', () => {
       const content = readFileSync(file, 'utf8');
       for (const spec of extractImportSpecifiers(content)) {
         const target = normalizeSpecifierTarget(file, spec);
-        if (
-          isPixiTarget(spec, target) ||
-          matchesPrefix(target, 'src/ui') ||
-          matchesPrefix(target, 'src/game/render') ||
-          matchesPrefix(target, 'src/game/audio') ||
-          isMainEntryTarget(target)
-        ) {
+        if (isForbiddenForServer(spec, target)) {
           violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
         }
       }
@@ -261,17 +420,15 @@ describe('engine/game architecture boundary & sim purity', () => {
     expect(violations).toEqual([]);
   });
 
-  it('forbids non-deterministic APIs inside src/engine/sim/** and src/game/sim/**', () => {
+  it('forbids non-deterministic APIs and browser globals inside src/engine/sim/** and src/game/sim/**', () => {
     const simFiles = SIM_DIRS.flatMap((dir) => collectProductionTsFiles(dir));
     expect(simFiles.length).toBeGreaterThan(0);
 
     const violations: string[] = [];
     for (const file of simFiles) {
       const content = readFileSync(file, 'utf8');
-      for (const { label, re } of FORBIDDEN_SIM_PATTERNS) {
-        if (re.test(content)) {
-          violations.push(`${relative(SRC_ROOT, file)} uses forbidden ${label}`);
-        }
+      for (const label of findForbiddenSimViolations(content)) {
+        violations.push(`${relative(SRC_ROOT, file)} uses forbidden ${label}`);
       }
     }
 

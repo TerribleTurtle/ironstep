@@ -23,6 +23,62 @@ const SIM_FORBIDDEN_MATH_PROPS = [
   message: 'Deterministic sim modules must use src/engine/sim/fixed.ts or seeded PRNG instead of floating-point Math helpers.',
 }));
 
+const SIM_FORBIDDEN_BROWSER_GLOBALS = [
+  'window',
+  'document',
+  'localStorage',
+  'sessionStorage',
+  'fetch',
+  'WebSocket',
+  'XMLHttpRequest',
+  'BroadcastChannel',
+];
+
+const SIM_FORBIDDEN_GLOBAL_PROPS = ['globalThis', 'self'].flatMap((object) =>
+  SIM_FORBIDDEN_BROWSER_GLOBALS.map((property) => ({
+    object,
+    property,
+    message: `Deterministic sim modules must remain pure and headless (never access ${object}.${property}).`,
+  })),
+);
+
+const CLIENT_SERVER_RESTRICTED_PATTERN = {
+  regex: '(?:^|/)server(?:/|$)',
+  message: 'Client src/ modules must never import from server/.',
+};
+
+const SERVER_HEADLESS_RESTRICTED_PATTERNS = [
+  {
+    group: ['pixi.js', 'pixi.js/**'],
+    message:
+      'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
+  },
+  {
+    regex: '(?:^|/)(?:game/render|game/audio|ui)(?:/|$)|(?:^|/)main(?:\\.[^/]+)?$',
+    message:
+      'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
+  },
+];
+
+const SERVER_PROD_RESTRICTED_PATTERNS = [
+  ...SERVER_HEADLESS_RESTRICTED_PATTERNS,
+  {
+    regex: '(?:^|/)engine/runtime(?:/|$)',
+    message:
+      'Production server modules must never import browser Worker runtime modules from src/engine/runtime/.',
+  },
+  {
+    regex: '(?:^|/)game/worker(?:\\.[^/]+)?$',
+    message:
+      'Production server modules must never import the browser Worker entrypoint src/game/worker.ts.',
+  },
+  {
+    regex: '(?:^|/)game/net/(?:roomClient|browserSocket|tabTokenLease)(?:\\.[^/]+)?$',
+    message:
+      'Production server modules must never import browser-only net clients (roomClient, browserSocket, tabTokenLease).',
+  },
+];
+
 const ENGINE_RESTRICTED_IMPORT_PATTERNS = [
   {
     regex: '(?:^|/)game(?:/|$)',
@@ -104,6 +160,18 @@ export default tseslint.config(
     },
   },
   {
+    files: ['src/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [CLIENT_SERVER_RESTRICTED_PATTERN],
+        },
+      ],
+    },
+  },
+  {
     files: ['src/engine/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
@@ -168,6 +236,7 @@ export default tseslint.config(
         'error',
         {
           patterns: [
+            CLIENT_SERVER_RESTRICTED_PATTERN,
             {
               regex: '(?:^|/)archiveEntry(?:\\.[^/]+)?$',
               message:
@@ -182,9 +251,17 @@ export default tseslint.config(
     files: ['src/engine/sim/**/*.ts', 'src/game/sim/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
+      'no-restricted-globals': [
+        'error',
+        ...SIM_FORBIDDEN_BROWSER_GLOBALS.map((name) => ({
+          name,
+          message: `Deterministic sim modules must remain pure and headless (never reference browser global ${name}).`,
+        })),
+      ],
       'no-restricted-properties': [
         'error',
         ...SIM_FORBIDDEN_MATH_PROPS,
+        ...SIM_FORBIDDEN_GLOBAL_PROPS,
         {
           object: 'Date',
           property: 'now',
@@ -226,18 +303,19 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: [
-            {
-              group: ['pixi.js', 'pixi.js/**'],
-              message:
-                'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
-            },
-            {
-              regex: '(?:^|/)(?:game/render|game/audio|ui)(?:/|$)|(?:^|/)main(?:\\.[^/]+)?$',
-              message:
-                'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
-            },
-          ],
+          patterns: [...SERVER_HEADLESS_RESTRICTED_PATTERNS],
+        },
+      ],
+    },
+  },
+  {
+    files: ['server/**/*.ts', 'cloudflare.config.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [...SERVER_PROD_RESTRICTED_PATTERNS],
         },
       ],
     },
