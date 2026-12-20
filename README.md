@@ -79,9 +79,11 @@ src/
 │   ├── net/        # Modular binary WebSocket & PFCB v2 catch-up protocol (protocol.ts barrel over
 │   │               # protocolTypes.ts, wsFrames.ts, catchupBundle.ts, httpJson.ts), headless overlay
 │   │               # types & paused blueprint planner (overlayTypes.ts, blueprintPlanner.ts), plus
-│   │               # RoomClient coordinator (2-tick jitter buffer, BroadcastChannel duplicate-tab
-│   │               # isolation, epoch-safe reconnects, (branchId, tick)-tagged hash checks, ~6 Hz
-│   │               # cursor relay, snapshot fallback, late-joiner tick-0 SWMR export, blueprints)
+│   │               # RoomClient coordinator facade delegating to browserSocket.ts, tabTokenLease.ts
+│   │               # (BroadcastChannel duplicate-tab isolation), jitterBuffer.ts (2-tick cushion),
+│   │               # and roomOverlays.ts (~6 Hz cursor relay, paused blueprints, placement flashes)
+│   │               # with epoch-safe reconnects, (branchId, tick)-tagged hash checks, snapshot
+│   │               # fallback, and late-joiner tick-0 SWMR export
 │   ├── sim/        # Acyclic sim modules: data-driven config.ts registries (TILE/PRESET/MAP_LAYOUT/
 │   │               # BUILDING/TURRET/UNIT/WAVE_PHASE_DEFS, COOP_WAVE_SCALE_Q10), SoA state.ts
 │   │               # (BFS Relay Pylon power, shared FX packing), 0-GC combat.ts, waves.ts,

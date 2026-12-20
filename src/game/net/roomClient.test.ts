@@ -27,6 +27,7 @@ import type {
 } from '../sim/config.ts';
 import { createSwarmSim } from '../sim/swarmSim.ts';
 import {
+  CLOSE_REASON_SUPERSEDED,
   bytesToHex,
   decodeClientWsFrame,
   encodeCatchupBundle,
@@ -42,7 +43,17 @@ import {
   encodeServerTickFrame,
   encodeServerWelcomeFrame,
 } from './protocol.ts';
-import type { JoinRoomRequest, JoinRoomResponse } from './protocol.ts';
+import type {
+  CatchupTickEntry,
+  ClientCursorPayload,
+  JoinRoomRequest,
+  JoinRoomResponse,
+} from './protocol.ts';
+import {
+  formatDisconnectReason,
+  toWebSocketOrigin,
+} from './browserSocket.ts';
+import { TickJitterBuffer } from './jitterBuffer.ts';
 import { RoomClient } from './roomClient.ts';
 import type {
   PlacementFlashEvent,
@@ -51,6 +62,11 @@ import type {
   RoomSocketHandlers,
   TabBroadcastChannel,
 } from './roomClient.ts';
+import { RoomOverlays } from './roomOverlays.ts';
+import {
+  TabTokenLease,
+  fingerprintRoomToken,
+} from './tabTokenLease.ts';
 
 const CLIENT_TEST_FIXTURES = {
   roomId: 'unit-relay-01',
@@ -2318,5 +2334,170 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
 
     client.dispose();
     wired.host.dispose();
+  });
+});
+
+describe('RoomClient extracted helpers (TabTokenLease, TickJitterBuffer, browserSocket, RoomOverlays)', () => {
+  it('cancels TabTokenLease.probe immediately when isCancelled turns true synchronously during postMessage', async () => {
+    let cancelled = false;
+    const syncChannel: TabBroadcastChannel = {
+      postMessage() {
+        cancelled = true;
+      },
+      addEventListener() {
+        // no-op
+      },
+      removeEventListener() {
+        // no-op
+      },
+      close() {
+        // no-op
+      },
+    };
+
+    const lease = new TabTokenLease({
+      createTabChannel: () => syncChannel,
+      tabProbeTimeoutMs: 5_000,
+      tabId: 'tab-sync-cancel',
+    });
+
+    const start = performance.now();
+    const claimed = await lease.probe(
+      CLIENT_TEST_FIXTURES.roomId,
+      CLIENT_TEST_FIXTURES.sessionToken,
+      () => cancelled,
+    );
+    const elapsedMs = performance.now() - start;
+
+    expect(claimed).toBe(false);
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(
+      fingerprintRoomToken('room-a', CLIENT_TEST_FIXTURES.sessionToken),
+    ).not.toBe(
+      fingerprintRoomToken('room-b', CLIENT_TEST_FIXTURES.sessionToken),
+    );
+    lease.dispose();
+  });
+
+  it('formats browserSocket disconnect reasons via CLOSE_REASON_SUPERSEDED and converts HTTP origins to WS origins', () => {
+    expect(
+      formatDisconnectReason('alpha', 1000, CLOSE_REASON_SUPERSEDED),
+    ).toBe('Disconnected: this room seat was opened in another tab or window.');
+    expect(formatDisconnectReason('alpha', 1008, 'Room full')).toBe(
+      'Disconnected: Room full',
+    );
+    expect(formatDisconnectReason('alpha', 1006, '')).toBe(
+      'Disconnected from room "alpha" (code 1006).',
+    );
+    expect(formatDisconnectReason(null, 1006, '')).toBe(
+      'Disconnected from room (code 1006).',
+    );
+    expect(toWebSocketOrigin('https://pylonfall.example')).toBe(
+      'wss://pylonfall.example',
+    );
+    expect(toWebSocketOrigin('http://localhost:5173')).toBe(
+      'ws://localhost:5173',
+    );
+    expect(toWebSocketOrigin('wss://already-ws.example')).toBe(
+      'wss://already-ws.example',
+    );
+  });
+
+  it('drains TickJitterBuffer bursts, flushAll single/batch modes, and ignores stale ticks', () => {
+    const singles: CatchupTickEntry[] = [];
+    const batches: Array<readonly CatchupTickEntry[]> = [];
+    const jitter = new TickJitterBuffer(2, {
+      isDisposed: () => false,
+      onDrainSingle: (entry) => {
+        singles.push(entry);
+      },
+      onDrainBatch: (entries) => {
+        batches.push(entries);
+      },
+    });
+
+    // Stale tick <= appliedTick (5) ignored
+    jitter.enqueue(5, [], 5, false);
+    jitter.flushAll();
+    expect(singles).toEqual([]);
+    expect(batches).toEqual([]);
+
+    // Cushion priming + burst > cushion + 2 triggers batch excess drain
+    for (let t = 6; t <= 10; t++) {
+      jitter.enqueue(t, [], 5, false);
+    }
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.map((e) => e.tick)).toEqual([6, 7, 8]);
+
+    // Flush remaining 2 ticks as a batch
+    jitter.flushAll();
+    expect(batches).toHaveLength(2);
+    expect(batches[1]?.map((e) => e.tick)).toEqual([9, 10]);
+
+    // Single queued tick flushes through onDrainSingle
+    jitter.enqueue(11, [], 10, false);
+    jitter.flushAll();
+    expect(singles.map((e) => e.tick)).toEqual([11]);
+
+    // Clearing pending timer/queue discards undrained entries cleanly
+    jitter.enqueue(12, [], 11, false);
+    jitter.enqueue(13, [], 11, false);
+    jitter.clear();
+    jitter.flushAll();
+    expect(singles.map((e) => e.tick)).toEqual([11]);
+    expect(batches).toHaveLength(2);
+  });
+
+  it('handles RoomOverlays paused remove cancellation, expiry pruning, and display-name refreshes', () => {
+    const dispatched: ClientCursorPayload[] = [];
+    let slot2Name = 'Player 2';
+    const overlays = new RoomOverlays({
+      cursorThrottleMs: 0,
+      resolvePlayerName: (slot) => (slot === 2 ? slot2Name : `Player ${slot}`),
+      dispatchCursorFrame: (payload) => {
+        dispatched.push(payload);
+        return true;
+      },
+    });
+
+    // Paused place followed by paused remove on same tile cancels the local paused place blueprint
+    overlays.recordLocalTileAction('place', 12, 14, BUILDING_PYLON, 2, true, 10);
+    expect(overlays.getPendingBlueprints()).toHaveLength(1);
+    overlays.recordLocalTileAction('remove', 12, 14, BUILDING_WALL, 2, true, 10);
+    expect(overlays.getPendingBlueprints()).toHaveLength(0);
+
+    // Live blueprint expires at expiresAtTick while paused blueprint persists
+    overlays.recordLocalTileAction('place', 15, 16, BUILDING_WALL, 2, false, 10);
+    overlays.recordLocalTileAction('place', 16, 16, BUILDING_PYLON, 2, true, 10);
+    overlays.applyPeerCursor(
+      {
+        slot: 2,
+        tool: 'place',
+        buildingId: BUILDING_PYLON,
+        tileX: 20,
+        tileY: 21,
+      },
+      1,
+      80,
+      80,
+    );
+
+    slot2Name = 'Vanguard';
+    overlays.refreshDisplayNames();
+    expect(overlays.getPendingBlueprints().every((bp) => bp.plannerName === 'Vanguard')).toBe(
+      true,
+    );
+    expect(overlays.getTeammateCursors()[0]?.displayName).toBe('Vanguard');
+
+    const liveExpiry = overlays.getPendingBlueprints()[0]?.expiresAtTick ?? 0;
+    overlays.pruneExpiredBlueprints(liveExpiry);
+    expect(overlays.getPendingBlueprints()).toHaveLength(1);
+    expect(overlays.getPendingBlueprints()[0]?.paused).toBe(true);
+
+    // Cursor hover sends immediate frame when throttle is 0 and skips identical tile/tool
+    expect(overlays.sendCursorHover(10, 11, 'place', BUILDING_WALL, 80, 80)).toBe(true);
+    expect(overlays.sendCursorHover(10, 11, 'place', BUILDING_WALL, 80, 80)).toBe(false);
+    expect(dispatched).toHaveLength(1);
+    overlays.clearAll();
   });
 });

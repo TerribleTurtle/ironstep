@@ -1,4 +1,3 @@
-import { SIM_TICK_MS } from '../../engine/sim/types.ts';
 import type { SubsystemHashes } from '../../engine/sim/types.ts';
 import {
   decodeTickCommands,
@@ -7,11 +6,7 @@ import {
 } from '../sim/codec.ts';
 import { exportSwmrReplayFromState } from '../sim/replay.ts';
 import {
-  BUILDING_WALL,
-  CMD_PLACE_BUILDING,
-  CMD_REMOVE_BUILDING,
   MATCH_STATUS_ACTIVE,
-  PLACEABLE_BUILDING_IDS,
   PRESET_STANDARD,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
@@ -26,7 +21,7 @@ import type {
 import {
   NET_TUNING,
   buildClientWsProtocols,
-  coerceBinaryPayload,
+  countMaskBits,
   decodeCatchupBundle,
   decodeServerWsFrame,
   encodeClientCommandsFrame,
@@ -41,6 +36,7 @@ import {
   encodeClientSnapshotUploadFrame,
   expandCatchupTickEntries,
   formatDefaultPlayerName,
+  formatDisconnectSafeSpotReason,
   hexToBytes,
   isValidRoomId,
   parseJoinRoomResponse,
@@ -49,7 +45,6 @@ import {
 } from './protocol.ts';
 import type {
   CatchupTickEntry,
-  ClientCursorPayload,
   ClientHostResetPayload,
   DesyncSubsystemName,
   JoinRoomRequest,
@@ -63,19 +58,44 @@ import type {
   ServerDesyncAlertPayload,
   ServerRewindProposalPayload,
 } from './protocol.ts';
-
+import {
+  defaultOpenBrowserSocket,
+  formatDisconnectReason,
+  resolveDefaultOrigin,
+  toWebSocketOrigin,
+} from './browserSocket.ts';
+import type {
+  OpenRoomSocketFn,
+  RoomFetchFn,
+  RoomSocketConnection,
+} from './browserSocket.ts';
+import { TickJitterBuffer } from './jitterBuffer.ts';
 import type {
   BlueprintToolMode,
   PendingBlueprint,
   PlacementFlashEvent,
   TeammateCursorState,
 } from './overlayTypes.ts';
+import { RoomOverlays } from './roomOverlays.ts';
+import { TabTokenLease } from './tabTokenLease.ts';
+import type { CreateTabChannelFn } from './tabTokenLease.ts';
+
 export type {
   BlueprintToolMode,
   PendingBlueprint,
   PlacementFlashEvent,
   TeammateCursorState,
 } from './overlayTypes.ts';
+export type {
+  OpenRoomSocketFn,
+  RoomFetchFn,
+  RoomSocketConnection,
+  RoomSocketHandlers,
+} from './browserSocket.ts';
+export type {
+  CreateTabChannelFn,
+  TabBroadcastChannel,
+} from './tabTokenLease.ts';
 
 export interface RoomSimTelemetryView {
   readonly sessionId: number;
@@ -134,98 +154,6 @@ export interface RoomSimHost {
   pushRemoteBranch(branchId: number, targetTick: number, pause?: boolean): void;
   exportState(options?: { readonly includeCommands?: boolean }): Promise<RoomSimExportView>;
   getTelemetry(): RoomSimTelemetryView | null;
-}
-
-export interface RoomSocketHandlers {
-  readonly onOpen: () => void;
-  readonly onMessage: (data: ArrayBuffer | Uint8Array | string) => void;
-  readonly onClose: (code: number, reason: string) => void;
-  readonly onError: (message: string) => void;
-}
-
-export interface RoomSocketConnection {
-  send(data: Uint8Array | string): void;
-  close(code?: number, reason?: string): void;
-}
-
-export type OpenRoomSocketFn = (
-  wsUrl: string,
-  protocols: readonly string[],
-  handlers: RoomSocketHandlers,
-) => RoomSocketConnection | Promise<RoomSocketConnection>;
-
-export type RoomFetchFn = (
-  input: string,
-  init?: RequestInit,
-) => Promise<Response>;
-
-export interface TabBroadcastChannel {
-  postMessage(message: unknown): void;
-  addEventListener(
-    type: 'message',
-    listener: (ev: { readonly data: unknown }) => void,
-  ): void;
-  removeEventListener(
-    type: 'message',
-    listener: (ev: { readonly data: unknown }) => void,
-  ): void;
-  close(): void;
-}
-
-export type CreateTabChannelFn = (channelName: string) => TabBroadcastChannel | null;
-
-const TAB_SESSION_CHANNEL_NAME = 'pylonfall.room.tabs.v1' as const;
-const DEFAULT_TAB_PROBE_TIMEOUT_MS = 100 as const;
-const DEFAULT_CURSOR_THROTTLE_MS = 165 as const;
-
-function coercePlaceableBuildingId(raw: number): PlaceableBuildingId {
-  return PLACEABLE_BUILDING_IDS.find((id) => id === raw) ?? BUILDING_WALL;
-}
-
-let tabIdFallbackCounter = 0;
-
-function generateTabId(): string {
-  const cryptoObj: unknown = Reflect.get(globalThis, 'crypto');
-  if (typeof cryptoObj === 'object' && cryptoObj !== null) {
-    const randomUuid: unknown = Reflect.get(cryptoObj, 'randomUUID');
-    if (typeof randomUuid === 'function') {
-      const value: unknown = Reflect.apply(randomUuid, cryptoObj, []);
-      if (typeof value === 'string' && value.length > 0) {
-        return value;
-      }
-    }
-  }
-  tabIdFallbackCounter += 1;
-  return `tab-${Date.now().toString(36)}-${tabIdFallbackCounter.toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
-}
-
-function fingerprintRoomToken(roomId: string, token: string): string {
-  const input = `${roomId}\0${token}`;
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i);
-    h1 ^= ch;
-    h1 = Math.imul(h1, 0x01000193) >>> 0;
-    h2 ^= ch + (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
-  }
-  return `${h1.toString(16)}:${h2.toString(16)}:${token.length}`;
-}
-
-function formatDisconnectReason(
-  roomId: string | null,
-  code: number,
-  reason: string,
-): string {
-  if (reason === 'Superseded by reconnect') {
-    return 'Disconnected: this room seat was opened in another tab or window.';
-  }
-  if (reason.length > 0) {
-    return `Disconnected: ${reason}`;
-  }
-  const label = roomId !== null && roomId.length > 0 ? ` "${roomId}"` : '';
-  return `Disconnected from room${label} (code ${code}).`;
 }
 
 export type RoomConnectionPhase =
@@ -334,135 +262,6 @@ function deduplicateSafeSpots(
   return out;
 }
 
-function countBits(mask: number): number {
-  let m = mask >>> 0;
-  let c = 0;
-  while (m !== 0) {
-    c += m & 1;
-    m >>>= 1;
-  }
-  return c;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function defaultOpenBrowserSocket(
-  wsUrl: string,
-  protocols: readonly string[],
-  handlers: RoomSocketHandlers,
-): Promise<RoomSocketConnection> {
-  return new Promise<RoomSocketConnection>((resolve, reject) => {
-    const ws = new WebSocket(wsUrl, [...protocols]);
-    ws.binaryType = 'arraybuffer';
-    let opened = false;
-    let settled = false;
-    let inboundChain = Promise.resolve();
-
-    const connection: RoomSocketConnection = {
-      send(data) {
-        if (ws.readyState !== 1) {
-          return;
-        }
-        if (typeof data === 'string') {
-          ws.send(data);
-        } else if (data.buffer instanceof ArrayBuffer) {
-          ws.send(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-        } else {
-          ws.send(new Uint8Array(data));
-        }
-      },
-      close(code, reason) {
-        try {
-          if (code !== undefined) {
-            ws.close(code, reason);
-          } else {
-            ws.close();
-          }
-        } catch {
-          // Ignore close on already-closed socket
-        }
-      },
-    };
-
-    ws.addEventListener('message', (event: MessageEvent) => {
-      const payload: unknown = event.data;
-      if (typeof payload === 'string') {
-        handlers.onMessage(payload);
-        return;
-      }
-      const binary = coerceBinaryPayload(payload);
-      if (binary !== null) {
-        handlers.onMessage(binary);
-      } else if (typeof Blob !== 'undefined' && payload instanceof Blob) {
-        inboundChain = inboundChain.then(async () => {
-          const buf = await payload.arrayBuffer();
-          handlers.onMessage(new Uint8Array(buf));
-        });
-      }
-    });
-
-    ws.addEventListener('open', () => {
-      if (settled) return;
-      settled = true;
-      opened = true;
-      handlers.onOpen();
-      resolve(connection);
-    });
-
-    ws.addEventListener('close', (event: CloseEvent) => {
-      const code = typeof event.code === 'number' ? event.code : 1006;
-      const reason = typeof event.reason === 'string' ? event.reason : '';
-      if (!opened) {
-        if (!settled) {
-          settled = true;
-          const detail = reason.length > 0 ? `: ${reason}` : '';
-          reject(
-            new Error(
-              `Room WebSocket handshake closed before open (code ${code}${detail})`,
-            ),
-          );
-        }
-        return;
-      }
-      handlers.onClose(code, reason);
-    });
-
-    ws.addEventListener('error', () => {
-      if (!opened) {
-        if (!settled) {
-          settled = true;
-          reject(new Error('Room WebSocket handshake failed'));
-        }
-        return;
-      }
-      handlers.onError('Room WebSocket transport error');
-    });
-  });
-}
-
-function resolveDefaultOrigin(): string {
-  const g: unknown = globalThis;
-  if (isPlainRecord(g) && isPlainRecord(g['location'])) {
-    const origin = g['location']['origin'];
-    if (typeof origin === 'string' && origin.length > 0) {
-      return origin;
-    }
-  }
-  return 'http://example.com';
-}
-
-function toWebSocketOrigin(httpOrigin: string): string {
-  if (httpOrigin.startsWith('https://')) {
-    return `wss://${httpOrigin.slice('https://'.length)}`;
-  }
-  if (httpOrigin.startsWith('http://')) {
-    return `ws://${httpOrigin.slice('http://'.length)}`;
-  }
-  return httpOrigin;
-}
-
 /**
  * Client-side multiplayer room coordinator binding `RoomDO` WebSockets & catch-up HTTP
  * routes to `WorkerHost` (`initFromSnapshot`, `pushRemoteTick`, `pushRemoteCatchup`,
@@ -474,7 +273,6 @@ export class RoomClient {
   private readonly baseOrigin: string;
   private readonly fetchFn: RoomFetchFn;
   private readonly openSocketFn: OpenRoomSocketFn;
-  private readonly jitterBufferTicks: number;
   private readonly heartbeatIntervalTicks: number;
   private readonly snapshotUploadIntervalTicks: number;
   private readonly autoUploadSnapshots: boolean;
@@ -482,24 +280,15 @@ export class RoomClient {
   private readonly writeStoredToken:
     | ((roomId: string, token: string) => void)
     | undefined;
-  private readonly createTabChannel: CreateTabChannelFn | undefined;
-  private readonly tabProbeTimeoutMs: number;
-  private readonly cursorThrottleMs: number;
-  private readonly tabId: string;
   private readonly onStateChange: ((state: RoomClientState) => void) | undefined;
-  private readonly onPendingBlueprintsChange:
-    | ((blueprints: readonly PendingBlueprint[]) => void)
-    | undefined;
-  private readonly onTeammateCursorsChange:
-    | ((cursors: readonly TeammateCursorState[]) => void)
-    | undefined;
-  private readonly onPlacementFlashes:
-    | ((flashes: readonly PlacementFlashEvent[]) => void)
-    | undefined;
   private readonly onSessionConfig:
     | ((seed: number, config: SwarmSimConfig) => void)
     | undefined;
   private readonly onError: ((message: string) => void) | undefined;
+
+  private readonly tabTokenLease: TabTokenLease;
+  private readonly jitterBuffer: TickJitterBuffer;
+  private readonly overlays: RoomOverlays;
 
   private phase: RoomConnectionPhase = 'disconnected';
   private roomId: string | null = null;
@@ -530,19 +319,7 @@ export class RoomClient {
   private hydrating = false;
   private hydrationGate: PendingHydrationGate | null = null;
   private preHydrationFrames: Uint8Array[] = [];
-  private jitterQueue: CatchupTickEntry[] = [];
-  private jitterTimer: ReturnType<typeof setTimeout> | null = null;
-  private jitterCushionPrimed = false;
 
-  private pendingBlueprints: PendingBlueprint[] = [];
-  private readonly teammateCursors = new Map<number, TeammateCursorState>();
-  private cursorThrottleTimer: ReturnType<typeof setTimeout> | null = null;
-  private queuedCursor: ClientCursorPayload | null = null;
-  private lastCursorSendAtMs = -Infinity;
-  private lastSentCursorTileX = -1;
-  private lastSentCursorTileY = -1;
-  private lastSentCursorTool: PeerCursorTool = 'inspect';
-  private lastSentCursorBuildingId = 0;
   private lastHeartbeatTick = -1;
   private lastReportedMatchStatus: MatchStatus = MATCH_STATUS_ACTIVE;
   private lastUploadedSnapshotTick = -1;
@@ -551,32 +328,11 @@ export class RoomClient {
   private connectionEpoch = 0;
   private disposed = false;
 
-  private tabChannel: TabBroadcastChannel | null = null;
-  private tabChannelInitialized = false;
-  private readonly tabChannelListener = (ev: { readonly data: unknown }): void => {
-    this.handleTabChannelMessage(ev.data);
-  };
-  private activeTokenRoomId: string | null = null;
-  private activeTokenFingerprint: string | null = null;
-  private activeTokenOwned = false;
-  private tabProbeSeq = 0;
-  private readonly pendingTabProbes = new Map<
-    string,
-    {
-      readonly resolve: (claimed: boolean) => void;
-      readonly timer: ReturnType<typeof setTimeout>;
-    }
-  >();
-
   public constructor(host: RoomSimHost, options: RoomClientOptions = {}) {
     this.host = host;
     this.baseOrigin = options.baseOrigin ?? resolveDefaultOrigin();
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.openSocketFn = options.openSocketFn ?? defaultOpenBrowserSocket;
-    this.jitterBufferTicks = Math.max(
-      0,
-      options.jitterBufferTicks ?? NET_TUNING.jitterBufferTicks,
-    );
     this.heartbeatIntervalTicks = Math.max(
       1,
       options.heartbeatIntervalTicks ?? NET_TUNING.heartbeatIntervalTicks,
@@ -588,22 +344,48 @@ export class RoomClient {
     this.autoUploadSnapshots = options.autoUploadSnapshots ?? true;
     this.readStoredToken = options.readStoredToken;
     this.writeStoredToken = options.writeStoredToken;
-    this.createTabChannel = options.createTabChannel;
-    this.tabProbeTimeoutMs = Math.max(
-      1,
-      options.tabProbeTimeoutMs ?? DEFAULT_TAB_PROBE_TIMEOUT_MS,
-    );
-    this.cursorThrottleMs = Math.max(
-      0,
-      options.cursorThrottleMs ?? DEFAULT_CURSOR_THROTTLE_MS,
-    );
-    this.tabId = generateTabId();
     this.onStateChange = options.onStateChange;
-    this.onPendingBlueprintsChange = options.onPendingBlueprintsChange;
-    this.onTeammateCursorsChange = options.onTeammateCursorsChange;
-    this.onPlacementFlashes = options.onPlacementFlashes;
     this.onSessionConfig = options.onSessionConfig;
     this.onError = options.onError;
+
+    this.tabTokenLease = new TabTokenLease({
+      createTabChannel: options.createTabChannel,
+      tabProbeTimeoutMs: options.tabProbeTimeoutMs,
+    });
+    this.overlays = new RoomOverlays({
+      cursorThrottleMs: options.cursorThrottleMs,
+      resolvePlayerName: (slot) => this.resolvePlayerName(slot),
+      dispatchCursorFrame: (payload) => {
+        const socket = this.getActivePlayerSocket();
+        if (socket === null) {
+          return false;
+        }
+        socket.send(encodeClientCursorFrame(payload));
+        return true;
+      },
+      onPendingBlueprintsChange: options.onPendingBlueprintsChange,
+      onTeammateCursorsChange: options.onTeammateCursorsChange,
+      onPlacementFlashes: options.onPlacementFlashes,
+    });
+    this.jitterBuffer = new TickJitterBuffer(
+      options.jitterBufferTicks ?? NET_TUNING.jitterBufferTicks,
+      {
+        isDisposed: () => this.disposed,
+        onDrainSingle: (entry) => {
+          this.overlays.handleDrainedTickCommands(entry.commands);
+          this.host.pushRemoteTick(this.branchId, entry.tick, entry.commands);
+        },
+        onDrainBatch: (batch) => {
+          for (let i = 0; i < batch.length; i++) {
+            const entry = batch[i];
+            if (entry !== undefined) {
+              this.overlays.handleDrainedTickCommands(entry.commands);
+            }
+          }
+          this.host.pushRemoteCatchup(this.branchId, batch);
+        },
+      },
+    );
   }
 
   public isConnected(): boolean {
@@ -619,11 +401,11 @@ export class RoomClient {
   }
 
   public getPendingBlueprints(): readonly PendingBlueprint[] {
-    return this.pendingBlueprints;
+    return this.overlays.getPendingBlueprints();
   }
 
   public getTeammateCursors(): readonly TeammateCursorState[] {
-    return [...this.teammateCursors.values()];
+    return this.overlays.getTeammateCursors();
   }
 
   public resolvePlayerName(slot: number): string {
@@ -643,7 +425,7 @@ export class RoomClient {
       slot: this.slot,
       role: this.role,
       playerUid: this.playerUid,
-      connectedPlayerCount: countBits(this.connectedMask),
+      connectedPlayerCount: countMaskBits(this.connectedMask),
       connectedMask: this.connectedMask,
       uploaderSlot: this.uploaderSlot,
       seed: this.seed,
@@ -699,24 +481,24 @@ export class RoomClient {
       if (joinOptions.sessionToken !== undefined) {
         storedToken = joinOptions.sessionToken;
         if (!wantsSpectator) {
-          this.claimActiveToken(roomId, storedToken, true);
+          this.tabTokenLease.claim(roomId, storedToken, true);
         }
       } else if (!wantsSpectator) {
         const candidateToken = this.readStoredToken?.(roomId) ?? null;
         if (candidateToken !== null && candidateToken.length > 0) {
-          const claimedElsewhere = await this.probeStoredTokenInOtherTabs(
+          const claimedElsewhere = await this.tabTokenLease.probe(
             roomId,
             candidateToken,
-            epoch,
+            () => epoch !== this.connectionEpoch || this.disposed,
           );
           if (epoch !== this.connectionEpoch || this.disposed) {
             return this.getState();
           }
           if (!claimedElsewhere) {
             storedToken = candidateToken;
-            this.claimActiveToken(roomId, storedToken, true);
+            this.tabTokenLease.claim(roomId, storedToken, true);
           } else {
-            this.clearActiveTokenClaim();
+            this.tabTokenLease.clearClaim();
           }
         }
       }
@@ -747,7 +529,7 @@ export class RoomClient {
 
       this.sessionToken = joined.sessionToken;
       if (joined.role !== 'spectator') {
-        this.claimActiveToken(roomId, joined.sessionToken, true);
+        this.tabTokenLease.claim(roomId, joined.sessionToken, true);
       }
       this.slot = joined.slot;
       this.role = joined.role;
@@ -814,7 +596,7 @@ export class RoomClient {
       }
       this.socket = socket;
 
-      // Download catch-up bundle (nearest Snapshot v6 + delta tick_commands) and hydrate WorkerHost
+      // Download catch-up bundle (nearest Snapshot + delta tick_commands) and hydrate WorkerHost
       const catchupBundle = await this.fetchCatchupBundle(roomId, false);
       if (epoch !== this.connectionEpoch) {
         return this.getState();
@@ -835,7 +617,7 @@ export class RoomClient {
       this.hydrating = false;
       this.phase = 'connected';
 
-      // Replay any WebSocket frames that arrived while Snapshot v6 hydration was in progress
+      // Replay any WebSocket frames that arrived while Snapshot hydration was in progress
       const buffered = this.preHydrationFrames;
       this.preHydrationFrames = [];
       for (let i = 0; i < buffered.length; i++) {
@@ -871,13 +653,13 @@ export class RoomClient {
     if (this.disposed) return;
     this.disposed = true;
     this.disconnectInternal(false);
-    this.closeTabChannel();
+    this.tabTokenLease.dispose();
   }
 
   /**
    * Forwarded by main thread whenever `WorkerHost.onFrame` delivers a simulation frame.
    * Settles snapshot hydration gates, drives periodic hash heartbeats, prunes expired
-   * pending blueprint ghosts, and triggers designated peer Snapshot v6 uploads.
+   * pending blueprint ghosts, and triggers designated peer Snapshot uploads.
    */
   public notifySimFrame(
     sessionId: number,
@@ -915,7 +697,7 @@ export class RoomClient {
       hashes,
     };
     this.matchStatus = matchStatus;
-    this.pruneExpiredBlueprints(this.appliedTick);
+    this.overlays.pruneExpiredBlueprints(this.appliedTick);
 
     if (this.socket === null || this.slot < 1 || this.role === 'spectator') {
       return;
@@ -979,7 +761,7 @@ export class RoomClient {
     tileY: number,
     buildingId: PlaceableBuildingId,
   ): boolean {
-    if (!this.isConnected() || this.slot < 1 || this.role === 'spectator') {
+    if (this.getActivePlayerSocket() === null) {
       return false;
     }
 
@@ -988,50 +770,23 @@ export class RoomClient {
         ? createPlaceBuildingCmd(0, 0, this.slot, tileX, tileY, buildingId)
         : createRemoveBuildingCmd(0, 0, this.slot, tileX, tileY);
 
-    if (this.paused && tool === 'remove') {
-      const existingPlaceIdx = this.pendingBlueprints.findIndex(
-        (bp) =>
-          bp.paused &&
-          bp.tool === 'place' &&
-          bp.tileX === tileX &&
-          bp.tileY === tileY,
-      );
-      if (existingPlaceIdx !== -1) {
-        const next = this.pendingBlueprints.slice();
-        next.splice(existingPlaceIdx, 1);
-        this.pendingBlueprints = next;
-        this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-        this.sendCommands([cmd]);
-        return true;
-      }
-    }
-
-    this.recordPendingBlueprint({
+    this.overlays.recordLocalTileAction(
+      tool,
       tileX,
       tileY,
-      tool,
       buildingId,
-      playerId: this.slot,
-      plannerName: this.resolvePlayerName(this.slot),
-      paused: this.paused,
-      createdTick: this.appliedTick,
-      expiresAtTick: this.paused
-        ? Number.MAX_SAFE_INTEGER
-        : this.appliedTick + NET_TUNING.pendingBlueprintTtlTicks,
-    });
+      this.slot,
+      this.paused,
+      this.appliedTick,
+    );
 
     this.sendCommands([cmd]);
     return true;
   }
 
   public sendCommands(commands: readonly SwarmCommand[]): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator' ||
-      commands.length === 0
-    ) {
+    const socket = this.getActivePlayerSocket();
+    if (socket === null || commands.length === 0) {
       return false;
     }
 
@@ -1049,33 +804,25 @@ export class RoomClient {
       },
       this.config,
     );
-    this.socket.send(bytes);
+    socket.send(bytes);
     return true;
   }
 
   public sendPause(paused: boolean): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
+    const socket = this.getActivePlayerSocket();
+    if (socket === null) {
       return false;
     }
-    this.socket.send(encodeClientPauseFrame(this.branchId, paused));
+    socket.send(encodeClientPauseFrame(this.branchId, paused));
     return true;
   }
 
   public sendContinueSandbox(): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
+    const socket = this.getActivePlayerSocket();
+    if (socket === null) {
       return false;
     }
-    this.socket.send(encodeClientContinueSandboxFrame(this.branchId));
+    socket.send(encodeClientContinueSandboxFrame(this.branchId));
     return true;
   }
 
@@ -1084,27 +831,19 @@ export class RoomClient {
     pause?: boolean,
     reason?: RewindProposalReason,
   ): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
+    const socket = this.getActivePlayerSocket();
+    if (socket === null) {
       return false;
     }
     const clamped = Math.max(0, Math.min(this.serverTick, Math.trunc(targetTick)));
-    this.socket.send(
+    socket.send(
       encodeClientRewindVoteFrame(this.branchId, clamped, pause, reason),
     );
     return true;
   }
 
   public approvePendingRewind(): boolean {
-    if (
-      this.rewindProposal === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
+    if (this.rewindProposal === null || this.getActivePlayerSocket() === null) {
       return false;
     }
     return this.requestRewind(
@@ -1115,26 +854,17 @@ export class RoomClient {
   }
 
   public cancelOrDeclineRewind(): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator' ||
-      this.rewindProposal === null
-    ) {
+    const socket = this.getActivePlayerSocket();
+    if (socket === null || this.rewindProposal === null) {
       return false;
     }
-    this.socket.send(encodeClientRewindCancelFrame(this.branchId));
+    socket.send(encodeClientRewindCancelFrame(this.branchId));
     return true;
   }
 
   public dismissSafeSpot(safeSpotId: number): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
+    const socket = this.getActivePlayerSocket();
+    if (socket === null) {
       return false;
     }
     const cleanId = safeSpotId >>> 0;
@@ -1143,7 +873,7 @@ export class RoomClient {
       this.latestSafeSpots = next;
       this.emitState();
     }
-    this.socket.send(encodeClientDismissSafeSpotFrame(this.branchId, cleanId));
+    socket.send(encodeClientDismissSafeSpotFrame(this.branchId, cleanId));
     return true;
   }
 
@@ -1170,108 +900,38 @@ export class RoomClient {
     tool: PeerCursorTool,
     buildingId = 0,
   ): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
+    if (this.getActivePlayerSocket() === null) {
       return false;
     }
-
-    const isLeave =
-      !Number.isInteger(tileX) ||
-      !Number.isInteger(tileY) ||
-      tileX < 0 ||
-      tileY < 0 ||
-      tileX >= this.config.width ||
-      tileY >= this.config.height;
-    const normX = isLeave ? -1 : tileX;
-    const normY = isLeave ? -1 : tileY;
-    const normTool: PeerCursorTool = isLeave ? 'inspect' : tool;
-    const normBuilding = isLeave || normTool !== 'place' ? 0 : buildingId & 0xff;
-
-    if (
-      normX === this.lastSentCursorTileX &&
-      normY === this.lastSentCursorTileY &&
-      normTool === this.lastSentCursorTool &&
-      normBuilding === this.lastSentCursorBuildingId
-    ) {
-      this.clearPendingCursorTimerOnly();
-      return false;
-    }
-
-    const payload: ClientCursorPayload = {
-      tool: normTool,
-      buildingId: normBuilding,
-      tileX: normX,
-      tileY: normY,
-    };
-
-    if (isLeave || this.cursorThrottleMs === 0) {
-      this.clearPendingCursorTimerOnly();
-      return this.dispatchCursorPayloadNow(payload, performance.now());
-    }
-
-    const now = performance.now();
-    const elapsed = now - this.lastCursorSendAtMs;
-    if (elapsed >= this.cursorThrottleMs) {
-      this.clearPendingCursorTimerOnly();
-      return this.dispatchCursorPayloadNow(payload, now);
-    }
-
-    this.queuedCursor = payload;
-    if (this.cursorThrottleTimer === null) {
-      const delay = Math.max(1, Math.ceil(this.cursorThrottleMs - elapsed));
-      this.cursorThrottleTimer = setTimeout(() => {
-        this.cursorThrottleTimer = null;
-        const pending = this.queuedCursor;
-        this.queuedCursor = null;
-        if (
-          pending === null ||
-          this.disposed ||
-          !this.isConnected() ||
-          this.socket === null ||
-          this.slot < 1 ||
-          this.role === 'spectator'
-        ) {
-          return;
-        }
-        this.dispatchCursorPayloadNow(pending, performance.now());
-      }, delay);
-    }
-    return true;
+    return this.overlays.sendCursorHover(
+      tileX,
+      tileY,
+      tool,
+      buildingId,
+      this.config.width,
+      this.config.height,
+    );
   }
 
   /**
-   * Export live Snapshot v6 bytes from `WorkerHost.exportState()` and upload
+   * Export live Snapshot bytes from `WorkerHost.exportState()` and upload
    * to `RoomDO` for `inspectSnapshotHeader` validation and SQLite persistence.
    */
   public async uploadSnapshotNow(): Promise<boolean> {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator' ||
-      this.uploadInFlight
-    ) {
+    if (this.getActivePlayerSocket() === null || this.uploadInFlight) {
       return false;
     }
 
     this.uploadInFlight = true;
     try {
       const exported = await this.host.exportState();
-      if (
-        this.disposed ||
-        !this.isConnected() ||
-        this.socket === null ||
-        (exported.branchId >>> 0) !== this.branchId
-      ) {
+      const socket = this.getActivePlayerSocket();
+      if (socket === null || (exported.branchId >>> 0) !== this.branchId) {
         return false;
       }
 
       // Send matching heartbeat right before snapshot upload so RoomDO always has local hash truth
-      this.socket.send(
+      socket.send(
         encodeClientHeartbeatFrame({
           branchId: exported.branchId,
           tick: exported.tick,
@@ -1280,7 +940,7 @@ export class RoomClient {
         }),
       );
 
-      this.socket.send(
+      socket.send(
         encodeClientSnapshotUploadFrame({
           branchId: exported.branchId,
           tick: exported.tick,
@@ -1297,7 +957,7 @@ export class RoomClient {
 
   /**
    * Assemble a full tick-0 verifiable `.swmr` replay for any co-op peer — including
-   * late joiners hydrated from a mid-match Snapshot v6 (`minReplayableTick > 0`) — by
+   * late joiners hydrated from a mid-match Snapshot (`minReplayableTick > 0`) — by
    * fetching sparse `1..T` `tick_commands` via `/catchup?ignoreSnapshots=1`, filtering
    * strictly to `1..exported.tick`, and pairing with verified local Worker `hashes.root`.
    */
@@ -1415,7 +1075,20 @@ export class RoomClient {
     };
   }
 
-  // --- Internal Hydration, Jitter Buffer & Frame Handlers ---
+  // --- Internal Hydration, Guards & Frame Handlers ---
+
+  private getActivePlayerSocket(): RoomSocketConnection | null {
+    if (
+      this.disposed ||
+      !this.isConnected() ||
+      this.socket === null ||
+      this.slot < 1 ||
+      this.role === 'spectator'
+    ) {
+      return null;
+    }
+    return this.socket;
+  }
 
   private async fetchCatchupBundle(
     roomId: string,
@@ -1483,9 +1156,9 @@ export class RoomClient {
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = bundle.matchStatus;
     this.latestHashes = null;
-    this.clearJitterQueue();
-    this.clearPendingBlueprints();
-    this.clearTeammateCursors();
+    this.jitterBuffer.clear();
+    this.overlays.clearPendingBlueprints();
+    this.overlays.clearTeammateCursors();
 
     this.onSessionConfig?.(bundle.seed, bundle.config);
 
@@ -1507,7 +1180,10 @@ export class RoomClient {
         this.hydratedSnapshotTick = snap.tick;
         this.appliedTick = bundle.currentTick;
         if (bundle.paused && (bundle.pendingCommands?.length ?? 0) > 0) {
-          this.applyAuthoritativePausedCommands(bundle.pendingCommands ?? []);
+          this.overlays.applyAuthoritativePausedCommands(
+            bundle.pendingCommands ?? [],
+            this.appliedTick,
+          );
         }
         return;
       } catch (snapErr: unknown) {
@@ -1525,7 +1201,10 @@ export class RoomClient {
           fallbackBundle.paused &&
           (fallbackBundle.pendingCommands?.length ?? 0) > 0
         ) {
-          this.applyAuthoritativePausedCommands(fallbackBundle.pendingCommands ?? []);
+          this.overlays.applyAuthoritativePausedCommands(
+            fallbackBundle.pendingCommands ?? [],
+            this.appliedTick,
+          );
         }
         return;
       }
@@ -1533,7 +1212,10 @@ export class RoomClient {
 
     await this.hydrateFromTickZero(bundle);
     if (bundle.paused && (bundle.pendingCommands?.length ?? 0) > 0) {
-      this.applyAuthoritativePausedCommands(bundle.pendingCommands ?? []);
+      this.overlays.applyAuthoritativePausedCommands(
+        bundle.pendingCommands ?? [],
+        this.appliedTick,
+      );
     }
   }
 
@@ -1676,7 +1358,12 @@ export class RoomClient {
         if (frame.tick > this.serverTick) {
           this.serverTick = frame.tick;
         }
-        this.enqueueJitterTick(frame.tick, frame.commands);
+        this.jitterBuffer.enqueue(
+          frame.tick,
+          frame.commands,
+          this.appliedTick,
+          this.paused,
+        );
         return;
       }
 
@@ -1692,10 +1379,10 @@ export class RoomClient {
         }
         if (frame.paused) {
           // Drain buffered ticks immediately so all paused peers settle on exact currentTick
-          this.flushAllJitterTicks();
+          this.jitterBuffer.flushAll();
         } else {
           // Transition shared paused blueprints into tick-expiring jitter ghosts so they never flicker on unpause
-          this.promotePausedBlueprintsForLiveDrain();
+          this.overlays.promotePausedBlueprintsForLiveDrain(this.appliedTick);
         }
         this.host.setPaused(frame.paused);
         this.emitState();
@@ -1748,7 +1435,7 @@ export class RoomClient {
           id: frame.safeSpotId,
           branchId: frame.branchId,
           tick: frame.tick,
-          reason: `disconnect:slot-${frame.disconnectedSlot}`,
+          reason: formatDisconnectSafeSpotReason(frame.disconnectedSlot),
           createdAt: Date.now(),
         };
         this.latestSafeSpots = [spot, ...this.latestSafeSpots].slice(
@@ -1766,7 +1453,7 @@ export class RoomClient {
         this.desyncAlert = frame;
         this.paused = true;
         this.pausedBySlot = 0;
-        this.flushAllJitterTicks();
+        this.jitterBuffer.flushAll();
         this.host.setPaused(true);
         const msg = `Desync detected at tick ${frame.tick} (${frame.subsystem}: slot #${frame.slotA} vs #${frame.slotB})`;
         this.reportError(msg);
@@ -1779,12 +1466,11 @@ export class RoomClient {
       }
 
       case 'hashCheck': {
+        const socket = this.getActivePlayerSocket();
         const sample = this.latestHashes;
         if (
+          socket === null ||
           frame.branchId !== this.branchId ||
-          this.socket === null ||
-          this.slot < 1 ||
-          this.role === 'spectator' ||
           sample === null ||
           sample.branchId !== frame.branchId ||
           sample.tick !== frame.tick ||
@@ -1794,7 +1480,7 @@ export class RoomClient {
         }
         this.lastHeartbeatTick = sample.tick;
         this.lastReportedMatchStatus = this.matchStatus;
-        this.socket.send(
+        socket.send(
           encodeClientHeartbeatFrame({
             branchId: sample.branchId,
             tick: sample.tick,
@@ -1811,7 +1497,7 @@ export class RoomClient {
         }
         this.spectatorCount = frame.spectatorCount;
         this.players = [...frame.players];
-        this.refreshDisplayNamesInOverlays();
+        this.overlays.refreshDisplayNames();
         this.emitState();
         return;
       }
@@ -1820,35 +1506,20 @@ export class RoomClient {
         if (frame.branchId !== this.branchId || frame.tick <= this.appliedTick) {
           return;
         }
-        this.applyAuthoritativePausedCommands(frame.commands);
+        this.overlays.applyAuthoritativePausedCommands(
+          frame.commands,
+          this.appliedTick,
+        );
         return;
       }
 
       case 'peerCursor': {
-        if (frame.slot === this.slot || frame.slot < 1) {
-          return;
-        }
-        if (
-          frame.tileX < 0 ||
-          frame.tileY < 0 ||
-          frame.tileX >= this.config.width ||
-          frame.tileY >= this.config.height
-        ) {
-          if (this.teammateCursors.delete(frame.slot)) {
-            this.onTeammateCursorsChange?.(this.getTeammateCursors());
-          }
-          return;
-        }
-        this.teammateCursors.set(frame.slot, {
-          slot: frame.slot,
-          displayName: this.resolvePlayerName(frame.slot),
-          tool: frame.tool,
-          buildingId: frame.buildingId,
-          tileX: frame.tileX,
-          tileY: frame.tileY,
-          updatedAtMs: performance.now(),
-        });
-        this.onTeammateCursorsChange?.(this.getTeammateCursors());
+        this.overlays.applyPeerCursor(
+          frame,
+          this.slot,
+          this.config.width,
+          this.config.height,
+        );
         return;
       }
 
@@ -1900,10 +1571,8 @@ export class RoomClient {
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = MATCH_STATUS_ACTIVE;
     this.latestHashes = null;
-    this.clearJitterQueue();
-    this.clearPendingBlueprints();
-    this.clearCursorThrottleState();
-    this.clearTeammateCursors();
+    this.jitterBuffer.clear();
+    this.overlays.clearAll();
 
     this.onSessionConfig?.(frame.seed, frame.config);
 
@@ -1938,8 +1607,8 @@ export class RoomClient {
     this.latestSafeSpots = this.latestSafeSpots
       .filter((spot) => spot.tick < targetTick)
       .map((spot) => ({ ...spot, branchId: nextBranchId }));
-    this.clearJitterQueue();
-    this.clearPendingBlueprints();
+    this.jitterBuffer.clear();
+    this.overlays.clearPendingBlueprints();
 
     const tel = this.host.getTelemetry();
     const canBranchLocally =
@@ -1986,481 +1655,10 @@ export class RoomClient {
     }
   }
 
-  private enqueueJitterTick(
-    tick: number,
-    commands: readonly SwarmCommand[],
-  ): void {
-    const lastQueued = this.jitterQueue[this.jitterQueue.length - 1]?.tick ?? this.appliedTick;
-    if (tick <= lastQueued) {
-      return;
-    }
-    this.jitterQueue.push({ tick, commands });
-
-    if (this.jitterBufferTicks === 0 || this.paused) {
-      this.flushAllJitterTicks();
-      return;
-    }
-
-    if (!this.jitterCushionPrimed) {
-      if (this.jitterQueue.length >= this.jitterBufferTicks) {
-        this.jitterCushionPrimed = true;
-        this.scheduleJitterDrain();
-      }
-      return;
-    }
-
-    // If network burst exceeded cushion + 2 ticks, batch-drain excess immediately
-    if (this.jitterQueue.length > this.jitterBufferTicks + 2) {
-      const drainCount = this.jitterQueue.length - this.jitterBufferTicks;
-      const batch = this.jitterQueue.splice(0, drainCount);
-      for (let i = 0; i < batch.length; i++) {
-        const entry = batch[i];
-        if (entry !== undefined) {
-          this.handleDrainedTickCommands(entry.commands);
-        }
-      }
-      this.host.pushRemoteCatchup(this.branchId, batch);
-    }
-    this.scheduleJitterDrain();
-  }
-
-  private scheduleJitterDrain(): void {
-    if (this.jitterTimer !== null || this.jitterQueue.length === 0) {
-      return;
-    }
-    this.jitterTimer = setTimeout(() => {
-      this.jitterTimer = null;
-      if (this.disposed || this.jitterQueue.length === 0) {
-        this.jitterCushionPrimed = false;
-        return;
-      }
-      const next = this.jitterQueue.shift();
-      if (next !== undefined) {
-        this.handleDrainedTickCommands(next.commands);
-        this.host.pushRemoteTick(this.branchId, next.tick, next.commands);
-      }
-      if (this.jitterQueue.length > 0) {
-        this.scheduleJitterDrain();
-      } else {
-        this.jitterCushionPrimed = false;
-      }
-    }, SIM_TICK_MS);
-  }
-
-  private flushAllJitterTicks(): void {
-    this.clearJitterTimer();
-    this.jitterCushionPrimed = false;
-    if (this.jitterQueue.length === 0) {
-      return;
-    }
-    const batch = this.jitterQueue;
-    this.jitterQueue = [];
-    for (let i = 0; i < batch.length; i++) {
-      const entry = batch[i];
-      if (entry !== undefined) {
-        this.handleDrainedTickCommands(entry.commands);
-      }
-    }
-    if (batch.length === 1 && batch[0] !== undefined) {
-      this.host.pushRemoteTick(this.branchId, batch[0].tick, batch[0].commands);
-    } else {
-      this.host.pushRemoteCatchup(this.branchId, batch);
-    }
-  }
-
-  private clearJitterQueue(): void {
-    this.clearJitterTimer();
-    this.jitterCushionPrimed = false;
-    this.jitterQueue = [];
-  }
-
-  private clearJitterTimer(): void {
-    if (this.jitterTimer !== null) {
-      clearTimeout(this.jitterTimer);
-      this.jitterTimer = null;
-    }
-  }
-
-  private handleDrainedTickCommands(commands: readonly SwarmCommand[]): void {
-    this.clearBlueprintsConfirmedByCommands(commands);
-    if (this.onPlacementFlashes === undefined || commands.length === 0) {
-      return;
-    }
-    const flashes: PlacementFlashEvent[] = [];
-    for (let i = 0; i < commands.length; i++) {
-      const cmd = commands[i];
-      if (cmd === undefined) continue;
-      if (cmd.kind === CMD_PLACE_BUILDING && cmd.playerId >= 1) {
-        flashes.push({
-          tileX: cmd.tileX,
-          tileY: cmd.tileY,
-          playerId: cmd.playerId,
-          buildingId: coercePlaceableBuildingId(cmd.arg0),
-        });
-      }
-    }
-    if (flashes.length > 0) {
-      this.onPlacementFlashes(flashes);
-    }
-  }
-
-  private applyAuthoritativePausedCommands(commands: readonly SwarmCommand[]): void {
-    const pausedList: PendingBlueprint[] = [];
-    const pausedTiles = new Set<string>();
-
-    for (let i = 0; i < commands.length; i++) {
-      const cmd = commands[i];
-      if (cmd === undefined) continue;
-      if (cmd.kind !== CMD_PLACE_BUILDING && cmd.kind !== CMD_REMOVE_BUILDING) {
-        continue;
-      }
-      const tool: BlueprintToolMode =
-        cmd.kind === CMD_PLACE_BUILDING ? 'place' : 'remove';
-      const buildingId =
-        cmd.kind === CMD_PLACE_BUILDING
-          ? coercePlaceableBuildingId(cmd.arg0)
-          : BUILDING_WALL;
-      const key = `${cmd.tileX},${cmd.tileY}`;
-      pausedTiles.add(key);
-      // If both remove + place exist on the same tile, keep the latest visual blueprint state
-      const existingIdx = pausedList.findIndex(
-        (item) => item.tileX === cmd.tileX && item.tileY === cmd.tileY,
-      );
-      const bp: PendingBlueprint = {
-        tileX: cmd.tileX,
-        tileY: cmd.tileY,
-        tool,
-        buildingId,
-        playerId: cmd.playerId,
-        plannerName: this.resolvePlayerName(cmd.playerId),
-        paused: true,
-        createdTick: this.appliedTick,
-        expiresAtTick: Number.MAX_SAFE_INTEGER,
-      };
-      if (existingIdx !== -1) {
-        pausedList[existingIdx] = bp;
-      } else {
-        pausedList.push(bp);
-      }
-    }
-
-    const retainedLive = this.pendingBlueprints.filter(
-      (bp) => !bp.paused && !pausedTiles.has(`${bp.tileX},${bp.tileY}`),
-    );
-    this.pendingBlueprints = [...retainedLive, ...pausedList];
-    this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-  }
-
-  private promotePausedBlueprintsForLiveDrain(): void {
-    let changed = false;
-    const ttlExpiry = this.appliedTick + NET_TUNING.pendingBlueprintTtlTicks;
-    const next = this.pendingBlueprints.map((bp) => {
-      if (!bp.paused) return bp;
-      changed = true;
-      return {
-        ...bp,
-        paused: false,
-        expiresAtTick: ttlExpiry,
-      };
-    });
-    if (changed) {
-      this.pendingBlueprints = next;
-      this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-    }
-  }
-
-  private refreshDisplayNamesInOverlays(): void {
-    if (this.pendingBlueprints.length > 0) {
-      let bpChanged = false;
-      const nextBps = this.pendingBlueprints.map((bp) => {
-        const nextName = this.resolvePlayerName(bp.playerId);
-        if (nextName === bp.plannerName) return bp;
-        bpChanged = true;
-        return { ...bp, plannerName: nextName };
-      });
-      if (bpChanged) {
-        this.pendingBlueprints = nextBps;
-        this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-      }
-    }
-    if (this.teammateCursors.size > 0) {
-      let cursorChanged = false;
-      for (const [slot, cur] of this.teammateCursors.entries()) {
-        const nextName = this.resolvePlayerName(slot);
-        if (nextName !== cur.displayName) {
-          this.teammateCursors.set(slot, { ...cur, displayName: nextName });
-          cursorChanged = true;
-        }
-      }
-      if (cursorChanged) {
-        this.onTeammateCursorsChange?.(this.getTeammateCursors());
-      }
-    }
-  }
-
-  private dispatchCursorPayloadNow(
-    payload: ClientCursorPayload,
-    nowMs: number,
-  ): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
-      return false;
-    }
-    this.lastCursorSendAtMs = nowMs;
-    this.lastSentCursorTileX = payload.tileX;
-    this.lastSentCursorTileY = payload.tileY;
-    this.lastSentCursorTool = payload.tool;
-    this.lastSentCursorBuildingId = payload.buildingId;
-    this.socket.send(encodeClientCursorFrame(payload));
-    return true;
-  }
-
-  private clearPendingCursorTimerOnly(): void {
-    this.queuedCursor = null;
-    if (this.cursorThrottleTimer !== null) {
-      clearTimeout(this.cursorThrottleTimer);
-      this.cursorThrottleTimer = null;
-    }
-  }
-
-  private clearCursorThrottleState(): void {
-    this.clearPendingCursorTimerOnly();
-    this.lastCursorSendAtMs = -Infinity;
-    this.lastSentCursorTileX = -1;
-    this.lastSentCursorTileY = -1;
-    this.lastSentCursorTool = 'inspect';
-    this.lastSentCursorBuildingId = 0;
-  }
-
-  private clearTeammateCursors(): void {
-    if (this.teammateCursors.size === 0) {
-      return;
-    }
-    this.teammateCursors.clear();
-    this.onTeammateCursorsChange?.([]);
-  }
-
-  private recordPendingBlueprint(bp: PendingBlueprint): void {
-    const filtered = this.pendingBlueprints.filter(
-      (item) => item.tileX !== bp.tileX || item.tileY !== bp.tileY,
-    );
-    filtered.push(bp);
-    this.pendingBlueprints = filtered;
-    this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-  }
-
-  private clearBlueprintsConfirmedByCommands(
-    commands: readonly SwarmCommand[],
-  ): void {
-    if (this.pendingBlueprints.length === 0 || commands.length === 0) {
-      return;
-    }
-    let changed = false;
-    const next = this.pendingBlueprints.filter((bp) => {
-      for (let i = 0; i < commands.length; i++) {
-        const cmd = commands[i];
-        if (cmd === undefined) continue;
-        if (
-          (cmd.kind === CMD_PLACE_BUILDING || cmd.kind === CMD_REMOVE_BUILDING) &&
-          cmd.tileX === bp.tileX &&
-          cmd.tileY === bp.tileY
-        ) {
-          changed = true;
-          return false;
-        }
-      }
-      return true;
-    });
-    if (changed) {
-      this.pendingBlueprints = next;
-      this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-    }
-  }
-
-  private pruneExpiredBlueprints(currentTick: number): void {
-    if (this.pendingBlueprints.length === 0) {
-      return;
-    }
-    const next = this.pendingBlueprints.filter(
-      (bp) => bp.paused || currentTick < bp.expiresAtTick,
-    );
-    if (next.length !== this.pendingBlueprints.length) {
-      this.pendingBlueprints = next;
-      this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-    }
-  }
-
-  private clearPendingBlueprints(): void {
-    if (this.pendingBlueprints.length === 0) {
-      return;
-    }
-    this.pendingBlueprints = [];
-    this.onPendingBlueprintsChange?.(this.pendingBlueprints);
-  }
-
   private reportError(message: string): void {
     this.lastError = message;
     this.emitState();
     this.onError?.(message);
-  }
-
-  private ensureTabChannel(): TabBroadcastChannel | null {
-    if (this.disposed) {
-      return null;
-    }
-    if (this.tabChannelInitialized) {
-      return this.tabChannel;
-    }
-    this.tabChannelInitialized = true;
-    if (this.createTabChannel === undefined) {
-      return null;
-    }
-    try {
-      const ch = this.createTabChannel(TAB_SESSION_CHANNEL_NAME);
-      if (ch !== null) {
-        ch.addEventListener('message', this.tabChannelListener);
-        this.tabChannel = ch;
-      }
-    } catch {
-      this.tabChannel = null;
-    }
-    return this.tabChannel;
-  }
-
-  private closeTabChannel(): void {
-    this.cancelPendingTabProbes();
-    this.clearActiveTokenClaim();
-    if (this.tabChannel !== null) {
-      const ch = this.tabChannel;
-      this.tabChannel = null;
-      ch.removeEventListener('message', this.tabChannelListener);
-      ch.close();
-    }
-  }
-
-  private claimActiveToken(roomId: string, token: string, owned: boolean): void {
-    this.ensureTabChannel();
-    this.activeTokenRoomId = roomId;
-    this.activeTokenFingerprint = fingerprintRoomToken(roomId, token);
-    this.activeTokenOwned = owned;
-  }
-
-  private clearActiveTokenClaim(): void {
-    this.activeTokenRoomId = null;
-    this.activeTokenFingerprint = null;
-    this.activeTokenOwned = false;
-  }
-
-  private cancelPendingTabProbes(): void {
-    this.resolvePendingTabProbes(false);
-  }
-
-  private resolvePendingTabProbes(claimed: boolean): void {
-    for (const entry of this.pendingTabProbes.values()) {
-      clearTimeout(entry.timer);
-      entry.resolve(claimed);
-    }
-    this.pendingTabProbes.clear();
-  }
-
-  private handleTabChannelMessage(raw: unknown): void {
-    if (this.disposed || !isPlainRecord(raw)) {
-      return;
-    }
-    const type = raw['type'];
-    const senderTabId = raw['tabId'];
-    const probeId = raw['probeId'];
-    const roomId = raw['roomId'];
-    const tokenFingerprint = raw['tokenFingerprint'];
-    if (
-      typeof senderTabId !== 'string' ||
-      senderTabId === this.tabId ||
-      typeof probeId !== 'string' ||
-      typeof roomId !== 'string' ||
-      typeof tokenFingerprint !== 'string'
-    ) {
-      return;
-    }
-
-    if (type === 'pf:token-probe') {
-      if (
-        this.activeTokenRoomId === roomId &&
-        this.activeTokenFingerprint === tokenFingerprint
-      ) {
-        if (this.activeTokenOwned || this.tabId < senderTabId) {
-          this.tabChannel?.postMessage({
-            type: 'pf:token-claimed',
-            probeId,
-            tabId: this.tabId,
-            roomId,
-            tokenFingerprint,
-          });
-        } else {
-          // Symmetric tie-break: a peer with a lower tabId is probing the same token;
-          // yield our own in-flight probe even if it opened its channel after our probe fired.
-          this.resolvePendingTabProbes(true);
-          this.clearActiveTokenClaim();
-        }
-      }
-      return;
-    }
-
-    if (type === 'pf:token-claimed') {
-      const pending = this.pendingTabProbes.get(probeId);
-      if (pending !== undefined) {
-        clearTimeout(pending.timer);
-        this.pendingTabProbes.delete(probeId);
-        pending.resolve(true);
-      }
-    }
-  }
-
-  private probeStoredTokenInOtherTabs(
-    roomId: string,
-    token: string,
-    epoch: number,
-  ): Promise<boolean> {
-    const channel = this.ensureTabChannel();
-    if (channel === null) {
-      return Promise.resolve(false);
-    }
-    const tokenFingerprint = fingerprintRoomToken(roomId, token);
-    this.activeTokenRoomId = roomId;
-    this.activeTokenFingerprint = tokenFingerprint;
-    this.activeTokenOwned = false;
-
-    const probeId = `${this.tabId}:${++this.tabProbeSeq}`;
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.pendingTabProbes.delete(probeId)) {
-          resolve(false);
-        }
-      }, this.tabProbeTimeoutMs);
-
-      this.pendingTabProbes.set(probeId, { resolve, timer });
-      try {
-        channel.postMessage({
-          type: 'pf:token-probe',
-          probeId,
-          tabId: this.tabId,
-          roomId,
-          tokenFingerprint,
-        });
-      } catch {
-        clearTimeout(timer);
-        this.pendingTabProbes.delete(probeId);
-        resolve(false);
-      }
-      if (epoch !== this.connectionEpoch) {
-        clearTimeout(timer);
-        this.pendingTabProbes.delete(probeId);
-        resolve(false);
-      }
-    });
   }
 
   private clearActiveSessionState(
@@ -2469,9 +1667,9 @@ export class RoomClient {
       readonly gateRejectMessage?: string;
     } = {},
   ): void {
-    this.cancelPendingTabProbes();
-    this.clearActiveTokenClaim();
-    this.clearJitterQueue();
+    this.tabTokenLease.cancelPendingProbes();
+    this.tabTokenLease.clearClaim();
+    this.jitterBuffer.clear();
     this.hydrating = false;
     this.preHydrationFrames = [];
     this.latestHashes = null;
@@ -2506,9 +1704,7 @@ export class RoomClient {
     this.hydratedSnapshotTick = null;
     this.rewindProposal = null;
     this.desyncAlert = null;
-    this.clearCursorThrottleState();
-    this.clearTeammateCursors();
-    this.clearPendingBlueprints();
+    this.overlays.clearAll();
   }
 
   private disconnectInternal(emit: boolean): void {
