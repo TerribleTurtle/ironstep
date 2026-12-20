@@ -582,11 +582,16 @@ export class DevHud {
   private readonly hotbarCardStats: HTMLDListElement;
   private readonly hotbarCardDesc: HTMLParagraphElement;
 
+  private readonly blueprintStrip: HTMLDivElement;
   private readonly blueprintIconSlot: HTMLSpanElement;
   private readonly blueprintNameEl: HTMLSpanElement;
   private readonly blueprintCostEl: HTMLSpanElement;
+  private readonly blueprintRoleEl: HTMLSpanElement;
   private readonly blueprintSpecsEl: HTMLSpanElement;
   private readonly blueprintSummaryEl: HTMLSpanElement;
+  private readonly blueprintInspectBtn: HTMLButtonElement;
+  private readonly portraitNudge: HTMLDivElement;
+  private readonly portraitNudgeDismissBtn: HTMLButtonElement;
 
   private readonly inspectorCard: HTMLElement;
   private readonly inspectorIconSlot: HTMLSpanElement;
@@ -1316,9 +1321,30 @@ export class DevHud {
     const topSubrail = createEl('div', 'pf-top-subrail');
     topSubrail.append(this.coopRosterBar, this.timelinePillBtn);
 
+    // Dismissible portrait-orientation nudge (CSS shows only on narrow coarse portrait screens)
+    this.portraitNudge = createEl('div', 'pf-portrait-nudge');
+    this.portraitNudge.setAttribute('role', 'status');
+    this.portraitNudge.dataset['dismissed'] = 'false';
+    const portraitNudgeText = createEl(
+      'span',
+      'pf-portrait-nudge-text',
+      'Rotate to landscape for the widest tactical view.',
+    );
+    this.portraitNudgeDismissBtn = createButton(
+      'Dismiss',
+      'pf-btn-sm pf-portrait-nudge-dismiss',
+      'Dismiss portrait orientation suggestion',
+    );
+    this.portraitNudgeDismissBtn.setAttribute(
+      'aria-label',
+      'Dismiss portrait orientation suggestion',
+    );
+    this.portraitNudge.append(portraitNudgeText, this.portraitNudgeDismissBtn);
+
     this.devDrawer.append(devMetricsRow, devControlsRow);
     topStack.append(
       topBar,
+      this.portraitNudge,
       topSubrail,
       this.timelinePanel,
       this.devDrawer,
@@ -1613,18 +1639,26 @@ export class DevHud {
     hotbarDock.setAttribute('aria-label', 'Build deck');
     this.hotbarDock = hotbarDock;
 
-    // Selected Blueprint Spec Strip
+    // Selected Blueprint Spec Strip (surfaces cost, role, and compact specs on touch & desktop)
     const blueprintStrip = createEl('div', 'pf-blueprint-strip');
     blueprintStrip.setAttribute('aria-label', 'Selected blueprint specs');
+    blueprintStrip.dataset['touchCue'] = 'false';
+    this.blueprintStrip = blueprintStrip;
     const blueprintIdentity = createEl('div', 'pf-blueprint-identity');
     this.blueprintIconSlot = createEl('span', 'pf-blueprint-icon');
     this.blueprintNameEl = createEl('span', 'pf-blueprint-name', '1: Wall');
     this.blueprintCostEl = createEl('span', 'pf-blueprint-cost', '10 cr');
+    this.blueprintRoleEl = createEl(
+      'span',
+      'pf-blueprint-role',
+      PLACEABLE_ROLE_META[BUILDING_WALL].shortRole,
+    );
     this.blueprintSpecsEl = createEl('span', 'pf-blueprint-specs', formatBlueprintSpecs(BUILDING_WALL));
     blueprintIdentity.append(
       this.blueprintIconSlot,
       this.blueprintNameEl,
       this.blueprintCostEl,
+      this.blueprintRoleEl,
       this.blueprintSpecsEl,
     );
     this.blueprintSummaryEl = createEl(
@@ -1632,7 +1666,17 @@ export class DevHud {
       'pf-blueprint-summary',
       PLACEABLE_ROLE_META[BUILDING_WALL].summary,
     );
-    blueprintStrip.append(blueprintIdentity, this.blueprintSummaryEl);
+    this.blueprintInspectBtn = createButton(
+      'Pan / Inspect',
+      'pf-btn-sm pf-blueprint-inspect-btn',
+      'Switch to 1-finger camera pan and tile inspection (Esc)',
+    );
+    this.blueprintInspectBtn.setAttribute('aria-pressed', 'false');
+    blueprintStrip.append(
+      blueprintIdentity,
+      this.blueprintSummaryEl,
+      this.blueprintInspectBtn,
+    );
 
     const toolbar = createEl('div', 'pf-hotbar-toolbar');
     toolbar.setAttribute('role', 'toolbar');
@@ -1797,7 +1841,12 @@ export class DevHud {
       row.append(dt, dd);
       controlsList.appendChild(row);
     }
-    controlsPopover.append(controlsTitle, controlsList);
+    const touchControlsNote = createEl(
+      'p',
+      'pf-touch-controls-note',
+      'Touch: tap tile to build or erase · use Pan / Inspect for 1-finger drag & tile info · 2-finger pinch to zoom and pan.',
+    );
+    controlsPopover.append(controlsTitle, controlsList, touchControlsNote);
 
     toolGroup.append(this.eraseToolBtn, this.centerBtn, controlsBtn);
     toolbarItems.push(this.eraseToolBtn, this.centerBtn, controlsBtn);
@@ -2657,6 +2706,14 @@ export class DevHud {
         'aria-pressed',
         !isSpectating && snapshot.activeTool === 'remove' ? 'true' : 'false',
       );
+      if (this.blueprintInspectBtn.disabled !== isSpectating) {
+        this.blueprintInspectBtn.disabled = isSpectating;
+      }
+      setAttrIfChanged(
+        this.blueprintInspectBtn,
+        'aria-pressed',
+        isSpectating || snapshot.activeTool === 'inspect' ? 'true' : 'false',
+      );
       this.updateBlueprintStrip(
         isSpectating ? 'inspect' : snapshot.activeTool,
         snapshot.selectedBuildingId,
@@ -2917,10 +2974,11 @@ export class DevHud {
       setTextIfChanged(this.blueprintCostEl, 'Brush Disarmed');
       setDataIfChanged(this.blueprintCostEl, 'mode', 'tool');
       setDataIfChanged(this.blueprintCostEl, 'affordable', 'true');
-      setTextIfChanged(this.blueprintSpecsEl, 'Keys 1–8 Build · X Erase');
+      setTextIfChanged(this.blueprintRoleEl, '1-Finger Pan');
+      setTextIfChanged(this.blueprintSpecsEl, 'Drag Pan · Keys 1–8 Build · X Erase');
       setTextIfChanged(
         this.blueprintSummaryEl,
-        'Hover any tile or structure to inspect live stats. Pick a blueprint to build.',
+        'Hover or tap any tile to inspect; drag with 1 finger to pan.',
       );
       return;
     }
@@ -2931,7 +2989,8 @@ export class DevHud {
       setTextIfChanged(this.blueprintCostEl, '50% Refund');
       setDataIfChanged(this.blueprintCostEl, 'mode', 'tool');
       setDataIfChanged(this.blueprintCostEl, 'affordable', 'true');
-      setTextIfChanged(this.blueprintSpecsEl, 'LMB / RMB Drag');
+      setTextIfChanged(this.blueprintRoleEl, 'Dismantle');
+      setTextIfChanged(this.blueprintSpecsEl, 'Tap / Drag to Remove');
       setTextIfChanged(
         this.blueprintSummaryEl,
         'Dismantle structures to recover half their credit cost.',
@@ -2950,6 +3009,7 @@ export class DevHud {
     );
     setDataIfChanged(this.blueprintCostEl, 'mode', 'build');
     setDataIfChanged(this.blueprintCostEl, 'affordable', affordable ? 'true' : 'false');
+    setTextIfChanged(this.blueprintRoleEl, roleMeta.shortRole);
     setTextIfChanged(this.blueprintSpecsEl, formatBlueprintSpecs(selectedBuildingId));
     setTextIfChanged(this.blueprintSummaryEl, roleMeta.summary);
   }
@@ -3912,11 +3972,39 @@ export class DevHud {
     );
     this.clearUnitsBtn.addEventListener('click', () => this.callbacks.onClearUnits());
 
+    this.portraitNudgeDismissBtn.addEventListener('click', () => {
+      setDataIfChanged(this.portraitNudge, 'dismissed', 'true');
+    });
+
+    this.blueprintInspectBtn.addEventListener('pointerdown', (event) => {
+      setDataIfChanged(
+        this.blueprintStrip,
+        'touchCue',
+        event.pointerType === 'touch' ? 'true' : 'false',
+      );
+    });
+    this.blueprintInspectBtn.addEventListener('click', () => {
+      if (this.lastSnapshot?.activeTool === 'inspect') {
+        this.callbacks.onSelectTool('place');
+      } else {
+        this.callbacks.onSelectTool('inspect');
+      }
+    });
+
     const bindHotbarCard = (
       btn: HTMLButtonElement,
       target: HotbarHoverTarget,
     ): void => {
-      btn.addEventListener('pointerenter', () => {
+      btn.addEventListener('pointerdown', (event) => {
+        if (event.pointerType === 'touch') {
+          this.hideHotbarCard();
+          setDataIfChanged(this.blueprintStrip, 'touchCue', 'true');
+        } else {
+          setDataIfChanged(this.blueprintStrip, 'touchCue', 'false');
+        }
+      });
+      btn.addEventListener('pointerenter', (event) => {
+        if (event.pointerType === 'touch') return;
         this.scheduleShowHotbarCard(btn, target, false);
       });
       btn.addEventListener('pointerleave', () => {

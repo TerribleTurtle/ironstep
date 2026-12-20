@@ -641,6 +641,282 @@ export function stepKeyboardReticleTile(
   return { tx, ty };
 }
 
+export const TOUCH_TAP_SLOP_PX = 10 as const;
+
+export type TouchGesturePhase =
+  | 'idle'
+  | 'pending_paint'
+  | 'pending_inspect'
+  | 'inspect_pan'
+  | 'multi_touch';
+
+export interface TouchGestureState {
+  readonly phase: TouchGesturePhase;
+  readonly primaryPointerId: number;
+  readonly tool: CanvasToolMode;
+  readonly startX: number;
+  readonly startY: number;
+  readonly lastX: number;
+  readonly lastY: number;
+  readonly startTileX: number;
+  readonly startTileY: number;
+  readonly movedBeyondSlop: boolean;
+  readonly hadMultiTouch: boolean;
+}
+
+export type TouchGestureEffect =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'enter_pinch' }
+  | { readonly kind: 'pinch_move' }
+  | { readonly kind: 'pan_delta'; readonly dx: number; readonly dy: number }
+  | {
+      readonly kind: 'commit_paint';
+      readonly tool: PaintToolMode;
+      readonly tileX: number;
+      readonly tileY: number;
+    }
+  | { readonly kind: 'commit_inspect'; readonly tileX: number; readonly tileY: number };
+
+export interface TouchPointerDownInput {
+  readonly pointerId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly tileX: number;
+  readonly tileY: number;
+  readonly activeTouchCount: number;
+  readonly activeTool: CanvasToolMode;
+  readonly readOnly: boolean;
+}
+
+export interface TouchPointerMoveInput {
+  readonly pointerId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly activeTouchCount: number;
+  readonly slopPx?: number;
+}
+
+export interface TouchPointerEndInput {
+  readonly pointerId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly tileX: number;
+  readonly tileY: number;
+  readonly activeTouchCountAfterDelete: number;
+  readonly isCancel: boolean;
+  readonly isInputBlocked: boolean;
+  readonly readOnly: boolean;
+  readonly slopPx?: number;
+}
+
+export function createInitialTouchGestureState(): TouchGestureState {
+  return {
+    phase: 'idle',
+    primaryPointerId: -1,
+    tool: 'inspect',
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    startTileX: -1,
+    startTileY: -1,
+    movedBeyondSlop: false,
+    hadMultiTouch: false,
+  };
+}
+
+/**
+ * Pure touch gesture reducer:
+ * - Defers single-tile build/erase until `pointerup` within `TOUCH_TAP_SLOP_PX`
+ *   when `touchPointers` never reached 2 (zero accidental placements before pinch).
+ * - Transitions immediately to `multi_touch` when a 2nd finger lands and keeps
+ *   `hadMultiTouch` latched until all touch pointers lift.
+ * - In `'inspect'` or read-only mode, distinguishes tap-to-inspect (`< slop`)
+ *   from 1-finger drag-to-pan (`>= slop`).
+ */
+export function reduceTouchPointerDown(
+  state: TouchGestureState,
+  input: TouchPointerDownInput,
+): { readonly state: TouchGestureState; readonly effect: TouchGestureEffect } {
+  if (input.activeTouchCount >= 2 || state.hadMultiTouch) {
+    return {
+      state: {
+        ...state,
+        phase: 'multi_touch',
+        hadMultiTouch: true,
+      },
+      effect: input.activeTouchCount === 2 ? { kind: 'enter_pinch' } : { kind: 'none' },
+    };
+  }
+  if (state.phase !== 'idle') {
+    return { state, effect: { kind: 'none' } };
+  }
+  const effectiveTool: CanvasToolMode =
+    input.readOnly || input.activeTool === 'inspect' ? 'inspect' : input.activeTool;
+  return {
+    state: {
+      phase: effectiveTool === 'inspect' ? 'pending_inspect' : 'pending_paint',
+      primaryPointerId: input.pointerId,
+      tool: effectiveTool,
+      startX: input.x,
+      startY: input.y,
+      lastX: input.x,
+      lastY: input.y,
+      startTileX: input.tileX,
+      startTileY: input.tileY,
+      movedBeyondSlop: false,
+      hadMultiTouch: false,
+    },
+    effect: { kind: 'none' },
+  };
+}
+
+export function reduceTouchPointerMove(
+  state: TouchGestureState,
+  input: TouchPointerMoveInput,
+): { readonly state: TouchGestureState; readonly effect: TouchGestureEffect } {
+  if (input.activeTouchCount >= 2 || state.phase === 'multi_touch') {
+    return {
+      state: {
+        ...state,
+        phase: 'multi_touch',
+        hadMultiTouch: true,
+      },
+      effect: input.activeTouchCount === 2 ? { kind: 'pinch_move' } : { kind: 'none' },
+    };
+  }
+  if (input.pointerId !== state.primaryPointerId) {
+    return { state, effect: { kind: 'none' } };
+  }
+  const slop = input.slopPx ?? TOUCH_TAP_SLOP_PX;
+  const distFromStart = Math.hypot(input.x - state.startX, input.y - state.startY);
+  const exceededSlop = state.movedBeyondSlop || distFromStart >= slop;
+
+  if (state.phase === 'pending_paint') {
+    return {
+      state: {
+        ...state,
+        lastX: input.x,
+        lastY: input.y,
+        movedBeyondSlop: exceededSlop,
+      },
+      effect: { kind: 'none' },
+    };
+  }
+
+  if (state.phase === 'pending_inspect') {
+    if (!exceededSlop) {
+      return { state, effect: { kind: 'none' } };
+    }
+    const dx = input.x - state.lastX;
+    const dy = input.y - state.lastY;
+    return {
+      state: {
+        ...state,
+        phase: 'inspect_pan',
+        lastX: input.x,
+        lastY: input.y,
+        movedBeyondSlop: true,
+      },
+      effect: { kind: 'pan_delta', dx, dy },
+    };
+  }
+
+  if (state.phase === 'inspect_pan') {
+    const dx = input.x - state.lastX;
+    const dy = input.y - state.lastY;
+    return {
+      state: {
+        ...state,
+        lastX: input.x,
+        lastY: input.y,
+      },
+      effect: { kind: 'pan_delta', dx, dy },
+    };
+  }
+
+  return { state, effect: { kind: 'none' } };
+}
+
+export function reduceTouchPointerEnd(
+  state: TouchGestureState,
+  input: TouchPointerEndInput,
+): { readonly state: TouchGestureState; readonly effect: TouchGestureEffect } {
+  if (input.activeTouchCountAfterDelete > 0) {
+    return {
+      state: {
+        ...state,
+        phase: 'multi_touch',
+        hadMultiTouch: true,
+        movedBeyondSlop: true,
+      },
+      effect: { kind: 'none' },
+    };
+  }
+
+  const idle = createInitialTouchGestureState();
+  if (
+    input.isCancel ||
+    input.isInputBlocked ||
+    state.hadMultiTouch ||
+    input.pointerId !== state.primaryPointerId
+  ) {
+    return { state: idle, effect: { kind: 'none' } };
+  }
+
+  const slop = input.slopPx ?? TOUCH_TAP_SLOP_PX;
+  const finalDist = Math.hypot(input.x - state.startX, input.y - state.startY);
+  const withinSlop = !state.movedBeyondSlop && finalDist < slop;
+  if (!withinSlop) {
+    return { state: idle, effect: { kind: 'none' } };
+  }
+
+  if (
+    state.phase === 'pending_paint' &&
+    !input.readOnly &&
+    (state.tool === 'place' || state.tool === 'remove')
+  ) {
+    return {
+      state: idle,
+      effect: {
+        kind: 'commit_paint',
+        tool: state.tool,
+        tileX: state.startTileX,
+        tileY: state.startTileY,
+      },
+    };
+  }
+
+  if (state.phase === 'pending_inspect') {
+    return {
+      state: idle,
+      effect: {
+        kind: 'commit_inspect',
+        tileX: input.tileX,
+        tileY: input.tileY,
+      },
+    };
+  }
+
+  return { state: idle, effect: { kind: 'none' } };
+}
+
+export function shouldClearHoverOnPointerLeave(
+  pointerType: string,
+  activeTool: CanvasToolMode,
+  isReadOnly: boolean,
+  hasActiveDrag: boolean,
+  keyboardReticleActive: boolean,
+): boolean {
+  if (hasActiveDrag || keyboardReticleActive) {
+    return false;
+  }
+  if (pointerType === 'touch' && (activeTool === 'inspect' || isReadOnly)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Pure gate ensuring `refreshHoverFromLastPointer()` stays suppressed during keyboard reticle
  * navigation until a real `pointermove` changes pointer coordinates (or enters the canvas).
@@ -1390,6 +1666,8 @@ export class PixiSwarmRenderer
 
   private readonly heldKeys = new Set<string>();
   private readonly touchPointers = new Map<number, ActivePointer>();
+  private touchGesture: TouchGestureState = createInitialTouchGestureState();
+  private orientationRefitRafId = 0;
   private prevPinchDistance = 0;
   private prevPinchMidX = 0;
   private prevPinchMidY = 0;
@@ -1541,6 +1819,7 @@ export class PixiSwarmRenderer
     this.app.canvas.style.width = '100%';
     this.app.canvas.style.height = '100%';
     this.app.canvas.style.touchAction = 'none';
+    this.app.canvas.style.userSelect = 'none';
     this.hostElement.appendChild(this.app.canvas);
     this.app.stage.addChild(this.worldContainer);
     this.app.stage.addChild(this.edgeArrowsGraphics);
@@ -1833,7 +2112,13 @@ export class PixiSwarmRenderer
 
   public cancelActiveInteraction(): boolean {
     const hadDrag = this.dragMode !== 'none';
+    const hadTouch = this.touchPointers.size > 0 || this.touchGesture.phase !== 'idle';
     const hadReticle = this.keyboardReticleActive;
+    if (hadTouch) {
+      this.touchPointers.clear();
+      this.touchGesture = createInitialTouchGestureState();
+      this.prevPinchDistance = 0;
+    }
     if (hadDrag) {
       const dragId = this.activeDragPointerId;
       this.dragMode = 'none';
@@ -1860,7 +2145,7 @@ export class PixiSwarmRenderer
         return true;
       }
     }
-    if (hadDrag || hadReticle) {
+    if (hadDrag || hadTouch || hadReticle) {
       this.redrawHoverCursor();
       return true;
     }
@@ -2109,6 +2394,8 @@ export class PixiSwarmRenderer
     this.unbindInputListeners();
     this.heldKeys.clear();
     this.touchPointers.clear();
+    this.touchGesture = createInitialTouchGestureState();
+    this.prevPinchDistance = 0;
 
     for (let i = 0; i < this.archetypeContainers.length; i++) {
       const c = this.archetypeContainers[i];
@@ -4094,8 +4381,11 @@ export class PixiSwarmRenderer
 
   private syncViewportSize(): void {
     if (!this.initialized || this.disposed) return;
-    const targetW = Math.max(1, this.hostElement.clientWidth || window.innerWidth);
-    const targetH = Math.max(1, this.hostElement.clientHeight || window.innerHeight);
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    const fallbackW = vv !== null && vv !== undefined ? Math.round(vv.width) : window.innerWidth;
+    const fallbackH = vv !== null && vv !== undefined ? Math.round(vv.height) : window.innerHeight;
+    const targetW = Math.max(1, Math.round(this.hostElement.clientWidth || fallbackW));
+    const targetH = Math.max(1, Math.round(this.hostElement.clientHeight || fallbackH));
     const targetRes = Math.min(
       window.devicePixelRatio || 1,
       CAMERA_THEME.maxDevicePixelRatio,
@@ -4449,6 +4739,8 @@ export class PixiSwarmRenderer
     this.dragMode = 'none';
     this.activeDragPointerId = -1;
     this.touchPointers.clear();
+    this.touchGesture = createInitialTouchGestureState();
+    this.prevPinchDistance = 0;
   };
 
   private readonly onContextMenu = (event: MouseEvent): void => {
@@ -4457,6 +4749,21 @@ export class PixiSwarmRenderer
 
   private readonly onWindowResize = (): void => {
     this.syncViewportSize();
+  };
+
+  private readonly onVisualViewportResize = (): void => {
+    this.syncViewportSize();
+  };
+
+  private readonly onOrientationChange = (): void => {
+    this.syncViewportSize();
+    if (this.orientationRefitRafId !== 0) {
+      window.cancelAnimationFrame(this.orientationRefitRafId);
+    }
+    this.orientationRefitRafId = window.requestAnimationFrame(() => {
+      this.orientationRefitRafId = 0;
+      this.syncViewportSize();
+    });
   };
 
   private readonly onWheel = (event: WheelEvent): void => {
@@ -4501,12 +4808,27 @@ export class PixiSwarmRenderer
         x: event.clientX,
         y: event.clientY,
       });
-      if (this.touchPointers.size === 2) {
+      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
+      const readOnly = this.callbacks.isReadOnly?.() === true;
+      const step = reduceTouchPointerDown(this.touchGesture, {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        tileX: tx,
+        tileY: ty,
+        activeTouchCount: this.touchPointers.size,
+        activeTool: this.activeTool,
+        readOnly,
+      });
+      this.touchGesture = step.state;
+      if (step.effect.kind === 'enter_pinch') {
         this.dragMode = 'none';
         this.activeDragPointerId = -1;
         this.resetPinchBaseline();
-        return;
+      } else if (step.state.phase === 'pending_paint') {
+        this.updateHoverTile(tx, ty);
       }
+      return;
     }
 
     if (event.button === 1 || (event.button === 0 && event.shiftKey)) {
@@ -4563,7 +4885,51 @@ export class PixiSwarmRenderer
     }
   };
 
+  private applyCameraPanDelta(dx: number, dy: number): void {
+    const next = panCameraByClientDelta(
+      this.getCameraState(),
+      dx,
+      dy,
+      this.getViewportMetrics(),
+    );
+    this.camX = next.camX;
+    this.camY = next.camY;
+    this.userAdjustedCamera = true;
+    this.pendingResizeRecenter = false;
+    this.clampCamera();
+    this.applyCameraTransform();
+    this.refreshHoverFromLastPointer();
+  }
+
   private readonly onPointerMove = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') {
+      if (!this.touchPointers.has(event.pointerId)) {
+        return;
+      }
+      this.suppressPointerHover = false;
+      this.keyboardReticleActive = false;
+      this.lastPointerClientX = event.clientX;
+      this.lastPointerClientY = event.clientY;
+      this.hasPointerInCanvas = true;
+      this.touchPointers.set(event.pointerId, {
+        x: event.clientX,
+        y: event.clientY,
+      });
+      const step = reduceTouchPointerMove(this.touchGesture, {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        activeTouchCount: this.touchPointers.size,
+      });
+      this.touchGesture = step.state;
+      if (step.effect.kind === 'pinch_move') {
+        this.handleTwoFingerPinch();
+      } else if (step.effect.kind === 'pan_delta') {
+        this.applyCameraPanDelta(step.effect.dx, step.effect.dy);
+      }
+      return;
+    }
+
     if (
       !shouldReleasePointerHoverSuppression(
         this.suppressPointerHover,
@@ -4583,17 +4949,6 @@ export class PixiSwarmRenderer
     this.lastPointerClientY = event.clientY;
     this.hasPointerInCanvas = true;
 
-    if (event.pointerType === 'touch' && this.touchPointers.has(event.pointerId)) {
-      this.touchPointers.set(event.pointerId, {
-        x: event.clientX,
-        y: event.clientY,
-      });
-      if (this.touchPointers.size === 2) {
-        this.handleTwoFingerPinch();
-        return;
-      }
-    }
-
     const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
     if (tx !== this.hoverTileX || ty !== this.hoverTileY) {
       this.updateHoverTile(tx, ty);
@@ -4610,19 +4965,7 @@ export class PixiSwarmRenderer
       const dy = event.clientY - this.lastPanClientY;
       this.lastPanClientX = event.clientX;
       this.lastPanClientY = event.clientY;
-      const next = panCameraByClientDelta(
-        this.getCameraState(),
-        dx,
-        dy,
-        this.getViewportMetrics(),
-      );
-      this.camX = next.camX;
-      this.camY = next.camY;
-      this.userAdjustedCamera = true;
-      this.pendingResizeRecenter = false;
-      this.clampCamera();
-      this.applyCameraTransform();
-      this.refreshHoverFromLastPointer();
+      this.applyCameraPanDelta(dx, dy);
       return;
     }
 
@@ -4640,6 +4983,27 @@ export class PixiSwarmRenderer
       if (this.touchPointers.size < 2) {
         this.prevPinchDistance = 0;
       }
+      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
+      const step = reduceTouchPointerEnd(this.touchGesture, {
+        pointerId: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        tileX: tx,
+        tileY: ty,
+        activeTouchCountAfterDelete: this.touchPointers.size,
+        isCancel: event.type === 'pointercancel',
+        isInputBlocked: this.callbacks.isInputBlocked?.() === true,
+        readOnly: this.callbacks.isReadOnly?.() === true,
+      });
+      this.touchGesture = step.state;
+      if (step.effect.kind === 'commit_paint') {
+        this.updateHoverTile(step.effect.tileX, step.effect.tileY);
+        this.lastPaintTileX = -1;
+        this.lastPaintTileY = -1;
+        this.emitTileStroke(step.effect.tool, step.effect.tileX, step.effect.tileY, true);
+      } else if (step.effect.kind === 'commit_inspect') {
+        this.updateHoverTile(step.effect.tileX, step.effect.tileY);
+      }
     }
     if (event.pointerId === this.activeDragPointerId) {
       this.dragMode = 'none';
@@ -4656,9 +5020,17 @@ export class PixiSwarmRenderer
     }
   };
 
-  private readonly onPointerLeave = (): void => {
+  private readonly onPointerLeave = (event: PointerEvent): void => {
     this.hasPointerInCanvas = false;
-    if (this.dragMode === 'none' && !this.keyboardReticleActive) {
+    if (
+      shouldClearHoverOnPointerLeave(
+        event.pointerType,
+        this.activeTool,
+        this.callbacks.isReadOnly?.() === true,
+        this.dragMode !== 'none',
+        this.keyboardReticleActive,
+      )
+    ) {
       this.updateHoverTile(-1, -1);
     }
   };
@@ -4716,6 +5088,8 @@ export class PixiSwarmRenderer
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
     window.addEventListener('resize', this.onWindowResize);
+    window.addEventListener('orientationchange', this.onOrientationChange);
+    window.visualViewport?.addEventListener('resize', this.onVisualViewportResize);
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         this.syncViewportSize();
@@ -4738,6 +5112,12 @@ export class PixiSwarmRenderer
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
     window.removeEventListener('resize', this.onWindowResize);
+    window.removeEventListener('orientationchange', this.onOrientationChange);
+    window.visualViewport?.removeEventListener('resize', this.onVisualViewportResize);
+    if (this.orientationRefitRafId !== 0) {
+      window.cancelAnimationFrame(this.orientationRefitRafId);
+      this.orientationRefitRafId = 0;
+    }
     if (this.resizeObserver !== null) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;

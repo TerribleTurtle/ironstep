@@ -35,6 +35,7 @@ import {
 import { formatShotsPerSec } from '../sim/inspect.ts';
 import {
   TILE_PX,
+  TOUCH_TAP_SLOP_PX,
   allocateFxRingSlot,
   applyLocalPausedBlueprint,
   classifyCanvasKeyDown,
@@ -45,10 +46,15 @@ import {
   computeTeammateCursorAlpha,
   computeTraumaShakeOffset,
   createArchetypeAtlasTextures,
+  createInitialTouchGestureState,
   createMultiArchetypeParticleContainers,
   createPreallocatedParticleContainer,
+  reduceTouchPointerDown,
+  reduceTouchPointerEnd,
+  reduceTouchPointerMove,
   resolveOpeningPreviewPortalMask,
   resolveTelegraphedPortalMask,
+  shouldClearHoverOnPointerLeave,
   shouldReleasePointerHoverSuppression,
   shouldShowPlacementFeedback,
   shouldUploadBuildingsNow,
@@ -919,5 +925,327 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(formatShotsPerSec(10)).toBe('2.0/s');
     expect(formatShotsPerSec(4)).toBe('5.0/s');
     expect(formatShotsPerSec(0)).toBe('0.0/s');
+  });
+
+  it('defers touch paint until pointerup within 8-10px slop, emits 0 builds on pinch, and supports 1-finger inspect pan', () => {
+    expect(TOUCH_TAP_SLOP_PX).toBeGreaterThanOrEqual(8);
+    expect(TOUCH_TAP_SLOP_PX).toBeLessThanOrEqual(10);
+
+    // 1. Single-finger tap in place mode defers on down, tolerates < slop jitter, and commits on up
+    let st = createInitialTouchGestureState();
+    let res = reduceTouchPointerDown(st, {
+      pointerId: 1,
+      x: 200,
+      y: 160,
+      tileX: 42,
+      tileY: 40,
+      activeTouchCount: 1,
+      activeTool: 'place',
+      readOnly: false,
+    });
+    st = res.state;
+    expect(st.phase).toBe('pending_paint');
+    expect(res.effect.kind).toBe('none');
+
+    res = reduceTouchPointerMove(st, {
+      pointerId: 1,
+      x: 204,
+      y: 163, // 5px < TOUCH_TAP_SLOP_PX
+      activeTouchCount: 1,
+    });
+    st = res.state;
+    expect(st.movedBeyondSlop).toBe(false);
+    expect(res.effect.kind).toBe('none');
+
+    res = reduceTouchPointerEnd(st, {
+      pointerId: 1,
+      x: 204,
+      y: 163,
+      tileX: 42,
+      tileY: 40,
+      activeTouchCountAfterDelete: 0,
+      isCancel: false,
+      isInputBlocked: false,
+      readOnly: false,
+    });
+    st = res.state;
+    expect(st.phase).toBe('idle');
+    expect(res.effect).toEqual({
+      kind: 'commit_paint',
+      tool: 'place',
+      tileX: 42,
+      tileY: 40,
+    });
+
+    // 2. Exceeding tap slop latches movedBeyondSlop so sliding back before up still emits 0 builds
+    st = createInitialTouchGestureState();
+    st = reduceTouchPointerDown(st, {
+      pointerId: 2,
+      x: 200,
+      y: 160,
+      tileX: 42,
+      tileY: 40,
+      activeTouchCount: 1,
+      activeTool: 'place',
+      readOnly: false,
+    }).state;
+    st = reduceTouchPointerMove(st, {
+      pointerId: 2,
+      x: 216,
+      y: 160, // 16px >= slop
+      activeTouchCount: 1,
+    }).state;
+    expect(st.movedBeyondSlop).toBe(true);
+    res = reduceTouchPointerEnd(st, {
+      pointerId: 2,
+      x: 201,
+      y: 160,
+      tileX: 42,
+      tileY: 40,
+      activeTouchCountAfterDelete: 0,
+      isCancel: false,
+      isInputBlocked: false,
+      readOnly: false,
+    });
+    expect(res.effect.kind).toBe('none');
+    expect(res.state.phase).toBe('idle');
+
+    // 3. Pinch-grace deferral: finger-1 in place mode + finger-2 arrives -> 0 builds on entry, move, or staggered lift
+    st = createInitialTouchGestureState();
+    const pinchEffects: string[] = [];
+    res = reduceTouchPointerDown(st, {
+      pointerId: 10,
+      x: 360,
+      y: 200,
+      tileX: 38,
+      tileY: 40,
+      activeTouchCount: 1,
+      activeTool: 'place',
+      readOnly: false,
+    });
+    st = res.state;
+    pinchEffects.push(res.effect.kind);
+
+    res = reduceTouchPointerDown(st, {
+      pointerId: 11,
+      x: 460,
+      y: 200,
+      tileX: 44,
+      tileY: 40,
+      activeTouchCount: 2,
+      activeTool: 'place',
+      readOnly: false,
+    });
+    st = res.state;
+    pinchEffects.push(res.effect.kind);
+
+    res = reduceTouchPointerMove(st, {
+      pointerId: 11,
+      x: 500,
+      y: 200,
+      activeTouchCount: 2,
+    });
+    st = res.state;
+    pinchEffects.push(res.effect.kind);
+
+    // Lift finger 2 first, then finger 1
+    res = reduceTouchPointerEnd(st, {
+      pointerId: 11,
+      x: 500,
+      y: 200,
+      tileX: 45,
+      tileY: 40,
+      activeTouchCountAfterDelete: 1,
+      isCancel: false,
+      isInputBlocked: false,
+      readOnly: false,
+    });
+    st = res.state;
+    pinchEffects.push(res.effect.kind);
+
+    res = reduceTouchPointerEnd(st, {
+      pointerId: 10,
+      x: 360,
+      y: 200,
+      tileX: 38,
+      tileY: 40,
+      activeTouchCountAfterDelete: 0,
+      isCancel: false,
+      isInputBlocked: false,
+      readOnly: false,
+    });
+    st = res.state;
+    pinchEffects.push(res.effect.kind);
+
+    expect(pinchEffects).toEqual(['none', 'enter_pinch', 'pinch_move', 'none', 'none']);
+    expect(st.phase).toBe('idle');
+
+    // 4. pointercancel and blocked modal state never commit pending paint
+    st = reduceTouchPointerDown(createInitialTouchGestureState(), {
+      pointerId: 12,
+      x: 200,
+      y: 160,
+      tileX: 42,
+      tileY: 40,
+      activeTouchCount: 1,
+      activeTool: 'remove',
+      readOnly: false,
+    }).state;
+    expect(
+      reduceTouchPointerEnd(st, {
+        pointerId: 12,
+        x: 200,
+        y: 160,
+        tileX: 42,
+        tileY: 40,
+        activeTouchCountAfterDelete: 0,
+        isCancel: true,
+        isInputBlocked: false,
+        readOnly: false,
+      }).effect.kind,
+    ).toBe('none');
+    expect(
+      reduceTouchPointerEnd(st, {
+        pointerId: 12,
+        x: 200,
+        y: 160,
+        tileX: 42,
+        tileY: 40,
+        activeTouchCountAfterDelete: 0,
+        isCancel: false,
+        isInputBlocked: true,
+        readOnly: false,
+      }).effect.kind,
+    ).toBe('none');
+
+    // 5. Inspect mode distinguishes tap-to-inspect (< 10px) from 1-finger drag-to-pan (>= 10px)
+    st = reduceTouchPointerDown(createInitialTouchGestureState(), {
+      pointerId: 20,
+      x: 420,
+      y: 195,
+      tileX: 40,
+      tileY: 40,
+      activeTouchCount: 1,
+      activeTool: 'inspect',
+      readOnly: false,
+    }).state;
+    expect(st.phase).toBe('pending_inspect');
+    res = reduceTouchPointerEnd(st, {
+      pointerId: 20,
+      x: 424,
+      y: 197,
+      tileX: 40,
+      tileY: 40,
+      activeTouchCountAfterDelete: 0,
+      isCancel: false,
+      isInputBlocked: false,
+      readOnly: false,
+    });
+    expect(res.effect).toEqual({ kind: 'commit_inspect', tileX: 40, tileY: 40 });
+
+    st = reduceTouchPointerDown(createInitialTouchGestureState(), {
+      pointerId: 21,
+      x: 420,
+      y: 195,
+      tileX: 40,
+      tileY: 40,
+      activeTouchCount: 1,
+      activeTool: 'inspect',
+      readOnly: false,
+    }).state;
+    res = reduceTouchPointerMove(st, {
+      pointerId: 21,
+      x: 425,
+      y: 195, // 5px < slop
+      activeTouchCount: 1,
+    });
+    st = res.state;
+    expect(st.phase).toBe('pending_inspect');
+    expect(res.effect.kind).toBe('none');
+
+    res = reduceTouchPointerMove(st, {
+      pointerId: 21,
+      x: 455,
+      y: 215, // >= slop -> starts 1-finger camera pan
+      activeTouchCount: 1,
+    });
+    st = res.state;
+    expect(st.phase).toBe('inspect_pan');
+    expect(res.effect).toEqual({ kind: 'pan_delta', dx: 35, dy: 20 });
+
+    res = reduceTouchPointerMove(st, {
+      pointerId: 21,
+      x: 485,
+      y: 225,
+      activeTouchCount: 1,
+    });
+    st = res.state;
+    expect(res.effect).toEqual({ kind: 'pan_delta', dx: 30, dy: 10 });
+
+    res = reduceTouchPointerEnd(st, {
+      pointerId: 21,
+      x: 485,
+      y: 225,
+      tileX: 44,
+      tileY: 42,
+      activeTouchCountAfterDelete: 0,
+      isCancel: false,
+      isInputBlocked: false,
+      readOnly: false,
+    });
+    expect(res.effect.kind).toBe('none');
+    expect(res.state.phase).toBe('idle');
+
+    // 6. Spectator (readOnly) touch uses inspect/pan even if activeTool is 'place'
+    st = reduceTouchPointerDown(createInitialTouchGestureState(), {
+      pointerId: 30,
+      x: 300,
+      y: 180,
+      tileX: 39,
+      tileY: 39,
+      activeTouchCount: 1,
+      activeTool: 'place',
+      readOnly: true,
+    }).state;
+    expect(st.phase).toBe('pending_inspect');
+
+    // Touch pointerleave preserves pinned inspection card in inspect/spectator mode, while mouse clears it
+    expect(shouldClearHoverOnPointerLeave('touch', 'inspect', false, false, false)).toBe(false);
+    expect(shouldClearHoverOnPointerLeave('touch', 'place', true, false, false)).toBe(false);
+    expect(shouldClearHoverOnPointerLeave('touch', 'place', false, false, false)).toBe(true);
+    expect(shouldClearHoverOnPointerLeave('mouse', 'inspect', false, false, false)).toBe(true);
+    expect(shouldClearHoverOnPointerLeave('mouse', 'place', false, true, false)).toBe(false);
+    expect(shouldClearHoverOnPointerLeave('mouse', 'place', false, false, true)).toBe(false);
+
+    // 7. Landscape phone 844x390 frames all 4 portals inside compact HUD-safe rect
+    const phoneCam = computeSafeFitCamera(
+      80 * TILE_PX,
+      80 * TILE_PX,
+      844,
+      390,
+      { top: 52, right: 0, bottom: 84, left: 0 },
+      CAMERA_THEME.fitZoomMargin,
+      CAMERA_THEME.minZoom,
+      CAMERA_THEME.fitZoomMax,
+    );
+    expect(phoneCam.zoom).toBeGreaterThanOrEqual(CAMERA_THEME.minZoom);
+    const phoneMetrics: ViewportMetrics = {
+      screenWidth: 844,
+      screenHeight: 390,
+      rectLeft: 0,
+      rectTop: 0,
+      rectWidth: 844,
+      rectHeight: 390,
+    };
+    for (const [wx, wy] of [
+      [40.5 * TILE_PX, 4.5 * TILE_PX],
+      [75.5 * TILE_PX, 40.5 * TILE_PX],
+      [40.5 * TILE_PX, 75.5 * TILE_PX],
+      [4.5 * TILE_PX, 40.5 * TILE_PX],
+    ] as const) {
+      const pt = worldToClient(wx, wy, phoneCam, phoneMetrics);
+      expect(pt.clientY).toBeGreaterThan(52);
+      expect(pt.clientY).toBeLessThan(390 - 84);
+    }
   });
 });

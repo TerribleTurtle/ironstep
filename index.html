@@ -118,6 +118,13 @@
         inset: 0;
       }
 
+      .pf-stage canvas {
+        touch-action: none;
+        -webkit-touch-callout: none;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+
       .pf-stage canvas:focus-visible {
         outline: 2px solid var(--accent);
         outline-offset: -2px;
@@ -1270,6 +1277,8 @@
         pointer-events: auto;
         padding: 12px 14px;
         inline-size: min(332px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+        max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+        overflow-y: auto;
         overscroll-behavior: contain;
         background: var(--panel-bg-elevated);
         color: var(--text-primary);
@@ -1321,6 +1330,43 @@
         margin: 0;
         color: var(--text-secondary);
         text-align: right;
+      }
+
+      .pf-touch-controls-note {
+        display: none;
+        margin: 8px 0 0;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid rgba(52, 210, 247, 0.42);
+        background: rgba(14, 165, 233, 0.14);
+        color: #cffafe;
+        font-size: var(--text-xs);
+        line-height: 1.35;
+      }
+
+      .pf-portrait-nudge {
+        pointer-events: auto;
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid rgba(52, 210, 247, 0.56);
+        background: rgba(14, 165, 233, 0.18);
+        color: #e0f7fe;
+        font-size: var(--text-xs);
+        font-weight: 600;
+        line-height: 1.3;
+      }
+
+      .pf-portrait-nudge[data-dismissed='true'] {
+        display: none !important;
+      }
+
+      .pf-portrait-nudge-text {
+        flex: 1 1 auto;
+        min-inline-size: 0;
       }
 
       /* --- Contextual Docked Hover Inspector Card (aligned inside 1680px HUD rail) --- */
@@ -1567,6 +1613,9 @@
         transform: translateX(-50%);
         z-index: 4;
         inline-size: min(472px, var(--pf-rail-w));
+        max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+        overflow-y: auto;
+        overscroll-behavior: contain;
         padding: clamp(9px, 0.8vw, 14px) clamp(12px, 1vw, 16px);
         display: none;
         flex-direction: column;
@@ -2022,7 +2071,7 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        gap: 10px;
         padding: 4px 10px;
         border-radius: 7px;
         background: rgba(13, 18, 26, 0.88);
@@ -2032,12 +2081,38 @@
         overflow: hidden;
       }
 
+      .pf-blueprint-strip[data-touch-cue='true'] {
+        border-color: rgba(52, 210, 247, 0.62);
+        background: rgba(14, 24, 36, 0.94);
+      }
+
       .pf-blueprint-identity {
         display: inline-flex;
         align-items: center;
-        gap: 8px;
+        gap: 7px;
         min-inline-size: 0;
+        flex: 1 1 auto;
+        overflow: hidden;
+      }
+
+      .pf-blueprint-role {
+        font-size: var(--text-xs);
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        border: 1px solid var(--panel-border-strong);
+        background: rgba(27, 36, 49, 0.85);
+        color: var(--text-secondary);
+        white-space: nowrap;
         flex-shrink: 0;
+      }
+
+      .pf-blueprint-inspect-btn {
+        flex-shrink: 0;
+        min-block-size: 24px;
+        padding: 2px 8px;
+        font-size: var(--text-xs);
+        white-space: nowrap;
       }
 
       .pf-blueprint-icon {
@@ -2086,6 +2161,9 @@
         font-variant-numeric: tabular-nums;
         color: var(--accent);
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-inline-size: 0;
       }
 
       .pf-blueprint-summary {
@@ -2095,7 +2173,7 @@
         overflow: hidden;
         text-overflow: ellipsis;
         min-inline-size: 0;
-        flex: 1 1 auto;
+        flex: 0 1 auto;
         text-align: right;
       }
 
@@ -2107,6 +2185,8 @@
         justify-content: safe center;
         gap: clamp(5px, 0.55vw, 10px);
         overflow-x: auto;
+        touch-action: pan-x;
+        scroll-padding-inline: 12px;
         overscroll-behavior: contain;
         scrollbar-width: thin;
       }
@@ -2480,6 +2560,9 @@
         pointer-events: auto;
         padding: 24px 28px;
         max-inline-size: min(520px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+        max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+        overflow-y: auto;
+        overscroll-behavior: contain;
         inline-size: 100%;
         border-radius: 14px;
         border: 1px solid var(--panel-border-strong);
@@ -2652,6 +2735,311 @@
         }
       }
 
+      /* --- Coarse / No-Hover Touch Devices: hide keyboard shortcut badges & show touch tips --- */
+      @media (pointer: coarse) and (hover: none) {
+        .pf-kbd {
+          display: none;
+        }
+
+        .pf-touch-controls-note {
+          display: block;
+        }
+      }
+
+      /* --- Dismissible Portrait-Orientation Nudge (non-blocking for invite copy) --- */
+      @media (orientation: portrait) and (max-width: 640px) and (pointer: coarse) {
+        .pf-portrait-nudge:not([data-dismissed='true']) {
+          display: flex;
+        }
+      }
+
+      /* --- Short Landscape Phone Compact HUD (e.g. 844x390, 915x412, 667x375) --- */
+      @media (max-height: 500px) and (orientation: landscape) {
+        .pf-hud-layer {
+          padding: max(4px, env(safe-area-inset-top, 0px))
+            max(8px, env(safe-area-inset-right, 0px))
+            max(4px, env(safe-area-inset-bottom, 0px))
+            max(8px, env(safe-area-inset-left, 0px));
+          gap: 3px;
+        }
+
+        .pf-top-stack {
+          gap: 3px;
+        }
+
+        .pf-top-bar {
+          padding: 3px 6px;
+          gap: 3px;
+        }
+
+        .pf-match-row {
+          flex-wrap: nowrap;
+          gap: 4px 6px;
+          overflow-x: auto;
+          touch-action: pan-x;
+          scrollbar-width: none;
+        }
+
+        .pf-brand {
+          display: none;
+        }
+
+        .pf-wave-cluster {
+          gap: 2px;
+        }
+
+        .pf-wave-header {
+          gap: 4px;
+        }
+
+        .pf-wave-badge,
+        .pf-wave-countdown {
+          font-size: 12px;
+          padding: 2px 5px;
+        }
+
+        .pf-wave-countdown {
+          max-inline-size: 148px;
+        }
+
+        .pf-wave-timer {
+          font-size: 12px;
+        }
+
+        .pf-wave-progress {
+          block-size: 3px;
+        }
+
+        .pf-primary-metrics {
+          gap: 3px;
+        }
+
+        .pf-primary-metrics .pf-metric {
+          flex-direction: row;
+          align-items: baseline;
+          gap: 4px;
+          padding: 2px 5px;
+        }
+
+        .pf-primary-metrics .pf-metric-label {
+          font-size: 12px;
+        }
+
+        .pf-primary-metrics .pf-metric-value,
+        .pf-metric-credits .pf-metric-value,
+        .pf-metric-core .pf-metric-value {
+          font-size: 12.5px;
+        }
+
+        .pf-top-actions {
+          gap: 5px;
+        }
+
+        .pf-top-actions .pf-btn {
+          position: relative;
+          min-block-size: 34px;
+          min-inline-size: 44px;
+          padding: 3px 7px;
+          font-size: 12px;
+        }
+
+        .pf-top-actions .pf-btn::after {
+          content: '';
+          position: absolute;
+          inset-block: -5px;
+          inset-inline: -2px;
+        }
+
+        .pf-top-actions .pf-pause-btn {
+          min-inline-size: 56px;
+        }
+
+        .pf-timeline-pill {
+          position: relative;
+          min-block-size: 28px;
+          padding: 2px 9px;
+        }
+
+        .pf-timeline-pill::after {
+          content: '';
+          position: absolute;
+          inset-block: -8px;
+          inset-inline: -2px;
+        }
+
+        .pf-bottom-stack {
+          gap: 3px;
+          width: 100%;
+        }
+
+        .pf-placement-badge {
+          min-block-size: 24px;
+          padding: 2px 10px;
+          font-size: 12px;
+        }
+
+        .pf-hotbar-dock {
+          padding: 3px 6px;
+          gap: 3px;
+          width: 100%;
+        }
+
+        .pf-blueprint-strip {
+          padding: 2px 7px;
+          gap: 6px;
+          min-block-size: 26px;
+        }
+
+        .pf-blueprint-name,
+        .pf-blueprint-cost,
+        .pf-blueprint-role,
+        .pf-blueprint-specs {
+          font-size: 12px;
+        }
+
+        .pf-blueprint-inspect-btn {
+          position: relative;
+          min-block-size: 24px;
+          min-inline-size: 44px;
+          padding: 2px 7px;
+          font-size: 12px;
+        }
+
+        .pf-blueprint-inspect-btn::after {
+          content: '';
+          position: absolute;
+          inset-block: -10px;
+          inset-inline: -2px;
+        }
+
+        .pf-hotbar-toolbar {
+          justify-content: flex-start;
+          touch-action: pan-x;
+          scroll-padding-inline: 12px;
+          gap: 6px;
+          scrollbar-width: none;
+        }
+
+        .pf-hotbar-group-label {
+          display: none;
+        }
+
+        .pf-hotbar-section {
+          padding-top: 2px;
+          gap: 2px;
+        }
+
+        .pf-hotbar-toolbar .pf-divider {
+          margin-block: 4px 2px;
+        }
+
+        .pf-hotbar-btn,
+        .pf-hotbar-tool {
+          min-block-size: 44px;
+          min-inline-size: 64px;
+          padding: 3px 7px;
+          gap: 1px;
+        }
+
+        .pf-hotbar-label,
+        .pf-hotbar-cost {
+          font-size: 12px;
+        }
+
+        .pf-ready-card {
+          inset-block-start: max(6px, calc(var(--pf-top-clearance) + 4px));
+          inline-size: min(444px, var(--pf-rail-w));
+          max-block-size: calc(100dvh - var(--pf-top-clearance) - 16px - env(safe-area-inset-bottom, 0px));
+          padding: 6px 10px;
+          gap: 5px;
+        }
+
+        .pf-ready-title {
+          font-size: 14px;
+        }
+
+        .pf-ready-seed-input,
+        .pf-ready-seg-group .pf-btn-sm,
+        .pf-ready-seed-row .pf-btn-sm {
+          position: relative;
+          min-block-size: 32px;
+          padding: 3px 8px;
+        }
+
+        .pf-ready-seg-group .pf-btn-sm::after,
+        .pf-ready-seed-row .pf-btn-sm::after {
+          content: '';
+          position: absolute;
+          inset-block: -6px;
+          inset-inline: -2px;
+        }
+
+        .pf-ready-desc {
+          font-size: 12px;
+          line-height: 1.25;
+        }
+
+        .pf-ready-start-btn {
+          min-block-size: 44px;
+        }
+
+        .pf-menu-popover,
+        .pf-controls-popover {
+          max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+          padding: 10px 12px;
+        }
+
+        .pf-legend-drawer {
+          inset-block-start: calc(var(--pf-top-clearance) + 4px);
+          inline-size: min(460px, var(--pf-rail-w));
+          max-block-size: calc(100dvh - var(--pf-top-clearance) - var(--pf-dock-clearance) - 4px);
+          padding: 8px 10px;
+          gap: 7px;
+        }
+
+        .pf-inspector {
+          inset-block-end: calc(var(--pf-dock-clearance) - 8px);
+          inline-size: min(268px, var(--pf-rail-w));
+          max-block-size: calc(100dvh - var(--pf-top-clearance) - var(--pf-dock-clearance) - 4px);
+          overflow-y: auto;
+          padding: 7px 9px;
+          gap: 5px;
+        }
+
+        .pf-timeline-panel,
+        .pf-dev-drawer {
+          max-block-size: calc(100dvh - var(--pf-top-clearance) - 16px);
+          overflow-y: auto;
+          overscroll-behavior: contain;
+        }
+
+        .pf-match-dialog {
+          padding: 12px 16px;
+          max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+          gap: 8px;
+        }
+
+        .pf-match-title {
+          font-size: 20px;
+        }
+
+        .pf-match-subtitle {
+          font-size: 12.5px;
+          line-height: 1.3;
+        }
+
+        .pf-match-stats {
+          padding: 8px 10px;
+          gap: 6px 10px;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+
+        .pf-match-btn {
+          min-block-size: 44px;
+          padding: 6px 10px;
+        }
+      }
+
       @media (forced-colors: active) {
         .pf-panel,
         .pf-controls-popover,
@@ -2738,7 +3126,8 @@
         .pf-pill[data-state='combat'],
         .pf-placement-badge,
         .pf-relay-alert,
-        .pf-coop-alert-bar {
+        .pf-coop-alert-bar,
+        .pf-portrait-nudge {
           background: Canvas;
           color: CanvasText;
           border: 2px solid Highlight;

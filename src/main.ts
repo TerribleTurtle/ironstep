@@ -1167,10 +1167,39 @@ async function mountApp(
   };
   let stopObservingChrome: (() => void) | null = null;
   let resizeListenerAttached = false;
+  let viewportSyncRafId = 0;
 
   const syncHudSafeInsets = (): void => {
     if (disposed) return;
     renderer.setHudSafeInsets(hud.getHudSafeInsets());
+  };
+
+  const onViewportOrOrientationChange = (): void => {
+    if (disposed) return;
+    syncHudSafeInsets();
+    if (viewportSyncRafId !== 0) {
+      window.cancelAnimationFrame(viewportSyncRafId);
+    }
+    viewportSyncRafId = window.requestAnimationFrame(() => {
+      viewportSyncRafId = 0;
+      syncHudSafeInsets();
+    });
+  };
+
+  const onVisibilityChange = (): void => {
+    if (disposed || document.visibilityState !== 'hidden') return;
+    if (roomClient.isActiveOrConnecting()) return;
+    const tel = host.getTelemetry();
+    if (
+      tel?.clockMode !== 'local' ||
+      tel.paused ||
+      soloReadyPending ||
+      latestHud.matchStatus !== MATCH_STATUS_ACTIVE
+    ) {
+      return;
+    }
+    pausedByLegend = false;
+    host.setPaused(true);
   };
 
   const disposeApp = (): void => {
@@ -1178,10 +1207,17 @@ async function mountApp(
     disposed = true;
     stopObservingChrome?.();
     stopObservingChrome = null;
+    if (viewportSyncRafId !== 0) {
+      window.cancelAnimationFrame(viewportSyncRafId);
+      viewportSyncRafId = 0;
+    }
     if (resizeListenerAttached) {
-      window.removeEventListener('resize', syncHudSafeInsets);
+      window.removeEventListener('resize', onViewportOrOrientationChange);
+      window.removeEventListener('orientationchange', onViewportOrOrientationChange);
+      window.visualViewport?.removeEventListener('resize', onViewportOrOrientationChange);
       resizeListenerAttached = false;
     }
+    document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('keydown', onWindowKeyDown);
     window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
     window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
@@ -1199,6 +1235,7 @@ async function mountApp(
   };
 
   window.addEventListener('keydown', onWindowKeyDown);
+  document.addEventListener('visibilitychange', onVisibilityChange);
 
   try {
     await renderer.init();
@@ -1213,7 +1250,9 @@ async function mountApp(
 
   syncHudSafeInsets();
   stopObservingChrome = hud.observeChromeLayout(syncHudSafeInsets);
-  window.addEventListener('resize', syncHudSafeInsets);
+  window.addEventListener('resize', onViewportOrOrientationChange);
+  window.addEventListener('orientationchange', onViewportOrOrientationChange);
+  window.visualViewport?.addEventListener('resize', onViewportOrOrientationChange);
   resizeListenerAttached = true;
 
   const initialSearchParams = new URLSearchParams(window.location.search);
