@@ -97,9 +97,8 @@ export const AUDIO_ENGINE_CONFIG = {
   masterGainDefault: 0.72,
   /** Click-free mute/unmute ramp time constant in seconds. */
   muteRampTimeConstantSec: 0.01,
-  /** Persistent localStorage keys for audio mute & visual camera shake preferences. */
+  /** Persistent localStorage key for audio mute preference. */
   muteStorageKey: 'pylonfall.audio.muted',
-  shakeStorageKey: 'pylonfall.visual.shakeEnabled',
   /** Analyser FFT size for read-only signal peak verification. */
   analyserFftSize: 256,
   /** Master DynamicsCompressorNode settings protecting against -1 dBTP clipping. */

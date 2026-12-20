@@ -20,6 +20,7 @@ import {
   FX_KIND_PULSE,
   FX_KIND_PYLON_SEVERED,
   FX_KIND_WAVE_BURST,
+  SIM_TUNING,
   TILE_CLIFF,
   TILE_OPEN,
   TILE_ORE,
@@ -56,9 +57,9 @@ export const CAMERA_THEME = {
 export const RENDER_TIMING = {
   /** Minimum ms between non-structural damage-only building canvas GPU uploads (5Hz max). */
   buildingDamageRedrawMinMs: 200,
-  damageMidRatio: 0.7,
-  damageCriticalRatio: 0.35,
-  coreCriticalRatio: 0.35,
+  damageMidRatio: SIM_TUNING.damageMidRatioPct / 100,
+  damageCriticalRatio: SIM_TUNING.damageCriticalRatioPct / 100,
+  coreCriticalRatio: SIM_TUNING.coreCriticalRatioPct / 100,
 } as const;
 
 export interface UnitArchetypeTheme {
@@ -232,8 +233,6 @@ export const TERRAIN_FRAME_THEME = {
   cliffEdgeCrestFill: '#61799e',
   cliffEdgeShadowPx: 4,
   cliffEdgeOverhangFill: '#35445c',
-  cliffTopHeightPx: 4,
-  cliffBottomHeightPx: 3,
   oreVeinInsetPx: 3,
   richOreInsetPx: 2,
   portalRimInsetPx: 2,
@@ -265,7 +264,7 @@ export const CORE_BAR_THEME = {
   warnFill: 0xf5b731,
   criticalFill: 0xf43f5e,
   warnRatio: 0.65,
-  criticalRatio: 0.35,
+  criticalRatio: SIM_TUNING.coreCriticalRatioPct / 100,
   tickColor: 0x0a0d12,
   tickAlpha: 0.72,
   anchorTickLengthPx: 4,
@@ -750,6 +749,8 @@ const FX_THEME_BY_ID: readonly FxStyleTheme[] = [
 ];
 
 export const JUICE_THEME = {
+  /** Persistent localStorage key for visual camera shake preference. */
+  shakeStorageKey: 'pylonfall.visual.shakeEnabled',
   /** Linear trauma decay rate per second (1.0 -> 0.0 in ~0.6s). */
   traumaDecayPerSec: 1.65,
   /** Maximum visual container offset in CSS pixels at trauma = 1.0 (scales by trauma^2). */
@@ -878,7 +879,6 @@ export const CURSOR_THEME = {
 
 export const OPENING_PREVIEW_STYLE = {
   ringColor: 0xf5b731,
-  ringHighlightColor: 0xfde047,
   ringMinRadiusPx: 25,
   ringMaxRadiusPx: 33,
   pulseSpeedRadPerMs: 0.0024,

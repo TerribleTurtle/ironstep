@@ -1,5 +1,4 @@
 import { WorkerHost } from './engine/runtime/workerHost.ts';
-import { AUDIO_ENGINE_CONFIG } from './game/audio/sfxConfig.ts';
 import { SoundEngine } from './game/audio/soundEngine.ts';
 import { isValidRoomId } from './game/net/protocol.ts';
 import { RoomClient } from './game/net/roomClient.ts';
@@ -10,6 +9,7 @@ import {
   computeReservedBlueprintCredits,
 } from './game/render/pixiRenderer.ts';
 import type { CanvasToolMode, PaintToolMode } from './game/render/pixiRenderer.ts';
+import { JUICE_THEME } from './game/render/theme.ts';
 import {
   decodeSwmrReplay,
   inspectSwmrHeader,
@@ -188,7 +188,7 @@ declare global {
 
 function readPersistedShakeEnabled(): boolean {
   try {
-    return window.localStorage.getItem(AUDIO_ENGINE_CONFIG.shakeStorageKey) !== '0';
+    return window.localStorage.getItem(JUICE_THEME.shakeStorageKey) !== '0';
   } catch {
     return true;
   }
@@ -197,7 +197,7 @@ function readPersistedShakeEnabled(): boolean {
 function writePersistedShakeEnabled(enabled: boolean): void {
   try {
     window.localStorage.setItem(
-      AUDIO_ENGINE_CONFIG.shakeStorageKey,
+      JUICE_THEME.shakeStorageKey,
       enabled ? '1' : '0',
     );
   } catch {

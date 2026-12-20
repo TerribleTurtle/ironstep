@@ -9,183 +9,28 @@ import type {
   ClockMode,
   PackedFrameMeta,
   SimModule,
-  SubsystemHashes,
 } from '../sim/types.ts';
+import type {
+  HostToWorkerMessage,
+  RemoteTickEntry,
+  WorkerTelemetry,
+  WorkerToHostMessage,
+  WorkerTransport,
+} from './workerProtocol.ts';
+
+export type {
+  ExportedWorkerState,
+  HostToWorkerMessage,
+  RemoteTickEntry,
+  WorkerTelemetry,
+  WorkerToHostMessage,
+  WorkerTransport,
+} from './workerProtocol.ts';
 
 export const DEFAULT_BUFFER_POOL_SIZE = 3 as const;
 export const DEFAULT_SNAPSHOT_INTERVAL_TICKS = 40 as const;
 export const DEFAULT_MAX_SNAPSHOTS = 128 as const;
 export const DEFAULT_MAX_STEPS_PER_PUMP = 4 as const;
-
-export interface WorkerTelemetry {
-  readonly sessionId: number;
-  readonly tick: number;
-  readonly minReplayableTick: number;
-  readonly maxRecordedTick: number;
-  readonly branchId: number;
-  readonly paused: boolean;
-  readonly clockMode: ClockMode;
-  readonly activeUnits: number;
-  readonly simMs: number;
-  readonly simEmaMs: number;
-  readonly snapshotCount: number;
-  readonly freeBufferCount: number;
-  readonly droppedFrameCount: number;
-  readonly lastSeekTicks: number;
-  readonly lastSeekMs: number;
-}
-
-export interface RemoteTickEntry<TCmd extends BaseSimCommand> {
-  readonly tick: number;
-  readonly commands: readonly TCmd[];
-}
-
-export interface ExportedWorkerState<TCmd extends BaseSimCommand = BaseSimCommand> {
-  readonly sessionId: number;
-  readonly requestId: number;
-  readonly tick: number;
-  readonly branchId: number;
-  readonly minReplayableTick: number;
-  readonly maxRecordedTick: number;
-  readonly hashes: SubsystemHashes;
-  readonly snapshot: Uint8Array;
-  readonly commands?: readonly TCmd[];
-}
-
-export type HostToWorkerMessage<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-> =
-  | {
-      readonly type: 'init';
-      readonly sessionId: number;
-      readonly seed: number;
-      readonly config: TConfig;
-      readonly clockMode?: ClockMode;
-      readonly paused?: boolean;
-    }
-  | {
-      readonly type: 'loadSnapshot';
-      readonly sessionId: number;
-      readonly seed: number;
-      readonly config: TConfig;
-      readonly snapshotTick: number;
-      readonly snapshot: Uint8Array;
-      readonly expectedRootHash: number;
-      readonly branchId?: number;
-      readonly catchupTicks?: readonly RemoteTickEntry<TCmd>[];
-      readonly clockMode?: ClockMode;
-      readonly paused?: boolean;
-    }
-  | {
-      readonly type: 'enqueue';
-      readonly sessionId: number;
-      readonly branchId?: number;
-      readonly command: TCmd;
-    }
-  | {
-      readonly type: 'enqueueBatch';
-      readonly sessionId: number;
-      readonly branchId?: number;
-      readonly commands: readonly TCmd[];
-    }
-  | {
-      readonly type: 'setPaused';
-      readonly sessionId: number;
-      readonly paused: boolean;
-    }
-  | {
-      readonly type: 'stepOnce';
-      readonly sessionId: number;
-    }
-  | {
-      readonly type: 'setClockMode';
-      readonly sessionId: number;
-      readonly clockMode: ClockMode;
-    }
-  | {
-      readonly type: 'remoteTick';
-      readonly sessionId: number;
-      readonly branchId: number;
-      readonly tick: number;
-      readonly commands: readonly TCmd[];
-    }
-  | {
-      readonly type: 'remoteCatchup';
-      readonly sessionId: number;
-      readonly branchId: number;
-      readonly ticks: readonly RemoteTickEntry<TCmd>[];
-    }
-  | {
-      readonly type: 'remoteBranch';
-      readonly sessionId: number;
-      readonly branchId: number;
-      readonly targetTick: number;
-      readonly pause?: boolean;
-    }
-  | {
-      readonly type: 'seek';
-      readonly sessionId: number;
-      readonly targetTick: number;
-      readonly pause?: boolean;
-    }
-  | {
-      readonly type: 'branch';
-      readonly sessionId: number;
-      readonly targetTick: number;
-      readonly pause?: boolean;
-    }
-  | {
-      readonly type: 'exportState';
-      readonly sessionId: number;
-      readonly requestId: number;
-      readonly includeCommands?: boolean;
-    }
-  | {
-      readonly type: 'recycle';
-      readonly sessionId: number;
-      readonly buf: ArrayBuffer;
-    }
-  | {
-      readonly type: 'dispose';
-    };
-
-export type WorkerToHostMessage<
-  TWorldDelta,
-  THud = undefined,
-  TCmd extends BaseSimCommand = BaseSimCommand,
-> =
-  | {
-      readonly type: 'frame';
-      readonly sessionId: number;
-      readonly meta: PackedFrameMeta<TWorldDelta, THud>;
-      readonly unitBuf: ArrayBuffer;
-      readonly telemetry: WorkerTelemetry;
-    }
-  | {
-      readonly type: 'status';
-      readonly sessionId: number;
-      readonly telemetry: WorkerTelemetry;
-    }
-  | ({
-      readonly type: 'exportedState';
-    } & ExportedWorkerState<TCmd>)
-  | {
-      readonly type: 'error';
-      readonly sessionId: number;
-      readonly message: string;
-    };
-
-export interface WorkerTransport<
-  TWorldDelta,
-  THud = undefined,
-  TCmd extends BaseSimCommand = BaseSimCommand,
-> {
-  postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud, TCmd>,
-    transfer?: Transferable[],
-  ): void;
-}
 
 export interface RuntimeTimerHandle {
   readonly id: number;
@@ -359,11 +204,6 @@ export class WorkerRuntime<
           this.handleStepOnce();
           return;
 
-        case 'setClockMode':
-          if (!this.isActiveSession(message.sessionId)) return;
-          this.handleSetClockMode(message.clockMode);
-          return;
-
         case 'remoteTick':
           if (!this.isActiveSession(message.sessionId)) return;
           this.handleRemoteTicks(message.branchId, [
@@ -442,19 +282,7 @@ export class WorkerRuntime<
     this.config = { ...config };
     this.clockMode = clockMode;
     this.paused = paused;
-
-    this.currentTick = 0;
-    this.maxRecordedTick = 0;
-    this.activeUnits = 0;
-    this.nextLocalSeq = 0;
-    this.lastSimMs = 0;
-    this.simEmaMs = 0;
-    this.droppedFrameCount = 0;
-    this.lastSeekTicks = 0;
-    this.lastSeekMs = 0;
-    this.lastPackedWorldVersion = -1;
-    this.lastPackedTerrainVersion = -1;
-    this.pendingFrameFlush = false;
+    this.resetSessionCounters(0);
 
     this.timeline.clear(0);
     this.sim.init(this.seed, this.config);
@@ -509,19 +337,7 @@ export class WorkerRuntime<
     this.config = { ...message.config };
     this.clockMode = message.clockMode ?? 'remote';
     this.paused = message.paused ?? false;
-
-    this.currentTick = snapshotTick;
-    this.maxRecordedTick = snapshotTick;
-    this.activeUnits = 0;
-    this.nextLocalSeq = 0;
-    this.lastSimMs = 0;
-    this.simEmaMs = 0;
-    this.droppedFrameCount = 0;
-    this.lastSeekTicks = 0;
-    this.lastSeekMs = 0;
-    this.lastPackedWorldVersion = -1;
-    this.lastPackedTerrainVersion = -1;
-    this.pendingFrameFlush = false;
+    this.resetSessionCounters(snapshotTick);
 
     this.timeline.hydrateFromSnapshot(
       snapshotTick,
@@ -546,6 +362,21 @@ export class WorkerRuntime<
     this.initialized = true;
     this.emitFrame();
     this.syncLocalLoop();
+  }
+
+  private resetSessionCounters(tick: number): void {
+    this.currentTick = tick;
+    this.maxRecordedTick = tick;
+    this.activeUnits = 0;
+    this.nextLocalSeq = 0;
+    this.lastSimMs = 0;
+    this.simEmaMs = 0;
+    this.droppedFrameCount = 0;
+    this.lastSeekTicks = 0;
+    this.lastSeekMs = 0;
+    this.lastPackedWorldVersion = -1;
+    this.lastPackedTerrainVersion = -1;
+    this.pendingFrameFlush = false;
   }
 
   private allocateBufferPool(maxUnits: number): void {
@@ -578,12 +409,7 @@ export class WorkerRuntime<
     }
 
     // Issuing a new live command while previewing an earlier tick forks the branch cleanly.
-    if (this.currentTick < this.maxRecordedTick) {
-      this.timeline.branchAt(this.currentTick);
-      this.sim.setBranchId?.(this.timeline.branchId);
-      this.maxRecordedTick = this.currentTick;
-      this.lastPackedWorldVersion = -1;
-    }
+    this.forkIfPreviewing();
 
     this.recordLocalCommand(command);
   }
@@ -613,18 +439,22 @@ export class WorkerRuntime<
 
     // Validate and fork once before recording the batch so commands 2..N are not dropped
     // after branchAt() increments timeline.branchId.
-    if (this.currentTick < this.maxRecordedTick) {
-      this.timeline.branchAt(this.currentTick);
-      this.sim.setBranchId?.(this.timeline.branchId);
-      this.maxRecordedTick = this.currentTick;
-      this.lastPackedWorldVersion = -1;
-    }
+    this.forkIfPreviewing();
 
     for (let i = 0; i < commands.length; i++) {
       const cmd = commands[i];
       if (cmd !== undefined) {
         this.recordLocalCommand(cmd);
       }
+    }
+  }
+
+  private forkIfPreviewing(): void {
+    if (this.currentTick < this.maxRecordedTick) {
+      this.timeline.branchAt(this.currentTick);
+      this.sim.setBranchId?.(this.timeline.branchId);
+      this.maxRecordedTick = this.currentTick;
+      this.lastPackedWorldVersion = -1;
     }
   }
 
@@ -658,12 +488,6 @@ export class WorkerRuntime<
     this.clearTimer();
     this.advanceSingleTick();
     this.emitFrame();
-  }
-
-  private handleSetClockMode(mode: ClockMode): void {
-    this.clockMode = mode;
-    this.syncLocalLoop();
-    this.emitStatus();
   }
 
   private handleRemoteTicks(
@@ -760,24 +584,7 @@ export class WorkerRuntime<
       );
     }
 
-    const t0 = this.scheduler.now();
-    const plan = this.timeline.branchAt(rawTargetTick, nextBranchId);
-    const ticksReplayed = this.restoreAndReplayHeadless(
-      plan.baseSnapshot,
-      plan.replayToTick,
-      true,
-    );
-    this.sim.setBranchId?.(plan.branchId);
-
-    this.maxRecordedTick = rawTargetTick;
-    this.lastSeekTicks = ticksReplayed;
-    this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
-    if (pause !== undefined) {
-      this.paused = pause;
-    }
-    this.syncLocalLoop();
-    this.lastPackedWorldVersion = -1;
-    this.emitFrame();
+    this.executeBranchRewind(rawTargetTick, nextBranchId, pause);
   }
 
   private handleSeek(rawTargetTick: number, pause: boolean): void {
@@ -811,9 +618,19 @@ export class WorkerRuntime<
   private handleBranch(rawTargetTick: number, pause: boolean): void {
     this.assertLocalClockForMutation('branch');
     const targetTick = this.clampTick(rawTargetTick);
-    const t0 = this.scheduler.now();
+    this.executeBranchRewind(targetTick, undefined, pause);
+  }
 
-    const plan = this.timeline.branchAt(targetTick);
+  private executeBranchRewind(
+    targetTick: number,
+    explicitBranchId: number | undefined,
+    pause: boolean | undefined,
+  ): void {
+    const t0 = this.scheduler.now();
+    const plan =
+      explicitBranchId !== undefined
+        ? this.timeline.branchAt(targetTick, explicitBranchId)
+        : this.timeline.branchAt(targetTick);
     const ticksReplayed = this.restoreAndReplayHeadless(
       plan.baseSnapshot,
       plan.replayToTick,
@@ -824,7 +641,9 @@ export class WorkerRuntime<
     this.maxRecordedTick = targetTick;
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
-    this.paused = pause;
+    if (pause !== undefined) {
+      this.paused = pause;
+    }
     this.syncLocalLoop();
     this.lastPackedWorldVersion = -1;
     this.emitFrame();

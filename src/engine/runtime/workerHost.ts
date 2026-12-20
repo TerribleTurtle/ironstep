@@ -11,7 +11,7 @@ import type {
   RemoteTickEntry,
   WorkerTelemetry,
   WorkerToHostMessage,
-} from './workerRuntime.ts';
+} from './workerProtocol.ts';
 
 /** Minimal Worker interface satisfied by native Web Worker and test harnesses. */
 export interface WorkerLike<
@@ -128,10 +128,6 @@ export class WorkerHost<
     this.worker.onerror = this.boundOnError;
   }
 
-  public getSessionId(): number {
-    return this.sessionId;
-  }
-
   public isDisposed(): boolean {
     return this.disposed;
   }
@@ -166,25 +162,18 @@ export class WorkerHost<
     config: TConfig,
     options: InitSessionOptions = {},
   ): number {
-    this.assertNotDisposed();
-    this.rejectPendingExports(
-      new Error('WorkerHost session superseded before exportState completed'),
-    );
-    this.sessionId = ((this.sessionId + 1) >>> 0) || 1;
-    this.frontFrame = null;
-    this.telemetry = null;
-    this.lastFrameReceivedMs = this.now();
+    const sessionId = this.beginSession();
 
     const msg: HostToWorkerMessage<TConfig, TCmd> = {
       type: 'init',
-      sessionId: this.sessionId,
+      sessionId,
       seed: seed >>> 0,
       config,
       ...(options.clockMode !== undefined ? { clockMode: options.clockMode } : {}),
       ...(options.paused !== undefined ? { paused: options.paused } : {}),
     };
     this.worker.postMessage(msg);
-    return this.sessionId;
+    return sessionId;
   }
 
   public initFromSnapshot(
@@ -192,19 +181,12 @@ export class WorkerHost<
     config: TConfig,
     options: InitFromSnapshotOptions<TCmd>,
   ): number {
-    this.assertNotDisposed();
-    this.rejectPendingExports(
-      new Error('WorkerHost session superseded before exportState completed'),
-    );
-    this.sessionId = ((this.sessionId + 1) >>> 0) || 1;
-    this.frontFrame = null;
-    this.telemetry = null;
-    this.lastFrameReceivedMs = this.now();
+    const sessionId = this.beginSession();
 
     const snap = options.snapshot;
     const msg: HostToWorkerMessage<TConfig, TCmd> = {
       type: 'loadSnapshot',
-      sessionId: this.sessionId,
+      sessionId,
       seed: seed >>> 0,
       config,
       snapshotTick: options.snapshotTick,
@@ -227,6 +209,18 @@ export class WorkerHost<
     } else {
       this.worker.postMessage(msg);
     }
+    return sessionId;
+  }
+
+  private beginSession(): number {
+    this.assertNotDisposed();
+    this.rejectPendingExports(
+      new Error('WorkerHost session superseded before exportState completed'),
+    );
+    this.sessionId = ((this.sessionId + 1) >>> 0) || 1;
+    this.frontFrame = null;
+    this.telemetry = null;
+    this.lastFrameReceivedMs = this.now();
     return this.sessionId;
   }
 
@@ -265,15 +259,6 @@ export class WorkerHost<
     this.worker.postMessage({
       type: 'stepOnce',
       sessionId: this.sessionId,
-    });
-  }
-
-  public setClockMode(clockMode: ClockMode): void {
-    this.assertNotDisposed();
-    this.worker.postMessage({
-      type: 'setClockMode',
-      sessionId: this.sessionId,
-      clockMode,
     });
   }
 

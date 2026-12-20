@@ -26,13 +26,6 @@ export interface StorageLike {
   setItem(key: string, value: string): void;
 }
 
-export interface AudioParamPort {
-  setValueAtTime(value: number, startTime: number): void;
-  exponentialRampToValueAtTime(value: number, endTime: number): void;
-  setTargetAtTime(target: number, startTime: number, timeConstant: number): void;
-  cancelScheduledValues(cancelTime: number): void;
-}
-
 export interface AudioNoiseBufferPort {
   readonly length: number;
   readonly sampleRate: number;
@@ -351,10 +344,6 @@ export class SoundEngine {
 
   public isMuted(): boolean {
     return this.muted;
-  }
-
-  public isUnlocked(): boolean {
-    return this.unlocked && this.backend !== null && this.backend.state === 'running';
   }
 
   public getBackendState(): 'uninitialized' | 'suspended' | 'running' | 'closed' {
