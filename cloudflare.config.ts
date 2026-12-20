@@ -18,6 +18,7 @@ export default defineConfig({
     name: 'pylonfall',
     compatibilityDate: '2026-12-19',
     entrypoint,
+    domains: ['pylonfall.terribleturtles.dev'],
     assets: {
       notFoundHandling: 'single-page-application',
       runWorkerFirst: ['/api/*', '/sim/*'],

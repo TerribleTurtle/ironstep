@@ -63,7 +63,7 @@ export default defineConfig({
   environments: {
     client: {
       build: {
-        sourcemap: 'hidden',
+        sourcemap: false,
         rolldownOptions: {
           output: {
             codeSplitting: {
@@ -89,7 +89,7 @@ export default defineConfig({
   },
   build: {
     target: 'es2022',
-    sourcemap: 'hidden',
+    sourcemap: false,
   },
   worker: {
     format: 'es',
