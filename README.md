@@ -47,9 +47,9 @@ npm run build:cf                # Cloudflare cf 1.0 Worker + Static Assets + hea
 ## Architecture
 
 ```text
-cloudflare.config.ts  # cf 1.0 typed Worker (pylonfall.terribleturtles.dev) + SQLite RoomDO & LeaderboardDO
-                      # + R2 sim archive + SPA Assets + tuned observability sampling (0.25 logs / 0.05 traces,
-                      # query-string redaction)
+cloudflare.config.ts  # cf 1.0 typed Worker (pylonfall.terribleturtles.dev) + SQLite RoomDO, LeaderboardDO
+                      # & QuotaDO + R2 sim archive + SPA Assets + edge rate limiters (12/min join, 60/min API)
+                      # + ENABLE_LEADERBOARDS parked gate + observability sampling (0.25 logs / 0.05 traces)
 vite.config.ts        # Vite 8 Rolldown client/Worker build (entriesAware pixi split, hidden Worker / disabled
                       # public client sourcemaps, headless sim archive emit hook)
 public/
@@ -63,9 +63,13 @@ scripts/
 └── browser/              # Shared CDP harness (cdpHarness.mjs, pageHelpers.mjs, pixels.mjs) & 4 scenario modules
                           # (desktopScenario, large1440pScenario, coopMultiTabScenario, mobileLandscapeScenario)
 server/
-├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/challenges/*,
-│                     # /api/leaderboards/:challengeId/*, /api/rooms/:roomId/*; strips internal DO RPC error tags)
+├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/rooms/:roomId/*, parked
+│                     # /api/{challenges,leaderboards}/* behind ENABLE_LEADERBOARDS, /api/* 404 seal,
+│                     # Origin/CSRF/Content-Type guards, rate limits, QuotaDO new-room gate, RPC tag strip)
 ├── leaderboardDO.ts  # Per-challenge SQLite Durable Object competitive verifier & leaderboard rankings
+├── quotaDO.ts        # Hibernating SQLite Durable Object daily message-budget circuit breaker
+│                     # (80,000 billed requests/day, 20 new rooms/IP/day; soft-rejects new rooms with 503
+│                     # while letting active matches and reconnects finish uninterrupted)
 ├── roomDO.ts         # Stateful SQLite Durable Object command-relay (2–8 player sizing, indexed/capped
 │                     # spectators, 65,520 B & map-bounds ingress cap, 50 ms active metronome, 0 setAlarm()
 │                     # hibernation, verified Snapshot v7 ledger, paused blueprints, atomic rewind & reset)
@@ -185,3 +189,4 @@ src/
   - [x] Live `v0.2.0` R2 archive freeze (`pylonfall-sim-archive/sim/v0.2.0.js`, `sha256=0e8ed6113e3b`), `pylonfall.terribleturtles.dev` custom domain attachment & production Cloudflare deploy (Wave 5.2e.2)
   - [x] Gameplay rebalance, co-op economy scaling, 4 seed-selected Canyon archetypes, expanded `128×128`/`192×192` playable arenas with 100% Climax reachability, anchored defended + outer Rich Ore pockets, and randomized default seeds & co-op room IDs (`?seed=`/`?room=` preserved) (Wave G1)
   - [x] Live `v0.3.0` R2 archive freeze (`pylonfall-sim-archive/sim/v0.3.0.js`, `sha256=07096e84d14d`) & production Cloudflare deploy (`pylonfall.terribleturtles.dev`)
+  - [x] Edge security & free-tier quota hardening: static no-index/CSP `_headers` & `robots.txt`, parked `/api/{challenges,leaderboards}/*` gate (`ENABLE_LEADERBOARDS: false`), `/api/*` `404` seal, Worker `Origin`/CSRF/`Content-Type` guards, per-IP rate limits (`12/min` join, `60/min` API), and hibernating SQLite `QuotaDO` daily circuit breaker (`80,000` billed requests/day, `20` new rooms/IP/day)
