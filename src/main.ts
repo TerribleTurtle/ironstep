@@ -343,8 +343,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     onPlacementFeedback(feedback) {
       hudRef?.setPlacementFeedback(feedback);
     },
-    onTileInspect(inspection) {
-      hudRef?.setTileInspection(inspection);
+    onTileInspect(inspection, source) {
+      hudRef?.setTileInspection(inspection, source);
     },
     onPlacementRejected() {
       soundEngine.play('invalid');

@@ -41,8 +41,10 @@ import {
   createPreallocatedParticleContainer,
   resolveOpeningPreviewPortalMask,
   resolveTelegraphedPortalMask,
+  shouldReleasePointerHoverSuppression,
   shouldShowPlacementFeedback,
   shouldUploadBuildingsNow,
+  stepKeyboardReticleTile,
 } from './pixiRenderer.ts';
 import {
   BUILDING_THEMES,
@@ -559,5 +561,34 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(shouldShowPlacementFeedback('needs_ore', 'error', false)).toBe(true);
     expect(shouldShowPlacementFeedback('none', 'warn', false)).toBe(true);
     expect(shouldShowPlacementFeedback('none', 'none', false)).toBe(false);
+  });
+
+  it('steps keyboard canvas reticle cleanly within bounds and suppresses pointer hover until real pointermove', () => {
+    // Off-map reticle initializes at Core (40, 40) before stepping
+    expect(stepKeyboardReticleTile(-1, -1, 'ArrowRight', 80, 80)).toEqual({ tx: 41, ty: 40 });
+    expect(stepKeyboardReticleTile(-1, -1, 'ArrowUp', 80, 80)).toEqual({ tx: 40, ty: 39 });
+
+    // Steps inside map bounds
+    expect(stepKeyboardReticleTile(40, 40, 'ArrowLeft', 80, 80)).toEqual({ tx: 39, ty: 40 });
+    expect(stepKeyboardReticleTile(40, 40, 'ArrowDown', 80, 80)).toEqual({ tx: 40, ty: 41 });
+
+    // Clamps cleanly at edges
+    expect(stepKeyboardReticleTile(0, 0, 'ArrowLeft', 80, 80)).toEqual({ tx: 0, ty: 0 });
+    expect(stepKeyboardReticleTile(0, 0, 'ArrowUp', 80, 80)).toEqual({ tx: 0, ty: 0 });
+    expect(stepKeyboardReticleTile(79, 79, 'ArrowRight', 80, 80)).toEqual({ tx: 79, ty: 79 });
+    expect(stepKeyboardReticleTile(79, 79, 'ArrowDown', 80, 80)).toEqual({ tx: 79, ty: 79 });
+
+    // Non-arrow keys and empty maps return null
+    expect(stepKeyboardReticleTile(40, 40, 'KeyD', 80, 80)).toBeNull();
+    expect(stepKeyboardReticleTile(40, 40, 'Enter', 80, 80)).toBeNull();
+    expect(stepKeyboardReticleTile(0, 0, 'ArrowRight', 0, 80)).toBeNull();
+
+    // Pointer hover suppression holds on synthetic/stationary pointermove and releases on real motion
+    expect(shouldReleasePointerHoverSuppression(false, true, 100, 100, 100, 100)).toBe(true);
+    expect(shouldReleasePointerHoverSuppression(true, false, 100, 100, 100, 100)).toBe(true);
+    expect(shouldReleasePointerHoverSuppression(true, true, 100, 100, 100, 100)).toBe(false);
+    expect(shouldReleasePointerHoverSuppression(true, true, 100, 100, 100.2, 100.1)).toBe(false);
+    expect(shouldReleasePointerHoverSuppression(true, true, 100, 100, 101, 100)).toBe(true);
+    expect(shouldReleasePointerHoverSuppression(true, true, 100, 100, 100, 102)).toBe(true);
   });
 });

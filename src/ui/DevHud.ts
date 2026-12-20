@@ -5,6 +5,7 @@ import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
   CanvasToolMode,
   PlacementFeedbackState,
+  TileInspectSource,
 } from '../game/render/pixiRenderer.ts';
 import { JUICE_THEME } from '../game/render/theme.ts';
 import {
@@ -128,6 +129,27 @@ export interface DevHudSnapshot {
   readonly coopState?: RoomClientState;
 }
 
+const INT_FORMATTER = new Intl.NumberFormat();
+
+function formatInt(value: number): string {
+  return INT_FORMATTER.format(Math.trunc(value));
+}
+
+function formatTileInspectionAnnouncement(inspection: TileInspection): string {
+  const parts = [
+    inspection.title,
+    `tile ${inspection.tileX}, ${inspection.tileY}`,
+    inspection.statusLabel,
+  ];
+  if (inspection.hp !== null && inspection.maxHp !== null && inspection.maxHp > 0) {
+    parts.push(`HP ${formatInt(inspection.hp)} of ${formatInt(inspection.maxHp)}`);
+  }
+  if (inspection.resourceNote !== null) {
+    parts.push(inspection.resourceNote);
+  }
+  return parts.join(', ');
+}
+
 function createEl<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className?: string,
@@ -213,10 +235,10 @@ function formatShotsPerSec(fireIntervalTicks: number): string {
 function formatBlueprintSpecs(buildingId: PlaceableBuildingId): string {
   const def = BUILDING_DEFS[buildingId];
   if (buildingId === BUILDING_WALL) {
-    return `HP ${def.maxHp} · Refund +${def.refundCredits} cr`;
+    return `HP ${formatInt(def.maxHp)} · Refund +${formatInt(def.refundCredits)} cr`;
   }
   if (buildingId === BUILDING_PYLON) {
-    return `Relay ${def.relayRangeTiles}t · HP ${def.maxHp} · Refund +${def.refundCredits} cr`;
+    return `Relay ${def.relayRangeTiles}t · HP ${formatInt(def.maxHp)} · Refund +${formatInt(def.refundCredits)} cr`;
   }
   if (buildingId === BUILDING_EXTRACTOR) {
     return `+${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/+${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec} cr/s · Unlimited Ore · Needs Power`;
@@ -224,22 +246,22 @@ function formatBlueprintSpecs(buildingId: PlaceableBuildingId): string {
   const turretDef = getTurretDef(buildingId);
   if (turretDef !== null) {
     const parts = [
-      `DMG ${turretDef.damage}`,
+      `DMG ${formatInt(turretDef.damage)}`,
       formatShotsPerSec(turretDef.fireIntervalTicks),
       `Rng ${turretDef.rangeTiles}t`,
     ];
     if (turretDef.armorPierce > 0) {
-      parts.push(`AP ${turretDef.armorPierce}`);
+      parts.push(`AP ${formatInt(turretDef.armorPierce)}`);
     }
     if (turretDef.splashRadiusQ10 > 0) {
-      parts.push(`Splash ${turretDef.splashMaxTargets}`);
+      parts.push(`Splash ${formatInt(turretDef.splashMaxTargets)}`);
     }
     if (turretDef.chainCount > 0) {
-      parts.push(`Chain ${turretDef.chainCount + 1} Slow`);
+      parts.push(`Chain ${formatInt(turretDef.chainCount + 1)} Slow`);
     }
     return parts.join(' · ');
   }
-  return `HP ${def.maxHp} · Refund +${def.refundCredits} cr`;
+  return `HP ${formatInt(def.maxHp)} · Refund +${formatInt(def.refundCredits)} cr`;
 }
 
 function isPopoverCurrentlyOpen(el: HTMLElement): boolean {
@@ -400,6 +422,8 @@ export class DevHud {
   private readonly inspectorResourceNote: HTMLDivElement;
   private readonly inspectorStats: HTMLDListElement;
   private readonly inspectorDesc: HTMLParagraphElement;
+  private readonly tileLiveRegion: HTMLDivElement;
+  private readonly unaffordableHintEl: HTMLSpanElement;
 
   private readonly fpsVal: HTMLSpanElement;
   private readonly simMsVal: HTMLSpanElement;
@@ -484,7 +508,8 @@ export class DevHud {
   private prevMuted: boolean | null = null;
   private prevShakeEnabled: boolean | null = null;
   private lastPlacementPulseSeq = 0;
-  private placementPulseTimerId: number | null = null;
+  private placementBadgeAnimation: Animation | null = null;
+  private lastAnnouncedInspectKey = '';
   private relayAlertTimerId: number | null = null;
   private disposed = false;
 
@@ -506,6 +531,7 @@ export class DevHud {
 
     const identityGroup = createEl('div', 'pf-identity-group');
     const brand = createEl('h1', 'pf-brand', 'PYLON FALL');
+    brand.setAttribute('translate', 'no');
     this.statePill = createEl('span', 'pf-pill pf-state-pill', 'LIVE');
     this.statePill.dataset['state'] = 'live';
     this.statePill.hidden = true;
@@ -520,6 +546,7 @@ export class DevHud {
       'pf-wave-timer',
       `0:00 / ${formatMatchClock(MATCH_CONFIG.durationTicks)}`,
     );
+    this.waveTimerVal.setAttribute('translate', 'no');
     const initialBurst = WAVE_SPAWN_BURSTS[0];
     this.waveCountdownVal = createEl(
       'span',
@@ -601,6 +628,7 @@ export class DevHud {
     const menuTitle = createEl('h2', 'pf-menu-title', 'Game Menu');
     menuTitle.id = 'pf-menu-title';
     this.menuSeedVal = createEl('span', 'pf-menu-seed', 'Seed —');
+    this.menuSeedVal.setAttribute('translate', 'no');
     menuTitleGroup.append(menuTitle, this.menuSeedVal);
     const menuCloseBtn = createButton('Close', 'pf-btn-sm', 'Close game menu (Esc)');
     menuCloseBtn.setAttribute('popovertarget', 'pf-player-menu');
@@ -656,6 +684,7 @@ export class DevHud {
     this.coopRoomInput.maxLength = 32;
     this.coopRoomInput.autocomplete = 'off';
     this.coopRoomInput.spellcheck = false;
+    this.coopRoomInput.setAttribute('translate', 'no');
 
     this.coopConnectBtn = createButton(
       'Join Co-op',
@@ -793,6 +822,7 @@ export class DevHud {
 
     const devMetricsRow = createEl('div', 'pf-row');
     this.backendPill = createEl('span', 'pf-pill pf-backend-pill', 'INIT');
+    this.backendPill.setAttribute('translate', 'no');
     const devMetrics = createEl('div', 'pf-metrics pf-dev-metrics');
     const fpsM = createMetric('FPS');
     const simM = createMetric('SIM');
@@ -806,9 +836,11 @@ export class DevHud {
     this.simMsVal = simM.value;
     this.tickVal = tickM.value;
     this.branchVal = branchM.value;
+    this.branchVal.setAttribute('translate', 'no');
     this.unitsVal = unitsM.value;
     this.wallsVal = wallsM.value;
     this.hashVal = hashM.value;
+    this.hashVal.setAttribute('translate', 'no');
 
     devMetrics.append(
       fpsM.root,
@@ -831,17 +863,17 @@ export class DevHud {
     this.spawn1kBtn = createButton(
       '+1k',
       undefined,
-      `Spawn ${HUD_CONFIG.spawnBatchSmall.toLocaleString()} mixed enemies around perimeter`,
+      `Spawn ${formatInt(HUD_CONFIG.spawnBatchSmall)} mixed enemies around perimeter`,
     );
     this.spawn5kBtn = createButton(
       '+5k',
       'pf-btn-warn',
-      `Spawn ${HUD_CONFIG.spawnBatchMedium.toLocaleString()} mixed enemies around perimeter`,
+      `Spawn ${formatInt(HUD_CONFIG.spawnBatchMedium)} mixed enemies around perimeter`,
     );
     this.spawn10kBtn = createButton(
       '+10k',
       'pf-btn-warn',
-      `Spawn ${HUD_CONFIG.spawnBatchLarge.toLocaleString()} mixed enemies around perimeter`,
+      `Spawn ${formatInt(HUD_CONFIG.spawnBatchLarge)} mixed enemies around perimeter`,
     );
     this.clearUnitsBtn = createButton('Clear', 'pf-btn-danger', 'Clear all active enemies');
     spawnGroup.append(this.spawn1kBtn, this.spawn5kBtn, this.spawn10kBtn, this.clearUnitsBtn);
@@ -980,7 +1012,7 @@ export class DevHud {
         createBuildingIconSvg(BUILDING_CORE, 20),
         'Core HQ',
         `${BUILDING_DEFS[BUILDING_CORE].relayRangeTiles}-Tile Power`,
-        'Central power origin (5,000 HP). Hold for 5:00 to win.',
+        `Central power origin (${formatInt(BUILDING_DEFS[BUILDING_CORE].maxHp)} HP). Hold for 5:00 to win.`,
       ),
     );
 
@@ -1049,6 +1081,7 @@ export class DevHud {
     const inspTitleRow = createEl('div', 'pf-inspector-title-row');
     this.inspectorTitle = createEl('h2', 'pf-inspector-title', '');
     this.inspectorCoords = createEl('span', 'pf-inspector-coords', '');
+    this.inspectorCoords.setAttribute('translate', 'no');
     inspTitleRow.append(this.inspectorTitle, this.inspectorCoords);
     this.inspectorSubtitle = createEl('p', 'pf-inspector-subtitle', '');
     inspTitles.append(inspTitleRow, this.inspectorSubtitle);
@@ -1090,7 +1123,19 @@ export class DevHud {
     this.placementBadge.setAttribute('aria-atomic', 'true');
     this.placementBadge.dataset['visible'] = 'false';
     this.placementBadge.dataset['tone'] = 'error';
-    this.placementBadge.dataset['pulse'] = 'false';
+
+    this.tileLiveRegion = createEl('div', 'pf-sr-only');
+    this.tileLiveRegion.id = 'pf-tile-live';
+    this.tileLiveRegion.setAttribute('role', 'status');
+    this.tileLiveRegion.setAttribute('aria-live', 'polite');
+    this.tileLiveRegion.setAttribute('aria-atomic', 'true');
+
+    this.unaffordableHintEl = createEl(
+      'span',
+      'pf-sr-only',
+      'Insufficient credits to place now',
+    );
+    this.unaffordableHintEl.id = 'pf-unaffordable-hint';
 
     const hotbarDock = createEl('section', 'pf-panel pf-tactical-rail pf-hotbar-dock');
     hotbarDock.setAttribute('aria-label', 'Build deck');
@@ -1178,7 +1223,7 @@ export class DevHud {
       const metaRow = createEl('span', 'pf-hotbar-meta');
       metaRow.append(
         createEl('span', 'pf-hotbar-role', roleMeta.shortRole),
-        createEl('span', 'pf-hotbar-cost', `${def.buildCost} cr`),
+        createEl('span', 'pf-hotbar-cost', `${formatInt(def.buildCost)} cr`),
       );
 
       btn.append(topRow, metaRow);
@@ -1244,7 +1289,9 @@ export class DevHud {
     const controlsTitle = createEl('h2', 'pf-controls-title', 'Controls');
     const controlsList = createEl('dl', 'pf-controls-list');
     const controlRows: ReadonlyArray<readonly [string, string]> = [
-      ['WASD / Arrows', 'Pan camera'],
+      ['WASD', 'Pan camera'],
+      ['Canvas + Arrows', 'Move tile reticle'],
+      ['Enter / Del', 'Place / erase at reticle'],
       ['Scroll / Pinch', 'Zoom at cursor'],
       ['1–8', 'Select structure'],
       ['LMB / Drag', 'Place / paint'],
@@ -1262,7 +1309,9 @@ export class DevHud {
       if (pair === undefined) continue;
       const row = createEl('div', 'pf-controls-row');
       const dt = createEl('dt', 'pf-controls-key');
-      dt.appendChild(createEl('kbd', 'pf-kbd', pair[0]));
+      const kbd = createEl('kbd', 'pf-kbd', pair[0]);
+      kbd.setAttribute('translate', 'no');
+      dt.appendChild(kbd);
       const dd = createEl('dd', 'pf-controls-desc', pair[1]);
       row.append(dt, dd);
       controlsList.appendChild(row);
@@ -1314,6 +1363,7 @@ export class DevHud {
     this.matchPeakIncomeVal = peakIncomeStat.value;
     this.matchLostVal = lostStat.value;
     this.matchSeedVal = seedStat.value;
+    this.matchSeedVal.setAttribute('translate', 'no');
     statsList.append(
       timeStat.row,
       waveStat.row,
@@ -1375,6 +1425,8 @@ export class DevHud {
       this.legendDrawer,
       this.inspectorCard,
       bottomStack,
+      this.tileLiveRegion,
+      this.unaffordableHintEl,
       controlsPopover,
       this.matchDialog,
     );
@@ -1545,10 +1597,17 @@ export class DevHud {
     this.errorBanner.dataset['visible'] = 'true';
   }
 
-  public setTileInspection(inspection: TileInspection | null): void {
+  public setTileInspection(
+    inspection: TileInspection | null,
+    source: TileInspectSource = 'pointer',
+  ): void {
     if (this.disposed) return;
     if (inspection === null || this.matchDialog.open) {
       setDataIfChanged(this.inspectorCard, 'visible', 'false');
+      if (inspection === null) {
+        this.lastAnnouncedInspectKey = '';
+        setTextIfChanged(this.tileLiveRegion, '');
+      }
       return;
     }
 
@@ -1571,7 +1630,7 @@ export class DevHud {
       const ratio = Math.max(0, Math.min(1, inspection.hp / inspection.maxHp));
       setTextIfChanged(
         this.inspectorHpText,
-        `${inspection.hp.toLocaleString()} / ${inspection.maxHp.toLocaleString()}`,
+        `${formatInt(inspection.hp)} / ${formatInt(inspection.maxHp)}`,
       );
       this.inspectorHpFill.style.transform = `scaleX(${ratio.toFixed(3)})`;
       const hpTone =
@@ -1605,14 +1664,28 @@ export class DevHud {
 
     setTextIfChanged(this.inspectorDesc, inspection.description);
     setDataIfChanged(this.inspectorCard, 'visible', 'true');
+
+    if (source === 'keyboard') {
+      const announceKey = `${inspection.tileX}|${inspection.tileY}|${inspection.subjectKind}|${inspection.buildingId}|${inspection.tileId}|${inspection.statusLabel}`;
+      if (announceKey !== this.lastAnnouncedInspectKey) {
+        this.lastAnnouncedInspectKey = announceKey;
+        setTextIfChanged(
+          this.tileLiveRegion,
+          formatTileInspectionAnnouncement(inspection),
+        );
+      }
+    }
   }
 
   public setPlacementFeedback(feedback: PlacementFeedbackState | null): void {
     if (this.disposed) return;
     if (feedback === null || feedback.message.length === 0 || this.matchDialog.open) {
       setDataIfChanged(this.placementBadge, 'visible', 'false');
-      setDataIfChanged(this.placementBadge, 'pulse', 'false');
       setTextIfChanged(this.placementBadge, '');
+      if (this.placementBadgeAnimation !== null) {
+        this.placementBadgeAnimation.cancel();
+        this.placementBadgeAnimation = null;
+      }
       return;
     }
     setTextIfChanged(this.placementBadge, feedback.message);
@@ -1621,20 +1694,23 @@ export class DevHud {
 
     if (feedback.pulseSeq !== this.lastPlacementPulseSeq) {
       this.lastPlacementPulseSeq = feedback.pulseSeq;
-      if (this.placementPulseTimerId !== null) {
-        window.clearTimeout(this.placementPulseTimerId);
-        this.placementPulseTimerId = null;
+      const reducedMotion =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (!reducedMotion && typeof this.placementBadge.animate === 'function') {
+        this.placementBadgeAnimation?.cancel();
+        this.placementBadgeAnimation = this.placementBadge.animate(
+          [
+            { transform: 'scale(1)' },
+            { transform: 'scale(1.06)', offset: 0.35 },
+            { transform: 'scale(1)' },
+          ],
+          {
+            duration: 240,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+          },
+        );
       }
-      this.placementBadge.dataset['pulse'] = 'false';
-      // Restart CSS pulse cleanly on repeated rejected clicks
-      void this.placementBadge.offsetWidth;
-      this.placementBadge.dataset['pulse'] = 'true';
-      this.placementPulseTimerId = window.setTimeout(() => {
-        this.placementPulseTimerId = null;
-        if (!this.disposed) {
-          this.placementBadge.dataset['pulse'] = 'false';
-        }
-      }, 280);
     }
   }
 
@@ -1773,14 +1849,14 @@ export class DevHud {
       snapshot.unpoweredBuildings;
     const powerSuffix =
       snapshot.drainingBuildings > 0
-        ? ` (${snapshot.drainingBuildings} drain)`
+        ? ` (${formatInt(snapshot.drainingBuildings)} drain)`
         : snapshot.unpoweredBuildings > 0
-          ? ` (${snapshot.unpoweredBuildings} off)`
+          ? ` (${formatInt(snapshot.unpoweredBuildings)} off)`
           : '';
     const gridText =
       totalPowerNodes === 0
         ? 'Ready'
-        : `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`;
+        : `${formatInt(snapshot.poweredBuildings)}/${formatInt(totalPowerNodes)}${powerSuffix}`;
     const gridTone =
       snapshot.unpoweredBuildings > 0
         ? 'danger'
@@ -1790,17 +1866,20 @@ export class DevHud {
 
     setTextIfChanged(
       this.creditsVal,
-      `${snapshot.credits} (+${snapshot.incomePerSec}/s)`,
+      `${formatInt(snapshot.credits)} (+${formatInt(snapshot.incomePerSec)}/s)`,
     );
     setTextIfChanged(this.gridVal, gridText);
     setDataIfChanged(this.gridVal, 'tone', gridTone);
-    setTextIfChanged(this.coreVal, `${snapshot.coreHp}/${snapshot.coreMaxHp}`);
+    setTextIfChanged(
+      this.coreVal,
+      `${formatInt(snapshot.coreHp)}/${formatInt(snapshot.coreMaxHp)}`,
+    );
     const coreCritical =
       snapshot.coreMaxHp > 0 &&
       snapshot.coreHp * HUD_CONFIG.progressScalePct <=
         snapshot.coreMaxHp * HUD_CONFIG.coreCriticalPct;
     setDataIfChanged(this.coreVal, 'critical', coreCritical ? 'true' : 'false');
-    setTextIfChanged(this.killsVal, `${snapshot.totalKilled}`);
+    setTextIfChanged(this.killsVal, formatInt(snapshot.totalKilled));
 
     // Dynamic action button label ("Start (Space)" <-> "Pause" <-> "Play (Space)") without contradictory aria-pressed
     const nextPauseBtnMode: 'ready' | 'paused' | 'live' = isReadyGate
@@ -1863,12 +1942,16 @@ export class DevHud {
         const pressed =
           snapshot.activeTool === 'place' &&
           snapshot.selectedBuildingId === entry.id;
+        const affordable = snapshot.credits >= entry.cost;
         setAttrIfChanged(entry.btn, 'aria-pressed', pressed ? 'true' : 'false');
-        setDataIfChanged(
-          entry.btn,
-          'affordable',
-          snapshot.credits >= entry.cost ? 'true' : 'false',
-        );
+        setDataIfChanged(entry.btn, 'affordable', affordable ? 'true' : 'false');
+        if (affordable) {
+          if (entry.btn.hasAttribute('aria-describedby')) {
+            entry.btn.removeAttribute('aria-describedby');
+          }
+        } else {
+          setAttrIfChanged(entry.btn, 'aria-describedby', 'pf-unaffordable-hint');
+        }
       }
       setAttrIfChanged(
         this.eraseToolBtn,
@@ -2015,7 +2098,7 @@ export class DevHud {
     setTextIfChanged(this.blueprintNameEl, `${def.hotkey}: ${def.label}`);
     setTextIfChanged(
       this.blueprintCostEl,
-      affordable ? `${def.buildCost} cr` : `Need ${def.buildCost} cr`,
+      affordable ? `${formatInt(def.buildCost)} cr` : `Need ${formatInt(def.buildCost)} cr`,
     );
     setDataIfChanged(this.blueprintCostEl, 'mode', 'build');
     setDataIfChanged(this.blueprintCostEl, 'affordable', affordable ? 'true' : 'false');
@@ -2082,13 +2165,13 @@ export class DevHud {
 
       let statusText = 'Offline · Solo 20Hz Clock';
       if (coop.phase === 'connecting') {
-        statusText = `Connecting to "${coop.roomId ?? ''}"…`;
+        statusText = `Connecting to “${coop.roomId ?? ''}”…`;
       } else if (isCoopConnected) {
         const roleLabel =
           coop.role === 'spectator'
             ? 'Spectator'
             : `Slot #${coop.slot} (${coop.role ?? 'player'})`;
-        statusText = `Room "${coop.roomId ?? ''}" · ${roleLabel} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online`;
+        statusText = `Room “${coop.roomId ?? ''}” · ${roleLabel} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online`;
       } else if (coop.phase === 'error') {
         statusText = coop.lastError ?? 'Co-op connection error';
       }
@@ -2135,17 +2218,20 @@ export class DevHud {
     const branchId = tel?.branchId ?? 0;
     const isRewound = tick < maxTick;
 
-    setTextIfChanged(this.fpsVal, `${Math.round(snapshot.fps)}`);
+    setTextIfChanged(this.fpsVal, formatInt(Math.round(snapshot.fps)));
     setTextIfChanged(
       this.simMsVal,
       tel !== null ? `${tel.simEmaMs.toFixed(1)} ms` : '0.0 ms',
     );
-    setTextIfChanged(this.tickVal, `${tick}`);
+    setTextIfChanged(this.tickVal, formatInt(tick));
     setTextIfChanged(this.branchVal, `#${branchId}`);
-    setTextIfChanged(this.unitsVal, `${tel?.activeUnits ?? 0} / ${snapshot.maxUnits}`);
+    setTextIfChanged(
+      this.unitsVal,
+      `${formatInt(tel?.activeUnits ?? 0)} / ${formatInt(snapshot.maxUnits)}`,
+    );
     setTextIfChanged(
       this.wallsVal,
-      `${snapshot.wallsBuilt} (-${snapshot.wallsDestroyed})`,
+      `${formatInt(snapshot.wallsBuilt)} (-${formatInt(snapshot.wallsDestroyed)})`,
     );
     setTextIfChanged(
       this.hashVal,
@@ -2195,22 +2281,22 @@ export class DevHud {
     setAttrIfChanged(
       this.scrubber,
       'aria-valuetext',
-      `Tick ${tick} of ${effectiveMax}, Branch ${branchId}`,
+      `Tick ${formatInt(tick)} of ${formatInt(effectiveMax)}, Branch ${branchId}`,
     );
     this.syncSliderCssVars();
 
     setTextIfChanged(
       this.timelineReadout,
-      `Tick ${tick} / ${effectiveMax} · Branch #${branchId} · Seed ${snapshot.seed}`,
+      `Tick ${formatInt(tick)} / ${formatInt(effectiveMax)} · Branch #${branchId} · Seed ${snapshot.seed}`,
     );
     if (tel !== null) {
       const seekSummary =
         tel.lastSeekTicks > 0
-          ? ` · Last seek: ${tel.lastSeekTicks}t in ${tel.lastSeekMs.toFixed(1)} ms`
+          ? ` · Last seek: ${formatInt(tel.lastSeekTicks)}t in ${tel.lastSeekMs.toFixed(1)} ms`
           : '';
       setTextIfChanged(
         this.seekInfoReadout,
-        `Snapshots: ${tel.snapshotCount} · Pool free: ${tel.freeBufferCount}/3${seekSummary}`,
+        `Snapshots: ${formatInt(tel.snapshotCount)} · Pool free: ${tel.freeBufferCount}/3${seekSummary}`,
       );
     }
 
@@ -2244,9 +2330,9 @@ export class DevHud {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    if (this.placementPulseTimerId !== null) {
-      window.clearTimeout(this.placementPulseTimerId);
-      this.placementPulseTimerId = null;
+    if (this.placementBadgeAnimation !== null) {
+      this.placementBadgeAnimation.cancel();
+      this.placementBadgeAnimation = null;
     }
     if (this.relayAlertTimerId !== null) {
       window.clearTimeout(this.relayAlertTimerId);
@@ -2285,10 +2371,10 @@ export class DevHud {
 
     this.matchTimeVal.textContent = `${formatMatchClock(displayTick)} / ${formatMatchClock(durationTicks)}`;
     this.matchWaveVal.textContent = `${snapshot.wave} / ${snapshot.waveCount} (${phaseLabel})`;
-    this.matchCoreHpVal.textContent = `${snapshot.coreHp}/${snapshot.coreMaxHp} (-${snapshot.coreDamageTaken} dmg)`;
-    this.matchKillsVal.textContent = String(snapshot.totalKilled);
-    this.matchPeakIncomeVal.textContent = `+${snapshot.peakIncomePerSec}/s`;
-    this.matchLostVal.textContent = `${snapshot.buildingsDestroyed} / ${snapshot.pylonsLost}`;
+    this.matchCoreHpVal.textContent = `${formatInt(snapshot.coreHp)}/${formatInt(snapshot.coreMaxHp)} (-${formatInt(snapshot.coreDamageTaken)} dmg)`;
+    this.matchKillsVal.textContent = formatInt(snapshot.totalKilled);
+    this.matchPeakIncomeVal.textContent = `+${formatInt(snapshot.peakIncomePerSec)}/s`;
+    this.matchLostVal.textContent = `${formatInt(snapshot.buildingsDestroyed)} / ${formatInt(snapshot.pylonsLost)}`;
     this.matchSeedVal.textContent = String(snapshot.seed);
     const isRemote = snapshot.telemetry?.clockMode === 'remote';
     const canRemoteRewind =

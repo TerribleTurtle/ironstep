@@ -522,10 +522,16 @@ async function readHudSafeFrame(cdp, width, height) {
   );
 }
 
+function parseFormattedInt(raw) {
+  const cleaned = String(raw ?? '0').replace(/[^0-9-]/g, '');
+  return Number.parseInt(cleaned, 10) || 0;
+}
+
 async function readHud(cdp) {
   return await evalJs(
     cdp,
     `(() => {
+      const parseFmtInt = (raw) => Number.parseInt(String(raw ?? '0').replace(/[^0-9-]/g, ''), 10) || 0;
       const map = {};
       for (const m of document.querySelectorAll('.pf-metric')) {
         const label = m.querySelector('.pf-metric-label')?.textContent?.trim() ?? '';
@@ -648,6 +654,64 @@ async function readHud(cdp) {
         return txt.startsWith('Pause') || txt.startsWith('Play (') || txt.startsWith('Start (');
       });
       const pauseHasAriaPressed = pauseBtn ? pauseBtn.hasAttribute('aria-pressed') : false;
+      const themeColor =
+        document.querySelector('meta[name="theme-color"]')?.getAttribute('content') ?? '';
+      const brandTranslate =
+        document.querySelector('h1.pf-brand')?.getAttribute('translate') ?? '';
+      const stageCanvas = document.querySelector('.pf-stage canvas');
+      const canvasTabIndex = stageCanvas instanceof HTMLCanvasElement ? stageCanvas.tabIndex : -1;
+      const canvasRole = stageCanvas?.getAttribute('role') ?? '';
+      const tileLiveEl = document.getElementById('pf-tile-live');
+      const tileLiveText = tileLiveEl?.textContent?.trim() ?? '';
+      const tileLiveAttr = tileLiveEl?.getAttribute('aria-live') ?? '';
+      const inspectorTitleText =
+        document.querySelector('.pf-inspector-title')?.textContent?.trim() ?? '';
+      const unaffordableHintExists = document.getElementById('pf-unaffordable-hint') !== null;
+      const buildBtns = Array.from(
+        document.querySelectorAll('.pf-hotbar-toolbar button[data-building-id]'),
+      );
+      let buildButtonAriaOk = buildBtns.length > 0;
+      let unaffordableButtonCount = 0;
+      for (const b of buildBtns) {
+        const aff = b.getAttribute('data-affordable');
+        const desc = b.getAttribute('aria-describedby') ?? '';
+        if (aff === 'false') {
+          unaffordableButtonCount++;
+          if (desc !== 'pf-unaffordable-hint') {
+            buildButtonAriaOk = false;
+          }
+        } else if (desc === 'pf-unaffordable-hint') {
+          buildButtonAriaOk = false;
+        }
+      }
+      let minVisibleFontPx = Infinity;
+      let minVisibleFontSample = '';
+      for (const el of document.querySelectorAll('body *')) {
+        if (!(el instanceof HTMLElement)) continue;
+        const style = getComputedStyle(el);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.opacity === '0'
+        ) {
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        let hasDirectText = false;
+        for (const node of el.childNodes) {
+          if (node.nodeType === Node.TEXT_NODE && (node.textContent ?? '').trim().length > 0) {
+            hasDirectText = true;
+            break;
+          }
+        }
+        if (!hasDirectText) continue;
+        const fs = Number.parseFloat(style.fontSize);
+        if (Number.isFinite(fs) && fs < minVisibleFontPx) {
+          minVisibleFontPx = fs;
+          minVisibleFontSample = el.tagName + '.' + el.className + ':' + fs + 'px';
+        }
+      }
       return {
         backend,
         state,
@@ -661,14 +725,15 @@ async function readHud(cdp) {
         blueprintSpecName,
         blueprintSpecText,
         h1Count,
-        tick: Number.parseInt(map['TICK'] ?? '0', 10) || 0,
+        tick: parseFmtInt(map['TICK']),
         branch: map['BRANCH'] ?? '',
         units: map['UNITS'] ?? '',
-        credits: Number.parseInt((map['CREDITS'] ?? '0').split(' ')[0], 10) || 0,
+        coreText: map['CORE'] ?? '',
+        credits: parseFmtInt((map['CREDITS'] ?? '0').split(' ')[0]),
         grid: map['GRID'] ?? '',
-        walls: Number.parseInt((map['WALLS'] ?? '0').split(' ')[0], 10) || 0,
-        kills: Number.parseInt((map['KILLS'] ?? '0').split(' ')[0], 10) || 0,
-        fps: Number.parseInt(map['FPS'] ?? '0', 10) || 0,
+        walls: parseFmtInt((map['WALLS'] ?? '0').split(' ')[0]),
+        kills: parseFmtInt((map['KILLS'] ?? '0').split(' ')[0]),
+        fps: parseFmtInt(map['FPS']),
         errorBanner: errText,
         waveBadge,
         waveTimer,
@@ -681,6 +746,7 @@ async function readHud(cdp) {
         legendRect,
         inspectorVisible,
         inspectorRect,
+        inspectorTitleText,
         pressedHotbarCount,
         placementBadgeVisible,
         placementBadgeTone,
@@ -702,6 +768,17 @@ async function readHud(cdp) {
         devSeed,
         hasMainLandmark,
         pauseHasAriaPressed,
+        themeColor,
+        brandTranslate,
+        canvasTabIndex,
+        canvasRole,
+        tileLiveText,
+        tileLiveAttr,
+        unaffordableHintExists,
+        buildButtonAriaOk,
+        unaffordableButtonCount,
+        minVisibleFontPx,
+        minVisibleFontSample,
       };
     })()`,
   );
@@ -1125,6 +1202,26 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     !initialHud.mutePressed && initialHud.shakePressed,
     `Expected default Mute=false & Shake=true toggles on startup, got mute=${initialHud.mutePressed} shake=${initialHud.shakePressed}`,
   );
+  check(
+    initialHud.themeColor.toLowerCase() === '#0a0d12' && initialHud.brandTranslate === 'no',
+    `Expected <meta name="theme-color" content="#0a0d12"> and translate="no" on brand, got theme="${initialHud.themeColor}" translate="${initialHud.brandTranslate}"`,
+  );
+  check(
+    initialHud.canvasTabIndex === 0 && initialHud.canvasRole === 'application',
+    `Expected focusable canvas (tabIndex=0, role="application"), got tabIndex=${initialHud.canvasTabIndex} role="${initialHud.canvasRole}"`,
+  );
+  check(
+    initialHud.unaffordableHintExists && initialHud.buildButtonAriaOk,
+    `Expected ARIA affordability wiring on build buttons (hintExists=${initialHud.unaffordableHintExists}, ariaOk=${initialHud.buildButtonAriaOk})`,
+  );
+  check(
+    initialHud.minVisibleFontPx >= 11.99,
+    `Expected live-DOM text floor >=12px, found ${initialHud.minVisibleFontPx}px (${initialHud.minVisibleFontSample})`,
+  );
+  check(
+    initialHud.coreText.includes(',') || initialHud.coreText === '5000/5000',
+    `Expected Intl.NumberFormat formatted CORE counter, got "${initialHud.coreText}"`,
+  );
 
   // 1c. Verify live Player Menu popover (decoupled from Dev Drawer), Shake toggle & Web Audio digital signal probe
   await setMenuPopover(cdp, true);
@@ -1297,7 +1394,7 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   const spawnWaitDeadline = Date.now() + 5000;
   while (Date.now() < spawnWaitDeadline) {
     const h = await readHud(cdp);
-    const activeCount = Number.parseInt((h.units ?? '0').split('/')[0].trim(), 10) || 0;
+    const activeCount = parseFormattedInt((h.units ?? '0').split('/')[0]);
     if (activeCount >= 500) break;
     await new Promise((r) => setTimeout(r, 60));
   }
@@ -1578,6 +1675,112 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     buttons: 0,
   });
   await clickButtonByPrefix(cdp, '1: Wall');
+  await waitFrames(cdp, 2);
+
+  // 4c. Keyboard canvas reticle: focusable canvas, Arrow steps without panning,
+  //     WASD pan suppresses refreshHoverFromLastPointer, Enter places, Delete erases, aria-live="polite"
+  // Keep Dev Drawer open during stepTicks so trusted menu clicks don't blur the focused canvas mid-check.
+  await setDevDrawer(cdp, true);
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: 16,
+    y: 16,
+    button: 'none',
+    buttons: 0,
+  });
+  await evalJs(
+    cdp,
+    `(() => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      const c = document.querySelector('.pf-stage canvas');
+      if (c instanceof HTMLCanvasElement) c.focus();
+    })()`,
+  );
+  await waitFrames(cdp, 3);
+  const kbdFocusHud = await readHud(cdp);
+  check(
+    kbdFocusHud.tileLiveAttr === 'polite' && kbdFocusHud.tileLiveText.includes('Core HQ'),
+    `Expected canvas focus to announce Core HQ via aria-live="polite", got live="${kbdFocusHud.tileLiveAttr}" text="${kbdFocusHud.tileLiveText}"`,
+  );
+  for (let step = 0; step < 4; step++) {
+    await pressKey(cdp, 'ArrowRight', 'ArrowRight', 39);
+  }
+  await waitFrames(cdp, 3);
+  const kbdStepHud = await readHud(cdp);
+  const kbdStepPng = await capturePng(cdp);
+  const coreAfterArrow = countPixelsNearCss(
+    kbdStepPng,
+    safeFrame.coreX,
+    safeFrame.coreY,
+    width,
+    height,
+    6,
+    isCoreCyan,
+  );
+  check(
+    kbdStepHud.tileLiveText.includes('tile 44, 40'),
+    `Expected 4x ArrowRight to step keyboard reticle to tile 44, 40, got "${kbdStepHud.tileLiveText}"`,
+  );
+  check(
+    coreAfterArrow.matches >= 4,
+    `Expected ArrowRight on focused canvas NOT to pan camera (Core cyan px at center=${coreAfterArrow.matches})`,
+  );
+  // WASD pan while keyboard reticle is active must keep refreshHoverFromLastPointer suppressed
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    code: 'KeyD',
+    key: 'd',
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    code: 'KeyD',
+    key: 'd',
+  });
+  await waitFrames(cdp, 3);
+  const kbdAfterWasdHud = await readHud(cdp);
+  check(
+    kbdAfterWasdHud.tileLiveText.includes('tile 44, 40'),
+    `Expected WASD pan to suppress refreshHoverFromLastPointer and keep reticle at tile 44, 40, got "${kbdAfterWasdHud.tileLiveText}"`,
+  );
+  await pressKey(cdp, 'c', 'KeyC', 67);
+  await waitFrames(cdp, 3);
+  await pressKey(cdp, 'Enter', 'Enter', 13);
+  await stepTicks(cdp, 2);
+  const kbdPlacedHud = await readHud(cdp);
+  check(
+    kbdPlacedHud.tileLiveText.includes('Wall') && kbdPlacedHud.tileLiveText.includes('tile 44, 40'),
+    `Expected Enter at keyboard reticle to place Wall at tile 44, 40, got "${kbdPlacedHud.tileLiveText}"`,
+  );
+  await pressKey(cdp, 'Delete', 'Delete', 46);
+  await stepTicks(cdp, 2);
+  const kbdErasedHud = await readHud(cdp);
+  check(
+    !kbdErasedHud.tileLiveText.includes('Wall') && kbdErasedHud.tileLiveText.includes('tile 44, 40'),
+    `Expected Delete at keyboard reticle to erase Wall at tile 44, 40, got "${kbdErasedHud.tileLiveText}"`,
+  );
+  await setDevDrawer(cdp, false);
+  // Real pointermove restores pointer hover cleanly
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: safeFrame.coreX,
+    y: safeFrame.coreY,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 3);
+  const restoredPointerHud = await readHud(cdp);
+  check(
+    restoredPointerHud.inspectorTitleText === 'Core HQ',
+    `Expected real pointermove over Core to restore pointer hover inspection, got "${restoredPointerHud.inspectorTitleText}"`,
+  );
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: 16,
+    y: 16,
+    button: 'none',
+    buttons: 0,
+  });
   await waitFrames(cdp, 2);
 
   // 5. Relay Pylon power-link visual + Zoom-under-cursor anchor + WASD pan + Rewind/Branch visual truth
@@ -1987,6 +2190,40 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
         newSeedHud.devSeed.length > 0 && newSeedHud.devSeed !== originalSeed,
         `Expected Menu New Seed to generate a fresh seed differing from "${originalSeed}", got "${newSeedHud.devSeed}"`,
       );
+
+      // Verify live ARIA affordability transition when spending credits below blueprint costs
+      await setDevDrawer(cdp, true);
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: 16,
+        y: 16,
+        button: 'none',
+        buttons: 0,
+      });
+      await clickButtonByPrefix(cdp, '7: Laser');
+      await evalJs(
+        cdp,
+        `(() => {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+          const c = document.querySelector('.pf-stage canvas');
+          if (c instanceof HTMLCanvasElement) c.focus();
+        })()`,
+      );
+      await waitFrames(cdp, 2);
+      await pressKey(cdp, 'ArrowRight', 'ArrowRight', 39);
+      for (let k = 0; k < 4; k++) {
+        await pressKey(cdp, 'ArrowRight', 'ArrowRight', 39);
+        await pressKey(cdp, 'Enter', 'Enter', 13);
+      }
+      await stepTicks(cdp, 3);
+      await ensurePaused(cdp);
+      await setDevDrawer(cdp, false);
+      const lowCreditHud = await readHud(cdp);
+      check(
+        lowCreditHud.unaffordableButtonCount >= 1 && lowCreditHud.buildButtonAriaOk,
+        `Expected unaffordable build buttons to expose aria-describedby="pf-unaffordable-hint" when credits=${lowCreditHud.credits}, got unaffordable=${lowCreditHud.unaffordableButtonCount} ariaOk=${lowCreditHud.buildButtonAriaOk}`,
+      );
+      await clickButtonByPrefix(cdp, '1: Wall');
 
       // Verify JSHeapUsedSize does not regress unboundedly across full match restart cycles
       const heapAfterRestart = await readJsHeapUsedBytes(cdp);

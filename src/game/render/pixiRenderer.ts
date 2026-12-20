@@ -111,6 +111,7 @@ export { TILE_PX };
 
 export type PaintToolMode = 'place' | 'remove';
 export type CanvasToolMode = 'inspect' | PaintToolMode;
+export type TileInspectSource = 'pointer' | 'keyboard';
 
 const OPENING_PREVIEW_STYLE = {
   ringColor: 0xf5b731,
@@ -173,7 +174,10 @@ export interface PixiRendererCallbacks {
   readonly onTogglePause?: () => void;
   readonly onCenterCamera?: () => void;
   readonly onHoverTileChange?: (tileX: number, tileY: number) => void;
-  readonly onTileInspect?: (inspection: TileInspection | null) => void;
+  readonly onTileInspect?: (
+    inspection: TileInspection | null,
+    source?: TileInspectSource,
+  ) => void;
   readonly onSelectionChange?: (tool: CanvasToolMode, buildingId: PlaceableBuildingId) => void;
   readonly onPlacementFeedback?: (feedback: PlacementFeedbackState | null) => void;
   readonly onPlacementRejected?: () => void;
@@ -348,6 +352,56 @@ export function computeCoreHpBarLayout(
     coreTop,
     coreWidth,
   };
+}
+
+/**
+ * Pure keyboard reticle stepping helper (clamped to map bounds).
+ * Initializes off-map reticles at the Core center before stepping.
+ */
+export function stepKeyboardReticleTile(
+  currentX: number,
+  currentY: number,
+  keyCode: string,
+  mapWidth: number,
+  mapHeight: number,
+): { readonly tx: number; readonly ty: number } | null {
+  if (mapWidth <= 0 || mapHeight <= 0) {
+    return null;
+  }
+  let dx = 0;
+  let dy = 0;
+  if (keyCode === 'ArrowUp') dy = -1;
+  else if (keyCode === 'ArrowDown') dy = 1;
+  else if (keyCode === 'ArrowLeft') dx = -1;
+  else if (keyCode === 'ArrowRight') dx = 1;
+  else return null;
+
+  const baseX = currentX >= 0 && currentX < mapWidth ? currentX : mapWidth >> 1;
+  const baseY = currentY >= 0 && currentY < mapHeight ? currentY : mapHeight >> 1;
+  const tx = Math.max(0, Math.min(mapWidth - 1, baseX + dx));
+  const ty = Math.max(0, Math.min(mapHeight - 1, baseY + dy));
+  return { tx, ty };
+}
+
+/**
+ * Pure gate ensuring `refreshHoverFromLastPointer()` stays suppressed during keyboard reticle
+ * navigation until a real `pointermove` changes pointer coordinates (or enters the canvas).
+ */
+export function shouldReleasePointerHoverSuppression(
+  suppressed: boolean,
+  hasPointerInCanvas: boolean,
+  lastClientX: number,
+  lastClientY: number,
+  nextClientX: number,
+  nextClientY: number,
+): boolean {
+  if (!suppressed || !hasPointerInCanvas) {
+    return true;
+  }
+  return (
+    Math.abs(nextClientX - lastClientX) >= 0.5 ||
+    Math.abs(nextClientY - lastClientY) >= 0.5
+  );
 }
 
 /**
@@ -1066,6 +1120,9 @@ export class PixiSwarmRenderer
   private lastPointerClientX = 0;
   private lastPointerClientY = 0;
   private hasPointerInCanvas = false;
+  private keyboardReticleActive = false;
+  private suppressPointerHover = false;
+  private lastPointerDownMs = -1000;
   private resizeObserver: ResizeObserver | null = null;
 
   private readonly heldKeys = new Set<string>();
@@ -1202,6 +1259,13 @@ export class PixiSwarmRenderer
 
     this.app.stage.eventMode = 'none';
     this.app.stage.interactiveChildren = false;
+    this.app.canvas.tabIndex = 0;
+    this.app.canvas.setAttribute('role', 'application');
+    this.app.canvas.setAttribute('aria-label', 'Pylon Fall tactical arena');
+    this.app.canvas.setAttribute(
+      'aria-description',
+      'Arrow keys move tile reticle, Enter places selected structure, Delete or Backspace erases, WASD pans camera.',
+    );
     this.app.canvas.style.display = 'block';
     this.app.canvas.style.width = '100%';
     this.app.canvas.style.height = '100%';
@@ -2117,6 +2181,10 @@ export class PixiSwarmRenderer
       this.lastTerrainVersion = -1;
       this.lastBuildingsUploadMs = -1;
       this.hasAutoCentered = false;
+      if (this.keyboardReticleActive && this.hoverTileX >= 0 && this.hoverTileY >= 0) {
+        this.hoverTileX = Math.max(0, Math.min(this.mapWidth - 1, this.hoverTileX));
+        this.hoverTileY = Math.max(0, Math.min(this.mapHeight - 1, this.hoverTileY));
+      }
     }
 
     if (delta.tiles !== null) {
@@ -2956,6 +3024,7 @@ export class PixiSwarmRenderer
     if (this.callbacks.onTileInspect === undefined) {
       return;
     }
+    const source: TileInspectSource = this.keyboardReticleActive ? 'keyboard' : 'pointer';
     if (
       this.hoverTileX < 0 ||
       this.hoverTileY < 0 ||
@@ -2964,7 +3033,7 @@ export class PixiSwarmRenderer
     ) {
       if (this.lastEmittedInspectKey !== '') {
         this.lastEmittedInspectKey = '';
-        this.callbacks.onTileInspect(null);
+        this.callbacks.onTileInspect(null, source);
       }
       return;
     }
@@ -2975,7 +3044,7 @@ export class PixiSwarmRenderer
     const maxHp = this.latestBuildingMaxHp?.[cell] ?? 0;
     const pwr = this.latestBuildingPowerState?.[cell] ?? 0;
     const cap = this.latestBuildingCapacitor?.[cell] ?? 0;
-    const key = `${this.hoverTileX}|${this.hoverTileY}|${tile}|${bld}|${hp}|${maxHp}|${pwr}|${cap}|${this.latestCoreHp}|${this.latestCoreMaxHp}`;
+    const key = `${source}|${this.hoverTileX}|${this.hoverTileY}|${tile}|${bld}|${hp}|${maxHp}|${pwr}|${cap}|${this.latestCoreHp}|${this.latestCoreMaxHp}`;
     if (key === this.lastEmittedInspectKey) {
       return;
     }
@@ -2994,7 +3063,7 @@ export class PixiSwarmRenderer
       tileX: this.hoverTileX,
       tileY: this.hoverTileY,
     });
-    this.callbacks.onTileInspect(inspection);
+    this.callbacks.onTileInspect(inspection, source);
   }
 
   private emitPlacementFeedback(feedback: PlacementFeedbackState | null): void {
@@ -3302,6 +3371,32 @@ export class PixiSwarmRenderer
       alpha: CURSOR_THEME.strokeAlpha,
     });
 
+    if (this.keyboardReticleActive) {
+      const pad = 2.5;
+      const arm = 4.5;
+      const x0 = px - pad;
+      const y0 = py - pad;
+      const x1 = px + TILE_PX + pad;
+      const y1 = py + TILE_PX + pad;
+      g.moveTo(x0, y0 + arm);
+      g.lineTo(x0, y0);
+      g.lineTo(x0 + arm, y0);
+      g.moveTo(x1 - arm, y0);
+      g.lineTo(x1, y0);
+      g.lineTo(x1, y0 + arm);
+      g.moveTo(x1, y1 - arm);
+      g.lineTo(x1, y1);
+      g.lineTo(x1 - arm, y1);
+      g.moveTo(x0 + arm, y1);
+      g.lineTo(x0, y1);
+      g.lineTo(x0, y1 - arm);
+      g.stroke({
+        width: 1.8,
+        color: 0xf8fafc,
+        alpha: 0.95,
+      });
+    }
+
     if (flashActive) {
       this.drawRejectedFlash(g, nowMs);
     }
@@ -3483,7 +3578,7 @@ export class PixiSwarmRenderer
   }
 
   private refreshHoverFromLastPointer(): void {
-    if (!this.initialized || !this.hasPointerInCanvas) {
+    if (!this.initialized || !this.hasPointerInCanvas || this.suppressPointerHover) {
       return;
     }
     const { tx, ty } = this.clientToTile(
@@ -3590,10 +3685,150 @@ export class PixiSwarmRenderer
     this.callbacks.onSelectionChange?.(this.activeTool, this.selectedBuildingId);
   }
 
+  private readonly onCanvasFocus = (): void => {
+    if (!this.initialized || this.disposed) return;
+    if (performance.now() - this.lastPointerDownMs < 150) {
+      return;
+    }
+    this.keyboardReticleActive = true;
+    this.suppressPointerHover = true;
+    this.heldKeys.delete('ArrowUp');
+    this.heldKeys.delete('ArrowDown');
+    this.heldKeys.delete('ArrowLeft');
+    this.heldKeys.delete('ArrowRight');
+    if (
+      this.hoverTileX < 0 ||
+      this.hoverTileY < 0 ||
+      this.hoverTileX >= this.mapWidth ||
+      this.hoverTileY >= this.mapHeight
+    ) {
+      this.hoverTileX = this.mapWidth >> 1;
+      this.hoverTileY = this.mapHeight >> 1;
+    }
+    this.redrawHoverCursor();
+  };
+
+  private readonly onCanvasBlur = (): void => {
+    const wasKeyboard = this.keyboardReticleActive;
+    this.keyboardReticleActive = false;
+    this.suppressPointerHover = false;
+    if (wasKeyboard && !this.hasPointerInCanvas && this.dragMode === 'none') {
+      this.hoverTileX = -1;
+      this.hoverTileY = -1;
+      this.redrawHoverCursor();
+    } else if (wasKeyboard) {
+      this.redrawHoverCursor();
+    }
+  };
+
   private readonly onKeyDown = (event: KeyboardEvent): void => {
     if (isEditableElement(event.target)) {
       return;
     }
+    const canvasFocused =
+      this.initialized && document.activeElement === this.app.canvas;
+
+    if (
+      canvasFocused &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      (event.code === 'ArrowUp' ||
+        event.code === 'ArrowDown' ||
+        event.code === 'ArrowLeft' ||
+        event.code === 'ArrowRight')
+    ) {
+      event.preventDefault();
+      this.heldKeys.delete('ArrowUp');
+      this.heldKeys.delete('ArrowDown');
+      this.heldKeys.delete('ArrowLeft');
+      this.heldKeys.delete('ArrowRight');
+      this.keyboardReticleActive = true;
+      this.suppressPointerHover = true;
+      const next = stepKeyboardReticleTile(
+        this.hoverTileX,
+        this.hoverTileY,
+        event.code,
+        this.mapWidth,
+        this.mapHeight,
+      );
+      if (next !== null) {
+        if (next.tx !== this.hoverTileX || next.ty !== this.hoverTileY) {
+          this.updateHoverTile(next.tx, next.ty);
+        } else {
+          this.redrawHoverCursor();
+        }
+      }
+      return;
+    }
+
+    if (
+      canvasFocused &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.code === 'Enter'
+    ) {
+      event.preventDefault();
+      this.keyboardReticleActive = true;
+      this.suppressPointerHover = true;
+      if (
+        this.hoverTileX < 0 ||
+        this.hoverTileY < 0 ||
+        this.hoverTileX >= this.mapWidth ||
+        this.hoverTileY >= this.mapHeight
+      ) {
+        this.hoverTileX = this.mapWidth >> 1;
+        this.hoverTileY = this.mapHeight >> 1;
+        this.redrawHoverCursor();
+      }
+      if (this.activeTool === 'place') {
+        this.emitSingleTile(
+          'place',
+          this.hoverTileX,
+          this.hoverTileY,
+          !event.repeat,
+        );
+      } else if (this.activeTool === 'remove') {
+        this.emitSingleTile(
+          'remove',
+          this.hoverTileX,
+          this.hoverTileY,
+          !event.repeat,
+        );
+      }
+      return;
+    }
+
+    if (
+      canvasFocused &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      (event.code === 'Delete' || event.code === 'Backspace')
+    ) {
+      event.preventDefault();
+      this.keyboardReticleActive = true;
+      this.suppressPointerHover = true;
+      if (
+        this.hoverTileX < 0 ||
+        this.hoverTileY < 0 ||
+        this.hoverTileX >= this.mapWidth ||
+        this.hoverTileY >= this.mapHeight
+      ) {
+        this.hoverTileX = this.mapWidth >> 1;
+        this.hoverTileY = this.mapHeight >> 1;
+        this.redrawHoverCursor();
+      }
+      this.emitSingleTile(
+        'remove',
+        this.hoverTileX,
+        this.hoverTileY,
+        !event.repeat,
+      );
+      return;
+    }
+
     if (event.code === 'Space') {
       event.preventDefault();
       if (!event.repeat) {
@@ -3670,9 +3905,16 @@ export class PixiSwarmRenderer
 
   private readonly onPointerDown = (event: PointerEvent): void => {
     this.app.canvas.setPointerCapture(event.pointerId);
+    this.lastPointerDownMs = performance.now();
+    const wasKeyboardReticle = this.keyboardReticleActive;
+    this.keyboardReticleActive = false;
+    this.suppressPointerHover = false;
     this.lastPointerClientX = event.clientX;
     this.lastPointerClientY = event.clientY;
     this.hasPointerInCanvas = true;
+    if (wasKeyboardReticle) {
+      this.redrawHoverCursor();
+    }
 
     if (event.pointerType === 'touch') {
       this.touchPointers.set(event.pointerId, {
@@ -3730,6 +3972,21 @@ export class PixiSwarmRenderer
   };
 
   private readonly onPointerMove = (event: PointerEvent): void => {
+    if (
+      !shouldReleasePointerHoverSuppression(
+        this.suppressPointerHover,
+        this.hasPointerInCanvas,
+        this.lastPointerClientX,
+        this.lastPointerClientY,
+        event.clientX,
+        event.clientY,
+      )
+    ) {
+      return;
+    }
+    const wasKeyboardReticle = this.keyboardReticleActive;
+    this.suppressPointerHover = false;
+    this.keyboardReticleActive = false;
     this.lastPointerClientX = event.clientX;
     this.lastPointerClientY = event.clientY;
     this.hasPointerInCanvas = true;
@@ -3746,7 +4003,11 @@ export class PixiSwarmRenderer
     }
 
     const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-    this.updateHoverTile(tx, ty);
+    if (tx !== this.hoverTileX || ty !== this.hoverTileY) {
+      this.updateHoverTile(tx, ty);
+    } else if (wasKeyboardReticle) {
+      this.redrawHoverCursor();
+    }
 
     if (event.pointerId !== this.activeDragPointerId) {
       return;
@@ -3800,7 +4061,7 @@ export class PixiSwarmRenderer
 
   private readonly onPointerLeave = (): void => {
     this.hasPointerInCanvas = false;
-    if (this.dragMode === 'none') {
+    if (this.dragMode === 'none' && !this.keyboardReticleActive) {
       this.hoverTileX = -1;
       this.hoverTileY = -1;
       this.redrawHoverCursor();
@@ -3865,6 +4126,8 @@ export class PixiSwarmRenderer
       });
       this.resizeObserver.observe(this.hostElement);
     }
+    canvas.addEventListener('focus', this.onCanvasFocus);
+    canvas.addEventListener('blur', this.onCanvasBlur);
     canvas.addEventListener('contextmenu', this.onContextMenu);
     canvas.addEventListener('wheel', this.onWheel, { passive: false });
     canvas.addEventListener('pointerdown', this.onPointerDown);
@@ -3885,6 +4148,8 @@ export class PixiSwarmRenderer
     }
     if (!this.initialized) return;
     const canvas = this.app.canvas;
+    canvas.removeEventListener('focus', this.onCanvasFocus);
+    canvas.removeEventListener('blur', this.onCanvasBlur);
     canvas.removeEventListener('contextmenu', this.onContextMenu);
     canvas.removeEventListener('wheel', this.onWheel);
     canvas.removeEventListener('pointerdown', this.onPointerDown);

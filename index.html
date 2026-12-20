@@ -6,6 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
+    <meta name="theme-color" content="#0a0d12" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -71,8 +72,22 @@
         height: 100%;
         height: 100dvh;
         overflow: hidden;
+        overscroll-behavior: none;
         background: var(--bg);
         color: var(--text-primary);
+      }
+
+      .pf-sr-only {
+        position: absolute !important;
+        clip-path: inset(50%) !important;
+        overflow: hidden !important;
+        inline-size: 1px !important;
+        block-size: 1px !important;
+        margin: -1px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        white-space: nowrap !important;
+        font-size: var(--text-sm);
       }
 
       ::selection {
@@ -91,6 +106,11 @@
       .pf-stage {
         position: absolute;
         inset: 0;
+      }
+
+      .pf-stage canvas:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: -2px;
       }
 
       .pf-hud-layer {
@@ -937,6 +957,7 @@
         pointer-events: auto;
         padding: 12px 14px;
         inline-size: min(332px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+        overscroll-behavior: contain;
         background: var(--panel-bg-elevated);
         color: var(--text-primary);
       }
@@ -1488,22 +1509,6 @@
         .pf-placement-badge {
           transition: opacity 120ms var(--ease-out), transform 140ms var(--ease-out);
         }
-
-        .pf-placement-badge[data-pulse='true'] {
-          animation: pf-badge-bump 240ms var(--ease-out);
-        }
-      }
-
-      @keyframes pf-badge-bump {
-        0% {
-          transform: scale(1);
-        }
-        35% {
-          transform: scale(1.06);
-        }
-        100% {
-          transform: scale(1);
-        }
       }
 
       .pf-hotbar-dock {
@@ -1605,6 +1610,7 @@
         justify-content: center;
         gap: clamp(5px, 0.55vw, 10px);
         overflow-x: auto;
+        overscroll-behavior: contain;
         scrollbar-width: thin;
       }
 
@@ -2086,8 +2092,34 @@
           outline-offset: 2px;
         }
 
+        .pf-stage canvas:focus-visible {
+          outline: 2px solid Highlight;
+          outline-offset: -2px;
+        }
+
+        .pf-legend-power-dot {
+          background: CanvasText;
+          border: 2px solid CanvasText;
+        }
+
+        .pf-legend-power-item[data-tone='ok'] .pf-legend-power-dot {
+          background: Highlight;
+          border-color: Highlight;
+        }
+
+        .pf-legend-power-item[data-tone='warn'] .pf-legend-power-dot {
+          background: Canvas;
+          border: 2px solid Highlight;
+        }
+
+        .pf-legend-power-item[data-tone='danger'] .pf-legend-power-dot {
+          background: Canvas;
+          border: 2px dashed CanvasText;
+        }
+
         .pf-hotbar-btn[data-affordable='false'] {
           border-style: dashed;
+          border-color: GrayText;
         }
 
         .pf-wave-progress {

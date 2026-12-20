@@ -22,7 +22,8 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim 
 
 ## Controls
 
-- **Pan camera:** `W A S D` / Arrow keys, Middle-mouse drag, or `Shift` + Left-drag
+- **Pan camera:** `W A S D` (always pans), Arrow keys (when canvas is not focused), Middle-mouse drag, or `Shift` + Left-drag
+- **Keyboard canvas reticle:** `Tab` to focus the arena canvas (`role="application"`), `Arrow` keys step the tile reticle without panning (suppressing stale pointer hover until real mouse motion and announcing inspected tiles via `aria-live="polite"`), `Enter` places the selected structure, and `Delete` / `Backspace` erases
 - **Zoom:** Mouse wheel, trackpad pinch, or two-finger touch pinch
 - **Select & place buildings (`1–8`):** Left-click or Left-drag continuous placement
   - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+5/s` basic ore, `+8/s` rich ore)
@@ -73,17 +74,19 @@ src/
 │   │               # edge-only cliff bevels, vector Core HP rim bar, 3 pre-allocated
 │   │               # ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX themes,
 │   │               # pulsing portals, opening North-lane preview, starter-ore rings, threat
-│   │               # chevrons, neutral inspect cursor, hover + pending blueprint ghosts,
-│   │               # FX ring pool, trauma^2 shake)
+│   │               # chevrons, neutral inspect cursor, focusable keyboard canvas reticle,
+│   │               # hover + pending blueprint ghosts, FX ring pool, trauma^2 shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
 │   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, GRID Ready, T-10s urgency
-│                   # ramp, live COMBAT pill), solo Sector Ready card, live Player Menu
-│                   # popover, grouped INFRA/TURRETS/TOOLS Build Deck + Selected Blueprint Spec
-│                   # Strip, ? Controls popover, hover inspector, non-colliding 2-column Field
-│                   # Guide with focus restore, placement/relay/co-op alerts, collapsible Dev
-│                   # telemetry drawer, and 7-metric scorecard
+│                   # ramp, live COMBAT pill, Intl.NumberFormat counters with raw Seed), solo
+│                   # Sector Ready card, live Player Menu popover, grouped INFRA/TURRETS/TOOLS
+│                   # Build Deck + Selected Blueprint Spec Strip + ARIA affordability hints,
+│                   # ? Controls popover, hover & aria-live tile inspector, non-colliding
+│                   # 2-column Field Guide with focus restore & forced-colors power dots,
+│                   # zero-reflow placement pulse, relay/co-op alerts, collapsible Dev drawer,
+│                   # and 7-metric scorecard
 └── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
@@ -118,4 +121,5 @@ src/
   - [x] HUD-safe arena framing (`computeSafeFitCamera` + live chrome insets), static basalt backdrop, edge-only cliff bevels, world-scaled canvas Core HP rim bar, Wave 1 starter-ore rings, hover tile/building inspector, Field Guide, `? Controls` popover, and click-gated `"Tile Occupied"` feedback
   - [x] Tactical top rail (promoted `CREDITS`/`WAVE`/`CORE`, `GRID Ready`), fluid `clamp()` scale (`>=12px`), live Player `Menu` popover with always-visible co-op alerts, grouped `INFRA`/`TURRETS`/`TOOLS` Build Deck with Selected Blueprint Spec Strip, and `44px` coarse touch targets
   - [x] Solo Pre-Match Ready Gate (`Sector Ready` at tick `0`, `Start Wave Timer`, `Retry Same Seed` live vs. `New Seed` ready), render-only North Portal opening-lane preview, `T-10s` urgency ramp & live `COMBAT` status pill, non-colliding 2-column Field Guide with solo auto-pause & focus restore, and neutral `'inspect'` brush disarm (`Esc`)
-  - [ ] Keyboard canvas reticle & Web Interface Guidelines polish, plus co-op room sizing and challenge UI
+  - [x] Keyboard canvas reticle (`<canvas tabIndex="0">`, `Arrow` stepping, `WASD` pan suppression, `Enter`/`Delete`/`Backspace`, `aria-live="polite"` inspection) and Web Interface Guidelines polish (ARIA affordability on build buttons, `Intl.NumberFormat` counters with raw `Seed`, `<meta name="theme-color">`, `overscroll-behavior`, `translate="no"`, curly quotes, forced-colors power dots, and zero-reflow Web Animations pulse)
+  - [ ] Post-playtest co-op ergonomics (`Duplicate Tab` token handling, room sizing, late-joiner `.swmr` export), player-facing Daily/Weekly challenge UI, and Cloudflare deploy prep
