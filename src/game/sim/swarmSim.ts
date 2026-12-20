@@ -93,6 +93,7 @@ import {
   getUnitSpeedQ10,
   getWavePhaseForTick,
   isCommandAllowedInConfig,
+  scaleWaveGroupCount,
   validateSwarmConfig,
 } from './config.ts';
 import type {
@@ -851,10 +852,14 @@ function stepWaveDirector(state: SwarmState): void {
     }
 
     const groups = burst.groups;
+    const playerCount = state.config.playerCount;
     for (let g = 0; g < groups.length; g++) {
       const group = groups[g];
       if (group !== undefined && group.count > 0) {
-        spawnSwarmBatch(state, -1, -1, group.count, group.unitKind, burst.front);
+        const scaledCount = scaleWaveGroupCount(group.count, playerCount);
+        if (scaledCount > 0) {
+          spawnSwarmBatch(state, -1, -1, scaledCount, group.unitKind, burst.front);
+        }
       }
     }
 

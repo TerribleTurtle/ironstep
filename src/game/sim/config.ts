@@ -249,6 +249,69 @@ export const SYSTEM_PLAYER_ID = 0 as const;
 export const MIN_PLAYER_COUNT = 1 as const;
 export const MAX_PLAYER_COUNT = 8 as const;
 
+export type PlayerCount = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+
+/**
+ * Pure Q10 sub-linear wave-size multipliers indexed by match `playerCount` (`1..8`).
+ * - `1P`: exact `1.0x` (`1024`) identity (preserves solo hashes bit-for-bit).
+ * - `2P..8P`: strictly increasing with strictly decreasing marginal increments (`<= 2.25x` at 8P,
+ *   keeping 5-minute cumulative spawns `<= 7,448` safely under `STANDARD_CONFIG.maxUnits = 8192`).
+ */
+export const COOP_WAVE_SCALE_Q10 = {
+  1: Q10_SCALE,
+  2: 1280,
+  3: 1504,
+  4: 1704,
+  5: 1880,
+  6: 2040,
+  7: 2180,
+  8: 2304,
+} as const satisfies Record<PlayerCount, number>;
+
+const COOP_WAVE_SCALE_Q10_BY_COUNT: readonly number[] = [
+  COOP_WAVE_SCALE_Q10[1],
+  COOP_WAVE_SCALE_Q10[1],
+  COOP_WAVE_SCALE_Q10[2],
+  COOP_WAVE_SCALE_Q10[3],
+  COOP_WAVE_SCALE_Q10[4],
+  COOP_WAVE_SCALE_Q10[5],
+  COOP_WAVE_SCALE_Q10[6],
+  COOP_WAVE_SCALE_Q10[7],
+  COOP_WAVE_SCALE_Q10[8],
+];
+
+/** Look up the deterministic Q10 wave-size multiplier for `playerCount` (clamped to `1..8`). */
+export function getCoopWaveScaleQ10(playerCount: number): number {
+  if (!Number.isFinite(playerCount)) {
+    return COOP_WAVE_SCALE_Q10[1];
+  }
+  const count = Math.trunc(playerCount);
+  if (count <= MIN_PLAYER_COUNT) {
+    return COOP_WAVE_SCALE_Q10[1];
+  }
+  if (count >= MAX_PLAYER_COUNT) {
+    return COOP_WAVE_SCALE_Q10[8];
+  }
+  return COOP_WAVE_SCALE_Q10_BY_COUNT[count] ?? COOP_WAVE_SCALE_Q10[1];
+}
+
+/**
+ * Pure integer Q10 wave group count scaler shared by `stepWaveDirector()` and `formatWaveBurstForecast()`.
+ * Preserves `1P` solo counts identically (`baseCount`) with zero floating-point drift.
+ */
+export function scaleWaveGroupCount(baseCount: number, playerCount: number): number {
+  const safeBase = baseCount | 0;
+  if (safeBase <= 0) {
+    return 0;
+  }
+  const scaleQ10 = getCoopWaveScaleQ10(playerCount);
+  if (scaleQ10 === Q10_SCALE) {
+    return safeBase;
+  }
+  const scaled = mulQ10(safeBase, scaleQ10);
+  return scaled > 0 ? scaled : 1;
+}
+
 export const FX_KIND_PULSE = 0 as const;
 export const FX_KIND_GATLING = 1 as const;
 export const FX_KIND_MORTAR = 2 as const;
@@ -1385,10 +1448,12 @@ export function isWaveBurstTelegraphed(
 /**
  * Format an arbitrary scheduled wave burst into a concise directional HUD forecast string,
  * e.g. `IN 0:15 · NORTH · 32 Swarmers` or `IN 0:12 · EAST · 44 Swarmers + 8 Runners`.
+ * Scales group counts deterministically via `scaleWaveGroupCount` for co-op `playerCount` (`1..8`).
  */
 export function formatWaveBurstForecast(
   burst: WaveBurstDef,
   ticksRemaining: number,
+  playerCount: number = MIN_PLAYER_COUNT,
 ): string {
   const safeRemaining = ticksRemaining > 0 ? ticksRemaining : 0;
   const frontLabel = SPAWN_FRONT_LABELS[burst.front];
@@ -1396,8 +1461,10 @@ export function formatWaveBurstForecast(
   for (let i = 0; i < burst.groups.length; i++) {
     const g = burst.groups[i];
     if (g === undefined || g.count <= 0) continue;
+    const scaledCount = scaleWaveGroupCount(g.count, playerCount);
+    if (scaledCount <= 0) continue;
     const def = getUnitDef(g.unitKind);
-    groupParts.push(`${g.count} ${g.count === 1 ? def.label : def.pluralLabel}`);
+    groupParts.push(`${scaledCount} ${scaledCount === 1 ? def.label : def.pluralLabel}`);
   }
   const summary = groupParts.length > 0 ? groupParts.join(' + ') : 'Swarm';
   return `IN ${formatMatchClock(safeRemaining)} · ${frontLabel} · ${summary}`;

@@ -122,6 +122,7 @@ export interface DevHudSnapshot {
   readonly backendName: string;
   readonly presetId: number;
   readonly mapLayoutId: MapLayoutId;
+  readonly playerCount: number;
   readonly maxUnits: number;
   readonly seed: number;
   readonly activeTool: CanvasToolMode;
@@ -2481,7 +2482,11 @@ export class DevHud {
       const nextBurst = WAVE_SPAWN_BURSTS[snapshot.nextBurstIndex];
       if (nextBurst !== undefined) {
         const ticksRemaining = Math.max(0, nextBurst.triggerTick - tick);
-        countdownText = formatWaveBurstForecast(nextBurst, ticksRemaining);
+        countdownText = formatWaveBurstForecast(
+          nextBurst,
+          ticksRemaining,
+          snapshot.playerCount,
+        );
         countdownUrgent = isWaveBurstTelegraphed(nextBurst, tick);
         if (countdownUrgent) {
           countdownUrgency =

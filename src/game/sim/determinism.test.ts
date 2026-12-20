@@ -18,6 +18,7 @@ import {
   STRESS_CONFIG,
   UNIT_KIND_BREAKER,
   UNIT_KIND_SWARMER,
+  WAVE_SPAWN_BURSTS,
   createClearUnitsCmd,
   createCompetitiveConfig,
   createPlaceBuildingCmd,
@@ -26,6 +27,7 @@ import {
   createSpawnSwarmCmd,
   getPresetConfig,
   isCommandAllowedInConfig,
+  scaleWaveGroupCount,
 } from './config.ts';
 
 const SNAPSHOT_SCALAR_COUNT = 56 as const;
@@ -704,5 +706,65 @@ describe('SwarmSim Day-1 determinism gate', () => {
       const maskOff = offsets.portalsBase + offsets.portalCount * 8;
       buf[maskOff] = 0x80;
     });
+  });
+
+  it('scales wave bursts deterministically by playerCount (1P identity vs 2P/4P/8P) and preserves snapshot round-trip parity', () => {
+    const seed = 0x52d00001;
+    const burst0 = WAVE_SPAWN_BURSTS[0];
+    expect(burst0).toBeDefined();
+    if (burst0 === undefined) return;
+    const baseBurst0Count = burst0.groups.reduce((acc, g) => acc + g.count, 0);
+
+    const runToTick = (playerCount: number, endTick: number): SwarmSim => {
+      const sim = createSwarmSim();
+      const cfg = createCompetitiveConfig(STANDARD_CONFIG, playerCount);
+      sim.init(seed, cfg);
+      for (let t = 1; t <= endTick; t++) {
+        sim.step(t, []);
+      }
+      return sim;
+    };
+
+    // Burst 0 at tick 600 spawns exact scaled group counts across 1P, 2P, 4P, and 8P
+    const sim1 = runToTick(1, burst0.triggerTick);
+    const sim2 = runToTick(2, burst0.triggerTick);
+    const sim4 = runToTick(4, burst0.triggerTick);
+    const sim8 = runToTick(8, burst0.triggerTick);
+
+    expect(sim1.getState().totalSpawned).toBe(baseBurst0Count);
+    expect(sim2.getState().totalSpawned).toBe(scaleWaveGroupCount(baseBurst0Count, 2));
+    expect(sim4.getState().totalSpawned).toBe(scaleWaveGroupCount(baseBurst0Count, 4));
+    expect(sim8.getState().totalSpawned).toBe(scaleWaveGroupCount(baseBurst0Count, 8));
+    expect(sim2.getState().totalSpawned).toBeGreaterThan(sim1.getState().totalSpawned);
+    expect(sim4.getState().totalSpawned).toBeGreaterThan(sim2.getState().totalSpawned);
+    expect(sim8.getState().totalSpawned).toBeGreaterThan(sim4.getState().totalSpawned);
+
+    // 4P and 8P snapshot round-trip across multiple wave bursts matches uninterrupted runs bit-for-bit
+    for (const playerCount of [4, 8] as const) {
+      const cfg = createCompetitiveConfig(STANDARD_CONFIG, playerCount);
+      const uninterrupted = createSwarmSim();
+      uninterrupted.init(seed, cfg);
+      for (let t = 1; t <= 1500; t++) {
+        uninterrupted.step(t, []);
+      }
+
+      const splitA = createSwarmSim();
+      splitA.init(seed, cfg);
+      for (let t = 1; t <= 750; t++) {
+        splitA.step(t, []);
+      }
+      const snapBytes = splitA.serialize();
+
+      const splitB = new SwarmSim();
+      splitB.deserialize(snapBytes);
+      expect(firstDivergingSubsystem(splitA.hash(), splitB.hash())).toBeNull();
+
+      for (let t = 751; t <= 1500; t++) {
+        splitB.step(t, []);
+      }
+      expect(firstDivergingSubsystem(uninterrupted.hash(), splitB.hash())).toBeNull();
+      expect(hashesEqual(uninterrupted.hash(), splitB.hash())).toBe(true);
+      expect(splitB.getState().totalSpawned).toBe(uninterrupted.getState().totalSpawned);
+    }
   });
 });

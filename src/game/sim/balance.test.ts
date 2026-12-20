@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { tileCenterQ10 } from '../../engine/sim/fixed.ts';
-import { SIM_TICK_HZ } from '../../engine/sim/types.ts';
+import { Q10_SCALE, SIM_TICK_HZ } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -9,8 +9,11 @@ import {
   BUILDING_TURRET_LASER,
   BUILDING_TURRET_MORTAR,
   COMBAT_TUNING,
+  COOP_WAVE_SCALE_Q10,
   LARGE_CONFIG,
   MATCH_CONFIG,
+  MAX_PLAYER_COUNT,
+  MIN_PLAYER_COUNT,
   POWER_STATE_UNPOWERED,
   STANDARD_CONFIG,
   TILE_CLIFF,
@@ -27,6 +30,9 @@ import {
   computeTurretHitDamage,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
+  formatWaveBurstForecast,
+  getCoopWaveScaleQ10,
+  scaleWaveGroupCount,
 } from './config.ts';
 import type { SwarmSimConfig } from './config.ts';
 import { rebuildTopology, spawnUnit } from './state.ts';
@@ -62,6 +68,9 @@ const BALANCE_FIXTURES = {
   largeExpectedPortalInset: 24,
   climaxBreakerTicks: [5200, 5400] as const,
   climaxSwarmerTick: 5560,
+  soloCumulativeBurstUnits: 3310,
+  maxCoop8PScaleQ10: 2304,
+  maxCoop8PCumulativeBurstUnits: 7448,
 } as const;
 
 function prepareCorridorSim(config: SwarmSimConfig): SwarmSim {
@@ -420,5 +429,86 @@ describe('Wave 3.0b Candidate v7 balance invariants', () => {
     expect(breaker5200Reached).toBe(totalPortals);
     expect(breaker5400Reached).toBe(totalPortals);
     expect(swarmer5560Reached).toBe(totalPortals);
+  });
+
+  it('enforces sub-linear Q10 co-op wave scaling (1P identity, <= 2.25x at 8P under maxUnits) shared with burst forecasts', () => {
+    expect(COOP_WAVE_SCALE_Q10[1]).toBe(Q10_SCALE);
+    expect(COOP_WAVE_SCALE_Q10[8]).toBeLessThanOrEqual(BALANCE_FIXTURES.maxCoop8PScaleQ10);
+
+    // Strictly increasing and strictly concave (sub-linear marginal increments) across 1..8P
+    let prevScale = getCoopWaveScaleQ10(MIN_PLAYER_COUNT);
+    let prevDelta = Number.POSITIVE_INFINITY;
+    for (let p = MIN_PLAYER_COUNT + 1; p <= MAX_PLAYER_COUNT; p++) {
+      const scale = getCoopWaveScaleQ10(p);
+      const delta = scale - prevScale;
+      expect(delta).toBeGreaterThan(0);
+      expect(delta).toBeLessThan(prevDelta);
+      prevScale = scale;
+      prevDelta = delta;
+    }
+
+    // Defensive clamping for out-of-range and non-finite inputs
+    expect(getCoopWaveScaleQ10(0)).toBe(COOP_WAVE_SCALE_Q10[1]);
+    expect(getCoopWaveScaleQ10(-5)).toBe(COOP_WAVE_SCALE_Q10[1]);
+    expect(getCoopWaveScaleQ10(Number.NaN)).toBe(COOP_WAVE_SCALE_Q10[1]);
+    expect(getCoopWaveScaleQ10(9)).toBe(COOP_WAVE_SCALE_Q10[8]);
+    expect(getCoopWaveScaleQ10(99)).toBe(COOP_WAVE_SCALE_Q10[8]);
+
+    // Zero/negative counts stay 0; 1P is exact identity; positive counts stay >= 1
+    expect(scaleWaveGroupCount(0, 4)).toBe(0);
+    expect(scaleWaveGroupCount(-10, 4)).toBe(0);
+    expect(scaleWaveGroupCount(1, 1)).toBe(1);
+    expect(scaleWaveGroupCount(32, 1)).toBe(32);
+
+    // Cumulative 5-minute scheduled spawns stay monotonic and safely below STANDARD_CONFIG.maxUnits (8192)
+    let prevTotal = 0;
+    for (let p: number = MIN_PLAYER_COUNT; p <= MAX_PLAYER_COUNT; p++) {
+      let cumulative = 0;
+      for (const burst of WAVE_SPAWN_BURSTS) {
+        for (const group of burst.groups) {
+          const scaled = scaleWaveGroupCount(group.count, p);
+          if (p === 1) {
+            expect(scaled).toBe(group.count);
+          } else {
+            expect(scaled).toBeGreaterThanOrEqual(group.count);
+          }
+          cumulative += scaled;
+        }
+      }
+      if (p === 1) {
+        expect(cumulative).toBe(BALANCE_FIXTURES.soloCumulativeBurstUnits);
+      } else {
+        expect(cumulative).toBeGreaterThan(prevTotal);
+      }
+      if (p === MAX_PLAYER_COUNT) {
+        expect(cumulative).toBeLessThanOrEqual(BALANCE_FIXTURES.maxCoop8PCumulativeBurstUnits);
+        expect(cumulative).toBeLessThan(STANDARD_CONFIG.maxUnits);
+      }
+      prevTotal = cumulative;
+    }
+
+    // formatWaveBurstForecast shares scaleWaveGroupCount for solo (default & explicit) and co-op
+    const burst0 = WAVE_SPAWN_BURSTS[0];
+    const burst2 = WAVE_SPAWN_BURSTS[2];
+    expect(burst0).toBeDefined();
+    expect(burst2).toBeDefined();
+    if (burst0 !== undefined) {
+      expect(formatWaveBurstForecast(burst0, 300)).toBe('IN 0:15 · NORTH · 32 Swarmers');
+      expect(formatWaveBurstForecast(burst0, 300, 1)).toBe('IN 0:15 · NORTH · 32 Swarmers');
+      expect(formatWaveBurstForecast(burst0, 300, 2)).toBe(
+        `IN 0:15 · NORTH · ${scaleWaveGroupCount(32, 2)} Swarmers`,
+      );
+      expect(formatWaveBurstForecast(burst0, 300, 8)).toBe(
+        `IN 0:15 · NORTH · ${scaleWaveGroupCount(32, 8)} Swarmers`,
+      );
+    }
+    if (burst2 !== undefined) {
+      const s = scaleWaveGroupCount(60, 4);
+      const b = scaleWaveGroupCount(4, 4);
+      const r = scaleWaveGroupCount(18, 4);
+      expect(formatWaveBurstForecast(burst2, 200, 4)).toBe(
+        `IN 0:10 · SOUTH · ${s} Swarmers + ${b} Breakers + ${r} Runners`,
+      );
+    }
   });
 });

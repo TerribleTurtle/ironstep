@@ -74,12 +74,80 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ['../game*', '../../game*', '**/game/**'],
+              group: ['../game', '../game/**', '../../game', '../../game/**', '**/game/**'],
               message: 'src/engine/ must never import from src/game/.',
             },
             {
-              group: ['pixi.js', 'pixi.js/*'],
+              group: ['../ui', '../ui/**', '../../ui', '../../ui/**', '**/ui/**'],
+              message: 'src/engine/ must never import from src/ui/.',
+            },
+            {
+              group: [
+                '../main',
+                '../main.*',
+                '../../main',
+                '../../main.*',
+                '../../../main',
+                '../../../main.*',
+                '**/src/main',
+                '**/src/main.*',
+              ],
+              message: 'src/engine/ must never import src/main.ts.',
+            },
+            {
+              group: [
+                '../../server',
+                '../../server/**',
+                '../../../server',
+                '../../../server/**',
+                '**/server/**',
+              ],
+              message: 'src/engine/ must never import from server/.',
+            },
+            {
+              group: ['pixi.js', 'pixi.js/**'],
               message: 'src/engine/ must remain renderer-agnostic and never import pixi.js.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/game/sim/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                'pixi.js',
+                'pixi.js/**',
+                '../render',
+                '../render/**',
+                '**/game/render/**',
+                '../audio',
+                '../audio/**',
+                '**/game/audio/**',
+                '../../ui',
+                '../../ui/**',
+                '**/ui/**',
+                '../../server',
+                '../../server/**',
+                '../../../server',
+                '../../../server/**',
+                '**/server/**',
+                '../../main',
+                '../../main.*',
+                '../../../main',
+                '../../../main.*',
+                '**/src/main',
+                '**/src/main.*',
+              ],
+              message:
+                'src/game/sim/ must stay headless and pure (never import pixi.js, render, audio, ui, main, or server modules).',
             },
           ],
         },
@@ -138,10 +206,14 @@ export default tseslint.config(
             {
               group: [
                 'pixi.js',
-                'pixi.js/*',
+                'pixi.js/**',
                 '**/game/render/**',
                 '**/game/audio/**',
                 '**/ui/**',
+                '../src/main',
+                '../src/main.*',
+                '**/src/main',
+                '**/src/main.*',
               ],
               message:
                 'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',

@@ -1289,6 +1289,7 @@ async function mountApp(
       backendName: renderer.getBackendName(),
       presetId: currentPresetId,
       mapLayoutId: currentMapLayoutId,
+      playerCount: currentConfig.playerCount,
       maxUnits: currentConfig.maxUnits,
       seed: currentSeed,
       activeTool: renderer.getTool(),

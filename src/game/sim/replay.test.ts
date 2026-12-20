@@ -54,11 +54,13 @@ import {
   TILE_ORE,
   TILE_ORE_RICH,
   UNIT_KIND_SWARMER,
+  WAVE_SPAWN_BURSTS,
   createClearUnitsCmd,
   createCompetitiveConfig,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
   createSpawnSwarmCmd,
+  scaleWaveGroupCount,
 } from './config.ts';
 import type {
   PlaceableBuildingId,
@@ -678,6 +680,16 @@ describe('Wave 4.1 SWMR binary replay codec, headless verifier & archived sim bu
       expect(largeRun.matchStatus).toBe(MATCH_STATUS_VICTORY);
       expect(largeRun.finalTick).toBe(MATCH_CONFIG.durationTicks);
 
+      const expectedScheduledSpawns = (playerCount: number): number => {
+        let total = 0;
+        for (const burst of WAVE_SPAWN_BURSTS) {
+          for (const group of burst.groups) {
+            total += scaleWaveGroupCount(group.count, playerCount);
+          }
+        }
+        return total;
+      };
+
       for (const run of [canyonRun, openRun, largeRun]) {
         const verified = verifyCompetitiveReplaySync(run.replayBytes, {
           claimedScore: run.expectedScore,
@@ -687,7 +699,13 @@ describe('Wave 4.1 SWMR binary replay codec, headless verifier & archived sim bu
         expect(verified.score).toBe(run.expectedScore);
         expect(verified.summary.actualHashes.root).toBe(run.claimedRootHash);
         expect(verified.summary.matchStatus).toBe(MATCH_STATUS_VICTORY);
+        expect(verified.summary.totalSpawned).toBe(
+          expectedScheduledSpawns(run.config.playerCount),
+        );
       }
+      expect(expectedScheduledSpawns(openCfg.playerCount)).toBeGreaterThan(
+        expectedScheduledSpawns(canyonCfg.playerCount),
+      );
 
       // Also verify a completed Defeat run ranks strictly below Victory
       const defeatSim = createSwarmSim();
@@ -770,6 +788,9 @@ describe('Wave 4.1 SWMR binary replay codec, headless verifier & archived sim bu
         if (!viaArchive.verified) continue;
         expect(viaArchive.score).toBe(run.expectedScore);
         expect(viaArchive.summary.actualHashes.root).toBe(run.claimedRootHash);
+        expect(viaArchive.summary.totalSpawned).toBe(
+          expectedScheduledSpawns(run.config.playerCount),
+        );
       }
 
       // Verify --freeze immutability refuses overwriting an already-frozen release with different bytes
