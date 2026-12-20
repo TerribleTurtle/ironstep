@@ -4,7 +4,9 @@
  *
  * Connects to headless Chrome/Edge over standard Chrome DevTools Protocol (CDP)
  * using only Node built-ins (no extra npm dependencies) and verifies pixel-truth
- * invariants across DPR 1.0, 1.5, and 2.0, zoom, pan, dynamic resize, and rewind:
+ * invariants across 6 live WebGPU scenarios (DPR 1.0/1.5/2.0, 1440p + 128x128 &
+ * 192x192 maps, 4P multi-tab Co-op/Spectator/Paused Blueprints/Host Reset, and
+ * 844x390 @3x landscape mobile touch controls):
  *   1. Zero console errors, uncaught page exceptions, >=400 network responses, or Chrome Audits issues
  *   2. Core visibly centered at viewport center & Spawn Portal beacons rendered on startup across DPRs
  *   3. Wave 1 Calm 5:00 timer + directional forecast HUD, 8-button hotbar, Mute/Shake/Dev toggles & Web Audio peak probe
@@ -20,7 +22,8 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -450,12 +453,24 @@ async function startHeadlessChrome() {
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
-  const cleanupChrome = () => {
-    child.kill();
+  const cleanupChrome = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => {
+        child.once('close', resolve);
+        setTimeout(resolve, 3000);
+      });
+      child.kill();
+      await exited;
+    }
     try {
-      rmSync(userDataDir, { recursive: true, force: true });
+      await rm(userDataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 150,
+      });
     } catch {
-      // Windows may hold lock briefly after exit; best-effort cleanup
+      // Best-effort fallback if an OS handle outlives retries
     }
   };
 
@@ -469,7 +484,7 @@ async function startHeadlessChrome() {
       throw new Error('Failed to locate CDP page target');
     }
   } catch (err) {
-    cleanupChrome();
+    await cleanupChrome();
     throw err;
   }
 
@@ -4104,7 +4119,7 @@ async function main() {
     }
   } finally {
     cdp?.close();
-    chrome?.stop();
+    await chrome?.stop();
     server?.stop();
   }
 }

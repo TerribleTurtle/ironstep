@@ -4,6 +4,8 @@ Browser-native deterministic-lockstep **Co-op Swarm Defense** game built on a re
 
 ## Quick Start
 
+Play live at **https://pylonfall.terribleturtles.dev**, or run locally:
+
 ```bash
 npm install
 npm run dev
@@ -17,8 +19,9 @@ Open the local Vite URL in your browser to tune map setup (`Seed`, **Randomize**
 npm run verify                  # strict tsc (client + server), eslint boundary/purity rules, Vitest unit + workerd DO suites, Vite build (split pixi chunks, 0 public sourcemaps)
 npm run build:sim               # standalone pure headless dist/sim/v<semver>.js ES archive bundle (--freeze, --r2 [--dry-run|--local], --check-r2)
 npm run build:sim:freeze:dry-run # zero-write preview of the write-once R2 sim archive freeze plan & SHA-256 digest
+npm run build:sim:check-r2      # read-only SHA-256 integrity verification against live Cloudflare R2 (pylonfall-sim-archive)
 npm run test:browser            # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, 128x128/192x192 maps, multi-window co-op, and 844x390 @3x landscape mobile touch
-npm run build:cf                # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle (deploy preview: npm run deploy:dry-run)
+npm run build:cf                # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle (deploy preview: npm run deploy:dry-run; live deploy: npm run deploy)
 ```
 
 ## Controls
@@ -142,7 +145,7 @@ src/
   - [x] Hybrid active-metronome `RoomDO`, SQLite command ledger, WebSocket hibernation, peer-corroborated headless rejoin catch-up, pending blueprint ghosts, and `transactionSync` truncate-on-rewind branching (Wave 3.1)
 - [x] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles
   - [x] `SWMR` binary replay export/import (`exportState` + Dev Drawer timeline controls), standalone single-chunk `dist/sim/v<semver>.js` headless ES archive builder (`--freeze` + Workers Static Assets & R2 immutable hosting), and deterministic Daily/Weekly `LeaderboardDO` competitive replay verifier (Wave 4.1)
-- [ ] **Milestone 5:** Tactical presentation, playtest polish & co-op ergonomics
+- [x] **Milestone 5:** Tactical presentation, playtest polish, co-op ergonomics & production deploy
   - [x] HUD-safe arena framing (`computeSafeFitCamera` + live chrome insets), static basalt backdrop, edge-only cliff bevels, world-scaled canvas Core HP rim bar, Wave 1 starter-ore rings, hover tile/building inspector, Field Guide, `? Controls` popover, and click-gated `"Tile Occupied"` feedback
   - [x] Tactical top rail (promoted `CREDITS`/`WAVE`/`CORE`, `GRID Ready`), fluid `clamp()` scale (`>=12px`), live Player `Menu` popover with always-visible co-op alerts, grouped `INFRA`/`TURRETS`/`TOOLS` Build Deck with Selected Blueprint Spec Strip, and `44px` coarse touch targets
   - [x] Solo Pre-Match Ready Gate (`Sector Ready` at tick `0`, `Start Wave Timer`, `Retry Same Seed` live vs. `New Seed` ready), render-only North Portal opening-lane preview, `T-10s` urgency ramp & live `COMBAT` status pill, non-colliding 2-column Field Guide with solo auto-pause & focus restore, and neutral `'inspect'` brush disarm (`Esc`)
