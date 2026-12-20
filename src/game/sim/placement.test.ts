@@ -181,8 +181,8 @@ describe('Wave 2.2b shared placement oracle & portalPaths telemetry', () => {
     }
     rebuildTopology(st);
 
-    // Place an offline turret at dist = 16 (outside Core range 12)
-    const offlineTurretX = cx + 16;
+    // Place an offline turret at dist = 14 (outside Core range 5)
+    const offlineTurretX = cx + 14;
     sim.step(1, [
       createPlaceBuildingCmd(
         1,
@@ -197,8 +197,8 @@ describe('Wave 2.2b shared placement oracle & portalPaths telemetry', () => {
       POWER_STATE_UNPOWERED,
     );
 
-    // Hover a Relay Pylon at dist = 10 (inside Core range 12, and distance 6 <= 10 from offline turret)
-    const pylonX = cx + 10;
+    // Hover a Relay Pylon at dist = 5 (inside Core range 5, and distance 9 <= 12 from offline turret)
+    const pylonX = cx + 5;
     const pylonEval = evaluateBuildingPlacement(
       st.tiles,
       st.buildings,

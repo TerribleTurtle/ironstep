@@ -124,7 +124,7 @@ export const TILE_DEFS = {
     label: 'Ore Vein',
     flowCost: COST_OPEN,
     moveSpeedScaleQ10: Q10_SCALE,
-    extractorIncomePerSec: 5,
+    extractorIncomePerSec: 6,
     buildable: true,
     blocksMovement: false,
     isOre: true,
@@ -146,7 +146,7 @@ export const TILE_DEFS = {
     label: 'Rich Ore Vein',
     flowCost: COST_OPEN,
     moveSpeedScaleQ10: Q10_SCALE,
-    extractorIncomePerSec: 8,
+    extractorIncomePerSec: 10,
     buildable: true,
     blocksMovement: false,
     isOre: true,
@@ -286,18 +286,52 @@ const COOP_WAVE_SCALE_Q10_BY_COUNT: readonly number[] = [
   COOP_WAVE_SCALE_Q10[8],
 ];
 
-/** Look up the deterministic Q10 wave-size multiplier for `playerCount` (clamped to `1..8`). */
-export function getCoopWaveScaleQ10(playerCount: number): number {
+/**
+ * Linear per-player team economy scaling (`1..8P`) applied by `createCompetitiveConfig()`
+ * without adding new `SwarmSimConfig` or Snapshot v7 fields.
+ */
+export const COOP_ECONOMY_CONFIG = {
+  baseStartingCredits: 650,
+  startingCreditsPerExtraPlayer: 200,
+  basePassiveIncomePerSec: 6,
+  passiveIncomePerExtraPlayer: 3,
+} as const;
+
+function clampPlayerCount(playerCount: number): number {
   if (!Number.isFinite(playerCount)) {
-    return COOP_WAVE_SCALE_Q10[1];
+    return MIN_PLAYER_COUNT;
   }
   const count = Math.trunc(playerCount);
   if (count <= MIN_PLAYER_COUNT) {
-    return COOP_WAVE_SCALE_Q10[1];
+    return MIN_PLAYER_COUNT;
   }
   if (count >= MAX_PLAYER_COUNT) {
-    return COOP_WAVE_SCALE_Q10[8];
+    return MAX_PLAYER_COUNT;
   }
+  return count;
+}
+
+/** Compute deterministic team starting credits (`650 + 200 * (P - 1)`) for `playerCount` (`1..8`). */
+export function getCoopStartingCredits(playerCount: number): number {
+  const count = clampPlayerCount(playerCount);
+  return (
+    COOP_ECONOMY_CONFIG.baseStartingCredits +
+    COOP_ECONOMY_CONFIG.startingCreditsPerExtraPlayer * (count - 1)
+  );
+}
+
+/** Compute deterministic team passive income/sec (`6 + 3 * (P - 1)`) for `playerCount` (`1..8`). */
+export function getCoopPassiveIncomePerSec(playerCount: number): number {
+  const count = clampPlayerCount(playerCount);
+  return (
+    COOP_ECONOMY_CONFIG.basePassiveIncomePerSec +
+    COOP_ECONOMY_CONFIG.passiveIncomePerExtraPlayer * (count - 1)
+  );
+}
+
+/** Look up the deterministic Q10 wave-size multiplier for `playerCount` (clamped to `1..8`). */
+export function getCoopWaveScaleQ10(playerCount: number): number {
+  const count = clampPlayerCount(playerCount);
   return COOP_WAVE_SCALE_Q10_BY_COUNT[count] ?? COOP_WAVE_SCALE_Q10[1];
 }
 
@@ -450,7 +484,7 @@ export const BUILDING_DEFS = {
     relaysPower: true,
     requiresPower: false,
     isTurret: false,
-    relayRangeTiles: 12,
+    relayRangeTiles: 5,
     capacitorTicks: 0,
     incomePerSec: 0,
   },
@@ -460,9 +494,9 @@ export const BUILDING_DEFS = {
     key: 'wall',
     label: 'Wall',
     hotkey: '1',
-    buildCost: 10,
-    refundCredits: 5,
-    maxHp: 120,
+    buildCost: 8,
+    refundCredits: 4,
+    maxHp: 320,
     flowCost: COST_WALL,
     blocksMovement: true,
     attackable: true,
@@ -483,9 +517,9 @@ export const BUILDING_DEFS = {
     key: 'pylon',
     label: 'Relay Pylon',
     hotkey: '2',
-    buildCost: 30,
-    refundCredits: 15,
-    maxHp: 95,
+    buildCost: 25,
+    refundCredits: 12,
+    maxHp: 220,
     flowCost: COST_BUILDING,
     blocksMovement: true,
     attackable: true,
@@ -496,7 +530,7 @@ export const BUILDING_DEFS = {
     relaysPower: true,
     requiresPower: true,
     isTurret: false,
-    relayRangeTiles: 10,
+    relayRangeTiles: 12,
     capacitorTicks: 0,
     incomePerSec: 0,
   },
@@ -506,8 +540,8 @@ export const BUILDING_DEFS = {
     key: 'extractor',
     label: 'Extractor',
     hotkey: '3',
-    buildCost: 100,
-    refundCredits: 50,
+    buildCost: 80,
+    refundCredits: 40,
     maxHp: 120,
     flowCost: COST_BUILDING,
     blocksMovement: true,
@@ -520,7 +554,7 @@ export const BUILDING_DEFS = {
     requiresPower: true,
     isTurret: false,
     relayRangeTiles: 0,
-    capacitorTicks: 60,
+    capacitorTicks: 120,
     incomePerSec: TILE_DEFS[TILE_ORE].extractorIncomePerSec,
   },
   [BUILDING_TURRET_PULSE]: {
@@ -543,7 +577,7 @@ export const BUILDING_DEFS = {
     requiresPower: true,
     isTurret: true,
     relayRangeTiles: 0,
-    capacitorTicks: 100,
+    capacitorTicks: 160,
     incomePerSec: 0,
   },
   [BUILDING_TURRET_GATLING]: {
@@ -566,7 +600,7 @@ export const BUILDING_DEFS = {
     requiresPower: true,
     isTurret: true,
     relayRangeTiles: 0,
-    capacitorTicks: 90,
+    capacitorTicks: 144,
     incomePerSec: 0,
   },
   [BUILDING_TURRET_MORTAR]: {
@@ -589,7 +623,7 @@ export const BUILDING_DEFS = {
     requiresPower: true,
     isTurret: true,
     relayRangeTiles: 0,
-    capacitorTicks: 120,
+    capacitorTicks: 192,
     incomePerSec: 0,
   },
   [BUILDING_TURRET_LASER]: {
@@ -612,7 +646,7 @@ export const BUILDING_DEFS = {
     requiresPower: true,
     isTurret: true,
     relayRangeTiles: 0,
-    capacitorTicks: 100,
+    capacitorTicks: 160,
     incomePerSec: 0,
   },
   [BUILDING_TURRET_ARC]: {
@@ -635,7 +669,7 @@ export const BUILDING_DEFS = {
     requiresPower: true,
     isTurret: true,
     relayRangeTiles: 0,
-    capacitorTicks: 110,
+    capacitorTicks: 176,
     incomePerSec: 0,
   },
 } as const satisfies Record<BuildingId, BuildingDef>;
@@ -719,7 +753,7 @@ export const TURRET_DEFS = {
     rangeQ10: 7 * Q10_SCALE,
     fireIntervalTicks: 10,
     damage: 20,
-    armorPierce: 6,
+    armorPierce: 12,
     splashRadiusQ10: 0,
     splashMaxTargets: 1,
     chainCount: 0,
@@ -754,7 +788,7 @@ export const TURRET_DEFS = {
     rangeTiles: 11,
     rangeQ10: 11 * Q10_SCALE,
     fireIntervalTicks: 32,
-    damage: 22,
+    damage: 20,
     armorPierce: 0,
     splashRadiusQ10: 2048,
     splashMaxTargets: 10,
@@ -772,8 +806,8 @@ export const TURRET_DEFS = {
     rangeTiles: 9,
     rangeQ10: 9 * Q10_SCALE,
     fireIntervalTicks: 24,
-    damage: 112,
-    armorPierce: 22,
+    damage: 115,
+    armorPierce: 18,
     splashRadiusQ10: 0,
     splashMaxTargets: 1,
     chainCount: 0,
@@ -865,13 +899,13 @@ export const UNIT_DEFS = {
     label: 'Armored Breaker',
     pluralLabel: 'Breakers',
     maxHp: 220,
-    armor: 22,
+    armor: 18,
     speedQ10: 114,
     attackDamage: 22,
-    wallDamageScaleQ10: 2560,
+    wallDamageScaleQ10: 1536,
     pylonDamageScaleQ10: Q10_SCALE,
     attackCooldownTicks: 14,
-    killBountyCredits: 4,
+    killBountyCredits: 8,
     targetsPylons: false,
   },
   [UNIT_KIND_RUNNER]: {
@@ -884,9 +918,9 @@ export const UNIT_DEFS = {
     speedQ10: 246,
     attackDamage: 12,
     wallDamageScaleQ10: 768,
-    pylonDamageScaleQ10: 2560,
+    pylonDamageScaleQ10: 1536,
     attackCooldownTicks: 8,
-    killBountyCredits: 2,
+    killBountyCredits: 3,
     targetsPylons: true,
   },
 } as const satisfies Record<UnitKindId, UnitDef>;
@@ -1021,18 +1055,19 @@ export const MAP_GEN_CONFIG = {
 
   // Sculpted canyon layout parameters (scaled proportionally from 80x80 base)
   canyonBaseDimension: 80,
+  canyonArchetypeCount: 4,
   canyonLargeBorderThreshold: 112,
   canyonBorderMin: 2,
   canyonBorderMax: 3,
   canyonPortalInsetPadding: 2,
-  canyonLargeInsetScaleNum: 2,
-  canyonLargeInsetScaleDen: 5,
-  canyonMaxChokeScaleQ10: 1180,
+  canyonLargeInsetScaleNum: 1,
+  canyonLargeInsetScaleDen: 8,
+  canyonMaxChokeScaleQ10: 1450,
   canyonPortalPadHalf: 1,
   canyonPortalRoomRadius: 4,
-  canyonPlazaBasePadding: 6,
-  canyonPlazaScaleDivisor: 24,
-  canyonPlazaMaxPadding: 10,
+  canyonPlazaBasePadding: 7,
+  canyonPlazaScaleDivisor: 10,
+  canyonPlazaMaxPadding: 18,
   canyonLaneCount: 4,
   canyonLatOffsetNum: 3,
   canyonLatOffsetDen: 10,
@@ -1054,13 +1089,14 @@ export const MAP_GEN_CONFIG = {
   canyonFallbackCorridorWidth: 4,
   starterOreVeinCount: 2,
   starterOreTotalCap: 4,
-  starterOreMinDist: 6,
-  starterOreMaxDist: 10,
-  starterOreFallbackDist: 7,
+  starterOreMinDist: 3,
+  starterOreMaxDist: 5,
+  starterOreFallbackDist: 4,
+  richOreInnerPocketCount: 2,
   richOrePocketMin: 3,
   richOrePocketMax: 4,
   richOreMinSpanPct: 48,
-  richOreMaxSpanPct: 70,
+  richOreMaxSpanPct: 76,
   richOreVeinSpan: 1,
   maxPortals: 16,
 } as const;
@@ -1181,10 +1217,10 @@ export interface WavePhaseDef {
 /**
  * Declarative 5-minute (6,000-tick @ 20 Hz) wave schedule:
  *   0:00-0:30 Calm            -> build starter Extractors, Relay Pylons, and opening choke defense
- *   0:30-2:00 Scout           -> pure-Swarmer opener then escalating probes with Pylon Runners
- *   2:00-3:35 Armored         -> heavy Armored Wall-Breakers pushing canyon choke points
- *   3:35-4:20 Two-Front Probe -> dual opposite-front Runner + Swarmer strikes testing relays
- *   4:20-5:00 Climax          -> front-loaded all-front assault (5200/5400/5560) reachable on 80x80 & 128x128
+ *   0:30-1:58 Scout           -> pure-Swarmer opener then escalating probes with Pylon Runners
+ *   1:58-3:26 Armored         -> heavy Armored Wall-Breakers pushing canyon choke points
+ *   3:26-4:08 Two-Front Probe -> dual opposite-front Runner + Swarmer strikes testing relays
+ *   4:08-5:00 Climax          -> front-loaded all-front assault (4960/5140/5340) reachable on 80x80, 128x128 & 192x192
  */
 export const WAVE_PHASE_DEFS = [
   {
@@ -1202,7 +1238,7 @@ export const WAVE_PHASE_DEFS = [
     label: 'Scout',
     summary: 'Swarmers followed by fast Pylon Runners probing rotating portals.',
     startTick: 600,
-    endTick: 2400,
+    endTick: 2360,
     bursts: [
       {
         phaseId: 2,
@@ -1221,7 +1257,7 @@ export const WAVE_PHASE_DEFS = [
       },
       {
         phaseId: 2,
-        triggerTick: 1480,
+        triggerTick: 1460,
         front: SPAWN_FRONT_SOUTH,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 60 },
@@ -1231,7 +1267,7 @@ export const WAVE_PHASE_DEFS = [
       },
       {
         phaseId: 2,
-        triggerTick: 1940,
+        triggerTick: 1920,
         front: SPAWN_FRONT_WEST,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 78 },
@@ -1246,46 +1282,46 @@ export const WAVE_PHASE_DEFS = [
     key: 'armored',
     label: 'Armored',
     summary: 'Armored Wall-Breakers pushing canyon fortifications.',
-    startTick: 2400,
-    endTick: 4300,
+    startTick: 2360,
+    endTick: 4120,
     bursts: [
       {
         phaseId: 3,
-        triggerTick: 2400,
+        triggerTick: 2360,
         front: SPAWN_FRONT_NORTH,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 84 },
-          { unitKind: UNIT_KIND_BREAKER, count: 18 },
+          { unitKind: UNIT_KIND_BREAKER, count: 24 },
           { unitKind: UNIT_KIND_RUNNER, count: 18 },
         ],
       },
       {
         phaseId: 3,
-        triggerTick: 2875,
+        triggerTick: 2800,
         front: SPAWN_FRONT_WEST,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 106 },
-          { unitKind: UNIT_KIND_BREAKER, count: 26 },
+          { unitKind: UNIT_KIND_BREAKER, count: 34 },
           { unitKind: UNIT_KIND_RUNNER, count: 24 },
         ],
       },
       {
         phaseId: 3,
-        triggerTick: 3350,
+        triggerTick: 3240,
         front: SPAWN_FRONT_SOUTH,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 128 },
-          { unitKind: UNIT_KIND_BREAKER, count: 34 },
+          { unitKind: UNIT_KIND_BREAKER, count: 44 },
           { unitKind: UNIT_KIND_RUNNER, count: 30 },
         ],
       },
       {
         phaseId: 3,
-        triggerTick: 3825,
+        triggerTick: 3680,
         front: SPAWN_FRONT_EAST,
         groups: [
           { unitKind: UNIT_KIND_SWARMER, count: 150 },
-          { unitKind: UNIT_KIND_BREAKER, count: 42 },
+          { unitKind: UNIT_KIND_BREAKER, count: 54 },
           { unitKind: UNIT_KIND_RUNNER, count: 36 },
         ],
       },
@@ -1296,37 +1332,37 @@ export const WAVE_PHASE_DEFS = [
     key: 'probe',
     label: 'Two-Front Probe',
     summary: 'Simultaneous dual-front Runner and Swarmer strikes targeting relays.',
-    startTick: 4300,
-    endTick: 5200,
+    startTick: 4120,
+    endTick: 4960,
     bursts: [
       {
         phaseId: 4,
-        triggerTick: 4300,
+        triggerTick: 4120,
         front: SPAWN_FRONT_EAST_WEST,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 176 },
-          { unitKind: UNIT_KIND_BREAKER, count: 32 },
-          { unitKind: UNIT_KIND_RUNNER, count: 72 },
+          { unitKind: UNIT_KIND_SWARMER, count: 180 },
+          { unitKind: UNIT_KIND_BREAKER, count: 44 },
+          { unitKind: UNIT_KIND_RUNNER, count: 76 },
         ],
       },
       {
         phaseId: 4,
-        triggerTick: 4600,
+        triggerTick: 4400,
         front: SPAWN_FRONT_NORTH_SOUTH,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 204 },
-          { unitKind: UNIT_KIND_BREAKER, count: 40 },
-          { unitKind: UNIT_KIND_RUNNER, count: 84 },
+          { unitKind: UNIT_KIND_SWARMER, count: 210 },
+          { unitKind: UNIT_KIND_BREAKER, count: 56 },
+          { unitKind: UNIT_KIND_RUNNER, count: 88 },
         ],
       },
       {
         phaseId: 4,
-        triggerTick: 4900,
+        triggerTick: 4680,
         front: SPAWN_FRONT_EAST_WEST,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 236 },
-          { unitKind: UNIT_KIND_BREAKER, count: 48 },
-          { unitKind: UNIT_KIND_RUNNER, count: 96 },
+          { unitKind: UNIT_KIND_SWARMER, count: 240 },
+          { unitKind: UNIT_KIND_BREAKER, count: 68 },
+          { unitKind: UNIT_KIND_RUNNER, count: 100 },
         ],
       },
     ],
@@ -1336,36 +1372,36 @@ export const WAVE_PHASE_DEFS = [
     key: 'climax',
     label: 'Climax',
     summary: 'All-front mega-swarm surge — hold the Core until 5:00.',
-    startTick: 5200,
+    startTick: 4960,
     endTick: MATCH_CONFIG.durationTicks,
     bursts: [
       {
         phaseId: 5,
-        triggerTick: 5200,
+        triggerTick: 4960,
         front: SPAWN_FRONT_ALL,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 250 },
-          { unitKind: UNIT_KIND_BREAKER, count: 52 },
-          { unitKind: UNIT_KIND_RUNNER, count: 84 },
+          { unitKind: UNIT_KIND_SWARMER, count: 260 },
+          { unitKind: UNIT_KIND_BREAKER, count: 76 },
+          { unitKind: UNIT_KIND_RUNNER, count: 96 },
         ],
       },
       {
         phaseId: 5,
-        triggerTick: 5400,
+        triggerTick: 5140,
         front: SPAWN_FRONT_ALL,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 296 },
-          { unitKind: UNIT_KIND_BREAKER, count: 64 },
-          { unitKind: UNIT_KIND_RUNNER, count: 104 },
+          { unitKind: UNIT_KIND_SWARMER, count: 300 },
+          { unitKind: UNIT_KIND_BREAKER, count: 96 },
+          { unitKind: UNIT_KIND_RUNNER, count: 112 },
         ],
       },
       {
         phaseId: 5,
-        triggerTick: 5560,
+        triggerTick: 5340,
         front: SPAWN_FRONT_ALL,
         groups: [
-          { unitKind: UNIT_KIND_SWARMER, count: 360 },
-          { unitKind: UNIT_KIND_RUNNER, count: 132 },
+          { unitKind: UNIT_KIND_SWARMER, count: 380 },
+          { unitKind: UNIT_KIND_RUNNER, count: 144 },
         ],
       },
     ],
@@ -1604,12 +1640,12 @@ export function getBuildingMaxHp(config: SwarmSimConfig, id: BuildingId): number
 
 const SHARED_SANDBOX_DEFAULTS = {
   coreHalfExtent: 1,
-  startingCredits: 500,
+  startingCredits: COOP_ECONOMY_CONFIG.baseStartingCredits,
   wallBuildCost: BUILDING_DEFS[BUILDING_WALL].buildCost,
   wallRefundCredits: BUILDING_DEFS[BUILDING_WALL].refundCredits,
   wallMaxHp: BUILDING_DEFS[BUILDING_WALL].maxHp,
   coreMaxHp: BUILDING_DEFS[BUILDING_CORE].maxHp,
-  passiveIncomePerSec: 4,
+  passiveIncomePerSec: COOP_ECONOMY_CONFIG.basePassiveIncomePerSec,
   unitSpeedQ10: UNIT_DEFS[UNIT_KIND_SWARMER].speedQ10,
   unitMaxHp: UNIT_DEFS[UNIT_KIND_SWARMER].maxHp,
   unitAttackDamage: UNIT_DEFS[UNIT_KIND_SWARMER].attackDamage,
@@ -1713,6 +1749,8 @@ export function createCompetitiveConfig(
       : base.mapLayoutId;
   const competitive: SwarmSimConfig = Object.freeze({
     ...base,
+    startingCredits: getCoopStartingCredits(playerCount),
+    passiveIncomePerSec: getCoopPassiveIncomePerSec(playerCount),
     mapLayoutId,
     rulesFlags: RULE_FLAG_NONE,
     playerCount,

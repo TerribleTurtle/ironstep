@@ -34,6 +34,50 @@ import {
 const COPY_FEEDBACK_RESET_MS = 2000 as const;
 const DISPLAY_NAME_STORAGE_KEY = 'pylonfall.player.displayName' as const;
 const MIN_COOP_TEAM_SIZE = 2 as const;
+const ROOM_ID_WORDS = [
+  'canyon',
+  'pylon',
+  'basalt',
+  'ridge',
+  'mesa',
+  'spire',
+  'bastion',
+  'relay',
+  'ember',
+  'quartz',
+  'forge',
+  'citadel',
+  'crater',
+  'basin',
+  'gorge',
+  'vector',
+] as const;
+const ROOM_ID_SUFFIX_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789' as const;
+const ROOM_ID_SUFFIX_LEN = 4 as const;
+
+function generateRandomRoomId(): string {
+  const words = ROOM_ID_WORDS;
+  const alphabet = ROOM_ID_SUFFIX_ALPHABET;
+  const buf = new Uint32Array(ROOM_ID_SUFFIX_LEN + 1);
+  if (
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.getRandomValues === 'function'
+  ) {
+    globalThis.crypto.getRandomValues(buf);
+  } else {
+    let state = (Date.now() ^ 0x9e3779b9) >>> 0;
+    for (let i = 0; i < buf.length; i++) {
+      state = (Math.imul(state ^ 0x85ebca6b, 0xc2b2ae35) + 0x27d4eb2d) >>> 0;
+      buf[i] = state;
+    }
+  }
+  const word = words[(buf[0] ?? 0) % words.length] ?? 'canyon';
+  let suffix = '';
+  for (let i = 0; i < ROOM_ID_SUFFIX_LEN; i++) {
+    suffix += alphabet[(buf[i + 1] ?? 0) % alphabet.length] ?? 'a';
+  }
+  return `${word}-${suffix}`;
+}
 
 function readPersistedDisplayName(): string {
   try {
@@ -255,7 +299,7 @@ export class PlayerMenuPopover {
     this.coopRoomInput.id = 'pf-coop-room-input';
     this.coopRoomInput.name = 'coopRoom';
     this.coopRoomInput.type = 'text';
-    this.coopRoomInput.value = 'canyon-1';
+    this.coopRoomInput.value = generateRandomRoomId();
     this.coopRoomInput.maxLength = MAX_ROOM_ID_LEN;
     this.coopRoomInput.autocomplete = 'off';
     this.coopRoomInput.spellcheck = false;

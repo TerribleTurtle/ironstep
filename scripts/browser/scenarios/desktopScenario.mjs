@@ -158,7 +158,7 @@ export async function runDesktopScenario(
     northPortalPx >= 6 && southPortalPx >= 6 && westPortalPx >= 6 && eastPortalPx >= 6,
     `Expected all 4 Spawn Portals unobstructed in HUD-safe rect (${width}x${height}, top=${safeFrame.topInset}, bottom=${safeFrame.bottomInset}), got N=${northPortalPx} E=${eastPortalPx} S=${southPortalPx} W=${westPortalPx}`,
   );
-  const starterOreRadiusPx = Math.round(12 * safeFrame.tileCssPx);
+  const starterOreRadiusPx = Math.round(7 * safeFrame.tileCssPx);
   const starterOrePx = countPixelsInBoxCss(
     startPng,
     safeFrame.coreX - starterOreRadiusPx,
@@ -280,13 +280,19 @@ export async function runDesktopScenario(
   // 1c. Verify live Player Menu popover (decoupled from Dev Drawer), Shake toggle & Web Audio digital signal probe
   await setMenuPopover(cdp, true);
   const menuOpenHud = await readHud(cdp);
+  const defaultRoomId = await evalJs(
+    cdp,
+    `document.getElementById('pf-coop-room-input')?.value ?? ''`,
+  );
   check(
     menuOpenHud.menuOpen &&
       !menuOpenHud.devDrawerOpen &&
-      /^Seed\s+\d+$/.test(menuOpenHud.menuSeed) &&
+      menuOpenHud.menuSeed === 'Seed 1337' &&
+      /^[a-z]+-[a-z0-9]{4}$/.test(defaultRoomId) &&
+      defaultRoomId !== 'canyon-1' &&
       menuOpenHud.menuButtons.includes('Retry Seed') &&
       menuOpenHud.menuButtons.includes('New Seed'),
-    `Expected live Player Menu popover open & populated while Dev Drawer closed (open=${menuOpenHud.menuOpen}, devOpen=${menuOpenHud.devDrawerOpen}, seed="${menuOpenHud.menuSeed}", btns=${JSON.stringify(menuOpenHud.menuButtons)})`,
+    `Expected live Player Menu popover open with pinned Seed 1337 & randomized room ID while Dev Drawer closed (open=${menuOpenHud.menuOpen}, devOpen=${menuOpenHud.devDrawerOpen}, seed="${menuOpenHud.menuSeed}", room="${defaultRoomId}", btns=${JSON.stringify(menuOpenHud.menuButtons)})`,
   );
   await clickSelectorTrusted(cdp, 'button.pf-btn-shake');
   await waitFrames(cdp, 2);
@@ -617,14 +623,14 @@ export async function runDesktopScenario(
     `Expected invalid-placement badge "Needs Ore Vein" when hovering Extractor on open ground [dpr=${dpr}], got visible=${invalidHoverHud.placementBadgeVisible} tone="${invalidHoverHud.placementBadgeTone}" text="${invalidHoverHud.placementBadgeText}"`,
   );
 
-  // Hover a Pulse Turret inside Core 12-tile relay range (~5.5 tiles from Core) -> live cyan dashed power-link preview
+  // Hover a Pulse Turret inside Core 5-tile relay range (~3.5-4.5 tiles from Core) -> live cyan dashed power-link preview
   const poweredTarget = findOpenTerrainPoint(afterErasePng, width, height, [
-    { x: Math.round(safeFrame.coreX + 5.5 * tilePx), y: safeFrame.coreY },
-    { x: Math.round(safeFrame.coreX - 5.5 * tilePx), y: safeFrame.coreY },
-    { x: safeFrame.coreX, y: Math.round(safeFrame.coreY + 5.5 * tilePx) },
-    { x: safeFrame.coreX, y: Math.round(safeFrame.coreY - 5.5 * tilePx) },
-    { x: Math.round(safeFrame.coreX + 4.5 * tilePx), y: Math.round(safeFrame.coreY + 3.5 * tilePx) },
-    { x: Math.round(safeFrame.coreX - 4.5 * tilePx), y: Math.round(safeFrame.coreY - 3.5 * tilePx) },
+    { x: Math.round(safeFrame.coreX + 4 * tilePx), y: safeFrame.coreY },
+    { x: Math.round(safeFrame.coreX - 4 * tilePx), y: safeFrame.coreY },
+    { x: safeFrame.coreX, y: Math.round(safeFrame.coreY + 4 * tilePx) },
+    { x: safeFrame.coreX, y: Math.round(safeFrame.coreY - 4 * tilePx) },
+    { x: Math.round(safeFrame.coreX + 3 * tilePx), y: Math.round(safeFrame.coreY + 3 * tilePx) },
+    { x: Math.round(safeFrame.coreX - 3 * tilePx), y: Math.round(safeFrame.coreY - 3 * tilePx) },
   ]);
   assert(
     poweredTarget !== null,
@@ -705,8 +711,14 @@ export async function runDesktopScenario(
   await setDevDrawer(cdp, true);
   await mouseMove(cdp, 16, 16);
   await focusStageCanvas(cdp);
-  await waitFrames(cdp, 3);
-  const kbdFocusHud = await readHud(cdp);
+  let kbdFocusHud = await readHud(cdp);
+  await pollUntil(
+    async () => {
+      kbdFocusHud = await readHud(cdp);
+      return kbdFocusHud.tileLiveText.includes('Core HQ');
+    },
+    { timeoutMs: 1500, intervalMs: 30, throwOnTimeout: false },
+  );
   check(
     kbdFocusHud.tileLiveAttr === 'polite' && kbdFocusHud.tileLiveText.includes('Core HQ'),
     `Expected canvas focus to announce Core HQ via aria-live="polite", got live="${kbdFocusHud.tileLiveAttr}" text="${kbdFocusHud.tileLiveText}"`,
@@ -978,12 +990,12 @@ export async function runDesktopScenario(
     const combatTilePx = combatFrame.tileCssPx;
     const combatBasePng = await capturePng(cdp);
 
-    // Build a 4-hop Relay Pylon chain east from HUD-safe Core into the eastern canyon outer bowl
-    // (~11 tiles west of the East Spawn Portal so turrets engage approaching waves cleanly)
+    // Build a 4-hop Relay Pylon chain east from HUD-safe Core (hop 1 <= 5t Core range, hops 2..4 <= 12t Pylon range)
     await clickButtonByPrefix(cdp, '2: Relay Pylon');
     const centerX = combatFrame.coreX;
     const centerY = combatFrame.coreY;
-    const hopOffsets = [5.3, 10.6, 15.9, 21.2].map((t) => Math.round(t * combatTilePx));
+    const hopOffsets = [4.0, 10.0, 16.0, 21.0].map((t) => Math.round(t * combatTilePx));
+    const hop1DyScan = [0, -1, 1, -2, 2].map((t) => Math.round(t * combatTilePx));
     const dyScanOffsets = [0, -1.2, 1.2, -2.4, 2.4, -3.8, 3.8, -5.2, 5.2, -6.6, 6.6, -8, 8].map(
       (t) => Math.round(t * combatTilePx),
     );
@@ -991,8 +1003,10 @@ export async function runDesktopScenario(
     const maxPlayableY = height - combatFrame.bottomInset - 12;
     let chainY = centerY;
     let lastHop = { x: centerX, y: centerY };
-    for (const dx of hopOffsets) {
-      const hopCandidates = dyScanOffsets.map((dy) => ({
+    for (let hopIdx = 0; hopIdx < hopOffsets.length; hopIdx++) {
+      const dx = hopOffsets[hopIdx];
+      const scanList = hopIdx === 0 ? hop1DyScan : dyScanOffsets;
+      const hopCandidates = scanList.map((dy) => ({
         x: centerX + dx,
         y: Math.max(minPlayableY, Math.min(maxPlayableY, chainY + dy)),
       }));
@@ -1009,9 +1023,9 @@ export async function runDesktopScenario(
       lastHop = hopPt;
     }
 
-    // Place a Pulse turret & Mortar turret at the end of the Relay Pylon chain
+    // Place a Pulse turret & Mortar turret behind the forward Relay Pylon so they shred incoming waves before Runners reach them
     const pulseCandidates = [];
-    for (const dxTiles of [2.5, 1.5, 3.2, -1.5]) {
+    for (const dxTiles of [-1.5, -2.5, 1.5, 2.5]) {
       for (const dyTiles of [-1.5, -2.5, 1.5, 2.5, -3.5, 3.5, 0]) {
         pulseCandidates.push({
           x: Math.min(width - 40, Math.round(lastHop.x + dxTiles * combatTilePx)),
@@ -1034,7 +1048,7 @@ export async function runDesktopScenario(
     await mouseClick(cdp, pulsePt.x, pulsePt.y, 'left');
 
     const mortarCandidates = [];
-    for (const dxTiles of [1.2, 2.2, -1.2, -2.2]) {
+    for (const dxTiles of [-2.2, -1.2, 1.2, 2.2]) {
       for (const dyTiles of [1.5, -1.5, 2.6, -2.6, 3.8, -3.8]) {
         const cand = {
           x: Math.min(width - 40, Math.round(lastHop.x + dxTiles * combatTilePx)),
@@ -1235,7 +1249,7 @@ export async function runDesktopScenario(
         `Expected Menu New Seed to generate a fresh seed differing from "${originalSeed}", got "${newSeedHud.devSeed}"`,
       );
 
-      // Verify live ARIA affordability transition when spending credits below blueprint costs
+      // Verify live ARIA affordability transition when spending credits below blueprint costs (650 cr -> 5x 120 cr Lasers = 50 cr left)
       await setDevDrawer(cdp, true);
       await mouseMove(cdp, 16, 16);
       await clickButtonByPrefix(cdp, '7: Laser');
@@ -1246,6 +1260,10 @@ export async function runDesktopScenario(
         await pressKey(cdp, 'ArrowRight', 'ArrowRight', 39);
         await pressKey(cdp, 'Enter', 'Enter', 13);
       }
+      await pressKey(cdp, 'ArrowDown', 'ArrowDown', 40);
+      await pressKey(cdp, 'Enter', 'Enter', 13);
+      await pressKey(cdp, 'ArrowDown', 'ArrowDown', 40);
+      await pressKey(cdp, 'Enter', 'Enter', 13);
       await stepTicks(cdp, 3);
       await ensurePaused(cdp);
       await setDevDrawer(cdp, false);

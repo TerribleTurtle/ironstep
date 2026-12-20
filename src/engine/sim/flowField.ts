@@ -15,8 +15,8 @@ import {
 
 export const COST_OPEN = 1 as const;
 export const COST_ROUGH = 2 as const;
-export const COST_BUILDING = 12 as const;
-export const COST_WALL = 30 as const;
+export const COST_BUILDING = 24 as const;
+export const COST_WALL = 55 as const;
 export const COST_IMPASSABLE = 255 as const;
 
 /** Any tile with cost >= CORNER_BLOCK_COST blocks diagonal corner-cutting across it. */

@@ -351,8 +351,8 @@ export async function runMobileLandscapeScenario(cdp, url) {
       const afterTapHud = await readHud(cdp);
       check(
         afterTapHud.walls === afterPinchHud.walls + 1 &&
-          afterTapHud.credits === afterPinchHud.credits - 10,
-        `Expected <10px touch tap in place mode to place 1 Wall (-10 cr), got walls ${afterPinchHud.walls}->${afterTapHud.walls}, credits ${afterPinchHud.credits}->${afterTapHud.credits}`,
+          afterTapHud.credits === afterPinchHud.credits - 8,
+        `Expected <10px touch tap in place mode to place 1 Wall (-8 cr), got walls ${afterPinchHud.walls}->${afterTapHud.walls}, credits ${afterPinchHud.credits}->${afterTapHud.credits}`,
       );
     }
 

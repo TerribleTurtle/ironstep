@@ -234,7 +234,7 @@ export async function runLarge1440pScenario(cdp, url) {
   await pollUntil(
     async () => {
       const poll = await readHud(cdp);
-      return poll.matchState === 'live' && poll.credits < 500;
+      return poll.matchState === 'live' && poll.credits < 650;
     },
     { timeoutMs: 4000, intervalMs: 50, throwOnTimeout: false },
   );

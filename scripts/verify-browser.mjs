@@ -60,6 +60,16 @@ const DESKTOP_SCENARIOS = [
   },
 ];
 
+const PINNED_VERIFY_SEED = '1337';
+
+function withPinnedSeed(rawUrl, seed = PINNED_VERIFY_SEED) {
+  const parsed = new URL(rawUrl);
+  if (!parsed.searchParams.has('seed')) {
+    parsed.searchParams.set('seed', seed);
+  }
+  return parsed.toString();
+}
+
 function parseCliUrl(argv) {
   let externalUrl = null;
   for (let i = 0; i < argv.length; i++) {
@@ -81,7 +91,7 @@ function reportScenarioFailures(failures) {
 async function main() {
   const externalUrl = parseCliUrl(process.argv.slice(2));
   const server = externalUrl ? null : await startViteServer();
-  const url = externalUrl ?? server.url;
+  const url = withPinnedSeed(externalUrl ?? server.url);
   let chrome = null;
   let cdp = null;
 

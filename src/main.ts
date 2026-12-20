@@ -44,7 +44,6 @@ import { DevHud } from './ui/DevHud.ts';
 import type { CoopJoinIntent } from './ui/DevHud.ts';
 
 const APP_CONFIG = {
-  defaultSeed: 1337,
   localPlayerId: 1,
   breakerMixPct: 15,
   runnerMixPct: 15,
@@ -61,6 +60,45 @@ const APP_CONFIG = {
   fpsEmaSample: 0.1,
   roomTokenStoragePrefix: 'pylonfall.room.token.',
 } as const;
+
+function generateRandomSeed(excludeSeed?: number): number {
+  const excluded = excludeSeed !== undefined ? excludeSeed >>> 0 : 0;
+  const hasCrypto =
+    typeof globalThis.crypto !== 'undefined' &&
+    typeof globalThis.crypto.getRandomValues === 'function';
+  if (hasCrypto) {
+    const buf = new Uint32Array(1);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      globalThis.crypto.getRandomValues(buf);
+      const candidate = (buf[0] ?? 0) >>> 0;
+      if (candidate !== 0 && candidate !== excluded) {
+        return candidate;
+      }
+    }
+  }
+  let fallback =
+    (Math.imul(
+      ((Date.now() >>> 0) ^ excluded ^ APP_CONFIG.seedStepXor) >>> 0,
+      APP_CONFIG.seedStepMul,
+    ) +
+      APP_CONFIG.seedStepAdd) >>>
+    0;
+  if (fallback === 0 || fallback === excluded) {
+    fallback = ((excluded + 1) >>> 0) || 1;
+  }
+  return fallback;
+}
+
+function parseInitialSeedParam(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 0xffffffff) {
+    return null;
+  }
+  return parsed >>> 0;
+}
 
 function readStoredRoomToken(roomId: string): string | null {
   try {
@@ -219,9 +257,11 @@ async function mountApp(
   shell.appendChild(stageHost);
   root.appendChild(shell);
 
+  const initialSearchParams = new URLSearchParams(window.location.search);
   let currentPresetId: number = PRESET_STANDARD;
   let currentMapLayoutId: MapLayoutId = MAP_LAYOUT_CANYON;
-  let currentSeed: number = APP_CONFIG.defaultSeed;
+  let currentSeed: number =
+    parseInitialSeedParam(initialSearchParams.get('seed')) ?? generateRandomSeed();
   let currentConfig: SwarmSimConfig = {
     ...getPresetConfig(currentPresetId),
     mapLayoutId: currentMapLayoutId,
@@ -546,16 +586,7 @@ async function mountApp(
   });
   roomClientRef = roomClient;
 
-  const computeNextSeed = (): number => {
-    const nextSeed =
-      (Math.imul(
-        currentSeed ^ APP_CONFIG.seedStepXor,
-        APP_CONFIG.seedStepMul,
-      ) +
-        APP_CONFIG.seedStepAdd) >>>
-      0;
-    return nextSeed || 1;
-  };
+  const computeNextSeed = (): number => generateRandomSeed(currentSeed);
 
   const startSession = (
     presetId: number,
@@ -1102,7 +1133,6 @@ async function mountApp(
   window.visualViewport?.addEventListener('resize', onViewportOrOrientationChange);
   resizeListenerAttached = true;
 
-  const initialSearchParams = new URLSearchParams(window.location.search);
   const initialRoomParam = initialSearchParams.get('room');
   const rawSpectatorParam = initialSearchParams.get('spectator');
   const initialSpectator =

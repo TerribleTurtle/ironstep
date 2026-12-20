@@ -119,7 +119,7 @@ describe('codec.ts 100-byte SwarmSimConfig block & bounded LEB128/ZigZag varint 
       { ...STANDARD_CONFIG, coreHalfExtent: 2 },
       { ...STANDARD_CONFIG, startingCredits: 600 },
       { ...STANDARD_CONFIG, wallBuildCost: 12 },
-      { ...STANDARD_CONFIG, wallRefundCredits: 4 },
+      { ...STANDARD_CONFIG, wallRefundCredits: 5 },
       { ...STANDARD_CONFIG, wallMaxHp: 140 },
       { ...STANDARD_CONFIG, coreMaxHp: 6000 },
       { ...STANDARD_CONFIG, passiveIncomePerSec: 8 },

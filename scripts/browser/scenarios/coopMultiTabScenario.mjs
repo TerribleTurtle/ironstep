@@ -336,7 +336,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
         return !h.creditsFull.includes('plan') &&
           !g.creditsFull.includes('plan') &&
           !s.creditsFull.includes('plan') &&
-          g.credits === 500
+          g.credits === 1250
           ? { h, g, s }
           : null;
       },
@@ -344,10 +344,10 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
       '0%-burn paused blueprint cancel-on-undo across all tabs',
     );
     check(
-      afterUndoTabs.h.credits === 500 &&
-        afterUndoTabs.g.credits === 500 &&
-        afterUndoTabs.s.credits === 500,
-      `Expected 0%-burn paused cancel-on-undo to keep team credits at 500, got h=${afterUndoTabs.h.credits} g=${afterUndoTabs.g.credits} s=${afterUndoTabs.s.credits}`,
+      afterUndoTabs.h.credits === 1250 &&
+        afterUndoTabs.g.credits === 1250 &&
+        afterUndoTabs.s.credits === 1250,
+      `Expected 0%-burn paused cancel-on-undo to keep 4P team credits at 1250, got h=${afterUndoTabs.h.credits} g=${afterUndoTabs.g.credits} s=${afterUndoTabs.s.credits}`,
     );
 
     // 4. Unpause briefly, propose rewind from Guest -> verify named banner + Cancel Rewind + Majority Approve landing PAUSED on Branch #1

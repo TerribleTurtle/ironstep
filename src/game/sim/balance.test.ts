@@ -8,7 +8,7 @@ import {
   BUILDING_PYLON,
   BUILDING_TURRET_LASER,
   BUILDING_TURRET_MORTAR,
-  COMBAT_TUNING,
+  COOP_ECONOMY_CONFIG,
   COOP_WAVE_SCALE_Q10,
   LARGE_CONFIG,
   MATCH_CONFIG,
@@ -16,6 +16,7 @@ import {
   MIN_PLAYER_COUNT,
   POWER_STATE_UNPOWERED,
   STANDARD_CONFIG,
+  STRESS_CONFIG,
   TILE_CLIFF,
   TILE_DEFS,
   TILE_OPEN,
@@ -28,8 +29,11 @@ import {
   UNIT_KIND_SWARMER,
   WAVE_SPAWN_BURSTS,
   computeTurretHitDamage,
+  createCompetitiveConfig,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
+  getCoopPassiveIncomePerSec,
+  getCoopStartingCredits,
   getCoopWaveScaleQ10,
   scaleWaveGroupCount,
 } from './config.ts';
@@ -53,24 +57,27 @@ const BALANCE_FIXTURES = {
   singleBreakerMaxTtkTicks: 26,
   eightBreakerMaxLaserTicks: 380,
   corridorMaxTicks: 900,
-  starterMinPaybackSec: 18,
+  starterMinPaybackSec: 12,
+  starterMaxPaybackSec: 15,
   richPocketTileCount: 4,
   richPocketPylonCount: 2,
-  richPocketMinPaybackSec: 13,
-  richPocketMaxPaybackSec: 16,
+  richPocketMinPaybackSec: 8,
+  richPocketMaxPaybackSec: 11,
   decoyOffsetX: 32,
   decoyOffsetY: 0,
   runnerSpawnOffsetX: 8,
   runnerTrackTicks: 40,
-  bridgePylonOffsetX: 10,
-  outerPylonOffsetX: 18,
-  richOreMaxPylonHops: 2,
-  largeExpectedPortalInset: 24,
-  climaxBreakerTicks: [5200, 5400] as const,
-  climaxSwarmerTick: 5560,
-  soloCumulativeBurstUnits: 3310,
+  bridgePylonOffsetX: 5,
+  outerPylonOffsetX: 15,
+  standardRichOreMaxPylonHops: 2,
+  largeRichOreMaxPylonHops: 3,
+  largeExpectedPortalInset: 11,
+  stressExpectedPortalInset: 19,
+  climaxBreakerTicks: [4960, 5140] as const,
+  climaxSwarmerTick: 5340,
+  soloCumulativeBurstUnits: 3542,
   maxCoop8PScaleQ10: 2304,
-  maxCoop8PCumulativeBurstUnits: 7448,
+  maxCoop8PCumulativeBurstUnits: 7969,
 } as const;
 
 function prepareCorridorSim(config: SwarmSimConfig): SwarmSim {
@@ -102,8 +109,8 @@ function prepareCorridorSim(config: SwarmSimConfig): SwarmSim {
   return sim;
 }
 
-describe('Wave 3.0b Candidate v7 balance invariants', () => {
-  it('restores Laser anti-armor dominance over Mortar against 22-armor Breakers while keeping Mortar AoE effective vs Swarmers', () => {
+describe('Wave G1 Candidate B balance invariants', () => {
+  it('preserves Laser anti-armor dominance over Mortar against 18-armor Breakers while keeping Mortar AoE effective vs Swarmers', () => {
     const laser = TURRET_DEFS[BUILDING_TURRET_LASER];
     const mortar = TURRET_DEFS[BUILDING_TURRET_MORTAR];
     const breaker = UNIT_DEFS[UNIT_KIND_BREAKER];
@@ -121,9 +128,9 @@ describe('Wave 3.0b Candidate v7 balance invariants', () => {
       swarmer.armor,
     );
 
-    expect(laserBreakerDmg).toBe(112);
-    expect(mortarBreakerDmg).toBe(COMBAT_TUNING.minHitDamage);
-    expect(mortarSwarmerDmg).toBe(22);
+    expect(laserBreakerDmg).toBe(115);
+    expect(mortarBreakerDmg).toBe(2);
+    expect(mortarSwarmerDmg).toBe(20);
     expect(Math.ceil(breaker.maxHp / laserBreakerDmg)).toBe(2);
     expect(Math.ceil(swarmer.maxHp / mortarSwarmerDmg)).toBe(2);
 
@@ -197,22 +204,23 @@ describe('Wave 3.0b Candidate v7 balance invariants', () => {
     expect(eightMortar.coreDamage).toBe(config.coreMaxHp);
   });
 
-  it('enforces 20s starter payback, 14.4s 2-pylon Rich-Ore payback, and reachable outer Rich Ore pockets', () => {
+  it('enforces Candidate B starter/rich payback, Core 5-tile reach, and reachable defended + outer Rich Ore pockets', () => {
     const extractorCost = BUILDING_DEFS[BUILDING_EXTRACTOR].buildCost;
     const pylonCost = BUILDING_DEFS[BUILDING_PYLON].buildCost;
     const starterIncome = TILE_DEFS[TILE_ORE].extractorIncomePerSec;
     const richIncome = TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec;
 
     const starterPaybackSec = extractorCost / starterIncome;
-    expect(starterPaybackSec).toBe(20);
+    expect(starterPaybackSec).toBeCloseTo(80 / 6, 5);
     expect(starterPaybackSec).toBeGreaterThanOrEqual(BALANCE_FIXTURES.starterMinPaybackSec);
+    expect(starterPaybackSec).toBeLessThanOrEqual(BALANCE_FIXTURES.starterMaxPaybackSec);
 
     const richPocketCost =
       extractorCost * BALANCE_FIXTURES.richPocketTileCount +
       pylonCost * BALANCE_FIXTURES.richPocketPylonCount;
     const richPocketIncome = richIncome * BALANCE_FIXTURES.richPocketTileCount;
     const richPaybackSec = richPocketCost / richPocketIncome;
-    expect(richPocketIncome).toBe(32);
+    expect(richPocketIncome).toBe(40);
     expect(richPaybackSec).toBeGreaterThanOrEqual(BALANCE_FIXTURES.richPocketMinPaybackSec);
     expect(richPaybackSec).toBeLessThanOrEqual(BALANCE_FIXTURES.richPocketMaxPaybackSec);
 
@@ -238,13 +246,13 @@ describe('Wave 3.0b Candidate v7 balance invariants', () => {
     for (const [tx, ty] of oreCoords) {
       st.tiles[ty * st.width + tx] = TILE_ORE_RICH;
     }
-    st.tiles[cy * st.width + (cx + 10)] = TILE_OPEN;
+    st.tiles[cy * st.width + (cx + 5)] = TILE_OPEN;
     st.tiles[cy * st.width + (cx + 15)] = TILE_OPEN;
     rebuildTopology(st);
 
     let seq = 1;
     sim.step(1, [
-      createPlaceBuildingCmd(1, seq++, BALANCE_FIXTURES.playerId, cx + 10, cy, BUILDING_PYLON),
+      createPlaceBuildingCmd(1, seq++, BALANCE_FIXTURES.playerId, cx + 5, cy, BUILDING_PYLON),
       createPlaceBuildingCmd(1, seq++, BALANCE_FIXTURES.playerId, cx + 15, cy, BUILDING_PYLON),
       ...oreCoords.map(([tx, ty]) =>
         createPlaceBuildingCmd(1, seq++, BALANCE_FIXTURES.playerId, tx, ty, BUILDING_EXTRACTOR),
@@ -260,11 +268,20 @@ describe('Wave 3.0b Candidate v7 balance invariants', () => {
     }
     expect(st.credits).toBeGreaterThanOrEqual(BALANCE_FIXTURES.highCredits);
 
-    // Every Rich-Ore tile on 80x80 and 128x128 lies outside Core reach (12) and within 2 pylon hops (32)
+    // Every Rich-Ore tile on 80x80 (<=2 hops) and 128x128 (<=3 hops) lies strictly outside Core reach (5)
     const coreRelay = BUILDING_DEFS[BUILDING_CORE].relayRangeTiles;
-    const maxRichReach =
-      coreRelay + BUILDING_DEFS[BUILDING_PYLON].relayRangeTiles * BALANCE_FIXTURES.richOreMaxPylonHops;
-    for (const presetCfg of [STANDARD_CONFIG, LARGE_CONFIG]) {
+    const pylonRelay = BUILDING_DEFS[BUILDING_PYLON].relayRangeTiles;
+    const presetReachCases = [
+      {
+        cfg: STANDARD_CONFIG,
+        maxReach: coreRelay + pylonRelay * BALANCE_FIXTURES.standardRichOreMaxPylonHops,
+      },
+      {
+        cfg: LARGE_CONFIG,
+        maxReach: coreRelay + pylonRelay * BALANCE_FIXTURES.largeRichOreMaxPylonHops,
+      },
+    ] as const;
+    for (const { cfg: presetCfg, maxReach } of presetReachCases) {
       for (let s = 0; s < BALANCE_FIXTURES.reachabilitySeedCount; s++) {
         const seed = (BALANCE_FIXTURES.seed + Math.imul(s, BALANCE_FIXTURES.seedStride)) >>> 0;
         const mapSim = createSwarmSim();
@@ -277,7 +294,7 @@ describe('Wave 3.0b Candidate v7 balance invariants', () => {
             const dy = ty - mapSt.coreTileY;
             const dSq = dx * dx + dy * dy;
             expect(dSq).toBeGreaterThan(coreRelay * coreRelay);
-            expect(dSq).toBeLessThanOrEqual(maxRichReach * maxRichReach);
+            expect(dSq).toBeLessThanOrEqual(maxReach * maxReach);
           }
         }
       }
@@ -366,69 +383,99 @@ describe('Wave 3.0b Candidate v7 balance invariants', () => {
     expect(st.pylonGoalCells.length).toBe(0);
   });
 
-  it('guarantees 32/32 Climax portal-to-Core reachability on 128x128 (LARGE_CONFIG) before tick 6000', () => {
-    const config: SwarmSimConfig = {
-      ...LARGE_CONFIG,
-      waveDirectorEnabled: false,
-    };
-
+  it('guarantees 100% Climax portal-to-Core reachability on 128x128 (LARGE_CONFIG) and 192x192 (STRESS_CONFIG) before tick 6000', () => {
     const burstTicks = new Set(WAVE_SPAWN_BURSTS.map((b) => b.triggerTick));
     for (const tick of BALANCE_FIXTURES.climaxBreakerTicks) {
       expect(burstTicks.has(tick)).toBe(true);
     }
     expect(burstTicks.has(BALANCE_FIXTURES.climaxSwarmerTick)).toBe(true);
 
-    const checkArrival = (
-      seed: number,
-      portalIdx: number,
-      spawnTick: number,
-      unitKind: typeof UNIT_KIND_BREAKER | typeof UNIT_KIND_SWARMER,
-    ): boolean => {
-      const sim = createSwarmSim();
-      sim.init(seed, config);
-      const st = sim.getState();
-      const px = st.portalCoords[portalIdx * 2] ?? 0;
-      const py = st.portalCoords[portalIdx * 2 + 1] ?? 0;
-      const distToBorder = Math.min(px, py, st.width - 1 - px, st.height - 1 - py);
-      expect(distToBorder).toBe(BALANCE_FIXTURES.largeExpectedPortalInset);
+    const checkPresetReachability = (
+      baseCfg: SwarmSimConfig,
+      expectedInset: number,
+      seedCount: number,
+    ): void => {
+      const config: SwarmSimConfig = {
+        ...baseCfg,
+        waveDirectorEnabled: false,
+      };
+      const checkArrival = (
+        seed: number,
+        portalIdx: number,
+        spawnTick: number,
+        unitKind: typeof UNIT_KIND_BREAKER | typeof UNIT_KIND_SWARMER,
+      ): boolean => {
+        const sim = createSwarmSim();
+        sim.init(seed, config);
+        const st = sim.getState();
+        const px = st.portalCoords[portalIdx * 2] ?? 0;
+        const py = st.portalCoords[portalIdx * 2 + 1] ?? 0;
+        const distToBorder = Math.min(px, py, st.width - 1 - px, st.height - 1 - py);
+        expect(distToBorder).toBe(expectedInset);
 
-      spawnUnit(st, tileCenterQ10(px), tileCenterQ10(py), unitKind, UNIT_DEFS[unitKind].maxHp);
-      for (let t = spawnTick + 1; t <= MATCH_CONFIG.durationTicks; t++) {
-        sim.step(t, []);
-        if (st.coreDamageTaken > 0) {
-          return true;
+        spawnUnit(st, tileCenterQ10(px), tileCenterQ10(py), unitKind, UNIT_DEFS[unitKind].maxHp);
+        for (let t = spawnTick + 1; t <= MATCH_CONFIG.durationTicks; t++) {
+          sim.step(t, []);
+          if (st.coreDamageTaken > 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      let breakerB1Reached = 0;
+      let breakerB2Reached = 0;
+      let swarmerB3Reached = 0;
+      const totalPortals = seedCount * 4;
+
+      for (let s = 0; s < seedCount; s++) {
+        const seed = (BALANCE_FIXTURES.seed + Math.imul(s, BALANCE_FIXTURES.seedStride)) >>> 0;
+        for (let p = 0; p < 4; p++) {
+          if (checkArrival(seed, p, BALANCE_FIXTURES.climaxBreakerTicks[0], UNIT_KIND_BREAKER)) {
+            breakerB1Reached++;
+          }
+          if (checkArrival(seed, p, BALANCE_FIXTURES.climaxBreakerTicks[1], UNIT_KIND_BREAKER)) {
+            breakerB2Reached++;
+          }
+          if (checkArrival(seed, p, BALANCE_FIXTURES.climaxSwarmerTick, UNIT_KIND_SWARMER)) {
+            swarmerB3Reached++;
+          }
         }
       }
-      return false;
+
+      expect(breakerB1Reached).toBe(totalPortals);
+      expect(breakerB2Reached).toBe(totalPortals);
+      expect(swarmerB3Reached).toBe(totalPortals);
     };
 
-    let breaker5200Reached = 0;
-    let breaker5400Reached = 0;
-    let swarmer5560Reached = 0;
-    const totalPortals = BALANCE_FIXTURES.reachabilitySeedCount * 4;
+    checkPresetReachability(
+      LARGE_CONFIG,
+      BALANCE_FIXTURES.largeExpectedPortalInset,
+      BALANCE_FIXTURES.reachabilitySeedCount,
+    );
+    checkPresetReachability(
+      STRESS_CONFIG,
+      BALANCE_FIXTURES.stressExpectedPortalInset,
+      4,
+    );
+  });
 
-    for (let s = 0; s < BALANCE_FIXTURES.reachabilitySeedCount; s++) {
-      const seed = (BALANCE_FIXTURES.seed + Math.imul(s, BALANCE_FIXTURES.seedStride)) >>> 0;
-      for (let p = 0; p < 4; p++) {
-        if (
-          checkArrival(seed, p, BALANCE_FIXTURES.climaxBreakerTicks[0], UNIT_KIND_BREAKER)
-        ) {
-          breaker5200Reached++;
-        }
-        if (
-          checkArrival(seed, p, BALANCE_FIXTURES.climaxBreakerTicks[1], UNIT_KIND_BREAKER)
-        ) {
-          breaker5400Reached++;
-        }
-        if (checkArrival(seed, p, BALANCE_FIXTURES.climaxSwarmerTick, UNIT_KIND_SWARMER)) {
-          swarmer5560Reached++;
-        }
-      }
+  it('scales co-op startingCredits and passiveIncomePerSec linearly by playerCount inside createCompetitiveConfig()', () => {
+    for (let p: number = MIN_PLAYER_COUNT; p <= MAX_PLAYER_COUNT; p++) {
+      const cfg = createCompetitiveConfig(STANDARD_CONFIG, p);
+      const expectedStart =
+        COOP_ECONOMY_CONFIG.baseStartingCredits +
+        COOP_ECONOMY_CONFIG.startingCreditsPerExtraPlayer * (p - 1);
+      const expectedPassive =
+        COOP_ECONOMY_CONFIG.basePassiveIncomePerSec +
+        COOP_ECONOMY_CONFIG.passiveIncomePerExtraPlayer * (p - 1);
+      expect(cfg.startingCredits).toBe(expectedStart);
+      expect(cfg.passiveIncomePerSec).toBe(expectedPassive);
+      expect(getCoopStartingCredits(p)).toBe(expectedStart);
+      expect(getCoopPassiveIncomePerSec(p)).toBe(expectedPassive);
+      // Idempotence when re-wrapping an existing competitive config
+      expect(createCompetitiveConfig(cfg)).toEqual(cfg);
     }
-
-    expect(breaker5200Reached).toBe(totalPortals);
-    expect(breaker5400Reached).toBe(totalPortals);
-    expect(swarmer5560Reached).toBe(totalPortals);
   });
 
   it('enforces sub-linear Q10 co-op wave scaling (1P identity, <= 2.25x at 8P under maxUnits) shared with burst forecasts', () => {

@@ -21,6 +21,7 @@ import {
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
   STANDARD_CONFIG,
+  TILE_CLIFF,
   TILE_OPEN,
   TILE_ORE,
   UNIT_KIND_SWARMER,
@@ -46,10 +47,10 @@ const TEST_FIXTURES = {
   extractorCapTicks: BUILDING_DEFS[BUILDING_EXTRACTOR].capacitorTicks,
   turretCapTicks: BUILDING_DEFS[BUILDING_TURRET].capacitorTicks,
   extractorIncome: BUILDING_DEFS[BUILDING_EXTRACTOR].incomePerSec,
-  pylon1OffsetX: 8,
-  pylon2OffsetX: 16,
-  extractorOffsetX: 20,
-  turretOffsetX: 20,
+  pylon1OffsetX: 5,
+  pylon2OffsetX: 15,
+  extractorOffsetX: 22,
+  turretOffsetX: 22,
   turretOffsetY: 2,
   openTileOffsetX: 6,
   openTileOffsetY: 0,
@@ -57,7 +58,7 @@ const TEST_FIXTURES = {
   postDrainExtraTicks: 15,
   idleBridgeTicks: 60,
   breachSwarmCount: 64,
-  breachMaxTicks: 120,
+  breachMaxTicks: 260,
 } as const;
 
 function createHighCreditConfig(): SwarmSimConfig {
@@ -192,6 +193,13 @@ describe('Wave 2.1a building registry, Relay Pylon BFS power, capacitor drain & 
     expect(sim.getState().credits).toBe(creditsBeforeCoreRemove);
 
     // 3. Enemies breach a blocking Relay Pylon (not just walls) without inflating wallsDestroyed
+    // Seal column openX with cliffs except (openX, openY) so COST_BUILDING=24 routes through the Pylon
+    const st = sim.getState();
+    for (let ty = 0; ty < config.height; ty++) {
+      if (ty === openY) continue;
+      st.tiles[ty * config.width + openX] = TILE_CLIFF;
+    }
+    rebuildTopology(st);
     const pylonCell = openY * config.width + openX;
     sim.step(4, [
       createPlaceBuildingCmd(4, 4, TEST_FIXTURES.playerId, openX, openY, BUILDING_PYLON),

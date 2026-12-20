@@ -6,11 +6,13 @@ import {
   mulQ10,
 } from '../../engine/sim/fixed.ts';
 import { INTEGRATION_UNREACHABLE } from '../../engine/sim/flowField.ts';
+import { Prng } from '../../engine/sim/prng.ts';
 import { Q10_SCALE } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
   BUILDING_NONE,
+  BUILDING_PYLON,
   MAP_GEN_CONFIG,
   MAP_LAYOUT_CANYON,
   MAP_LAYOUT_OPEN,
@@ -30,6 +32,35 @@ import type { MapLayoutId } from './config.ts';
 import { inMapBounds, rebuildTopology } from './state.ts';
 import type { SwarmState } from './state.ts';
 
+export const CANYON_ARCHETYPE_CROSS = 0 as const;
+export const CANYON_ARCHETYPE_DIAGONAL_X = 1 as const;
+export const CANYON_ARCHETYPE_FORKED_TWIN = 2 as const;
+export const CANYON_ARCHETYPE_RING_ATOLL = 3 as const;
+
+export type CanyonArchetypeId =
+  | typeof CANYON_ARCHETYPE_CROSS
+  | typeof CANYON_ARCHETYPE_DIAGONAL_X
+  | typeof CANYON_ARCHETYPE_FORKED_TWIN
+  | typeof CANYON_ARCHETYPE_RING_ATOLL;
+
+/** Deterministically map a match seed to one of the 4 Sculpted Canyon archetypes (matching PRNG draw 0). */
+export function selectCanyonArchetype(seed: number): CanyonArchetypeId {
+  const prng = new Prng(seed >>> 0);
+  const pick = prng.nextInt(MAP_GEN_CONFIG.canyonArchetypeCount);
+  if (pick === CANYON_ARCHETYPE_DIAGONAL_X) return CANYON_ARCHETYPE_DIAGONAL_X;
+  if (pick === CANYON_ARCHETYPE_FORKED_TWIN) return CANYON_ARCHETYPE_FORKED_TWIN;
+  if (pick === CANYON_ARCHETYPE_RING_ATOLL) return CANYON_ARCHETYPE_RING_ATOLL;
+  return CANYON_ARCHETYPE_CROSS;
+}
+
+interface CanyonRoughBandAnchor {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly tdx: number;
+  readonly tdy: number;
+}
+
 interface CanyonLanePlan {
   readonly frontMask: number;
   readonly isVertical: boolean;
@@ -41,6 +72,7 @@ interface CanyonLanePlan {
   readonly c2y: number;
   readonly chokeW: number;
   readonly bowlW: number;
+  readonly roughAnchors: readonly CanyonRoughBandAnchor[];
 }
 
 const CARDINAL_FRONT_MASKS: readonly number[] = [
@@ -217,8 +249,8 @@ function placeStarterOreVeins(state: SwarmState, borderWidth: number): void {
     for (let attempt = 0; attempt < 64; attempt++) {
       const sx = sector === 0 || sector === 3 ? -1 : 1;
       const sy = sector === 0 || sector === 1 ? -1 : 1;
-      const ox = cx + sx * prng.nextRange(2, maxDist);
-      const oy = cy + sy * prng.nextRange(2, maxDist);
+      const ox = cx + sx * prng.nextRange(1, maxDist);
+      const oy = cy + sy * prng.nextRange(1, maxDist);
       const horiz = prng.chance(1, 2);
       const bx = ox + (horiz ? 1 : 0);
       const by = oy + (horiz ? 0 : 1);
@@ -283,30 +315,88 @@ function placeStarterOreVeins(state: SwarmState, borderWidth: number): void {
   }
 }
 
+function stampRichOrePocket(
+  state: SwarmState,
+  anchorX: number,
+  anchorY: number,
+  ox: number,
+  oy: number,
+  borderWidth: number,
+  coreRelayRangeSq: number,
+): void {
+  const { width, tiles } = state;
+  const cx = state.coreTileX;
+  const cy = state.coreTileY;
+
+  carveTaperedSegment(state, anchorX, anchorY, ox, oy, 4, 4, borderWidth, true);
+  carveDisk(state, ox, oy, 4, borderWidth, true);
+
+  for (let dy = 0; dy <= MAP_GEN_CONFIG.richOreVeinSpan; dy++) {
+    for (let dx = 0; dx <= MAP_GEN_CONFIG.richOreVeinSpan; dx++) {
+      const tx = ox + dx;
+      const ty = oy + dy;
+      const dSq = (tx - cx) * (tx - cx) + (ty - cy) * (ty - cy);
+      if (
+        inMapBounds(state, tx, ty) &&
+        dSq > coreRelayRangeSq &&
+        !isNearAnyPortal(state, tx, ty, 2)
+      ) {
+        tiles[ty * width + tx] = TILE_ORE_RICH;
+      }
+    }
+  }
+}
+
+function isValidRichPocketOrigin(
+  state: SwarmState,
+  candX: number,
+  candY: number,
+  minDistSq: number,
+  maxDistSq: number,
+  coreRelayRangeSq: number,
+  avoidRough: boolean,
+): boolean {
+  const { width, tiles } = state;
+  const cx = state.coreTileX;
+  const cy = state.coreTileY;
+  for (let dy = 0; dy <= MAP_GEN_CONFIG.richOreVeinSpan; dy++) {
+    for (let dx = 0; dx <= MAP_GEN_CONFIG.richOreVeinSpan; dx++) {
+      const tx = candX + dx;
+      const ty = candY + dy;
+      if (!inMapBounds(state, tx, ty)) return false;
+      const dSq = (tx - cx) * (tx - cx) + (ty - cy) * (ty - cy);
+      if (dSq <= coreRelayRangeSq || dSq < minDistSq || dSq > maxDistSq) {
+        return false;
+      }
+      if (isNearAnyPortal(state, tx, ty, 3)) {
+        return false;
+      }
+      const tile = tiles[ty * width + tx] ?? TILE_CLIFF;
+      if (getTileDef(tile).isOre) {
+        return false;
+      }
+      if (avoidRough && tile === TILE_ROUGH) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function placeRichOrePockets(
   state: SwarmState,
   lanes: readonly CanyonLanePlan[],
   borderWidth: number,
   portalInset: number,
 ): void {
-  const { width, height, tiles, prng } = state;
+  const { width, height, prng } = state;
   const cx = state.coreTileX;
   const cy = state.coreTileY;
   const halfMin = Math.min(cx, cy);
   const coreRelayRange = BUILDING_DEFS[BUILDING_CORE].relayRangeTiles;
+  const pylonRelayRange = BUILDING_DEFS[BUILDING_PYLON].relayRangeTiles;
   const coreRelayRangeSq = coreRelayRange * coreRelayRange;
   const basinSpan = Math.max(coreRelayRange + 8, halfMin - portalInset);
-
-  const minRichDist = Math.max(
-    coreRelayRange + 4,
-    Math.trunc((basinSpan * MAP_GEN_CONFIG.richOreMinSpanPct) / 100),
-  );
-  const maxRichDist = Math.max(
-    minRichDist + 5,
-    Math.trunc((basinSpan * MAP_GEN_CONFIG.richOreMaxSpanPct) / 100),
-  );
-  const minRichDistSq = minRichDist * minRichDist;
-  const maxRichDistSq = maxRichDist * maxRichDist;
   const minCoord = borderWidth + 2;
   const maxCoordX = width - 3 - borderWidth;
   const maxCoordY = height - 3 - borderWidth;
@@ -315,6 +405,8 @@ function placeRichOrePockets(
     MAP_GEN_CONFIG.richOrePocketMin,
     MAP_GEN_CONFIG.richOrePocketMax,
   );
+  const innerPocketCount = Math.min(MAP_GEN_CONFIG.richOreInnerPocketCount, pocketCount);
+
   const laneOrder = [0, 1, 2, 3];
   for (let i = laneOrder.length - 1; i > 0; i--) {
     const j = prng.nextInt(i + 1);
@@ -323,21 +415,102 @@ function placeRichOrePockets(
     laneOrder[j] = tmp;
   }
 
-  for (let p = 0; p < pocketCount; p++) {
+  // 1. Anchor 2 defended Rich Ore pockets on the Core side of inner chokes (outside Core relay range, 1 Pylon hop)
+  for (let p = 0; p < innerPocketCount; p++) {
     const laneIdx = laneOrder[p % lanes.length] ?? 0;
     const lane = lanes[laneIdx];
     if (lane === undefined) continue;
 
-    // Anchor beside the lane's outer expansion bowl, alternating sides for extra pockets
-    const sideBase = p < lanes.length ? (prng.chance(1, 2) ? 1 : -1) : ((p & 1) === 0 ? 1 : -1);
+    const vx = lane.c2x - cx;
+    const vy = lane.c2y - cy;
+    const chokeDist = isqrt(vx * vx + vy * vy) || 1;
+    const minInnerDist = coreRelayRange + 2;
+    const maxInnerDist = Math.max(
+      minInnerDist + 2,
+      Math.min(chokeDist - 2, coreRelayRange + pylonRelayRange),
+    );
+    const minInnerDistSq = minInnerDist * minInnerDist;
+    const maxInnerDistSq = maxInnerDist * maxInnerDist;
+
+    // Perpendicular unit vector scaled by chokeDist: (-vy, vx)
+    const neckX = cx + Math.trunc((vx * 65) / 100);
+    const neckY = cy + Math.trunc((vy * 65) / 100);
+    const sideBase = prng.chance(1, 2) ? 1 : -1;
+    let ox = neckX;
+    let oy = neckY;
+    let found = false;
+
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const side = attempt < 20 ? sideBase : -sideBase;
+      const radialDist = prng.nextRange(minInnerDist + 1, Math.max(minInnerDist + 1, maxInnerDist - 1));
+      const latOffset = prng.nextRange(2, Math.max(3, Math.trunc(lane.chokeW / 2) + 3));
+      const baseX = cx + Math.trunc((vx * radialDist) / chokeDist);
+      const baseY = cy + Math.trunc((vy * radialDist) / chokeDist);
+      const perpX = Math.trunc((-vy * side * latOffset) / chokeDist);
+      const perpY = Math.trunc((vx * side * latOffset) / chokeDist);
+      const candX = clampInt(baseX + perpX, minCoord, maxCoordX);
+      const candY = clampInt(baseY + perpY, minCoord, maxCoordY);
+
+      if (
+        isValidRichPocketOrigin(
+          state,
+          candX,
+          candY,
+          minInnerDistSq,
+          maxInnerDistSq,
+          coreRelayRangeSq,
+          true,
+        )
+      ) {
+        ox = candX;
+        oy = candY;
+        found = true;
+        break;
+      }
+    }
+
+    if (!found) {
+      const targetDist = clampInt(
+        Math.trunc((minInnerDist + maxInnerDist) / 2),
+        coreRelayRange + 2,
+        Math.max(coreRelayRange + 2, maxInnerDist - 1),
+      );
+      ox = clampInt(cx + Math.trunc((vx * targetDist) / chokeDist), minCoord, maxCoordX);
+      oy = clampInt(cy + Math.trunc((vy * targetDist) / chokeDist), minCoord, maxCoordY);
+    }
+
+    stampRichOrePocket(state, neckX, neckY, ox, oy, borderWidth, coreRelayRangeSq);
+  }
+
+  // 2. Anchor 1-2 high-risk Rich Ore pockets beside outer expansion bowls (past inner chokes)
+  const minOuterDist = Math.max(
+    coreRelayRange + 6,
+    Math.trunc((basinSpan * MAP_GEN_CONFIG.richOreMinSpanPct) / 100),
+  );
+  const maxPylonHops = basinSpan <= 40 ? 2 : 3;
+  const maxOuterDist = Math.max(
+    minOuterDist + 5,
+    Math.min(
+      Math.trunc((basinSpan * MAP_GEN_CONFIG.richOreMaxSpanPct) / 100),
+      coreRelayRange + pylonRelayRange * maxPylonHops - 2,
+    ),
+  );
+  const minOuterDistSq = minOuterDist * minOuterDist;
+  const maxOuterDistSq = maxOuterDist * maxOuterDist;
+
+  for (let p = innerPocketCount; p < pocketCount; p++) {
+    const laneIdx = laneOrder[p % lanes.length] ?? 0;
+    const lane = lanes[laneIdx];
+    if (lane === undefined) continue;
+
+    const sideBase = (p & 1) === 0 ? 1 : -1;
     let ox = lane.b1x;
     let oy = lane.b1y;
     let found = false;
 
-    for (let attempt = 0; attempt < 32; attempt++) {
-      const side = attempt < 16 ? sideBase : -sideBase;
-      const latOffset =
-        Math.trunc(lane.bowlW / 2) + prng.nextRange(0, 3);
+    for (let attempt = 0; attempt < 36; attempt++) {
+      const side = attempt < 18 ? sideBase : -sideBase;
+      const latOffset = Math.trunc(lane.bowlW / 2) + prng.nextRange(0, 3);
       const alongJitter = prng.nextRange(-3, 3);
       const candX = clampInt(
         lane.b1x + (lane.isVertical ? side * latOffset : alongJitter),
@@ -350,29 +523,17 @@ function placeRichOrePockets(
         maxCoordY,
       );
 
-      let valid = true;
-      for (let dy = 0; dy <= MAP_GEN_CONFIG.richOreVeinSpan; dy++) {
-        for (let dx = 0; dx <= MAP_GEN_CONFIG.richOreVeinSpan; dx++) {
-          const tx = candX + dx;
-          const ty = candY + dy;
-          const dSq = (tx - cx) * (tx - cx) + (ty - cy) * (ty - cy);
-          if (dSq <= coreRelayRangeSq || dSq < minRichDistSq || dSq > maxRichDistSq) {
-            valid = false;
-            break;
-          }
-          if (isNearAnyPortal(state, tx, ty, 3)) {
-            valid = false;
-            break;
-          }
-          if (getTileDef(tiles[ty * width + tx] ?? TILE_CLIFF).isOre) {
-            valid = false;
-            break;
-          }
-        }
-        if (!valid) break;
-      }
-
-      if (valid) {
+      if (
+        isValidRichPocketOrigin(
+          state,
+          candX,
+          candY,
+          minOuterDistSq,
+          maxOuterDistSq,
+          coreRelayRangeSq,
+          true,
+        )
+      ) {
         ox = candX;
         oy = candY;
         found = true;
@@ -381,33 +542,19 @@ function placeRichOrePockets(
     }
 
     if (!found) {
-      // Deterministic fallback anchored right beside the outer bowl center outside Core relay range
       const vx = lane.b1x - cx;
       const vy = lane.b1y - cy;
       const vLen = isqrt(vx * vx + vy * vy) || 1;
-      const targetDist = Math.max(coreRelayRange + 4, minRichDist);
+      const targetDist = clampInt(
+        Math.trunc((minOuterDist + maxOuterDist) / 2),
+        coreRelayRange + 6,
+        maxOuterDist - 1,
+      );
       ox = clampInt(cx + Math.trunc((vx * targetDist) / vLen), minCoord, maxCoordX);
       oy = clampInt(cy + Math.trunc((vy * targetDist) / vLen), minCoord, maxCoordY);
     }
 
-    // Carve an alcove around the rich pocket and connect it cleanly to the outer bowl
-    carveTaperedSegment(state, lane.b1x, lane.b1y, ox, oy, 4, 4, borderWidth, true);
-    carveDisk(state, ox, oy, 4, borderWidth, true);
-
-    for (let dy = 0; dy <= MAP_GEN_CONFIG.richOreVeinSpan; dy++) {
-      for (let dx = 0; dx <= MAP_GEN_CONFIG.richOreVeinSpan; dx++) {
-        const tx = ox + dx;
-        const ty = oy + dy;
-        const dSq = (tx - cx) * (tx - cx) + (ty - cy) * (ty - cy);
-        if (
-          inMapBounds(state, tx, ty) &&
-          dSq > coreRelayRangeSq &&
-          !isNearAnyPortal(state, tx, ty, 2)
-        ) {
-          tiles[ty * width + tx] = TILE_ORE_RICH;
-        }
-      }
-    }
+    stampRichOrePocket(state, lane.b1x, lane.b1y, ox, oy, borderWidth, coreRelayRangeSq);
   }
 }
 
@@ -426,35 +573,66 @@ function paintChokeRoughBands(
     const lane = lanes[i];
     if (lane === undefined) continue;
 
-    // Tangent points from outer bowl P1 toward Core P3 through inner choke P2
-    const tdx = cx - lane.b1x;
-    const tdy = cy - lane.b1y;
-    const tLen = isqrt(tdx * tdx + tdy * tdy) || 1;
-    const acrossMax = Math.trunc(lane.chokeW / 2) + sweepExtra;
-    const boxR = acrossMax + bandHalfLen + 1;
+    for (let a = 0; a < lane.roughAnchors.length; a++) {
+      const anchor = lane.roughAnchors[a];
+      if (anchor === undefined) continue;
 
-    for (let dy = -boxR; dy <= boxR; dy++) {
-      const ty = lane.c2y + dy;
-      for (let dx = -boxR; dx <= boxR; dx++) {
-        const tx = lane.c2x + dx;
-        if (!inMapBounds(state, tx, ty)) continue;
-        const cell = ty * width + tx;
-        if ((tiles[cell] ?? TILE_CLIFF) !== TILE_OPEN) continue;
-        if (Math.abs(tx - cx) <= coreClear && Math.abs(ty - cy) <= coreClear) {
-          continue;
-        }
-        if (isNearAnyPortal(state, tx, ty, 2)) {
-          continue;
-        }
+      const tLen = isqrt(anchor.tdx * anchor.tdx + anchor.tdy * anchor.tdy) || 1;
+      const acrossMax = Math.trunc(anchor.width / 2) + sweepExtra;
+      const boxR = acrossMax + bandHalfLen + 1;
 
-        const along = Math.trunc((dx * tdx + dy * tdy) / tLen);
-        const across = Math.trunc((-dx * tdy + dy * tdx) / tLen);
-        if (Math.abs(along) <= bandHalfLen && Math.abs(across) <= acrossMax) {
-          tiles[cell] = TILE_ROUGH;
+      for (let dy = -boxR; dy <= boxR; dy++) {
+        const ty = anchor.y + dy;
+        for (let dx = -boxR; dx <= boxR; dx++) {
+          const tx = anchor.x + dx;
+          if (!inMapBounds(state, tx, ty)) continue;
+          const cell = ty * width + tx;
+          if ((tiles[cell] ?? TILE_CLIFF) !== TILE_OPEN) continue;
+          if (Math.abs(tx - cx) <= coreClear && Math.abs(ty - cy) <= coreClear) {
+            continue;
+          }
+          if (isNearAnyPortal(state, tx, ty, 2)) {
+            continue;
+          }
+
+          const along = Math.trunc((dx * anchor.tdx + dy * anchor.tdy) / tLen);
+          const across = Math.trunc((-dx * anchor.tdy + dy * anchor.tdx) / tLen);
+          if (Math.abs(along) <= bandHalfLen && Math.abs(across) <= acrossMax) {
+            tiles[cell] = TILE_ROUGH;
+          }
         }
       }
     }
   }
+}
+
+function placeCardinalPortal(
+  state: SwarmState,
+  laneIdx: number,
+  latOffset: number,
+  portalInset: number,
+  latMargin: number,
+): { readonly px: number; readonly py: number } {
+  const { width, height, coreTileX: cx, coreTileY: cy } = state;
+  let px: number;
+  let py: number;
+  if (laneIdx === 0) {
+    px = clampInt(cx + latOffset, latMargin, width - 1 - latMargin);
+    py = portalInset;
+  } else if (laneIdx === 1) {
+    px = width - 1 - portalInset;
+    py = clampInt(cy + latOffset, latMargin, height - 1 - latMargin);
+  } else if (laneIdx === 2) {
+    px = clampInt(cx + latOffset, latMargin, width - 1 - latMargin);
+    py = height - 1 - portalInset;
+  } else {
+    px = portalInset;
+    py = clampInt(cy + latOffset, latMargin, height - 1 - latMargin);
+  }
+  state.portalCoords[laneIdx * 2] = px;
+  state.portalCoords[laneIdx * 2 + 1] = py;
+  state.portalFrontMask[laneIdx] = CARDINAL_FRONT_MASKS[laneIdx] ?? PORTAL_FRONT_MASK_NORTH;
+  return { px, py };
 }
 
 function generateCanyonMap(state: SwarmState): void {
@@ -464,6 +642,9 @@ function generateCanyonMap(state: SwarmState): void {
   const coreHalf = state.config.coreHalfExtent;
   const minDim = Math.min(width, height);
   const halfMin = Math.min(cx, cy);
+
+  // Draw 0: deterministically select one of the 4 Sculpted Canyon archetypes
+  const archetypePick = prng.nextInt(MAP_GEN_CONFIG.canyonArchetypeCount);
 
   const borderWidth =
     minDim < 24
@@ -475,7 +656,7 @@ function generateCanyonMap(state: SwarmState): void {
   // 1. Fill full arena with cliff bedrock (automatic cliff border & quadrant ridges)
   tiles.fill(TILE_CLIFF);
 
-  // 2. Carve central Core Plaza (radius = coreHalf + 6 on 80x80, scales gently on Large/Stress)
+  // 2. Carve central Core Plaza (scales smoothly on 80x80 / 128x128 / 192x192)
   const plazaExtra = Math.trunc(
     Math.max(0, minDim - MAP_GEN_CONFIG.canyonBaseDimension) /
       MAP_GEN_CONFIG.canyonPlazaScaleDivisor,
@@ -491,7 +672,7 @@ function generateCanyonMap(state: SwarmState): void {
   );
   carveDisk(state, cx, cy, plazaRadius * 2 + 1, borderWidth);
 
-  // 3. Plan 4 asymmetric cardinal Spawn Portals & 2-tier winding canyon lanes
+  // 3. Plan 4 cardinal Spawn Portals & archetype-specific canyon lanes
   const extraLargeInset = Math.trunc(
     (Math.max(0, minDim - MAP_GEN_CONFIG.canyonBaseDimension) *
       MAP_GEN_CONFIG.canyonLargeInsetScaleNum) /
@@ -504,6 +685,7 @@ function generateCanyonMap(state: SwarmState): void {
       halfMin - coreHalf - 3,
     ),
   );
+  const basinSpan = Math.max(coreHalf + 6, halfMin - portalInset);
   const maxLat = clampInt(
     Math.trunc(
       (halfMin * MAP_GEN_CONFIG.canyonLatOffsetNum) / MAP_GEN_CONFIG.canyonLatOffsetDen,
@@ -545,33 +727,43 @@ function generateCanyonMap(state: SwarmState): void {
     mulQ10(MAP_GEN_CONFIG.canyonPortalRoomRadius * 2 + 1, widthScaleQ10),
   );
 
+  // Rotational chirality for Diagonal X-Canyon so all 4 portals occupy distinct corners
+  const diagSign = prng.chance(1, 2) ? 1 : -1;
+  const diagLatCap = Math.max(
+    minLat,
+    Math.min(
+      Math.trunc((basinSpan * 42) / 100),
+      Math.min(26, Math.max(minLat, halfMin - latMargin - 2)),
+    ),
+  );
+  const diagLatFloor = Math.min(
+    diagLatCap,
+    Math.max(minLat + 2, Math.trunc((basinSpan * 30) / 100)),
+  );
+
   const lanes: CanyonLanePlan[] = [];
   state.portalCount = MAP_GEN_CONFIG.canyonLaneCount;
 
   for (let k = 0; k < MAP_GEN_CONFIG.canyonLaneCount; k++) {
     const isVertical = k === 0 || k === 2;
-    const sign = prng.chance(1, 2) ? 1 : -1;
-    const lat = prng.nextRange(minLat, maxLat) * sign;
-
-    let px: number;
-    let py: number;
-    if (k === 0) {
-      px = clampInt(cx + lat, latMargin, width - 1 - latMargin);
-      py = portalInset;
-    } else if (k === 1) {
-      px = width - 1 - portalInset;
-      py = clampInt(cy + lat, latMargin, height - 1 - latMargin);
-    } else if (k === 2) {
-      px = clampInt(cx + lat, latMargin, width - 1 - latMargin);
-      py = height - 1 - portalInset;
+    let lat: number;
+    if (archetypePick === CANYON_ARCHETYPE_DIAGONAL_X) {
+      // N (+x), E (+y), S (-x), W (-y) when diagSign=1 (reversed when -1)
+      const cornerSign = (k === 0 || k === 1 ? 1 : -1) * diagSign;
+      lat = prng.nextRange(diagLatFloor, diagLatCap) * cornerSign;
+    } else if (archetypePick === CANYON_ARCHETYPE_FORKED_TWIN) {
+      const mildMax = Math.max(1, Math.trunc(maxLat / 2));
+      lat = prng.nextRange(-mildMax, mildMax);
+    } else if (archetypePick === CANYON_ARCHETYPE_RING_ATOLL) {
+      const ringLatMax = Math.max(minLat, Math.trunc((maxLat * 2) / 3));
+      const sign = prng.chance(1, 2) ? 1 : -1;
+      lat = prng.nextRange(minLat, ringLatMax) * sign;
     } else {
-      px = portalInset;
-      py = clampInt(cy + lat, latMargin, height - 1 - latMargin);
+      const sign = prng.chance(1, 2) ? 1 : -1;
+      lat = prng.nextRange(minLat, maxLat) * sign;
     }
 
-    state.portalCoords[k * 2] = px;
-    state.portalCoords[k * 2 + 1] = py;
-    state.portalFrontMask[k] = CARDINAL_FRONT_MASKS[k] ?? PORTAL_FRONT_MASK_NORTH;
+    const { px, py } = placeCardinalPortal(state, k, lat, portalInset, latMargin);
 
     const baseChokeW = baseChokeWidths[k] ?? 5;
     const chokeW = Math.max(
@@ -586,8 +778,13 @@ function generateCanyonMap(state: SwarmState): void {
 
     const vx = cx - px;
     const vy = cy - py;
-    const bowlBend = prng.nextRange(-bendMax, bendMax);
-    const chokeBend = prng.nextRange(-Math.trunc(bendMax / 2), Math.trunc(bendMax / 2));
+    const bendScale =
+      archetypePick === CANYON_ARCHETYPE_DIAGONAL_X ||
+      archetypePick === CANYON_ARCHETYPE_RING_ATOLL
+        ? Math.max(1, Math.trunc(bendMax / 2))
+        : bendMax;
+    const bowlBend = prng.nextRange(-bendScale, bendScale);
+    const chokeBend = prng.nextRange(-Math.trunc(bendScale / 2), Math.trunc(bendScale / 2));
 
     const b1x = clampInt(
       px +
@@ -627,17 +824,67 @@ function generateCanyonMap(state: SwarmState): void {
       height - 1 - latMargin,
     );
 
-    // Carve Portal amphitheater -> Outer Expansion Bowl -> Inner Choke -> Core Plaza
+    // Carve Portal amphitheater -> Outer Expansion Bowl
     carveDisk(state, px, py, portalRoomDiam, borderWidth);
-    carveTaperedSegment(state, px, py, b1x, b1y, Math.max(chokeW + 2, bowlW - 1), bowlW, borderWidth);
+    carveTaperedSegment(
+      state,
+      px,
+      py,
+      b1x,
+      b1y,
+      Math.max(chokeW + 2, bowlW - 1),
+      bowlW,
+      borderWidth,
+    );
     carveDisk(state, b1x, b1y, bowlW + 2, borderWidth);
-    carveTaperedSegment(state, b1x, b1y, c2x, c2y, bowlW, chokeW, borderWidth);
 
-    // Hold narrow inner choke width across a short defensive neck before flaring into Core Plaza
-    const neckX = c2x + Math.trunc(((cx - c2x) * 35) / 100);
-    const neckY = c2y + Math.trunc(((cy - c2y) * 35) / 100);
-    carveTaperedSegment(state, c2x, c2y, neckX, neckY, chokeW, chokeW, borderWidth);
-    carveTaperedSegment(state, neckX, neckY, cx, cy, chokeW, chokeW + 3, borderWidth);
+    const roughAnchors: CanyonRoughBandAnchor[] = [];
+
+    if (archetypePick === CANYON_ARCHETYPE_FORKED_TWIN && basinSpan >= 20) {
+      // Split outer bowl into two parallel twin-choke branches around a central cliff island
+      const forkW = Math.max(3, chokeW - 1);
+      const forkOffset = clampInt(
+        forkW + 2,
+        4,
+        Math.max(4, Math.trunc(basinSpan / 4)),
+      );
+      const perpDx = isVertical ? forkOffset : 0;
+      const perpDy = isVertical ? 0 : forkOffset;
+
+      for (const side of [-1, 1] as const) {
+        const fx = clampInt(c2x + side * perpDx, latMargin, width - 1 - latMargin);
+        const fy = clampInt(c2y + side * perpDy, latMargin, height - 1 - latMargin);
+        const neckX = fx + Math.trunc(((cx - fx) * 35) / 100);
+        const neckY = fy + Math.trunc(((cy - fy) * 35) / 100);
+
+        carveTaperedSegment(state, b1x, b1y, fx, fy, Math.max(forkW + 2, bowlW - 2), forkW, borderWidth);
+        carveTaperedSegment(state, fx, fy, neckX, neckY, forkW, forkW, borderWidth);
+        carveTaperedSegment(state, neckX, neckY, cx, cy, forkW, forkW + 2, borderWidth);
+
+        roughAnchors.push({
+          x: fx,
+          y: fy,
+          width: forkW,
+          tdx: cx - b1x,
+          tdy: cy - b1y,
+        });
+      }
+    } else {
+      // Standard single sculpted inner choke -> short defensive neck -> Core Plaza flare
+      carveTaperedSegment(state, b1x, b1y, c2x, c2y, bowlW, chokeW, borderWidth);
+      const neckX = c2x + Math.trunc(((cx - c2x) * 35) / 100);
+      const neckY = c2y + Math.trunc(((cy - c2y) * 35) / 100);
+      carveTaperedSegment(state, c2x, c2y, neckX, neckY, chokeW, chokeW, borderWidth);
+      carveTaperedSegment(state, neckX, neckY, cx, cy, chokeW, chokeW + 3, borderWidth);
+
+      roughAnchors.push({
+        x: c2x,
+        y: c2y,
+        width: chokeW,
+        tdx: cx - b1x,
+        tdy: cy - b1y,
+      });
+    }
 
     // Subtle organic cliff alcove off the outer bowl for natural rock silhouettes
     const alcoveSide = prng.chance(1, 2) ? 1 : -1;
@@ -665,13 +912,70 @@ function generateCanyonMap(state: SwarmState): void {
       c2y,
       chokeW,
       bowlW,
+      roughAnchors,
     });
+  }
+
+  // 3b. Archetype-specific inter-lane terrain connectors
+  if (archetypePick === CANYON_ARCHETYPE_CROSS && basinSpan >= 20) {
+    // 1-2 lateral cross-connectors linking adjacent outer bowls through quadrant ridges
+    const connectorCount = prng.nextRange(1, 2);
+    const startPair = prng.nextInt(MAP_GEN_CONFIG.canyonLaneCount);
+    for (let c = 0; c < connectorCount; c++) {
+      const idxA = (startPair + c * 2) & 3;
+      const idxB = (idxA + 1) & 3;
+      const laneA = lanes[idxA];
+      const laneB = lanes[idxB];
+      if (laneA === undefined || laneB === undefined) continue;
+
+      const midRawX = Math.trunc((laneA.b1x + laneB.b1x) / 2);
+      const midRawY = Math.trunc((laneA.b1y + laneB.b1y) / 2);
+      // Bow midpoint outward away from Core so the cross-connector stays in the outer ridge
+      const bowX = clampInt(
+        cx + Math.trunc(((midRawX - cx) * 125) / 100),
+        latMargin,
+        width - 1 - latMargin,
+      );
+      const bowY = clampInt(
+        cy + Math.trunc(((midRawY - cy) * 125) / 100),
+        latMargin,
+        height - 1 - latMargin,
+      );
+      const connW = Math.max(3, Math.trunc((laneA.chokeW + laneB.chokeW) / 2) - 1);
+      carveTaperedSegment(state, laneA.b1x, laneA.b1y, bowX, bowY, connW, connW, borderWidth);
+      carveTaperedSegment(state, bowX, bowY, laneB.b1x, laneB.b1y, connW, connW, borderWidth);
+    }
+  } else if (archetypePick === CANYON_ARCHETYPE_RING_ATOLL && basinSpan >= 20) {
+    // Continuous outer ring-road highway linking all 4 outer bowls around inner cliff islands
+    const ringRadius = clampInt(
+      Math.trunc((basinSpan * 68) / 100),
+      plazaRadius + 6,
+      Math.max(plazaRadius + 6, halfMin - latMargin),
+    );
+    const diagR = Math.trunc((ringRadius * 74) / 100);
+    const ringW = Math.max(5, mulQ10(6, widthScaleQ10));
+    const ringCorners: readonly (readonly [number, number])[] = [
+      [clampInt(cx + diagR, latMargin, width - 1 - latMargin), clampInt(cy - diagR, latMargin, height - 1 - latMargin)],
+      [clampInt(cx + diagR, latMargin, width - 1 - latMargin), clampInt(cy + diagR, latMargin, height - 1 - latMargin)],
+      [clampInt(cx - diagR, latMargin, width - 1 - latMargin), clampInt(cy + diagR, latMargin, height - 1 - latMargin)],
+      [clampInt(cx - diagR, latMargin, width - 1 - latMargin), clampInt(cy - diagR, latMargin, height - 1 - latMargin)],
+    ];
+    for (let k = 0; k < MAP_GEN_CONFIG.canyonLaneCount; k++) {
+      const laneA = lanes[k];
+      const laneB = lanes[(k + 1) & 3];
+      const corner = ringCorners[k];
+      if (laneA === undefined || laneB === undefined || corner === undefined) continue;
+      const [rx, ry] = corner;
+      carveTaperedSegment(state, laneA.b1x, laneA.b1y, rx, ry, ringW, ringW, borderWidth);
+      carveDisk(state, rx, ry, ringW + 2, borderWidth);
+      carveTaperedSegment(state, rx, ry, laneB.b1x, laneB.b1y, ringW, ringW, borderWidth);
+    }
   }
 
   // 4. Paint cliff-to-cliff TILE_ROUGH slowing bands across every inner choke
   paintChokeRoughBands(state, lanes);
 
-  // 5. Place guaranteed starter ore (2 x 1x2 = 4 tiles within Core relay reach) & outer Rich Ore pockets
+  // 5. Place guaranteed starter ore (2 x 1x2 = 4 tiles within Core relay reach) & anchored Rich Ore pockets
   placeStarterOreVeins(state, borderWidth);
   placeRichOrePockets(state, lanes, borderWidth, portalInset);
 

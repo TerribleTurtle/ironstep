@@ -46,6 +46,13 @@ import {
 } from './config.ts';
 import type { SwarmSimConfig, SwarmWorldDelta } from './config.ts';
 import { PRESET_DISPLAY_ORDER } from './hudFormat.ts';
+import {
+  CANYON_ARCHETYPE_CROSS,
+  CANYON_ARCHETYPE_DIAGONAL_X,
+  CANYON_ARCHETYPE_FORKED_TWIN,
+  CANYON_ARCHETYPE_RING_ATOLL,
+  selectCanyonArchetype,
+} from './mapGen.ts';
 import { isSolidCell, rebuildTopology, spawnUnit } from './state.ts';
 import { SwarmSim, createSwarmSim } from './swarmSim.ts';
 
@@ -125,8 +132,8 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
       expect(def).toBe(TILE_DEFS[tileId]);
       expect(def.id).toBe(tileId);
     }
-    expect(TILE_DEFS[TILE_ORE].extractorIncomePerSec).toBe(5);
-    expect(TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec).toBe(8);
+    expect(TILE_DEFS[TILE_ORE].extractorIncomePerSec).toBe(6);
+    expect(TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec).toBe(10);
     expect(TILE_DEFS[TILE_ROUGH].moveSpeedScaleQ10).toBe(717);
     expect(TILE_DEFS[TILE_PORTAL].buildable).toBe(false);
     expect(TILE_DEFS[TILE_PORTAL].blocksMovement).toBe(false);
@@ -141,7 +148,7 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
       { unitKind: UNIT_KIND_SWARMER, count: 32 },
     ]);
     const lastBurst = WAVE_SPAWN_BURSTS[WAVE_SPAWN_BURSTS.length - 1];
-    expect(lastBurst?.triggerTick).toBe(5560);
+    expect(lastBurst?.triggerTick).toBe(5340);
   });
 
   it('satisfies fairness, reachability, starter-ore cap, outer rich ore, cliff border, and rough choke invariants across 20 seeds', () => {
@@ -235,7 +242,70 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
     }
   });
 
-  it('enforces tile-driven Extractor yields (+5/s TILE_ORE vs +8/s TILE_ORE_RICH) and blocks building on TILE_PORTAL', () => {
+  it('selects all 4 Canyon archetypes deterministically across seeds with 100% BFS reachability and expanded 128x128 playable area', () => {
+    const seenArchetypes = new Set<number>();
+    const coreRelayRange = BUILDING_DEFS[BUILDING_CORE].relayRangeTiles;
+    const coreRelayRangeSq = coreRelayRange * coreRelayRange;
+
+    for (let i = 0; i < 24; i++) {
+      const seed = (MAP_TEST_FIXTURES.seedBase + Math.imul(i, MAP_TEST_FIXTURES.seedStride)) >>> 0;
+      const arch = selectCanyonArchetype(seed);
+      seenArchetypes.add(arch);
+
+      const sim = createSwarmSim();
+      sim.init(seed, LARGE_CONFIG);
+      const st = sim.getState();
+
+      expect(st.portalCount).toBe(4);
+      let combinedMask = 0;
+      let minPx = st.width;
+      let maxPx = 0;
+      let minPy = st.height;
+      let maxPy = 0;
+      let innerRichCount = 0;
+      for (let p = 0; p < st.portalCount; p++) {
+        const px = st.portalCoords[p * 2] ?? 0;
+        const py = st.portalCoords[p * 2 + 1] ?? 0;
+        combinedMask |= st.portalFrontMask[p] ?? 0;
+        expect(st.flowField.integrationField[py * st.width + px]).not.toBe(
+          INTEGRATION_UNREACHABLE,
+        );
+      }
+      expect(combinedMask).toBe(MAP_TEST_FIXTURES.expectedAllFrontMask);
+
+      for (let ty = 0; ty < st.height; ty++) {
+        for (let tx = 0; tx < st.width; tx++) {
+          const tile = st.tiles[ty * st.width + tx] ?? TILE_CLIFF;
+          if (tile !== TILE_CLIFF) {
+            if (tx < minPx) minPx = tx;
+            if (tx > maxPx) maxPx = tx;
+            if (ty < minPy) minPy = ty;
+            if (ty > maxPy) maxPy = ty;
+          }
+          if (tile === TILE_ORE_RICH) {
+            const dx = tx - st.coreTileX;
+            const dy = ty - st.coreTileY;
+            const dSq = dx * dx + dy * dy;
+            expect(dSq).toBeGreaterThan(coreRelayRangeSq);
+            if (dSq <= 20 * 20) {
+              innerRichCount++;
+            }
+          }
+        }
+      }
+      const bboxArea = (maxPx - minPx + 1) * (maxPy - minPy + 1);
+      const deadRingPct = ((st.mapSize - bboxArea) * 100) / st.mapSize;
+      expect(deadRingPct).toBeLessThanOrEqual(20);
+      expect(innerRichCount).toBeGreaterThanOrEqual(MAP_GEN_CONFIG.richOreInnerPocketCount * 4);
+    }
+
+    expect(seenArchetypes.has(CANYON_ARCHETYPE_CROSS)).toBe(true);
+    expect(seenArchetypes.has(CANYON_ARCHETYPE_DIAGONAL_X)).toBe(true);
+    expect(seenArchetypes.has(CANYON_ARCHETYPE_FORKED_TWIN)).toBe(true);
+    expect(seenArchetypes.has(CANYON_ARCHETYPE_RING_ATOLL)).toBe(true);
+  });
+
+  it('enforces tile-driven Extractor yields (+6/s TILE_ORE vs +10/s TILE_ORE_RICH) and blocks building on TILE_PORTAL', () => {
     const config: SwarmSimConfig = {
       ...STANDARD_CONFIG,
       startingCredits: MAP_TEST_FIXTURES.highCredits,
@@ -247,9 +317,9 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
     const cx = st.coreTileX;
     const cy = st.coreTileY;
 
-    // Place a basic ore tile and a rich ore tile inside Core relay reach
-    const basicOreX = cx + 4;
-    const richOreX = cx + 6;
+    // Place a basic ore tile and a rich ore tile inside Core relay reach (5 tiles)
+    const basicOreX = cx + 3;
+    const richOreX = cx + 5;
     st.tiles[cy * st.width + basicOreX] = TILE_ORE;
     st.tiles[cy * st.width + richOreX] = TILE_ORE_RICH;
     rebuildTopology(st);

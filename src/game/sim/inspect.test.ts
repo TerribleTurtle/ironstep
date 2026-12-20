@@ -151,7 +151,7 @@ describe('inspectMapTile', () => {
     });
     expect(pylonInfo?.title).toBe('Relay Pylon');
     expect(pylonInfo?.statusLabel).toBe('POWERED');
-    expect(pylonInfo?.stats.some((s) => s.value === '10 tiles')).toBe(true);
+    expect(pylonInfo?.stats.some((s) => s.value === `${BUILDING_DEFS[BUILDING_PYLON].relayRangeTiles} tiles`)).toBe(true);
 
     const extCell = 1 * FIXTURE.width + 3;
     grid.tiles[extCell] = TILE_ORE_RICH;
@@ -380,7 +380,7 @@ describe('inspectMapTile', () => {
       tileX: 1,
       tileY: 0,
     });
-    expect(wall?.description).toContain('2.5x damage');
+    expect(wall?.description).toContain('1.5x damage');
 
     grid.buildings[2] = BUILDING_PYLON;
     const pylon = inspectMapTile({
@@ -393,7 +393,7 @@ describe('inspectMapTile', () => {
       tileY: 0,
     });
     expect(pylon?.description).toContain(`${pylonRange} tiles`);
-    expect(pylon?.description).toContain('3–6s backup battery');
+    expect(pylon?.description).toContain('6–9.6s backup battery');
 
     grid.tiles[3] = TILE_ORE_RICH;
     const richOre = inspectMapTile({
@@ -405,8 +405,8 @@ describe('inspectMapTile', () => {
       tileX: 3,
       tileY: 0,
     });
-    expect(richOre?.description).toContain('+60% credit yield');
-    expect(richOre?.resourceNote).toContain('+60% yield');
+    expect(richOre?.description).toContain('+67% credit yield');
+    expect(richOre?.resourceNote).toContain('+67% yield');
 
     grid.tiles[4] = TILE_PORTAL;
     const portal = inspectMapTile({

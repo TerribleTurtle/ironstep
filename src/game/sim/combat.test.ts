@@ -49,17 +49,17 @@ const COMBAT_FIXTURES = {
   corridorHalfY: 10,
   corridorMinX: -24,
   corridorMaxX: 28,
-  remotePylon1X: 8,
-  remotePylon2X: 16,
-  remoteTurretX: 20,
+  remotePylon1X: 5,
+  remotePylon2X: 15,
+  remoteTurretX: 22,
   nearTurretOffsetX: 4,
   targetOffsetTiles: 3,
   splashClusterCount: 6,
   arcChainUnitCount: 4,
   slowCompareTicks: 25,
-  runnerFlankPylonOffsetY: -10,
+  runnerFlankPylonOffsetY: -5,
   runnerSpawnOffsetX: 8,
-  runnerFlankMaxTicks: 180,
+  runnerFlankMaxTicks: 240,
   paritySplitTick: 250,
   parityFinalTick: 600,
 } as const;
@@ -448,7 +448,9 @@ describe('Wave 2.1b combat registries, turret targeting, effects, flanking & det
       UNIT_DEFS[UNIT_KIND_SWARMER],
       BUILDING_DEFS[BUILDING_WALL],
     );
-    expect(breakerWallDmg).toBeGreaterThan(swarmerWallDmg * 3);
+    expect(breakerWallDmg).toBe(33);
+    expect(breakerWallDmg).toBeGreaterThan(UNIT_DEFS[UNIT_KIND_BREAKER].attackDamage);
+    expect(breakerWallDmg).toBeGreaterThan(swarmerWallDmg * 2);
   });
 
   it('maintains bit-for-bit snapshot parity across all 5 turrets, 3 enemy archetypes, slow ticks, and pylon flanking', () => {
