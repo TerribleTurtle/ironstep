@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SIM_TICK_HZ } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -9,9 +10,11 @@ import {
   BUILDING_TURRET_LASER,
   BUILDING_TURRET_MORTAR,
   BUILDING_WALL,
+  MATCH_CONFIG,
   POWER_STATE_DRAINING,
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
+  TELEGRAPH_CONFIG,
   TILE_CLIFF,
   TILE_DEFS,
   TILE_OPEN,
@@ -21,7 +24,8 @@ import {
   TILE_ROUGH,
   TURRET_DEFS,
 } from './config.ts';
-import { inspectMapTile } from './inspect.ts';
+import { formatMatchClock } from './hudFormat.ts';
+import { PLACEABLE_ROLE_META, inspectMapTile } from './inspect.ts';
 
 const FIXTURE = {
   width: 8,
@@ -342,5 +346,79 @@ describe('inspectMapTile', () => {
         (s) => s.label === 'Erase Queued By' && s.value === 'Orion',
       ),
     ).toBe(true);
+  });
+
+  it('derives role metadata and inspection copy dynamically from sim registries', () => {
+    const grid = makeGrid();
+    const pylonRange = BUILDING_DEFS[BUILDING_PYLON].relayRangeTiles;
+    const matchClock = formatMatchClock(MATCH_CONFIG.durationTicks);
+    const telegraphSec = Math.trunc(TELEGRAPH_CONFIG.leadTicks / SIM_TICK_HZ);
+
+    expect(PLACEABLE_ROLE_META[BUILDING_PYLON].shortRole).toBe(`Relay ${pylonRange}`);
+    expect(PLACEABLE_ROLE_META[BUILDING_PYLON].summary).toContain(`${pylonRange} tiles`);
+
+    grid.buildings[0] = BUILDING_CORE;
+    const core = inspectMapTile({
+      ...grid,
+      width: FIXTURE.width,
+      height: FIXTURE.height,
+      coreHp: FIXTURE.coreHp,
+      coreMaxHp: FIXTURE.coreMaxHp,
+      tileX: 0,
+      tileY: 0,
+    });
+    expect(core?.description).toContain(matchClock);
+    expect(core?.stats.some((s) => s.value === `Hold ${matchClock}`)).toBe(true);
+
+    grid.buildings[1] = BUILDING_WALL;
+    const wall = inspectMapTile({
+      ...grid,
+      width: FIXTURE.width,
+      height: FIXTURE.height,
+      coreHp: FIXTURE.coreHp,
+      coreMaxHp: FIXTURE.coreMaxHp,
+      tileX: 1,
+      tileY: 0,
+    });
+    expect(wall?.description).toContain('2.5x damage');
+
+    grid.buildings[2] = BUILDING_PYLON;
+    const pylon = inspectMapTile({
+      ...grid,
+      width: FIXTURE.width,
+      height: FIXTURE.height,
+      coreHp: FIXTURE.coreHp,
+      coreMaxHp: FIXTURE.coreMaxHp,
+      tileX: 2,
+      tileY: 0,
+    });
+    expect(pylon?.description).toContain(`${pylonRange} tiles`);
+    expect(pylon?.description).toContain('3–6s backup battery');
+
+    grid.tiles[3] = TILE_ORE_RICH;
+    const richOre = inspectMapTile({
+      ...grid,
+      width: FIXTURE.width,
+      height: FIXTURE.height,
+      coreHp: FIXTURE.coreHp,
+      coreMaxHp: FIXTURE.coreMaxHp,
+      tileX: 3,
+      tileY: 0,
+    });
+    expect(richOre?.description).toContain('+60% credit yield');
+    expect(richOre?.resourceNote).toContain('+60% yield');
+
+    grid.tiles[4] = TILE_PORTAL;
+    const portal = inspectMapTile({
+      ...grid,
+      width: FIXTURE.width,
+      height: FIXTURE.height,
+      coreHp: FIXTURE.coreHp,
+      coreMaxHp: FIXTURE.coreMaxHp,
+      tileX: 4,
+      tileY: 0,
+    });
+    expect(portal?.stats.some((s) => s.value === `${telegraphSec}s crimson warning`)).toBe(true);
+    expect(portal?.description).toContain(`${telegraphSec} seconds`);
   });
 });

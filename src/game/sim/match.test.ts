@@ -36,12 +36,12 @@ import {
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
   createSpawnSwarmCmd,
-  formatMatchClock,
   getNextWavePhaseStartTick,
   getWavePhaseById,
   getWavePhaseForTick,
 } from './config.ts';
 import type { PlaceableBuildingId, SwarmCommand, SwarmSimConfig } from './config.ts';
+import { formatMatchClock } from './hudFormat.ts';
 import { pushFxEvent, rebuildTopology, resetTickFx } from './state.ts';
 import { SwarmSim, createSwarmSim } from './swarmSim.ts';
 

@@ -20,7 +20,6 @@ import {
   PORTAL_FRONT_MASK_SOUTH,
   PORTAL_FRONT_MASK_WEST,
   PRESET_DEFS,
-  PRESET_DISPLAY_ORDER,
   PRESET_LARGE,
   PRESET_STANDARD,
   PRESET_STRESS,
@@ -46,6 +45,7 @@ import {
   getTileDef,
 } from './config.ts';
 import type { SwarmSimConfig, SwarmWorldDelta } from './config.ts';
+import { PRESET_DISPLAY_ORDER } from './hudFormat.ts';
 import { isSolidCell, rebuildTopology, spawnUnit } from './state.ts';
 import { SwarmSim, createSwarmSim } from './swarmSim.ts';
 
@@ -114,7 +114,11 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
 
     for (const layoutId of MAP_LAYOUT_IDS) {
       expect(MAP_LAYOUT_DEFS[layoutId].id).toBe(layoutId);
+      expect(MAP_LAYOUT_DEFS[layoutId].shortLabel.length).toBeGreaterThan(0);
+      expect(MAP_LAYOUT_DEFS[layoutId].title.length).toBeGreaterThan(0);
     }
+    expect(MAP_LAYOUT_DEFS[MAP_LAYOUT_CANYON].shortLabel).toBe('Canyon');
+    expect(MAP_LAYOUT_DEFS[MAP_LAYOUT_OPEN].shortLabel).toBe('Open');
 
     for (const tileId of TILE_IDS) {
       const def = getTileDef(tileId);

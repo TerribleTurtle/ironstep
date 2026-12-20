@@ -32,6 +32,7 @@ export class FlowField {
   public readonly width: number;
   public readonly height: number;
   public readonly size: number;
+  public readonly cornerBlockCost: number;
   public readonly costField: Uint8Array;
   public readonly integrationField: Uint32Array;
   public readonly flowDir: Uint8Array;
@@ -41,13 +42,25 @@ export class FlowField {
   private readonly heapPos: Int32Array;
   private heapSize = 0;
 
-  public constructor(width: number, height: number) {
+  public constructor(
+    width: number,
+    height: number,
+    cornerBlockCost: number = CORNER_BLOCK_COST,
+  ) {
     if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
       throw new RangeError(`FlowField invalid dimensions: ${width}x${height}`);
+    }
+    if (
+      !Number.isInteger(cornerBlockCost) ||
+      cornerBlockCost < COST_OPEN ||
+      cornerBlockCost > COST_IMPASSABLE
+    ) {
+      throw new RangeError(`FlowField invalid cornerBlockCost: ${cornerBlockCost}`);
     }
     this.width = width;
     this.height = height;
     this.size = width * height;
+    this.cornerBlockCost = cornerBlockCost;
     this.costField = new Uint8Array(this.size);
     this.costField.fill(COST_OPEN);
     this.integrationField = new Uint32Array(this.size);
@@ -127,6 +140,7 @@ export class FlowField {
   public compute(goalCells: Int32Array | readonly number[]): void {
     const width = this.width;
     const height = this.height;
+    const cornerBlockCost = this.cornerBlockCost;
     const costField = this.costField;
     const integration = this.integrationField;
     const flowDir = this.flowDir;
@@ -181,7 +195,7 @@ export class FlowField {
         if (dir >= 4) {
           const flankX = costField[cy * width + nx] ?? COST_IMPASSABLE;
           const flankY = costField[ny * width + cx] ?? COST_IMPASSABLE;
-          if (flankX >= CORNER_BLOCK_COST || flankY >= CORNER_BLOCK_COST) {
+          if (flankX >= cornerBlockCost || flankY >= cornerBlockCost) {
             continue;
           }
         }
@@ -207,6 +221,7 @@ export class FlowField {
   private computeDirections(): void {
     const width = this.width;
     const height = this.height;
+    const cornerBlockCost = this.cornerBlockCost;
     const costField = this.costField;
     const integration = this.integrationField;
     const flowDir = this.flowDir;
@@ -240,7 +255,7 @@ export class FlowField {
           if (dir >= 4) {
             const flankX = costField[rowOffset + nx] ?? COST_IMPASSABLE;
             const flankY = costField[ny * width + x] ?? COST_IMPASSABLE;
-            if (flankX >= CORNER_BLOCK_COST || flankY >= CORNER_BLOCK_COST) {
+            if (flankX >= cornerBlockCost || flankY >= cornerBlockCost) {
               continue;
             }
           }

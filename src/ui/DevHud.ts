@@ -29,7 +29,6 @@ import {
   MAX_PLAYER_COUNT,
   PLACEABLE_BUILDING_IDS,
   PRESET_DEFS,
-  PRESET_DISPLAY_ORDER,
   RULE_FLAG_ALLOW_DEBUG_COMMANDS,
   TILE_CLIFF,
   TILE_DEFS,
@@ -43,11 +42,8 @@ import {
   UNIT_KIND_SWARMER,
   WAVE_PHASE_COUNT,
   WAVE_SPAWN_BURSTS,
-  formatMatchClock,
-  formatWaveBurstForecast,
   getTurretDef,
   getWavePhaseById,
-  isWaveBurstTelegraphed,
 } from '../game/sim/config.ts';
 import type {
   MapLayoutId,
@@ -55,6 +51,12 @@ import type {
   PlaceableBuildingId,
   PresetId,
 } from '../game/sim/config.ts';
+import {
+  PRESET_DISPLAY_ORDER,
+  formatMatchClock,
+  formatWaveBurstForecast,
+  isWaveBurstTelegraphed,
+} from '../game/sim/hudFormat.ts';
 import { PLACEABLE_ROLE_META, formatShotsPerSec } from '../game/sim/inspect.ts';
 import type { TileInspection } from '../game/sim/inspect.ts';
 import {
@@ -147,8 +149,6 @@ export interface DevHudSnapshot {
   readonly matchStatus: MatchStatus;
   readonly matchEndTick: number;
   readonly matchDurationTicks: number;
-  readonly nextWaveTick: number;
-  readonly nextBurstTick: number;
   readonly nextBurstIndex: number;
   readonly muted: boolean;
   readonly shakeEnabled: boolean;

@@ -30,11 +30,11 @@ import {
   computeTurretHitDamage,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
-  formatWaveBurstForecast,
   getCoopWaveScaleQ10,
   scaleWaveGroupCount,
 } from './config.ts';
 import type { SwarmSimConfig } from './config.ts';
+import { formatWaveBurstForecast } from './hudFormat.ts';
 import { rebuildTopology, spawnUnit } from './state.ts';
 import { SwarmSim, createSwarmSim } from './swarmSim.ts';
 

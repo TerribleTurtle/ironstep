@@ -70,7 +70,7 @@ server/
 src/
 ├── engine/
 │   ├── sim/        # 100% pure deterministic core (Q10 fixed-point, PRNG, FNV-1a hashes,
-│   │               # breachable octile flow fields, 0-GC spatial grid, floor-pinned timeline)
+│   │               # parameterized breachable octile flow fields, 0-GC spatial grid, floor-pinned timeline)
 │   └── runtime/    # Web Worker runtime (local/remote 20 Hz clocks, initFromSnapshot catch-up,
 │                   # remoteBranch, zero-copy exportState, 3-buffer ring, 100x rewind) & WorkerHost
 ├── game/
@@ -80,13 +80,14 @@ src/
 │   │               # coordinator (2-tick jitter buffer, BroadcastChannel duplicate-tab isolation,
 │   │               # epoch-safe reconnects, (branchId, tick)-tagged hash checks, ~6 Hz cursor relay,
 │   │               # snapshot fallback, late-joiner tick-0 SWMR export, shared paused blueprints)
-│   ├── sim/        # Data-driven TILE_DEFS / PRESET_DEFS / BUILDING_DEFS / TURRET_DEFS /
-│   │               # UNIT_DEFS / WAVE_PHASE_DEFS / COOP_WAVE_SCALE_Q10 (1..8P sub-linear scaling)
-│   │               # registries, pluggable canyon/open mapGen.ts, shared placement.ts oracle,
-│   │               # codec.ts (100-byte LE config, LEB128/ZigZag varint command streams & SWMR
-│   │               # binary replays), replay.ts (headless runner, Daily/Weekly challenges &
-│   │               # competitive verifier), archiveEntry.ts, SoA state, BFS Relay Pylon power,
-│   │               # pure tile/building inspect.ts, and Snapshot v6
+│   ├── sim/        # Acyclic sim modules: data-driven config.ts registries (TILE/PRESET/MAP_LAYOUT/
+│   │               # BUILDING/TURRET/UNIT/WAVE_PHASE_DEFS, COOP_WAVE_SCALE_Q10), SoA state.ts
+│   │               # (BFS Relay Pylon power, shared FX packing), 0-GC combat.ts, waves.ts,
+│   │               # pluggable canyon/open mapGen.ts, placement.ts oracle, swarmSim.ts facade &
+│   │               # Snapshot v6, codec.ts (100-byte LE config, LEB128/ZigZag varint command
+│   │               # streams & SWMR binary replays), replay.ts (headless runner, Daily/Weekly
+│   │               # challenges & verifier), archiveEntry.ts, plus acyclic TS presentation
+│   │               # helpers hudFormat.ts & table-driven inspect.ts
 │   ├── render/     # PixiJS v8 renderer (HUD-safe computeSafeFitCamera & zoom-preserving
 │   │               # computeSafeCenterCamera, dynamic symmetric 80/128/192 texture resize,
 │   │               # visualViewport/orientationchange refit, static basalt backdrop, edge-only

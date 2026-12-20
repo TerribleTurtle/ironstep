@@ -123,6 +123,33 @@ describe('flowField.ts breachable octile Dijkstra flow field', () => {
     expect(rough.getIntegration(1, 1)).toBe(14);
   });
 
+  it('respects custom cornerBlockCost thresholds and validates out-of-range thresholds', () => {
+    // Raising cornerBlockCost to COST_WALL allows diagonal cornering past COST_BUILDING while blocking COST_WALL
+    const wallOnly = new FlowField(3, 3, COST_WALL);
+    expect(wallOnly.cornerBlockCost).toBe(COST_WALL);
+    wallOnly.setCost(1, 0, COST_BUILDING);
+    wallOnly.compute([wallOnly.cellIndex(0, 0)]);
+    expect(wallOnly.getIntegration(1, 1)).toBe(14);
+    expect(wallOnly.getDirection(1, 1)).toBe(7); // NW diagonal directly to (0,0)
+
+    wallOnly.setCost(1, 0, COST_WALL);
+    wallOnly.compute([wallOnly.cellIndex(0, 0)]);
+    expect(wallOnly.getIntegration(1, 1)).toBe(20);
+    expect(wallOnly.getDirection(1, 1)).toBe(3); // West around wall flank
+
+    // Lowering cornerBlockCost to COST_ROUGH blocks diagonal cornering past rough tiles
+    const strictRough = new FlowField(3, 3, COST_ROUGH);
+    expect(strictRough.cornerBlockCost).toBe(COST_ROUGH);
+    strictRough.setCost(1, 0, COST_ROUGH);
+    strictRough.compute([strictRough.cellIndex(0, 0)]);
+    expect(strictRough.getIntegration(1, 1)).toBe(20);
+    expect(strictRough.getDirection(1, 1)).toBe(3);
+
+    expect(() => new FlowField(3, 3, 0)).toThrow(RangeError);
+    expect(() => new FlowField(3, 3, COST_IMPASSABLE + 1)).toThrow(RangeError);
+    expect(() => new FlowField(3, 3, 2.5)).toThrow(RangeError);
+  });
+
   it('funnels around open chokes and breaches through completely sealed walls', () => {
     // 7x5 grid, goal at (1, 2). Vertical wall at x = 3.
     const field = new FlowField(7, 5);

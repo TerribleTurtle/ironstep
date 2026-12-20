@@ -345,6 +345,11 @@ export function resetTickFx(state: SwarmState): void {
   state.fxCriticalCount = 0;
 }
 
+/** Pack splash/metadata word (low 16 bits) + visual duration ticks (bits 16..23) into one i32 FX param. */
+export function packFxParam(splashRadiusQ10: number, durationTicks: number): number {
+  return ((splashRadiusQ10 & 0xffff) | ((durationTicks & 0xff) << 16)) | 0;
+}
+
 /**
  * Record a priority-budgeted transient visual FX event into the pre-allocated side-channel buffer.
  * Reserves `COMBAT_TUNING.reservedCriticalFxSlots` for critical alerts (CORE_HIT, PYLON_SEVERED,

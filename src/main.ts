@@ -24,7 +24,6 @@ import {
   UNIT_KIND_SWARMER,
   coalesceWorldDelta,
   createClearUnitsCmd,
-  createInitialHudTelemetry,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
   createSpawnSwarmCmd,
@@ -38,6 +37,7 @@ import type {
   SwarmSimConfig,
   SwarmWorldDelta,
 } from './game/sim/config.ts';
+import { createInitialHudTelemetry } from './game/sim/hudFormat.ts';
 import type { PendingBlueprint } from './game/net/roomClient.ts';
 import { exportSwmrReplayFromState } from './game/sim/replay.ts';
 import { DevHud } from './ui/DevHud.ts';
@@ -1358,8 +1358,6 @@ async function mountApp(
       matchStatus: latestHud.matchStatus,
       matchEndTick: latestHud.matchEndTick,
       matchDurationTicks: latestHud.matchDurationTicks,
-      nextWaveTick: latestHud.nextWaveTick,
-      nextBurstTick: latestHud.nextBurstTick,
       nextBurstIndex: latestHud.nextBurstIndex,
       muted: soundEngine.isMuted(),
       shakeEnabled,

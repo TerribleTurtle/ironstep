@@ -21,10 +21,9 @@ import {
   WAVE_SPAWN_BURSTS,
   coalesceWorldDelta,
   createPlaceBuildingCmd,
-  formatWaveBurstForecast,
-  isWaveBurstTelegraphed,
 } from './config.ts';
 import type { SwarmSimConfig } from './config.ts';
+import { formatWaveBurstForecast, isWaveBurstTelegraphed } from './hudFormat.ts';
 import {
   evaluateBuildingPlacement,
   formatPlacementFeedback,

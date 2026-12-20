@@ -30,6 +30,8 @@ export interface MapLayoutDef {
   readonly id: MapLayoutId;
   readonly key: 'canyon' | 'open';
   readonly label: string;
+  readonly shortLabel: string;
+  readonly title: string;
 }
 
 export const MAP_LAYOUT_DEFS = {
@@ -37,11 +39,15 @@ export const MAP_LAYOUT_DEFS = {
     id: MAP_LAYOUT_CANYON,
     key: 'canyon',
     label: 'Sculpted Canyon',
+    shortLabel: 'Canyon',
+    title: 'Sculpted 4-lane canyon with choke points and outer Rich Ore pockets',
   },
   [MAP_LAYOUT_OPEN]: {
     id: MAP_LAYOUT_OPEN,
     key: 'open',
     label: 'Open Basin',
+    shortLabel: 'Open',
+    title: 'Open frontier arena with wide perimeter approaches',
   },
 } as const satisfies Record<MapLayoutId, MapLayoutDef>;
 
@@ -355,10 +361,6 @@ export const CMD_PLACE_BUILDING = 1 as const;
 export const CMD_REMOVE_BUILDING = 2 as const;
 export const CMD_SPAWN_SWARM = 3 as const;
 export const CMD_CLEAR_UNITS = 4 as const;
-
-/** Backwards-compatible aliases kept for existing tests and callers. */
-export const CMD_PLACE_WALL = CMD_PLACE_BUILDING;
-export const CMD_REMOVE_WALL = CMD_REMOVE_BUILDING;
 
 export type BuildingCategory =
   | 'none'
@@ -933,8 +935,6 @@ export const COMBAT_TUNING = {
   maxChainTargets: 8,
   /** Initial pre-allocated capacity for active turret cell index list. */
   initialTurretCapacity: 64,
-  /** Initial pre-allocated capacity for Relay Pylon goal cell list. */
-  initialPylonGoalCapacity: 32,
 } as const;
 
 export function computeTurretHitDamage(
@@ -1053,7 +1053,6 @@ export const MAP_GEN_CONFIG = {
   canyonRoughSweepExtra: 4,
   canyonFallbackCorridorWidth: 4,
   starterOreVeinCount: 2,
-  starterOreTilesPerVein: 2,
   starterOreTotalCap: 4,
   starterOreMinDist: 6,
   starterOreMaxDist: 10,
@@ -1068,7 +1067,6 @@ export const MAP_GEN_CONFIG = {
 
 export const SPAWN_CONFIG = {
   placementAttempts: 8,
-  perimeterEdgeCount: 4,
   perimeterDepthMin: 1,
   perimeterDepthMax: 2,
   perimeterEdgeMargin: 2,
@@ -1136,17 +1134,6 @@ export const SPAWN_FRONT_PORTAL_MASKS = {
   [SPAWN_FRONT_EAST_WEST]: PORTAL_FRONT_MASK_EAST | PORTAL_FRONT_MASK_WEST,
   [SPAWN_FRONT_NORTH_SOUTH]: PORTAL_FRONT_MASK_NORTH | PORTAL_FRONT_MASK_SOUTH,
 } as const satisfies Record<SpawnFrontId, number>;
-
-/** Human-readable directional labels for HUD wave forecast chips. */
-export const SPAWN_FRONT_LABELS = {
-  [SPAWN_FRONT_ALL]: 'ALL FRONTS',
-  [SPAWN_FRONT_NORTH]: 'NORTH',
-  [SPAWN_FRONT_EAST]: 'EAST',
-  [SPAWN_FRONT_SOUTH]: 'SOUTH',
-  [SPAWN_FRONT_WEST]: 'WEST',
-  [SPAWN_FRONT_EAST_WEST]: 'EAST + WEST',
-  [SPAWN_FRONT_NORTH_SOUTH]: 'NORTH + SOUTH',
-} as const satisfies Record<SpawnFrontId, string>;
 
 export const MATCH_STATUS_ACTIVE = 0 as const;
 export const MATCH_STATUS_VICTORY = 1 as const;
@@ -1425,51 +1412,6 @@ export function getNextWavePhaseStartTick(tick: number): number {
   return MATCH_CONFIG.durationTicks;
 }
 
-/** Deterministic integer MM:SS clock formatter for 20 Hz simulation ticks. */
-export function formatMatchClock(ticks: number): string {
-  const safeTicks = ticks > 0 ? ticks : 0;
-  const totalSeconds = Math.trunc(safeTicks / SIM_TICK_HZ);
-  const minutes = Math.trunc(totalSeconds / MATCH_CONFIG.secondsPerMinute);
-  const seconds = totalSeconds % MATCH_CONFIG.secondsPerMinute;
-  const secStr =
-    seconds < MATCH_CONFIG.doubleDigitThreshold ? `0${seconds}` : String(seconds);
-  return `${minutes}:${secStr}`;
-}
-
-/** Check whether a scheduled burst lies inside the active pre-burst telegraph lead window. */
-export function isWaveBurstTelegraphed(
-  burst: WaveBurstDef,
-  currentTick: number,
-): boolean {
-  const remaining = burst.triggerTick - currentTick;
-  return remaining >= 0 && remaining <= TELEGRAPH_CONFIG.leadTicks;
-}
-
-/**
- * Format an arbitrary scheduled wave burst into a concise directional HUD forecast string,
- * e.g. `IN 0:15 · NORTH · 32 Swarmers` or `IN 0:12 · EAST · 44 Swarmers + 8 Runners`.
- * Scales group counts deterministically via `scaleWaveGroupCount` for co-op `playerCount` (`1..8`).
- */
-export function formatWaveBurstForecast(
-  burst: WaveBurstDef,
-  ticksRemaining: number,
-  playerCount: number = MIN_PLAYER_COUNT,
-): string {
-  const safeRemaining = ticksRemaining > 0 ? ticksRemaining : 0;
-  const frontLabel = SPAWN_FRONT_LABELS[burst.front];
-  const groupParts: string[] = [];
-  for (let i = 0; i < burst.groups.length; i++) {
-    const g = burst.groups[i];
-    if (g === undefined || g.count <= 0) continue;
-    const scaledCount = scaleWaveGroupCount(g.count, playerCount);
-    if (scaledCount <= 0) continue;
-    const def = getUnitDef(g.unitKind);
-    groupParts.push(`${scaledCount} ${scaledCount === 1 ? def.label : def.pluralLabel}`);
-  }
-  const summary = groupParts.length > 0 ? groupParts.join(' + ') : 'Swarm';
-  return `IN ${formatMatchClock(safeRemaining)} · ${frontLabel} · ${summary}`;
-}
-
 export const SIM_TUNING = {
   /** Max desired speed multiplier in Q10 (1280 = 1.25x base speed). */
   maxSpeedScaleQ10: 1280,
@@ -1553,8 +1495,6 @@ export interface SwarmHudTelemetry {
   readonly matchStatus: MatchStatus;
   readonly matchEndTick: number;
   readonly matchDurationTicks: number;
-  readonly nextWaveTick: number;
-  readonly nextBurstTick: number;
   /** Index into WAVE_SPAWN_BURSTS for the next scheduled burst, or -1 if none. */
   readonly nextBurstIndex: number;
   readonly totalSpawned: number;
@@ -1566,37 +1506,6 @@ export interface SwarmHudTelemetry {
   readonly peakIncomePerSec: number;
   readonly coreDamageTaken: number;
   readonly pylonsLost: number;
-}
-
-export function createInitialHudTelemetry(config: SwarmSimConfig): SwarmHudTelemetry {
-  const hasBurst = config.waveDirectorEnabled && WAVE_SPAWN_BURSTS.length > 0;
-  return {
-    credits: config.startingCredits,
-    incomePerSec: config.passiveIncomePerSec,
-    coreHp: config.coreMaxHp,
-    coreMaxHp: config.coreMaxHp,
-    poweredBuildings: 0,
-    drainingBuildings: 0,
-    unpoweredBuildings: 0,
-    activeExtractors: 0,
-    wave: 1,
-    waveCount: WAVE_PHASE_COUNT,
-    matchStatus: MATCH_STATUS_ACTIVE,
-    matchEndTick: 0,
-    matchDurationTicks: MATCH_CONFIG.durationTicks,
-    nextWaveTick: getNextWavePhaseStartTick(0),
-    nextBurstTick: hasBurst ? (WAVE_SPAWN_BURSTS[0]?.triggerTick ?? 0) : 0,
-    nextBurstIndex: hasBurst ? 0 : -1,
-    totalSpawned: 0,
-    totalKilled: 0,
-    buildingsBuilt: 0,
-    buildingsDestroyed: 0,
-    wallsBuilt: 0,
-    wallsDestroyed: 0,
-    peakIncomePerSec: config.passiveIncomePerSec,
-    coreDamageTaken: 0,
-    pylonsLost: 0,
-  };
 }
 
 /**
@@ -1768,12 +1677,6 @@ export const PRESET_DEFS = {
     config: LARGE_CONFIG,
   },
 } as const satisfies Record<PresetId, PresetDef>;
-
-export const PRESET_DISPLAY_ORDER = [
-  PRESET_STANDARD,
-  PRESET_LARGE,
-  PRESET_STRESS,
-] as const satisfies readonly PresetId[];
 
 const PRESET_DEF_BY_ID: readonly PresetDef[] = [
   PRESET_DEFS[PRESET_STANDARD],

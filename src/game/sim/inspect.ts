@@ -1,4 +1,4 @@
-import { SIM_TICK_HZ } from '../../engine/sim/types.ts';
+import { Q10_SCALE, SIM_TICK_HZ } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -11,9 +11,13 @@ import {
   BUILDING_TURRET_MORTAR,
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  MATCH_CONFIG,
+  PLACEABLE_BUILDING_IDS,
   POWER_STATE_DRAINING,
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
+  SIM_TUNING,
+  TELEGRAPH_CONFIG,
   TILE_CLIFF,
   TILE_DEFS,
   TILE_OPEN,
@@ -21,11 +25,14 @@ import {
   TILE_ORE_RICH,
   TILE_PORTAL,
   TILE_ROUGH,
+  UNIT_DEFS,
+  UNIT_KIND_BREAKER,
   getBuildingDef,
   getTileDef,
   getTurretDef,
 } from './config.ts';
 import type { BuildingId, PlaceableBuildingId, TileId } from './config.ts';
+import { formatMatchClock } from './hudFormat.ts';
 
 export type InspectionTone = 'neutral' | 'ok' | 'warn' | 'danger' | 'accent';
 
@@ -57,14 +64,118 @@ export interface PlaceableRoleMeta {
   readonly summary: string;
 }
 
+const INSPECT_CONSTANTS = {
+  coreCriticalPctNum: SIM_TUNING.coreCriticalRatioPct,
+  pctDen: 100,
+  tenthsScale: 10,
+} as const;
+
+function formatTenths(tenths: number): string {
+  const whole = Math.trunc(tenths / INSPECT_CONSTANTS.tenthsScale);
+  const frac = Math.abs(tenths % INSPECT_CONSTANTS.tenthsScale);
+  return `${whole}.${frac}`;
+}
+
+function formatCompactTenths(tenths: number): string {
+  if (tenths % INSPECT_CONSTANTS.tenthsScale === 0) {
+    return `${Math.trunc(tenths / INSPECT_CONSTANTS.tenthsScale)}`;
+  }
+  return formatTenths(tenths);
+}
+
+export function formatShotsPerSec(fireIntervalTicks: number): string {
+  if (fireIntervalTicks <= 0) return '0.0/s';
+  const tenths = Math.trunc(
+    (SIM_TICK_HZ * INSPECT_CONSTANTS.tenthsScale + Math.trunc(fireIntervalTicks / 2)) /
+      fireIntervalTicks,
+  );
+  return `${formatTenths(tenths)}/s`;
+}
+
+function formatTicksAsSec(ticks: number): string {
+  const safeTicks = Math.max(0, Math.trunc(ticks));
+  const tenths = Math.trunc(
+    (safeTicks * INSPECT_CONSTANTS.tenthsScale + Math.trunc(SIM_TICK_HZ / 2)) /
+      SIM_TICK_HZ,
+  );
+  return `${formatTenths(tenths)}s`;
+}
+
+function formatCompactTicksSecValue(ticks: number): string {
+  const safeTicks = Math.max(0, Math.trunc(ticks));
+  const tenths = Math.trunc(
+    (safeTicks * INSPECT_CONSTANTS.tenthsScale + Math.trunc(SIM_TICK_HZ / 2)) /
+      SIM_TICK_HZ,
+  );
+  return formatCompactTenths(tenths);
+}
+
+function formatQ10Multiplier(scaleQ10: number): string {
+  const tenths = Math.trunc(
+    (scaleQ10 * INSPECT_CONSTANTS.tenthsScale + (Q10_SCALE >> 1)) / Q10_SCALE,
+  );
+  return `${formatCompactTenths(tenths)}x`;
+}
+
+function q10ToPct(scaleQ10: number): number {
+  return Math.trunc(
+    (scaleQ10 * INSPECT_CONSTANTS.pctDen + (Q10_SCALE >> 1)) / Q10_SCALE,
+  );
+}
+
+function formatBackupCapacitorRange(): string {
+  let minTicks = Number.POSITIVE_INFINITY;
+  let maxTicks = 0;
+  for (let i = 0; i < PLACEABLE_BUILDING_IDS.length; i++) {
+    const id = PLACEABLE_BUILDING_IDS[i];
+    if (id === undefined) continue;
+    const ticks = BUILDING_DEFS[id].capacitorTicks;
+    if (ticks > 0) {
+      if (ticks < minTicks) minTicks = ticks;
+      if (ticks > maxTicks) maxTicks = ticks;
+    }
+  }
+  if (!Number.isFinite(minTicks) || maxTicks <= 0) {
+    return '0s';
+  }
+  const minLabel = formatCompactTicksSecValue(minTicks);
+  const maxLabel = formatCompactTicksSecValue(maxTicks);
+  return minLabel === maxLabel ? `${minLabel}s` : `${minLabel}–${maxLabel}s`;
+}
+
+function computeRichOreBonusPct(): number {
+  const baseYield = TILE_DEFS[TILE_ORE].extractorIncomePerSec;
+  const richYield = TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec;
+  if (baseYield <= 0 || richYield <= baseYield) {
+    return 0;
+  }
+  return Math.trunc(
+    ((richYield - baseYield) * INSPECT_CONSTANTS.pctDen + Math.trunc(baseYield / 2)) /
+      baseYield,
+  );
+}
+
+const PYLON_RELAY_RANGE = BUILDING_DEFS[BUILDING_PYLON].relayRangeTiles;
+const EXTRACTOR_DEF = BUILDING_DEFS[BUILDING_EXTRACTOR];
+const MATCH_DURATION_LABEL = formatMatchClock(MATCH_CONFIG.durationTicks);
+const BREAKER_WALL_MULT_LABEL = formatQ10Multiplier(
+  UNIT_DEFS[UNIT_KIND_BREAKER].wallDamageScaleQ10,
+);
+const BACKUP_CAPACITOR_RANGE_LABEL = formatBackupCapacitorRange();
+const RICH_ORE_BONUS_PCT = computeRichOreBonusPct();
+const TELEGRAPH_LEAD_SEC = Math.trunc(TELEGRAPH_CONFIG.leadTicks / SIM_TICK_HZ);
+const ROUGH_SPEED_PCT = q10ToPct(TILE_DEFS[TILE_ROUGH].moveSpeedScaleQ10);
+const ROUGH_SLOW_PCT = INSPECT_CONSTANTS.pctDen - ROUGH_SPEED_PCT;
+const OPEN_SPEED_PCT = q10ToPct(TILE_DEFS[TILE_OPEN].moveSpeedScaleQ10);
+
 export const PLACEABLE_ROLE_META = {
   [BUILDING_WALL]: {
     shortRole: 'Barrier',
     summary: 'High-HP barrier that funnels swarmers into choke kill zones.',
   },
   [BUILDING_PYLON]: {
-    shortRole: 'Relay 10',
-    summary: 'Extends Core power 10 tiles to forward turrets and extractors.',
+    shortRole: `Relay ${PYLON_RELAY_RANGE}`,
+    summary: `Extends Core power ${PYLON_RELAY_RANGE} tiles to forward turrets and extractors.`,
   },
   [BUILDING_EXTRACTOR]: {
     shortRole: `+${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/+${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec}/s`,
@@ -94,12 +205,9 @@ export const PLACEABLE_ROLE_META = {
 
 const BUILDING_DESCRIPTIONS = {
   [BUILDING_NONE]: '',
-  [BUILDING_CORE]:
-    'Powers nearby structures and Relay Pylons. Defend for 5:00 to win; if Core HP reaches 0, the base falls.',
-  [BUILDING_WALL]:
-    'Channels enemies into choke points. Armored Breakers deal 2.5x damage to walls.',
-  [BUILDING_PYLON]:
-    'Relays power 10 tiles from Core or another powered pylon. Fast Runners target powered pylons; if severed, linked structures run on a 3–6s backup battery.',
+  [BUILDING_CORE]: `Powers nearby structures and Relay Pylons. Defend for ${MATCH_DURATION_LABEL} to win; if Core HP reaches 0, the base falls.`,
+  [BUILDING_WALL]: `Channels enemies into choke points. Armored Breakers deal ${BREAKER_WALL_MULT_LABEL} damage to walls.`,
+  [BUILDING_PYLON]: `Relays power ${PYLON_RELAY_RANGE} tiles from Core or another powered pylon. Fast Runners target powered pylons; if severed, linked structures run on a ${BACKUP_CAPACITOR_RANGE_LABEL} backup battery.`,
   [BUILDING_EXTRACTOR]:
     'Generates steady credits from unlimited ore veins while connected to Core power.',
   [BUILDING_TURRET_PULSE]: PLACEABLE_ROLE_META[BUILDING_TURRET_PULSE].summary,
@@ -109,35 +217,18 @@ const BUILDING_DESCRIPTIONS = {
   [BUILDING_TURRET_ARC]: PLACEABLE_ROLE_META[BUILDING_TURRET_ARC].summary,
 } as const satisfies Record<BuildingId, string>;
 
-const INSPECT_CONSTANTS = {
-  coreCriticalPctNum: 35,
-  pctDen: 100,
-  tenthsScale: 10,
-} as const;
-
-function formatTenths(tenths: number): string {
-  const whole = Math.trunc(tenths / INSPECT_CONSTANTS.tenthsScale);
-  const frac = Math.abs(tenths % INSPECT_CONSTANTS.tenthsScale);
-  return `${whole}.${frac}`;
-}
-
-export function formatShotsPerSec(fireIntervalTicks: number): string {
-  if (fireIntervalTicks <= 0) return '0.0/s';
-  const tenths = Math.trunc(
-    (SIM_TICK_HZ * INSPECT_CONSTANTS.tenthsScale + Math.trunc(fireIntervalTicks / 2)) /
-      fireIntervalTicks,
-  );
-  return `${formatTenths(tenths)}/s`;
-}
-
-function formatTicksAsSec(ticks: number): string {
-  const safeTicks = Math.max(0, Math.trunc(ticks));
-  const tenths = Math.trunc(
-    (safeTicks * INSPECT_CONSTANTS.tenthsScale + Math.trunc(SIM_TICK_HZ / 2)) /
-      SIM_TICK_HZ,
-  );
-  return `${formatTenths(tenths)}s`;
-}
+const BUILDING_SUBTITLE_ROLE = {
+  [BUILDING_NONE]: '',
+  [BUILDING_CORE]: 'Command Center · Power Source',
+  [BUILDING_WALL]: 'Fortification',
+  [BUILDING_PYLON]: 'Power Relay',
+  [BUILDING_EXTRACTOR]: 'Harvester',
+  [BUILDING_TURRET_PULSE]: 'Defense Turret',
+  [BUILDING_TURRET_GATLING]: 'Defense Turret',
+  [BUILDING_TURRET_MORTAR]: 'Defense Turret',
+  [BUILDING_TURRET_LASER]: 'Defense Turret',
+  [BUILDING_TURRET_ARC]: 'Defense Turret',
+} as const satisfies Record<BuildingId, string>;
 
 function resolvePowerStatus(
   powerState: number,
@@ -163,16 +254,120 @@ function buildResourceNote(tileId: TileId, hasExtractor: boolean): string | null
     const rate = TILE_DEFS[TILE_ORE].extractorIncomePerSec;
     return hasExtractor
       ? `Unlimited ore deposit · harvesting +${rate} cr/s while powered.`
-      : `Unlimited ore deposit (+${rate} cr/s) · place Extractor (key 3) in power range.`;
+      : `Unlimited ore deposit (+${rate} cr/s) · place ${EXTRACTOR_DEF.label} (key ${EXTRACTOR_DEF.hotkey}) in power range.`;
   }
   if (tileId === TILE_ORE_RICH) {
     const rate = TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec;
     return hasExtractor
       ? `Unlimited rich ore deposit · harvesting +${rate} cr/s while powered.`
-      : `Unlimited rich ore (+${rate} cr/s, +60% yield) · chain Relay Pylons to harvest.`;
+      : `Unlimited rich ore (+${rate} cr/s, +${RICH_ORE_BONUS_PCT}% yield) · chain Relay Pylons to harvest.`;
   }
   return null;
 }
+
+interface TileInspectMeta {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly statusLabel: string;
+  readonly statusTone: InspectionTone;
+  readonly stats: readonly TileInspectionStat[];
+  readonly resourceNote: string | null;
+  readonly description: string;
+}
+
+const HARVESTER_STAT_VALUE =
+  `${EXTRACTOR_DEF.hotkey}: ${EXTRACTOR_DEF.label} (${EXTRACTOR_DEF.buildCost} cr)` as const;
+
+const TILE_INSPECT_META = {
+  [TILE_OPEN]: {
+    title: TILE_DEFS[TILE_OPEN].label,
+    subtitle: 'Canyon Floor',
+    statusLabel: 'BUILDABLE',
+    statusTone: 'neutral',
+    stats: [
+      { label: 'Enemy Speed', value: `${OPEN_SPEED_PCT}%` },
+      { label: 'Buildable', value: TILE_DEFS[TILE_OPEN].buildable ? 'Yes' : 'No', tone: 'ok' },
+    ],
+    resourceNote: null,
+    description: 'Clear buildable ground for Walls, Relay Pylons, and Defense Turrets.',
+  },
+  [TILE_ROUGH]: {
+    title: TILE_DEFS[TILE_ROUGH].label,
+    subtitle: 'Choke Terrain',
+    statusLabel: `${ROUGH_SPEED_PCT}% ENEMY SPEED`,
+    statusTone: 'warn',
+    stats: [
+      {
+        label: 'Enemy Speed',
+        value: `${ROUGH_SPEED_PCT}% (-${ROUGH_SLOW_PCT}% slow)`,
+        tone: 'warn',
+      },
+      { label: 'Buildable', value: TILE_DEFS[TILE_ROUGH].buildable ? 'Yes' : 'No', tone: 'ok' },
+    ],
+    resourceNote: null,
+    description:
+      'Scree mud that slows enemies naturally. Stacks with Arc turrets for high-efficiency choke defense.',
+  },
+  [TILE_ORE]: {
+    title: TILE_DEFS[TILE_ORE].label,
+    subtitle: 'Starter Resource Node',
+    statusLabel: `UNLIMITED · +${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/s`,
+    statusTone: 'ok',
+    stats: [
+      { label: 'Reserve', value: 'Unlimited', tone: 'accent' },
+      {
+        label: 'Extractor Yield',
+        value: `+${TILE_DEFS[TILE_ORE].extractorIncomePerSec} cr/s`,
+        tone: 'ok',
+      },
+      { label: 'Harvester', value: HARVESTER_STAT_VALUE },
+    ],
+    resourceNote: buildResourceNote(TILE_ORE, false),
+    description:
+      'Standard ore deposit near your Core. Place a powered Extractor here to generate steady credits.',
+  },
+  [TILE_CLIFF]: {
+    title: 'Canyon Cliff',
+    subtitle: 'Natural Barrier',
+    statusLabel: 'IMPASSABLE',
+    statusTone: 'neutral',
+    stats: [
+      { label: 'Movement', value: 'Blocked' },
+      { label: 'Buildable', value: TILE_DEFS[TILE_CLIFF].buildable ? 'Yes' : 'No' },
+    ],
+    resourceNote: null,
+    description: 'Solid canyon rock that channels incoming waves into narrow choke lanes.',
+  },
+  [TILE_ORE_RICH]: {
+    title: TILE_DEFS[TILE_ORE_RICH].label,
+    subtitle: 'High-Yield Resource Node',
+    statusLabel: `UNLIMITED · +${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec}/s`,
+    statusTone: 'accent',
+    stats: [
+      { label: 'Reserve', value: 'Unlimited', tone: 'accent' },
+      {
+        label: 'Extractor Yield',
+        value: `+${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec} cr/s`,
+        tone: 'ok',
+      },
+      { label: 'Harvester', value: HARVESTER_STAT_VALUE },
+    ],
+    resourceNote: buildResourceNote(TILE_ORE_RICH, false),
+    description: `Outer crystal vein with +${RICH_ORE_BONUS_PCT}% credit yield over starter ore. Chain Relay Pylons out and guard it.`,
+  },
+  [TILE_PORTAL]: {
+    title: TILE_DEFS[TILE_PORTAL].label,
+    subtitle: 'Enemy Wave Rift',
+    statusLabel: 'WAVE ORIGIN',
+    statusTone: 'danger',
+    stats: [
+      { label: 'Buildable', value: TILE_DEFS[TILE_PORTAL].buildable ? 'Yes' : 'No', tone: 'danger' },
+      { label: 'Wave Alert', value: `${TELEGRAPH_LEAD_SEC}s crimson warning` },
+    ],
+    resourceNote: null,
+    description: `Hostile spawn rift. Previews the opening North lane from 0:00 and pulses crimson with marching arrows ${TELEGRAPH_LEAD_SEC} seconds before each burst.`,
+  },
+} as const satisfies Record<TileId, TileInspectMeta>;
 
 export interface InspectedBlueprintPlan {
   readonly tool: 'place' | 'remove';
@@ -330,7 +525,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         buildingId: BUILDING_CORE,
         tileId: tileDef.id,
         title: 'Core HQ',
-        subtitle: 'Command Center · Power Source',
+        subtitle: BUILDING_SUBTITLE_ROLE[BUILDING_CORE],
         statusLabel: safeHp <= 0 ? 'BREACHED' : isCritical ? 'CRITICAL HP' : 'POWER SOURCE',
         statusTone: safeHp <= 0 || isCritical ? 'danger' : 'accent',
         hp: safeHp,
@@ -341,7 +536,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
             value: `${buildingDef.relayRangeTiles} tiles`,
             tone: 'accent',
           },
-          { label: 'Defense Goal', value: 'Hold 5:00' },
+          { label: 'Defense Goal', value: `Hold ${MATCH_DURATION_LABEL}` },
         ],
         resourceNote: null,
         description: BUILDING_DESCRIPTIONS[BUILDING_CORE],
@@ -352,6 +547,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
     const hp = Math.max(0, Math.min(maxHp, input.buildingHp?.[cell] ?? maxHp));
     const powerState = input.buildingPowerState?.[cell] ?? POWER_STATE_UNPOWERED;
     const capTicks = input.buildingCapacitor?.[cell] ?? 0;
+    const subtitle = `${BUILDING_SUBTITLE_ROLE[buildingDef.id]} · ${tileDef.label}`;
 
     if (buildingDef.id === BUILDING_WALL) {
       return decorateBuilt({
@@ -361,7 +557,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         buildingId: BUILDING_WALL,
         tileId: tileDef.id,
         title: buildingDef.label,
-        subtitle: `Fortification · ${tileDef.label}`,
+        subtitle,
         statusLabel: hp < maxHp ? 'DAMAGED' : 'INTACT',
         statusTone: hp < maxHp ? 'warn' : 'ok',
         hp,
@@ -375,8 +571,9 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
       });
     }
 
+    const power = resolvePowerStatus(powerState, capTicks);
+
     if (buildingDef.id === BUILDING_PYLON) {
-      const power = resolvePowerStatus(powerState, capTicks);
       return decorateBuilt({
         tileX,
         tileY,
@@ -384,7 +581,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         buildingId: BUILDING_PYLON,
         tileId: tileDef.id,
         title: buildingDef.label,
-        subtitle: `Power Relay · ${tileDef.label}`,
+        subtitle,
         statusLabel: power.label,
         statusTone: power.tone,
         hp,
@@ -403,7 +600,6 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
     }
 
     if (buildingDef.id === BUILDING_EXTRACTOR) {
-      const power = resolvePowerStatus(powerState, capTicks);
       const operational =
         powerState === POWER_STATE_POWERED || powerState === POWER_STATE_DRAINING;
       const yieldPerSec = tileDef.extractorIncomePerSec;
@@ -414,7 +610,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         buildingId: BUILDING_EXTRACTOR,
         tileId: tileDef.id,
         title: buildingDef.label,
-        subtitle: `Harvester · ${tileDef.label}`,
+        subtitle,
         statusLabel: power.label,
         statusTone: power.tone,
         hp,
@@ -435,7 +631,6 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
 
     const turretDef = getTurretDef(buildingDef.id);
     if (turretDef !== null) {
-      const power = resolvePowerStatus(powerState, capTicks);
       const stats: TileInspectionStat[] = [
         { label: 'Damage', value: `${turretDef.damage}` },
         { label: 'Rate', value: formatShotsPerSec(turretDef.fireIntervalTicks) },
@@ -474,7 +669,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         buildingId: buildingDef.id,
         tileId: tileDef.id,
         title: turretDef.label,
-        subtitle: `Defense Turret · ${tileDef.label}`,
+        subtitle,
         statusLabel: power.label,
         statusTone: power.tone,
         hp,
@@ -497,149 +692,21 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
     );
   }
 
-  // Bare terrain inspection
-  const extractorCost = BUILDING_DEFS[BUILDING_EXTRACTOR].buildCost;
-  if (tileDef.id === TILE_ORE) {
-    return {
-      tileX,
-      tileY,
-      subjectKind: 'tile',
-      buildingId: BUILDING_NONE,
-      tileId: TILE_ORE,
-      title: tileDef.label,
-      subtitle: 'Starter Resource Node',
-      statusLabel: `UNLIMITED · +${tileDef.extractorIncomePerSec}/s`,
-      statusTone: 'ok',
-      hp: null,
-      maxHp: null,
-      stats: [
-        { label: 'Reserve', value: 'Unlimited', tone: 'accent' },
-        {
-          label: 'Extractor Yield',
-          value: `+${tileDef.extractorIncomePerSec} cr/s`,
-          tone: 'ok',
-        },
-        { label: 'Harvester', value: `3: Extractor (${extractorCost} cr)` },
-      ],
-      resourceNote: buildResourceNote(TILE_ORE, false),
-      description:
-        'Standard ore deposit near your Core. Place a powered Extractor here to generate steady credits.',
-    };
-  }
-
-  if (tileDef.id === TILE_ORE_RICH) {
-    return {
-      tileX,
-      tileY,
-      subjectKind: 'tile',
-      buildingId: BUILDING_NONE,
-      tileId: TILE_ORE_RICH,
-      title: tileDef.label,
-      subtitle: 'High-Yield Resource Node',
-      statusLabel: `UNLIMITED · +${tileDef.extractorIncomePerSec}/s`,
-      statusTone: 'accent',
-      hp: null,
-      maxHp: null,
-      stats: [
-        { label: 'Reserve', value: 'Unlimited', tone: 'accent' },
-        {
-          label: 'Extractor Yield',
-          value: `+${tileDef.extractorIncomePerSec} cr/s`,
-          tone: 'ok',
-        },
-        { label: 'Harvester', value: `3: Extractor (${extractorCost} cr)` },
-      ],
-      resourceNote: buildResourceNote(TILE_ORE_RICH, false),
-      description:
-        'Outer crystal vein with +60% credit yield over starter ore. Chain Relay Pylons out and guard it.',
-    };
-  }
-
-  if (tileDef.id === TILE_ROUGH) {
-    return {
-      tileX,
-      tileY,
-      subjectKind: 'tile',
-      buildingId: BUILDING_NONE,
-      tileId: TILE_ROUGH,
-      title: tileDef.label,
-      subtitle: 'Choke Terrain',
-      statusLabel: '70% ENEMY SPEED',
-      statusTone: 'warn',
-      hp: null,
-      maxHp: null,
-      stats: [
-        { label: 'Enemy Speed', value: '70% (-30% slow)', tone: 'warn' },
-        { label: 'Buildable', value: 'Yes', tone: 'ok' },
-      ],
-      resourceNote: null,
-      description:
-        'Scree mud that slows enemies naturally. Stacks with Arc turrets for high-efficiency choke defense.',
-    };
-  }
-
-  if (tileDef.id === TILE_CLIFF) {
-    return {
-      tileX,
-      tileY,
-      subjectKind: 'tile',
-      buildingId: BUILDING_NONE,
-      tileId: TILE_CLIFF,
-      title: 'Canyon Cliff',
-      subtitle: 'Natural Barrier',
-      statusLabel: 'IMPASSABLE',
-      statusTone: 'neutral',
-      hp: null,
-      maxHp: null,
-      stats: [
-        { label: 'Movement', value: 'Blocked' },
-        { label: 'Buildable', value: 'No' },
-      ],
-      resourceNote: null,
-      description: 'Solid canyon rock that channels incoming waves into narrow choke lanes.',
-    };
-  }
-
-  if (tileDef.id === TILE_PORTAL) {
-    return {
-      tileX,
-      tileY,
-      subjectKind: 'tile',
-      buildingId: BUILDING_NONE,
-      tileId: TILE_PORTAL,
-      title: tileDef.label,
-      subtitle: 'Enemy Wave Rift',
-      statusLabel: 'WAVE ORIGIN',
-      statusTone: 'danger',
-      hp: null,
-      maxHp: null,
-      stats: [
-        { label: 'Buildable', value: 'No', tone: 'danger' },
-        { label: 'Wave Alert', value: '15s crimson warning' },
-      ],
-      resourceNote: null,
-      description:
-        'Hostile spawn rift. Previews the opening North lane from 0:00 and pulses crimson with marching arrows 15 seconds before each burst.',
-    };
-  }
-
+  const tileMeta = TILE_INSPECT_META[tileDef.id];
   return {
     tileX,
     tileY,
     subjectKind: 'tile',
     buildingId: BUILDING_NONE,
-    tileId: TILE_OPEN,
-    title: tileDef.label,
-    subtitle: 'Canyon Floor',
-    statusLabel: 'BUILDABLE',
-    statusTone: 'neutral',
+    tileId: tileDef.id,
+    title: tileMeta.title,
+    subtitle: tileMeta.subtitle,
+    statusLabel: tileMeta.statusLabel,
+    statusTone: tileMeta.statusTone,
     hp: null,
     maxHp: null,
-    stats: [
-      { label: 'Enemy Speed', value: '100%' },
-      { label: 'Buildable', value: 'Yes', tone: 'ok' },
-    ],
-    resourceNote: null,
-    description: 'Clear buildable ground for Walls, Relay Pylons, and Defense Turrets.',
+    stats: tileMeta.stats,
+    resourceNote: tileMeta.resourceNote,
+    description: tileMeta.description,
   };
 }

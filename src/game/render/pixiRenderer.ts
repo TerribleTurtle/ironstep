@@ -59,7 +59,6 @@ import {
   getBuildingBuildCost,
   getBuildingDef,
   getTurretDef,
-  isWaveBurstTelegraphed,
 } from '../sim/config.ts';
 import type {
   MatchStatus,
@@ -68,6 +67,7 @@ import type {
   SwarmSimConfig,
   SwarmWorldDelta,
 } from '../sim/config.ts';
+import { isWaveBurstTelegraphed } from '../sim/hudFormat.ts';
 import { inspectMapTile } from '../sim/inspect.ts';
 import type { TileInspection } from '../sim/inspect.ts';
 import {

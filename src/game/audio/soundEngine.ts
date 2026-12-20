@@ -4,9 +4,9 @@ import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   WAVE_SPAWN_BURSTS,
-  isWaveBurstTelegraphed,
 } from '../sim/config.ts';
 import type { MatchStatus } from '../sim/config.ts';
+import { isWaveBurstTelegraphed } from '../sim/hudFormat.ts';
 import {
   AUDIO_ENGINE_CONFIG,
   SFX_CONFIG,
