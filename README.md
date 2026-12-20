@@ -131,9 +131,11 @@ src/
 │                   # subrail co-op roster, named rewind & Safe-Spot bars, grouped Build Deck,
 │                   # ? Controls popover, inline hover & aria-live tile/blueprint inspector,
 │                   # collapsible Dev drawer, and portrait rotate nudge)
-└── main.ts         # App lifecycle (init-failure cleanup, Escape isolation, visualViewport /
-                    # orientationchange inset sync, solo visibilitychange auto-pause), solo paused
-                    # blueprints, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
+└── main.ts         # App composition root & lifecycle (cohesive mountApp() session/pause/cursor/
+                    # download helpers, init-failure cleanup, editable-input & single-pass Escape
+                    # routing, visualViewport/orientationchange inset sync, solo visibilitychange
+                    # auto-pause), solo paused blueprints, RoomClient & SWMR replay wiring,
+                    # coalesceWorldDelta, RAF & HMR
 ```
 
 ### Core Guarantees

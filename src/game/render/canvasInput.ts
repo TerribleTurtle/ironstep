@@ -36,14 +36,11 @@ export interface PlacementFeedbackState {
 }
 
 export function classifyCanvasKeyDown(input: CanvasKeyInputState): CanvasKeyAction {
-  if (input.isInputBlocked) {
+  if (input.isInputBlocked || input.isEditable) {
     return 'ignore';
   }
   if (input.code === 'Escape' && !input.repeat) {
     return 'cancel';
-  }
-  if (input.isEditable) {
-    return 'ignore';
   }
 
   const noMods = !input.ctrlKey && !input.metaKey && !input.altKey;

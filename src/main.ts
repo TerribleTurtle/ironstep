@@ -92,10 +92,7 @@ function createBrowserTabChannel(channelName: string): TabBroadcastChannel | nul
   }
 }
 
-function downloadJsonFile(filename: string, data: unknown): void {
-  const blob = new Blob([JSON.stringify(data, null, 2)], {
-    type: 'application/json',
-  });
+function downloadBlob(filename: string, blob: Blob): void {
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
@@ -108,22 +105,20 @@ function downloadJsonFile(filename: string, data: unknown): void {
   }, 1000);
 }
 
+function downloadJsonFile(filename: string, data: unknown): void {
+  downloadBlob(
+    filename,
+    new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }),
+  );
+}
+
 function downloadBinaryFile(filename: string, bytes: Uint8Array): void {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  const blob = new Blob([copy.buffer], {
-    type: 'application/octet-stream',
-  });
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = objectUrl;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => {
-    URL.revokeObjectURL(objectUrl);
-  }, 1000);
+  downloadBlob(
+    filename,
+    new Blob([copy.buffer], { type: 'application/octet-stream' }),
+  );
 }
 
 function buildMixedSpawnCommands(
@@ -386,55 +381,16 @@ async function mountApp(
     onHoverTileChange(tileX, tileY) {
       lastHoveredTileX = tileX;
       lastHoveredTileY = tileY;
-      if (roomClient.isConnected()) {
-        roomClient.sendCursorHover(
-          tileX,
-          tileY,
-          renderer.getTool(),
-          renderer.getSelectedBuilding(),
-        );
-      }
+      emitHoveredCursor(renderer.getTool(), renderer.getSelectedBuilding(), true);
     },
     onSelectionChange(tool, buildingId) {
-      if (
-        roomClient.isConnected() &&
-        lastHoveredTileX >= 0 &&
-        lastHoveredTileY >= 0
-      ) {
-        roomClient.sendCursorHover(
-          lastHoveredTileX,
-          lastHoveredTileY,
-          tool,
-          buildingId,
-        );
-      }
+      emitHoveredCursor(tool, buildingId);
     },
     onTogglePause() {
       if (hudRef?.isMatchDialogOpen() === true) {
         return;
       }
-      if (roomClient.isConnected()) {
-        const paused = host.getTelemetry()?.paused ?? false;
-        roomClient.sendPause(!paused);
-        return;
-      }
-      if (host.getTelemetry()?.clockMode === 'remote') {
-        return;
-      }
-      if (soloReadyPending) {
-        soundEngine.unlock();
-        soloReadyPending = false;
-        pausedByLegend = false;
-        flushSoloPendingBlueprints();
-        host.setPaused(false);
-        return;
-      }
-      pausedByLegend = false;
-      const paused = host.getTelemetry()?.paused ?? false;
-      if (paused) {
-        flushSoloPendingBlueprints();
-      }
-      host.setPaused(!paused);
+      togglePause();
     },
     onPlacementFeedback(feedback) {
       hudRef?.setPlacementFeedback(feedback);
@@ -504,6 +460,70 @@ async function mountApp(
     }
   };
 
+  const emitHoveredCursor = (
+    tool: CanvasToolMode = renderer.getTool(),
+    buildingId: PlaceableBuildingId = renderer.getSelectedBuilding(),
+    allowOffMap = false,
+  ): void => {
+    if (roomClientRef?.isConnected() !== true) return;
+    if (!allowOffMap && (lastHoveredTileX < 0 || lastHoveredTileY < 0)) return;
+    roomClientRef.sendCursorHover(
+      lastHoveredTileX,
+      lastHoveredTileY,
+      tool,
+      buildingId,
+    );
+  };
+
+  const togglePause = (): void => {
+    if (roomClientRef?.isConnected() === true) {
+      const paused = host.getTelemetry()?.paused ?? false;
+      roomClientRef.sendPause(!paused);
+      return;
+    }
+    if (host.getTelemetry()?.clockMode === 'remote') {
+      return;
+    }
+    if (soloReadyPending) {
+      soundEngine.unlock();
+      soloReadyPending = false;
+      pausedByLegend = false;
+      flushSoloPendingBlueprints();
+      host.setPaused(false);
+      return;
+    }
+    pausedByLegend = false;
+    const paused = host.getTelemetry()?.paused ?? false;
+    if (paused) {
+      flushSoloPendingBlueprints();
+    }
+    host.setPaused(!paused);
+  };
+
+  const applySessionConfig = (
+    seed: number,
+    config: SwarmSimConfig,
+    readyGate = false,
+  ): void => {
+    currentSeed = seed >>> 0;
+    currentPresetId = config.presetId;
+    currentMapLayoutId = config.mapLayoutId;
+    currentConfig = config;
+    latestHud = createInitialHudTelemetry(config);
+    latestRootHash = 0;
+    pendingSeekTick = null;
+    pendingWorldDelta = null;
+    soloReadyPending = readyGate;
+    pausedByLegend = false;
+    soloPendingBlueprints = [];
+    soundEngine.resetSession();
+    hudRef?.showError(null);
+    hudRef?.setPlacementFeedback(null);
+    hudRef?.resetMatchOverlay();
+    hudRef?.clearTimelineBookmarks();
+    renderer.setSessionConfig(config);
+  };
+
   const roomClient = new RoomClient(host, {
     readStoredToken: readStoredRoomToken,
     writeStoredToken: writeStoredRoomToken,
@@ -518,23 +538,7 @@ async function mountApp(
       renderer.addPlacementFlashes(flashes);
     },
     onSessionConfig(seed, config) {
-      soloReadyPending = false;
-      pausedByLegend = false;
-      soloPendingBlueprints = [];
-      currentSeed = seed >>> 0;
-      currentPresetId = config.presetId;
-      currentMapLayoutId = config.mapLayoutId;
-      currentConfig = config;
-      latestHud = createInitialHudTelemetry(config);
-      latestRootHash = 0;
-      pendingSeekTick = null;
-      pendingWorldDelta = null;
-      soundEngine.resetSession();
-      hudRef?.showError(null);
-      hudRef?.setPlacementFeedback(null);
-      hudRef?.resetMatchOverlay();
-      hudRef?.clearTimelineBookmarks();
-      renderer.setSessionConfig(config);
+      applySessionConfig(seed, config, false);
     },
     onError(message) {
       hudRef?.showError(message);
@@ -562,29 +566,57 @@ async function mountApp(
     if (roomClient.getState().phase !== 'disconnected') {
       roomClient.disconnect();
     }
-    currentPresetId = presetId;
-    currentMapLayoutId = mapLayoutId;
-    currentSeed = seed >>> 0;
-    currentConfig = {
-      ...getPresetConfig(presetId),
-      mapLayoutId,
-    };
-
-    latestHud = createInitialHudTelemetry(currentConfig);
-    latestRootHash = 0;
-    pendingSeekTick = null;
-    pendingWorldDelta = null;
-    soloReadyPending = readyGate;
-    pausedByLegend = false;
-    soloPendingBlueprints = [];
-
-    soundEngine.resetSession();
-    hud.showError(null);
-    hud.setPlacementFeedback(null);
-    hud.resetMatchOverlay();
-    hud.clearTimelineBookmarks();
-    renderer.setSessionConfig(currentConfig);
+    applySessionConfig(
+      seed,
+      {
+        ...getPresetConfig(presetId),
+        mapLayoutId,
+      },
+      readyGate,
+    );
     host.init(currentSeed, currentConfig, { clockMode: 'local', paused: readyGate });
+  };
+
+  const requestSessionChange = (options: {
+    readonly presetId?: number;
+    readonly mapLayoutId?: MapLayoutId;
+    readonly seed?: number;
+    readonly readyGate?: boolean;
+    readonly onlyIfChanged?: boolean;
+  }): void => {
+    const presetId = options.presetId ?? currentPresetId;
+    const mapLayoutId = options.mapLayoutId ?? currentMapLayoutId;
+    const seed = options.seed ?? currentSeed;
+    if (roomClient.isConnected()) {
+      if (roomClient.getState().role === 'host') {
+        roomClient.sendHostReset({
+          presetId,
+          mapLayoutId,
+          paused: true,
+          seed,
+        });
+      }
+      return;
+    }
+    if (
+      roomClient.isActiveOrConnecting() ||
+      host.getTelemetry()?.clockMode === 'remote'
+    ) {
+      return;
+    }
+    if (
+      options.onlyIfChanged === true &&
+      presetId === currentPresetId &&
+      mapLayoutId === currentMapLayoutId &&
+      seed === currentSeed
+    ) {
+      return;
+    }
+    startSession(presetId, seed, options.readyGate ?? true, mapLayoutId);
+  };
+
+  const showCaughtError = (err: unknown): void => {
+    hudRef?.showError(err instanceof Error ? err.message : String(err));
   };
 
   const joinCoopRoom = async (intent: CoopJoinIntent): Promise<void> => {
@@ -607,8 +639,7 @@ async function mountApp(
         renderer.setTool('inspect');
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      hud.showError(msg);
+      showCaughtError(err);
     }
   };
 
@@ -625,30 +656,7 @@ async function mountApp(
         host.setPaused(false);
       }
     },
-    onTogglePause() {
-      if (roomClient.isConnected()) {
-        const paused = host.getTelemetry()?.paused ?? false;
-        roomClient.sendPause(!paused);
-        return;
-      }
-      if (host.getTelemetry()?.clockMode === 'remote') {
-        return;
-      }
-      if (soloReadyPending) {
-        soundEngine.unlock();
-        soloReadyPending = false;
-        pausedByLegend = false;
-        flushSoloPendingBlueprints();
-        host.setPaused(false);
-        return;
-      }
-      pausedByLegend = false;
-      const paused = host.getTelemetry()?.paused ?? false;
-      if (paused) {
-        flushSoloPendingBlueprints();
-      }
-      host.setPaused(!paused);
-    },
+    onTogglePause: togglePause,
     onLegendOpenChange(open) {
       if (open) {
         const tel = host.getTelemetry();
@@ -702,131 +710,22 @@ async function mountApp(
       host.stepOnce();
     },
     onSelectPreset(presetId) {
-      if (roomClient.isConnected()) {
-        if (roomClient.getState().role === 'host') {
-          roomClient.sendHostReset({
-            presetId,
-            mapLayoutId: currentMapLayoutId,
-            paused: true,
-            seed: currentSeed,
-          });
-        }
-        return;
-      }
-      if (
-        roomClient.isActiveOrConnecting() ||
-        host.getTelemetry()?.clockMode === 'remote'
-      ) {
-        return;
-      }
-      if (presetId !== currentPresetId) {
-        startSession(presetId, currentSeed, true, currentMapLayoutId);
-      }
+      requestSessionChange({ presetId, onlyIfChanged: true });
     },
     onSelectMapLayout(layoutId) {
-      if (roomClient.isConnected()) {
-        if (roomClient.getState().role === 'host') {
-          roomClient.sendHostReset({
-            presetId: currentPresetId,
-            mapLayoutId: layoutId,
-            paused: true,
-            seed: currentSeed,
-          });
-        }
-        return;
-      }
-      if (
-        roomClient.isActiveOrConnecting() ||
-        host.getTelemetry()?.clockMode === 'remote'
-      ) {
-        return;
-      }
-      if (layoutId !== currentMapLayoutId) {
-        startSession(currentPresetId, currentSeed, true, layoutId);
-      }
+      requestSessionChange({ mapLayoutId: layoutId, onlyIfChanged: true });
     },
     onSetSeed(seed) {
-      const normalized = (seed >>> 0) || 1;
-      if (roomClient.isConnected()) {
-        if (roomClient.getState().role === 'host') {
-          roomClient.sendHostReset({
-            presetId: currentPresetId,
-            mapLayoutId: currentMapLayoutId,
-            paused: true,
-            seed: normalized,
-          });
-        }
-        return;
-      }
-      if (
-        roomClient.isActiveOrConnecting() ||
-        host.getTelemetry()?.clockMode === 'remote'
-      ) {
-        return;
-      }
-      if (normalized !== currentSeed) {
-        startSession(currentPresetId, normalized, true, currentMapLayoutId);
-      }
+      requestSessionChange({ seed: (seed >>> 0) || 1, onlyIfChanged: true });
     },
     onResetMap() {
-      if (roomClient.isConnected()) {
-        if (roomClient.getState().role === 'host') {
-          roomClient.sendHostReset({
-            presetId: currentPresetId,
-            mapLayoutId: currentMapLayoutId,
-            paused: true,
-            seed: computeNextSeed(),
-          });
-        }
-        return;
-      }
-      if (
-        roomClient.isActiveOrConnecting() ||
-        host.getTelemetry()?.clockMode === 'remote'
-      ) {
-        return;
-      }
-      startSession(currentPresetId, computeNextSeed(), true, currentMapLayoutId);
+      requestSessionChange({ seed: computeNextSeed() });
     },
     onRestartMatch() {
-      if (roomClient.isConnected()) {
-        if (roomClient.getState().role === 'host') {
-          roomClient.sendHostReset({
-            presetId: currentPresetId,
-            mapLayoutId: currentMapLayoutId,
-            paused: true,
-            seed: currentSeed,
-          });
-        }
-        return;
-      }
-      if (
-        roomClient.isActiveOrConnecting() ||
-        host.getTelemetry()?.clockMode === 'remote'
-      ) {
-        return;
-      }
-      startSession(currentPresetId, currentSeed, false, currentMapLayoutId);
+      requestSessionChange({ readyGate: false });
     },
     onNewSeedMatch() {
-      if (roomClient.isConnected()) {
-        if (roomClient.getState().role === 'host') {
-          roomClient.sendHostReset({
-            presetId: currentPresetId,
-            mapLayoutId: currentMapLayoutId,
-            paused: true,
-            seed: computeNextSeed(),
-          });
-        }
-        return;
-      }
-      if (
-        roomClient.isActiveOrConnecting() ||
-        host.getTelemetry()?.clockMode === 'remote'
-      ) {
-        return;
-      }
-      startSession(currentPresetId, computeNextSeed(), true, currentMapLayoutId);
+      requestSessionChange({ seed: computeNextSeed() });
     },
     onRewindRetry(targetTick) {
       pendingSeekTick = null;
@@ -883,36 +782,14 @@ async function mountApp(
         return;
       }
       renderer.setTool(tool);
-      if (
-        roomClient.isConnected() &&
-        lastHoveredTileX >= 0 &&
-        lastHoveredTileY >= 0
-      ) {
-        roomClient.sendCursorHover(
-          lastHoveredTileX,
-          lastHoveredTileY,
-          tool,
-          renderer.getSelectedBuilding(),
-        );
-      }
+      emitHoveredCursor(tool, renderer.getSelectedBuilding());
     },
     onSelectBuilding(buildingId) {
       if (roomClient.isConnected() && roomClient.getState().role === 'spectator') {
         return;
       }
       renderer.setSelectedBuilding(buildingId);
-      if (
-        roomClient.isConnected() &&
-        lastHoveredTileX >= 0 &&
-        lastHoveredTileY >= 0
-      ) {
-        roomClient.sendCursorHover(
-          lastHoveredTileX,
-          lastHoveredTileY,
-          'place',
-          buildingId,
-        );
-      }
+      emitHoveredCursor('place', buildingId);
     },
     onCenterCamera() {
       renderer.centerOnCore();
@@ -983,10 +860,7 @@ async function mountApp(
             bundle,
           );
         })
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          hud.showError(msg);
-        });
+        .catch(showCaughtError);
     },
     onExportReplay() {
       hud.showError(null);
@@ -1003,10 +877,7 @@ async function mountApp(
               result.bytes,
             );
           })
-          .catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            hud.showError(msg);
-          });
+          .catch(showCaughtError);
         return;
       }
       void host
@@ -1018,10 +889,7 @@ async function mountApp(
             replayBytes,
           );
         })
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          hud.showError(msg);
-        });
+        .catch(showCaughtError);
     },
     onImportReplayBytes(bytes) {
       hud.showError(null);
@@ -1038,24 +906,8 @@ async function mountApp(
           roomClient.disconnect();
         }
 
-        currentPresetId = replay.config.presetId;
-        currentMapLayoutId = replay.config.mapLayoutId;
-        currentSeed = replay.seed >>> 0;
-        currentConfig = replay.config;
-        latestHud = createInitialHudTelemetry(currentConfig);
-        latestRootHash = 0;
-        pendingSeekTick = null;
-        pendingWorldDelta = null;
-        soloReadyPending = false;
-        pausedByLegend = false;
-        soloPendingBlueprints = [];
-
-        soundEngine.resetSession();
-        hud.setPlacementFeedback(null);
-        hud.resetMatchOverlay();
-        hud.clearTimelineBookmarks();
+        applySessionConfig(replay.seed, replay.config, false);
         hud.setTimelineOpen(true);
-        renderer.setSessionConfig(currentConfig);
 
         host.init(currentSeed, currentConfig, {
           clockMode: 'local',
@@ -1084,26 +936,22 @@ async function mountApp(
               );
             }
           })
-          .catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            hud.showError(msg);
-          });
+          .catch(showCaughtError);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        hud.showError(msg);
+        showCaughtError(err);
       }
     },
   });
   hudRef = hud;
 
   const onWindowKeyDown = (event: KeyboardEvent): void => {
-    if (
-      event.repeat ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.altKey ||
-      isEditableKeyTarget(event.target)
-    ) {
+    if (isEditableKeyTarget(event.target)) {
+      if (event.code === 'Escape') {
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+    if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
       return;
     }
     if (event.code === 'KeyM') {
@@ -1155,9 +1003,9 @@ async function mountApp(
       }
       if (cancelled) {
         event.preventDefault();
-        event.stopImmediatePropagation();
-        return;
       }
+      event.stopImmediatePropagation();
+      return;
     }
     if (event.code === 'Backquote' && !hud.isMatchDialogOpen()) {
       event.preventDefault();

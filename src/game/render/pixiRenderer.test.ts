@@ -810,6 +810,7 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(classifyCanvasKeyDown({ ...base, code: 'Enter' })).toBe('reticle_place_or_remove');
     expect(classifyCanvasKeyDown({ ...base, code: 'Delete' })).toBe('reticle_remove');
     expect(classifyCanvasKeyDown({ ...base, code: 'KeyW', isEditable: true })).toBe('ignore');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Escape', isEditable: true })).toBe('ignore');
   });
 
   it('stages solo paused blueprints with config-aware reserved credits and 0%-burn same-tile cancel', () => {
