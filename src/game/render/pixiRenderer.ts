@@ -77,6 +77,7 @@ import type {
 } from '../sim/placement.ts';
 import {
   clientToTile as projectClientToTile,
+  computeSafeCenterCamera,
   computeSafeFitCamera,
   computeWorldContainerTransform,
   panCameraByClientDelta,
@@ -172,7 +173,6 @@ export interface PixiRendererCallbacks {
     buildingId: PlaceableBuildingId,
   ) => void;
   readonly onTogglePause?: () => void;
-  readonly onCenterCamera?: () => void;
   readonly onHoverTileChange?: (tileX: number, tileY: number) => void;
   readonly onTileInspect?: (
     inspection: TileInspection | null,
@@ -193,6 +193,32 @@ export interface PixiRendererOptions extends PixiRendererCallbacks {
 interface ActivePointer {
   x: number;
   y: number;
+}
+
+/**
+ * Resize a dynamic PixiJS v8 `TextureSource` and synchronously expand/shrink its
+ * `Texture` `orig`/`frame`/UVs so bound `Sprite`s render the full uncropped map
+ * across both grow (`80 -> 128 -> 192`) and shrink (`192 -> 80`) transitions.
+ */
+export function syncResizedDynamicTexture(
+  source: TextureSource,
+  texture: Texture,
+  pxW: number,
+  pxH: number,
+): void {
+  const safeW = Math.max(1, Math.trunc(pxW));
+  const safeH = Math.max(1, Math.trunc(pxH));
+  source.resize(safeW, safeH, 1);
+  texture.orig.x = 0;
+  texture.orig.y = 0;
+  texture.orig.width = safeW;
+  texture.orig.height = safeH;
+  texture.frame.x = 0;
+  texture.frame.y = 0;
+  texture.frame.width = safeW;
+  texture.frame.height = safeH;
+  texture.updateUvs();
+  texture.update();
 }
 
 /**
@@ -1168,7 +1194,10 @@ export class PixiSwarmRenderer
       resource: this.terrainCanvas,
       scaleMode: 'nearest',
     });
-    this.terrainTexture = new Texture({ source: this.terrainSource });
+    this.terrainTexture = new Texture({
+      source: this.terrainSource,
+      dynamic: true,
+    });
     this.terrainSprite = new Sprite(this.terrainTexture);
 
     this.buildingsCanvas = createOffscreenCanvas(
@@ -1179,7 +1208,10 @@ export class PixiSwarmRenderer
       resource: this.buildingsCanvas,
       scaleMode: 'nearest',
     });
-    this.buildingsTexture = new Texture({ source: this.buildingsSource });
+    this.buildingsTexture = new Texture({
+      source: this.buildingsSource,
+      dynamic: true,
+    });
     this.buildingsSprite = new Sprite(this.buildingsTexture);
 
     this.backdropGraphics = new Graphics();
@@ -1283,7 +1315,7 @@ export class PixiSwarmRenderer
 
     this.bindInputListeners();
     this.initialized = true;
-    this.centerOnCore();
+    this.fitArenaToViewport();
   }
 
   public getBackendName(): string {
@@ -1353,18 +1385,26 @@ export class PixiSwarmRenderer
       bottom: Number.isFinite(insets.bottom) ? Math.max(0, insets.bottom) : 0,
       left: Number.isFinite(insets.left) ? Math.max(0, insets.left) : 0,
     };
-    if (
+    const unchanged =
       Math.abs(next.top - this.hudSafeInsets.top) < 0.5 &&
       Math.abs(next.right - this.hudSafeInsets.right) < 0.5 &&
       Math.abs(next.bottom - this.hudSafeInsets.bottom) < 0.5 &&
-      Math.abs(next.left - this.hudSafeInsets.left) < 0.5
-    ) {
+      Math.abs(next.left - this.hudSafeInsets.left) < 0.5;
+    if (unchanged) {
+      if (this.pendingResizeRecenter && !this.userAdjustedCamera) {
+        this.pendingResizeRecenter = false;
+      }
       return;
     }
     this.hudSafeInsets = next;
-    if (this.initialized && (!this.hasAutoCentered || this.pendingResizeRecenter)) {
+    if (
+      this.initialized &&
+      (!this.hasAutoCentered || !this.userAdjustedCamera)
+    ) {
       this.pendingResizeRecenter = false;
-      this.centerOnCore();
+      this.fitArenaToViewport();
+    } else if (this.userAdjustedCamera) {
+      this.pendingResizeRecenter = false;
     }
   }
 
@@ -1438,7 +1478,7 @@ export class PixiSwarmRenderer
     this.userAdjustedCamera = false;
   }
 
-  public centerOnCore(): void {
+  public fitArenaToViewport(): void {
     const worldW = this.mapWidth * TILE_PX;
     const worldH = this.mapHeight * TILE_PX;
 
@@ -1468,8 +1508,61 @@ export class PixiSwarmRenderer
     this.camY = fit.camY;
     this.zoom = fit.zoom;
     this.userAdjustedCamera = false;
+    this.pendingResizeRecenter = false;
     this.applyCameraTransform();
     this.refreshHoverFromLastPointer();
+  }
+
+  public centerOnCore(): void {
+    const worldW = this.mapWidth * TILE_PX;
+    const worldH = this.mapHeight * TILE_PX;
+    const centered = computeSafeCenterCamera(
+      worldW,
+      worldH,
+      this.hudSafeInsets,
+      this.zoom,
+    );
+    this.camX = centered.camX;
+    this.camY = centered.camY;
+    this.clampCamera();
+    this.applyCameraTransform();
+    this.refreshHoverFromLastPointer();
+  }
+
+  public cancelActiveInteraction(): boolean {
+    const hadDrag = this.dragMode !== 'none';
+    const hadReticle = this.keyboardReticleActive;
+    if (hadDrag) {
+      const dragId = this.activeDragPointerId;
+      this.dragMode = 'none';
+      this.activeDragPointerId = -1;
+      this.lastPaintTileX = -1;
+      this.lastPaintTileY = -1;
+      if (
+        this.initialized &&
+        dragId >= 0 &&
+        this.app.canvas.hasPointerCapture(dragId)
+      ) {
+        try {
+          this.app.canvas.releasePointerCapture(dragId);
+        } catch {
+          // Ignore already-released capture
+        }
+      }
+    }
+    if (hadReticle) {
+      this.keyboardReticleActive = false;
+      this.suppressPointerHover = false;
+      if (!this.hasPointerInCanvas) {
+        this.hoverTileX = -1;
+        this.hoverTileY = -1;
+      }
+    }
+    if (hadDrag || hadReticle) {
+      this.redrawHoverCursor();
+      return true;
+    }
+    return false;
   }
 
   public updateCamera(dtSec: number): void {
@@ -1489,6 +1582,7 @@ export class PixiSwarmRenderer
       this.camX += moveX * step;
       this.camY += moveY * step;
       this.userAdjustedCamera = true;
+      this.pendingResizeRecenter = false;
       this.clampCamera();
       this.applyCameraTransform();
       this.refreshHoverFromLastPointer();
@@ -2163,11 +2257,11 @@ export class PixiSwarmRenderer
 
       this.terrainCanvas.width = pxW;
       this.terrainCanvas.height = pxH;
-      this.terrainSource.resize(pxW, pxH, 1);
+      syncResizedDynamicTexture(this.terrainSource, this.terrainTexture, pxW, pxH);
 
       this.buildingsCanvas.width = pxW;
       this.buildingsCanvas.height = pxH;
-      this.buildingsSource.resize(pxW, pxH, 1);
+      syncResizedDynamicTexture(this.buildingsSource, this.buildingsTexture, pxW, pxH);
 
       this.redrawBackdrop(pxW, pxH);
       this.coreBarDirty = true;
@@ -2187,9 +2281,10 @@ export class PixiSwarmRenderer
       }
     }
 
+    const terrainVersionChanged = delta.terrainVersion !== this.lastTerrainVersion;
     if (delta.tiles !== null) {
       this.latestTiles = delta.tiles;
-      if (dimensionsChanged || delta.terrainVersion !== this.lastTerrainVersion) {
+      if (dimensionsChanged || terrainVersionChanged) {
         this.redrawTerrainLayer(delta.width, delta.height, delta.tiles);
         this.cacheStarterOreCoords(delta.width, delta.height, delta.tiles);
         this.lastTerrainVersion = delta.terrainVersion;
@@ -2215,7 +2310,7 @@ export class PixiSwarmRenderer
     }
     if (delta.portalPaths !== undefined && delta.portalPaths !== null) {
       this.latestPortalPaths = delta.portalPaths;
-    } else if (dimensionsChanged || delta.terrainVersion !== this.lastTerrainVersion) {
+    } else if (dimensionsChanged || terrainVersionChanged) {
       this.latestPortalPaths = null;
     }
 
@@ -2234,7 +2329,7 @@ export class PixiSwarmRenderer
 
     if (!this.hasAutoCentered) {
       this.hasAutoCentered = true;
-      this.centerOnCore();
+      this.fitArenaToViewport();
     }
     this.redrawHoverCursor(nowMs);
   }
@@ -3528,7 +3623,7 @@ export class PixiSwarmRenderer
     }
     if (sizeChanged && !this.userAdjustedCamera) {
       this.pendingResizeRecenter = true;
-      this.centerOnCore();
+      this.fitArenaToViewport();
       return;
     }
     this.applyCameraTransform();
@@ -3607,6 +3702,7 @@ export class PixiSwarmRenderer
     this.camY = next.camY;
     this.zoom = next.zoom;
     this.userAdjustedCamera = true;
+    this.pendingResizeRecenter = false;
     this.clampCamera();
     this.applyCameraTransform();
     this.refreshHoverFromLastPointer();
@@ -3722,6 +3818,10 @@ export class PixiSwarmRenderer
   };
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
+    if (event.code === 'Escape' && !event.repeat) {
+      this.cancelActiveInteraction();
+      return;
+    }
     if (isEditableElement(event.target)) {
       return;
     }
@@ -3836,9 +3936,14 @@ export class PixiSwarmRenderer
       }
       return;
     }
-    if (event.code === 'KeyC' && !event.repeat && !event.ctrlKey && !event.metaKey) {
+    if (
+      event.code === 'KeyC' &&
+      !event.repeat &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
       this.centerOnCore();
-      this.callbacks.onCenterCamera?.();
       return;
     }
     if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -4027,6 +4132,7 @@ export class PixiSwarmRenderer
       this.camX = next.camX;
       this.camY = next.camY;
       this.userAdjustedCamera = true;
+      this.pendingResizeRecenter = false;
       this.clampCamera();
       this.applyCameraTransform();
       this.refreshHoverFromLastPointer();
@@ -4100,6 +4206,7 @@ export class PixiSwarmRenderer
       this.camX = next.camX;
       this.camY = next.camY;
       this.userAdjustedCamera = true;
+      this.pendingResizeRecenter = false;
       this.clampCamera();
       const prevZoom = this.zoom;
       this.zoomAtClientPoint(midX, midY, dist / this.prevPinchDistance);

@@ -9,14 +9,14 @@ npm install
 npm run dev
 ```
 
-Open the local Vite URL in your browser to inspect your canyon in the **Sector Ready** pre-match gate before starting a 5-minute solo defense match (click **Start Wave Timer**, press `Space`, or place your first structure), or join a live lockstep co-op room via `?room=<room-code>` (or **Menu** -> **Join Co-op**).
+Open the local Vite URL in your browser to tune map setup (`Seed`, **Randomize**, map size, and `Canyon` / `Open` layout) in the centered **Sector Ready** gate before starting a 5-minute solo defense match (click **Start Wave Timer** or press `Space`), or join a live lockstep co-op room via `?room=<room-code>` (or **Menu** -> **Join Co-op**).
 
 ### Verification & Build Gates
 
 ```bash
 npm run verify        # strict tsc (client + server), eslint boundary/purity rules, Vitest unit + workerd DO suites, Vite build
 npm run build:sim     # standalone pure headless dist/sim/v<semver>.js ES archive bundle (--freeze for write-once release checks)
-npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0, 1.5, and 2.0
+npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, and 128x128/192x192 maps
 npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle
 ```
 
@@ -29,14 +29,15 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim 
   - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+5/s` basic ore, `+8/s` rich ore)
   - `4` Pulse · `5` Gatling · `6` Mortar (AoE splash) · `7` Laser (armor-piercing) · `8` Arc (chain slow)
 - **Erase buildings:** Right-click / Right-drag, `Alt` + Left-drag, or `X`
-- **Inspect tiles & structures:** Hover any tile, ore vein, portal, or building to view live integrity, power state (`3–6s` backup battery countdown when draining), yield/stats, and existing range rings; press `Esc` with all panels closed to disarm the active build brush into neutral **Inspect Mode**
-- **Field Guide & Map Legend:** `L` or click **Legend** for the non-overlapping 2-column guide (auto-pauses solo live matches while reading and restores focus on close; `Esc` closes overlays in order `<dialog> -> Menu -> Legend -> Dev -> disarm brush`)
+- **Inspect tiles & structures:** Hover any tile, ore vein, portal, or building to view live integrity, power state (`3–6s` backup battery countdown when draining), yield/stats, and existing range rings in the rail-docked inspector; hover or focus build-deck items for anchored spec cards (`INFRA`, `TURRETS`, `TOOLS`); press `Esc` with all panels closed to cancel active drags/reticle and disarm the build brush into neutral **Inspect Mode**
+- **Field Guide & Map Legend:** `L` or click **Legend** for the non-overlapping 2-column guide (auto-pauses solo live matches while reading and restores focus on close; `Esc` closes overlays in order `<dialog> -> Popover -> Hotbar Card -> Legend -> Timeline -> Dev -> disarm brush`)
 - **Shortcut reference:** Click **? Controls** on the build dock
-- **Start / Pause / Play:** `Space` (starts the solo Ready Gate timer on a fresh map, or pauses/resumes live matches; **Retry Same Seed** restarts live immediately while **New Seed** and preset switches open in **READY**)
+- **Start / Pause / Play:** `Space` (starts the solo Ready Gate timer on a fresh map, or pauses/resumes live matches; **Retry Same Seed** restarts live immediately while **New Seed**, layout, and preset switches open in **READY**)
 - **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
-- **Game Menu:** Click **Menu** in the top rail for map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), **Retry Seed** / **New Seed**, **Join Co-op** / **Leave Co-op** room controls, **Export Replay** / **Import Replay** (`.swmr`), camera **Shake** toggle (auto-disabled under `prefers-reduced-motion`), and **Dev Tools** (urgent co-op **Approve Rewind** votes, disconnect **Safe-Spot** notices, and desync **Export Bug Bundle** alerts stay visible on the top rail even while the Menu is closed)
-- **Center camera on Core:** `C`
-- **Developer telemetry, sandbox spawners & rewind scrubber:** Press `` ` `` (Backquote) or open **Menu** -> **Dev Tools** to expand renderer backend/FPS/sim/tick/branch/units/walls/hash metrics, **Step +1**, swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms), and the timeline scrubber (**Branch Here** forks or proposes a room rewind, **Jump Live** returns to the latest tick)
+- **Game Menu:** Click **Menu** in the top rail for map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), **Retry Seed** / **New Seed**, **Join Co-op** / **Leave Co-op** room controls, **Export Replay** / **Import Replay** (`.swmr`, including full tick-0 export for mid-match co-op late joiners), camera **Shake** toggle (auto-disabled under `prefers-reduced-motion`), and **Dev Tools** (urgent co-op **Approve Rewind** votes, disconnect recovery / **Safe-Spot** notices, and desync **Export Bug Bundle** alerts stay visible on the top rail even while the Menu is closed)
+- **Center camera on Core:** `C` (pans back onto the Core inside the HUD-safe arena while preserving your current zoom level)
+- **Linear Timeline & Replays:** Click the top-right **Timeline · M:SS · Branch #N** pill to expand the player-facing linear rewind scrubber, pin local tick bookmarks (`+ Bookmark`) or click co-op Safe-Spot pins, **Branch Here** (all rewinds land paused so you can react), **Jump Live**, and **Export / Import `.swmr`** (importing auto-expands the Timeline)
+- **Developer telemetry & sandbox spawners:** Press `` ` `` (Backquote) or open **Menu** -> **Dev Tools** to expand renderer backend/FPS/sim/tick/branch/units/walls/hash metrics, **Step +1**, and swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms)
 - **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`) and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, or **Continue Sandbox**
 
 ## Architecture
@@ -63,29 +64,32 @@ src/
 │   ├── audio/      # Zero-asset procedural Web Audio synth (SFX_CONFIG, SoundEngine with
 │   │               # DynamicsCompressorNode headroom, voice priority cap, forward-tick gating)
 │   ├── net/        # Pure binary WebSocket & PFCB catch-up protocol (protocol.ts) + RoomClient
-│   │               # coordinator (2-tick jitter buffer, snapshot fallback, pending blueprints)
+│   │               # coordinator (2-tick jitter buffer, BroadcastChannel duplicate-tab isolation,
+│   │               # snapshot fallback, late-joiner tick-0 SWMR export, pending blueprints)
 │   ├── sim/        # Data-driven TILE_DEFS / PRESET_DEFS / BUILDING_DEFS / TURRET_DEFS /
 │   │               # UNIT_DEFS / WAVE_PHASE_DEFS registries, pluggable canyon/open mapGen.ts,
 │   │               # shared placement.ts oracle, codec.ts (100-byte LE config, LEB128/ZigZag
 │   │               # varint command streams & SWMR binary replays), replay.ts (headless runner,
 │   │               # Daily/Weekly challenges & competitive verifier), archiveEntry.ts, SoA state,
 │   │               # BFS Relay Pylon power, pure tile/building inspect.ts, and Snapshot v6
-│   ├── render/     # PixiJS v8 renderer (HUD-safe computeSafeFitCamera, static basalt backdrop,
-│   │               # edge-only cliff bevels, vector Core HP rim bar, 3 pre-allocated
-│   │               # ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX themes,
-│   │               # pulsing portals, opening North-lane preview, starter-ore rings, threat
+│   ├── render/     # PixiJS v8 renderer (HUD-safe computeSafeFitCamera & zoom-preserving
+│   │               # computeSafeCenterCamera, dynamic symmetric 80/128/192 texture resize,
+│   │               # static basalt backdrop, edge-only cliff bevels, vector Core HP rim bar,
+│   │               # 3 pre-allocated ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX
+│   │               # themes, pulsing portals, opening North-lane preview, starter-ore rings, threat
 │   │               # chevrons, neutral inspect cursor, focusable keyboard canvas reticle,
 │   │               # hover + pending blueprint ghosts, FX ring pool, trauma^2 shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
-│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, GRID Ready, T-10s urgency
-│                   # ramp, live COMBAT pill, Intl.NumberFormat counters with raw Seed), solo
-│                   # Sector Ready card, live Player Menu popover, grouped INFRA/TURRETS/TOOLS
-│                   # Build Deck + Selected Blueprint Spec Strip + ARIA affordability hints,
-│                   # ? Controls popover, hover & aria-live tile inspector, non-colliding
-│                   # 2-column Field Guide with focus restore & forced-colors power dots,
-│                   # zero-reflow placement pulse, relay/co-op alerts, collapsible Dev drawer,
+│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, GRID Ready, T-10s compositor
+│                   # urgency pulse, live COMBAT pill, 1440p fluid scale & 1680px rail alignment),
+│                   # centered Sector Ready setup card (Seed/Randomize/Size/Canyon-Open), slim
+│                   # expandable linear Timeline pill (scrubber, bookmarks, Safe-Spot pins, pause-on-rewind,
+│                   # .swmr export/import), live Player Menu popover, color-accented INFRA/TURRETS/TOOLS
+│                   # Build Deck + anchored hover/focus spec cards + ARIA affordability hints,
+│                   # ? Controls popover, docked hover & aria-live tile inspector, non-colliding
+│                   # 2-column Field Guide, co-op disconnect recovery, collapsible Dev drawer,
 │                   # and 7-metric scorecard
 └── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
@@ -122,4 +126,5 @@ src/
   - [x] Tactical top rail (promoted `CREDITS`/`WAVE`/`CORE`, `GRID Ready`), fluid `clamp()` scale (`>=12px`), live Player `Menu` popover with always-visible co-op alerts, grouped `INFRA`/`TURRETS`/`TOOLS` Build Deck with Selected Blueprint Spec Strip, and `44px` coarse touch targets
   - [x] Solo Pre-Match Ready Gate (`Sector Ready` at tick `0`, `Start Wave Timer`, `Retry Same Seed` live vs. `New Seed` ready), render-only North Portal opening-lane preview, `T-10s` urgency ramp & live `COMBAT` status pill, non-colliding 2-column Field Guide with solo auto-pause & focus restore, and neutral `'inspect'` brush disarm (`Esc`)
   - [x] Keyboard canvas reticle (`<canvas tabIndex="0">`, `Arrow` stepping, `WASD` pan suppression, `Enter`/`Delete`/`Backspace`, `aria-live="polite"` inspection) and Web Interface Guidelines polish (ARIA affordability on build buttons, `Intl.NumberFormat` counters with raw `Seed`, `<meta name="theme-color">`, `overscroll-behavior`, `translate="no"`, curly quotes, forced-colors power dots, and zero-reflow Web Animations pulse)
-  - [ ] Post-playtest co-op ergonomics (`Duplicate Tab` token handling, room sizing, late-joiner `.swmr` export), player-facing Daily/Weekly challenge UI, and Cloudflare deploy prep
+  - [x] Duplicate-tab `BroadcastChannel` session isolation, co-op disconnect recovery, uncropped `128×128`/`192×192` map rendering, zoom-preserving `Center (C)`, 1440p HUD & `1680px` rail alignment, centered Ready-Up setup (`Seed`/`Randomize`/Size/`Canyon`–`Open`), promoted linear Timeline pill with bookmarks & pause-on-rewind, anchored hotbar spec cards, and late-joiner tick-0 `.swmr` export
+  - [ ] Co-op room sizing, spectators, host reset, paused blueprint sync & presence, deterministic co-op team wave scaling, and Cloudflare deploy prep

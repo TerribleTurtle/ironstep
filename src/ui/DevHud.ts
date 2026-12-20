@@ -14,6 +14,8 @@ import {
   BUILDING_EXTRACTOR,
   BUILDING_PYLON,
   BUILDING_WALL,
+  MAP_LAYOUT_CANYON,
+  MAP_LAYOUT_OPEN,
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
@@ -40,7 +42,12 @@ import {
   getWavePhaseById,
   isWaveBurstTelegraphed,
 } from '../game/sim/config.ts';
-import type { MatchStatus, PlaceableBuildingId, PresetId } from '../game/sim/config.ts';
+import type {
+  MapLayoutId,
+  MatchStatus,
+  PlaceableBuildingId,
+  PresetId,
+} from '../game/sim/config.ts';
 import { PLACEABLE_ROLE_META } from '../game/sim/inspect.ts';
 import type { TileInspection } from '../game/sim/inspect.ts';
 import {
@@ -69,6 +76,8 @@ export interface DevHudCallbacks {
   readonly onToggleShake: () => void;
   readonly onStepOnce: () => void;
   readonly onSelectPreset: (presetId: number) => void;
+  readonly onSelectMapLayout?: (layoutId: MapLayoutId) => void;
+  readonly onSetSeed?: (seed: number) => void;
   readonly onResetMap: () => void;
   readonly onRestartMatch: () => void;
   readonly onNewSeedMatch: () => void;
@@ -94,6 +103,7 @@ export interface DevHudSnapshot {
   readonly fps: number;
   readonly backendName: string;
   readonly presetId: number;
+  readonly mapLayoutId: MapLayoutId;
   readonly maxUnits: number;
   readonly seed: number;
   readonly activeTool: CanvasToolMode;
@@ -230,6 +240,60 @@ function formatShotsPerSec(fireIntervalTicks: number): string {
   const whole = Math.trunc(tenths / HUD_CONFIG.tenthsScale);
   const frac = Math.abs(tenths % HUD_CONFIG.tenthsScale);
   return `${whole}.${frac}/s`;
+}
+
+type HotbarHoverTarget =
+  | { readonly kind: 'building'; readonly buildingId: PlaceableBuildingId }
+  | { readonly kind: 'tool'; readonly tool: 'erase' | 'center' | 'controls' };
+
+const MAX_LOCAL_BOOKMARKS = 8 as const;
+const HOTBAR_CARD_SHOW_DELAY_MS = 120 as const;
+const HOTBAR_CARD_HIDE_DELAY_MS = 130 as const;
+
+const MAP_LAYOUT_OPTIONS: ReadonlyArray<{
+  readonly id: MapLayoutId;
+  readonly label: string;
+  readonly title: string;
+}> = [
+  {
+    id: MAP_LAYOUT_CANYON,
+    label: 'Canyon',
+    title: 'Sculpted 4-lane canyon with choke points and outer Rich Ore pockets',
+  },
+  {
+    id: MAP_LAYOUT_OPEN,
+    label: 'Open',
+    title: 'Open frontier arena with wide perimeter approaches',
+  },
+];
+
+function parseUserSeedInput(raw: string): number | null {
+  const digits = raw.replace(/[^0-9]/g, '');
+  if (digits.length === 0) return null;
+  const parsed = Number.parseInt(digits, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  const u32 = parsed >>> 0;
+  return u32 === 0 ? 1 : u32;
+}
+
+function restoreFocusSafe(
+  target: HTMLElement | null,
+  container: HTMLElement,
+): void {
+  if (
+    target !== null &&
+    target !== document.body &&
+    target !== document.documentElement &&
+    target.isConnected &&
+    !target.hasAttribute('disabled')
+  ) {
+    target.focus({ preventScroll: true });
+    return;
+  }
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && container.contains(active)) {
+    active.blur();
+  }
 }
 
 function formatBlueprintSpecs(buildingId: PlaceableBuildingId): string {
@@ -386,6 +450,8 @@ export class DevHud {
   private readonly coopAlertText: HTMLSpanElement;
   private readonly topSafeSpotBtn: HTMLButtonElement;
   private readonly topBugBundleBtn: HTMLButtonElement;
+  private readonly topRejoinCoopBtn: HTMLButtonElement;
+  private readonly topReturnSoloBtn: HTMLButtonElement;
 
   private readonly muteBtn: HTMLButtonElement;
   private readonly shakeBtn: HTMLButtonElement;
@@ -397,12 +463,41 @@ export class DevHud {
   private readonly devToggleBtn: HTMLButtonElement;
   private readonly topApproveRewindBtn: HTMLButtonElement;
   private readonly devDrawer: HTMLElement;
+  private readonly timelinePillBtn: HTMLButtonElement;
+  private readonly timelinePanel: HTMLElement;
+  private readonly timelineCloseBtn: HTMLButtonElement;
+  private readonly timelinePinsRow: HTMLDivElement;
+  private readonly timelineBookmarkBtn: HTMLButtonElement;
+  private readonly timelineExportBtn: HTMLButtonElement;
+  private readonly timelineImportBtn: HTMLButtonElement;
+  private readonly timelineReplayHint: HTMLSpanElement;
+  private readonly menuReplayHint: HTMLSpanElement;
   private readonly readyCard: HTMLElement;
+  private readonly readySeedInput: HTMLInputElement;
+  private readonly readyRandomizeBtn: HTMLButtonElement;
+  private readonly readyPresetButtons: ReadonlyArray<{
+    readonly id: PresetId;
+    readonly btn: HTMLButtonElement;
+  }>;
+  private readonly readyLayoutButtons: ReadonlyArray<{
+    readonly id: MapLayoutId;
+    readonly btn: HTMLButtonElement;
+  }>;
   private readonly readyStartBtn: HTMLButtonElement;
   private readonly legendDrawer: HTMLElement;
   private readonly legendPausePill: HTMLSpanElement;
   private readonly legendCloseBtn: HTMLButtonElement;
+  private readonly controlsBtn: HTMLButtonElement;
   private readonly controlsPopover: HTMLDivElement;
+
+  private readonly hotbarCard: HTMLDivElement;
+  private readonly hotbarCardCat: HTMLSpanElement;
+  private readonly hotbarCardKey: HTMLElement;
+  private readonly hotbarCardIcon: HTMLSpanElement;
+  private readonly hotbarCardTitle: HTMLHeadingElement;
+  private readonly hotbarCardCost: HTMLSpanElement;
+  private readonly hotbarCardStats: HTMLDListElement;
+  private readonly hotbarCardDesc: HTMLParagraphElement;
 
   private readonly blueprintIconSlot: HTMLSpanElement;
   private readonly blueprintNameEl: HTMLSpanElement;
@@ -489,9 +584,23 @@ export class DevHud {
   private isScrubbing = false;
   private pendingRemoteScrubTick: number | null = null;
   private devDrawerOpen = false;
+  private devReturnFocusEl: HTMLElement | null = null;
+  private timelineOpen = false;
+  private timelineReturnFocusEl: HTMLElement | null = null;
+  private localBookmarks: number[] = [];
+  private lastPinsKey = '';
   private legendDrawerOpen = false;
   private legendReturnFocusEl: HTMLElement | null = null;
   private menuPopoverOpen = false;
+  private hotbarCardVisible = false;
+  private hotbarCardTarget: HotbarHoverTarget | null = null;
+  private hotbarCardSpecKey = '';
+  private hotbarCardShowTimer: number | null = null;
+  private hotbarCardHideTimer: number | null = null;
+  private prevReadyPresetId = -1;
+  private prevReadyLayoutId = -1;
+  private prevReadySeed = -1;
+  private prevSeedSynced = -1;
   private lastKnownTick = 0;
   private lastKnownMinTick = 0;
   private lastKnownMaxTick = 0;
@@ -726,7 +835,7 @@ export class DevHud {
 
     // Menu Section 3: Replays
     const menuReplaySec = createEl('div', 'pf-menu-section');
-    menuReplaySec.appendChild(createEl('h3', 'pf-menu-section-title', 'Replays'));
+    menuReplaySec.appendChild(createEl('h3', 'pf-menu-section-title', 'Replays (.swmr)'));
     const replayActionsRow = createEl('div', 'pf-menu-btn-grid');
     this.exportReplayBtn = createButton(
       'Export Replay',
@@ -739,7 +848,9 @@ export class DevHud {
       'Load a local same-version SWMR binary replay for timeline inspection',
     );
     replayActionsRow.append(this.exportReplayBtn, this.importReplayBtn);
-    menuReplaySec.appendChild(replayActionsRow);
+    this.menuReplayHint = createEl('span', 'pf-replay-hint', '');
+    this.menuReplayHint.hidden = true;
+    menuReplaySec.append(replayActionsRow, this.menuReplayHint);
 
     // Menu Section 4: Display & Developer Tools
     const menuToolsSec = createEl('div', 'pf-menu-section');
@@ -754,7 +865,7 @@ export class DevHud {
     this.devToggleBtn = createButton(
       'Dev Tools',
       'pf-dev-toggle',
-      'Toggle developer telemetry, sandbox spawners & rewind scrubber (`)',
+      'Toggle developer telemetry & sandbox enemy spawners (`)',
     );
     this.devToggleBtn.setAttribute('aria-expanded', 'false');
     this.devToggleBtn.setAttribute('aria-controls', 'pf-dev-drawer');
@@ -800,7 +911,24 @@ export class DevHud {
       'Download 0..T command stream + subsystem hashes diagnostic JSON',
     );
     this.topBugBundleBtn.hidden = true;
-    coopAlertActions.append(this.topSafeSpotBtn, this.topBugBundleBtn);
+    this.topRejoinCoopBtn = createButton(
+      'Rejoin Room',
+      'pf-btn-sm pf-btn-accent',
+      'Reconnect to the disconnected Co-op room',
+    );
+    this.topRejoinCoopBtn.hidden = true;
+    this.topReturnSoloBtn = createButton(
+      'Return to Solo',
+      'pf-btn-sm',
+      'Exit disconnected Co-op session and start a local Solo match',
+    );
+    this.topReturnSoloBtn.hidden = true;
+    coopAlertActions.append(
+      this.topSafeSpotBtn,
+      this.topBugBundleBtn,
+      this.topRejoinCoopBtn,
+      this.topReturnSoloBtn,
+    );
     this.coopAlertBar.append(this.coopAlertText, coopAlertActions);
 
     this.errorBanner = createEl('div', 'pf-error-banner');
@@ -884,15 +1012,32 @@ export class DevHud {
       spawnGroup,
     );
 
-    const timelineWrap = createEl('div', 'pf-timeline-section');
+    // --- Slim Expandable Player Timeline Pill & Linear Rewind Panel ---
+    this.timelinePillBtn = createEl(
+      'button',
+      'pf-panel pf-timeline-pill',
+      'Timeline · 0:00 · Branch #0',
+    );
+    this.timelinePillBtn.type = 'button';
+    this.timelinePillBtn.title = 'Open linear timeline scrubber, bookmarks & .swmr replay controls';
+    this.timelinePillBtn.setAttribute('aria-expanded', 'false');
+    this.timelinePillBtn.setAttribute('aria-controls', 'pf-timeline-panel');
+    this.timelinePillBtn.dataset['rewound'] = 'false';
+
+    this.timelinePanel = createEl('section', 'pf-panel pf-tactical-rail pf-timeline-panel');
+    this.timelinePanel.id = 'pf-timeline-panel';
+    this.timelinePanel.dataset['open'] = 'false';
+    this.timelinePanel.setAttribute('aria-label', 'Linear match timeline and replay controls');
+
     const timelineHeader = createEl('div', 'pf-timeline-header');
     const titleWrap = createEl('div', 'pf-timeline-title');
-    const scrubberLabel = createEl('label', undefined, 'Rewind Scrubber');
+    const scrubberLabel = createEl('label', undefined, 'Timeline');
     scrubberLabel.htmlFor = 'pf-rewind-scrubber';
-    this.timelineReadout = createEl('span', 'pf-metric-value', 'Tick 0 / 0 · Branch #0');
-    this.seekInfoReadout = createEl('span', 'pf-hint', 'Snapshots: 1');
+    this.timelineReadout = createEl('span', 'pf-metric-value', '0:00 / 0:00 · Tick 0 · Branch #0 · Seed 1337');
+    this.timelineReadout.setAttribute('translate', 'no');
     titleWrap.append(scrubberLabel, this.timelineReadout);
-    timelineHeader.append(titleWrap, this.seekInfoReadout);
+    this.timelineCloseBtn = createButton('Close', 'pf-btn-sm', 'Close timeline panel (Esc)');
+    timelineHeader.append(titleWrap, this.timelineCloseBtn);
 
     const scrubberRow = createEl('div', 'pf-scrubber-row');
     this.scrubber = createEl('input', 'pf-scrubber');
@@ -902,12 +1047,12 @@ export class DevHud {
     this.scrubber.max = '0';
     this.scrubber.step = '1';
     this.scrubber.value = '0';
-    this.scrubber.setAttribute('aria-valuetext', 'Tick 0 of 0, Branch 0');
+    this.scrubber.setAttribute('aria-valuetext', '0:00 (Tick 0 of 0), Branch 0');
 
     this.branchHereBtn = createButton(
       'Branch Here',
       'pf-btn-warn',
-      'Fork timeline at current scrubbed tick (increments branchId & prunes future)',
+      'Rewind & fork timeline at scrubbed tick (lands paused so you can react)',
     );
     this.jumpLiveBtn = createButton(
       'Jump Live',
@@ -917,27 +1062,135 @@ export class DevHud {
     this.jumpLiveBtn.disabled = true;
 
     scrubberRow.append(this.scrubber, this.branchHereBtn, this.jumpLiveBtn);
-    timelineWrap.append(timelineHeader, scrubberRow);
 
-    this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap);
-    topStack.append(topBar, this.devDrawer, this.relayAlertBanner);
+    const pinsBar = createEl('div', 'pf-timeline-pins-row');
+    this.timelineBookmarkBtn = createButton(
+      '+ Bookmark',
+      'pf-btn-sm',
+      'Pin the current timeline tick locally for quick rewind lookup',
+    );
+    this.timelinePinsRow = createEl('div', 'pf-timeline-pins-row');
+    this.timelinePinsRow.setAttribute('aria-label', 'Timeline bookmarks and Safe-Spots');
+    pinsBar.append(this.timelineBookmarkBtn, this.timelinePinsRow);
 
-    // --- Solo Pre-Match Ready Gate Briefing Card (left basalt flank, unobstructed map) ---
+    const timelineFooter = createEl('div', 'pf-timeline-footer');
+    const timelineReplayBtns = createEl('div', 'pf-btn-group');
+    this.timelineExportBtn = createButton(
+      'Export .swmr',
+      'pf-btn-sm',
+      'Download compact SWMR binary replay (0..currentTick)',
+    );
+    this.timelineImportBtn = createButton(
+      'Import .swmr',
+      'pf-btn-sm',
+      'Load a local same-version SWMR binary replay for timeline inspection',
+    );
+    this.timelineReplayHint = createEl('span', 'pf-replay-hint', '');
+    this.timelineReplayHint.hidden = true;
+    timelineReplayBtns.append(
+      this.timelineExportBtn,
+      this.timelineImportBtn,
+      this.timelineReplayHint,
+    );
+    this.seekInfoReadout = createEl('span', 'pf-hint', 'Snapshots: 1 · Rewinds land paused');
+    timelineFooter.append(timelineReplayBtns, this.seekInfoReadout);
+
+    this.timelinePanel.append(timelineHeader, scrubberRow, pinsBar, timelineFooter);
+
+    this.devDrawer.append(devMetricsRow, devControlsRow);
+    topStack.append(
+      topBar,
+      this.timelinePillBtn,
+      this.timelinePanel,
+      this.devDrawer,
+      this.relayAlertBanner,
+    );
+
+    // --- Centered Upper-Center Solo Pre-Match Ready-Up Card ---
     this.readyCard = createEl('section', 'pf-panel pf-tactical-rail pf-ready-card');
     this.readyCard.dataset['visible'] = 'false';
-    this.readyCard.setAttribute('aria-label', 'Sector pre-match briefing');
+    this.readyCard.setAttribute('aria-label', 'Sector pre-match setup');
+
+    const readyHeader = createEl('div', 'pf-ready-header');
     const readyHeading = createEl('h2', 'pf-ready-title', 'Sector Ready');
+    const readySeedRow = createEl('div', 'pf-ready-seed-row');
+    const readySeedLabel = createEl('label', 'pf-ready-field-label', 'Seed');
+    readySeedLabel.htmlFor = 'pf-ready-seed-input';
+    this.readySeedInput = createEl('input', 'pf-ready-seed-input');
+    this.readySeedInput.id = 'pf-ready-seed-input';
+    this.readySeedInput.type = 'text';
+    this.readySeedInput.inputMode = 'numeric';
+    this.readySeedInput.maxLength = 12;
+    this.readySeedInput.autocomplete = 'off';
+    this.readySeedInput.spellcheck = false;
+    this.readySeedInput.value = '1337';
+    this.readySeedInput.setAttribute('translate', 'no');
+    this.readyRandomizeBtn = createButton(
+      'Randomize',
+      'pf-btn-sm',
+      'Generate a fresh deterministic map seed',
+    );
+    readySeedRow.append(readySeedLabel, this.readySeedInput, this.readyRandomizeBtn);
+    readyHeader.append(readyHeading, readySeedRow);
+
+    const readySetupRow = createEl('div', 'pf-ready-setup-row');
+    const readySizeField = createEl('div', 'pf-ready-field');
+    readySizeField.appendChild(createEl('span', 'pf-ready-field-label', 'Size'));
+    const readyPresetGroup = createEl('div', 'pf-ready-seg-group');
+    readyPresetGroup.setAttribute('role', 'group');
+    readyPresetGroup.setAttribute('aria-label', 'Map size');
+    const readyPresetButtons: Array<{
+      readonly id: PresetId;
+      readonly btn: HTMLButtonElement;
+    }> = [];
+    for (let i = 0; i < PRESET_DISPLAY_ORDER.length; i++) {
+      const presetId = PRESET_DISPLAY_ORDER[i];
+      if (presetId === undefined) continue;
+      const presetDef = PRESET_DEFS[presetId];
+      const shortLabel = `${presetDef.config.width}×${presetDef.config.height}`;
+      const btn = createButton(shortLabel, 'pf-btn-sm', presetDef.title);
+      btn.dataset['presetId'] = String(presetId);
+      btn.setAttribute('aria-pressed', 'false');
+      readyPresetGroup.appendChild(btn);
+      readyPresetButtons.push({ id: presetId, btn });
+    }
+    this.readyPresetButtons = readyPresetButtons;
+    readySizeField.appendChild(readyPresetGroup);
+
+    const readyLayoutField = createEl('div', 'pf-ready-field');
+    readyLayoutField.appendChild(createEl('span', 'pf-ready-field-label', 'Layout'));
+    const readyLayoutGroup = createEl('div', 'pf-ready-seg-group');
+    readyLayoutGroup.setAttribute('role', 'group');
+    readyLayoutGroup.setAttribute('aria-label', 'Map layout');
+    const readyLayoutButtons: Array<{
+      readonly id: MapLayoutId;
+      readonly btn: HTMLButtonElement;
+    }> = [];
+    for (let i = 0; i < MAP_LAYOUT_OPTIONS.length; i++) {
+      const opt = MAP_LAYOUT_OPTIONS[i];
+      if (opt === undefined) continue;
+      const btn = createButton(opt.label, 'pf-btn-sm', opt.title);
+      btn.dataset['layoutId'] = String(opt.id);
+      btn.setAttribute('aria-pressed', 'false');
+      readyLayoutGroup.appendChild(btn);
+      readyLayoutButtons.push({ id: opt.id, btn });
+    }
+    this.readyLayoutButtons = readyLayoutButtons;
+    readyLayoutField.appendChild(readyLayoutGroup);
+
+    readySetupRow.append(readySizeField, readyLayoutField);
+
     const readyDesc = createEl(
       'p',
       'pf-ready-desc',
-      'Wave 1 strikes the North lane in 0:30 (32 Swarmers). Place Extractors on amber ore or fortify the North choke—your first build starts the timer.',
+      'Wave 1 strikes the North lane in 0:30 (32 Swarmers). Tune map setup, then press Start (Space).',
     );
     this.readyStartBtn = createButton(
       'Start Wave Timer (Space)',
       'pf-btn-accent pf-ready-start-btn',
       'Unlock audio and start the 5:00 wave clock (Space)',
     );
-    this.readyCard.append(readyHeading, readyDesc, this.readyStartBtn);
+    this.readyCard.append(readyHeader, readySetupRow, readyDesc, this.readyStartBtn);
 
     // --- Toggleable Non-Colliding 2-Column Field Guide / Map Legend Drawer ---
     this.legendDrawer = createEl('aside', 'pf-panel pf-tactical-rail pf-legend-drawer');
@@ -1168,6 +1421,7 @@ export class DevHud {
     toolbar.setAttribute('aria-label', 'Build structures and turrets');
 
     const infraSection = createEl('div', 'pf-hotbar-section');
+    infraSection.dataset['category'] = 'infra';
     const infraHeader = createEl('span', 'pf-hotbar-group-label', 'INFRA');
     infraHeader.id = 'pf-group-infra';
     const infraGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
@@ -1176,6 +1430,7 @@ export class DevHud {
     infraSection.append(infraHeader, infraGroup);
 
     const turretSection = createEl('div', 'pf-hotbar-section');
+    turretSection.dataset['category'] = 'turrets';
     const turretHeader = createEl('span', 'pf-hotbar-group-label', 'TURRETS');
     turretHeader.id = 'pf-group-turrets';
     const turretGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
@@ -1239,6 +1494,7 @@ export class DevHud {
     this.buildingButtons = buildingButtons;
 
     const toolSection = createEl('div', 'pf-hotbar-section');
+    toolSection.dataset['category'] = 'tools';
     const toolHeader = createEl('span', 'pf-hotbar-group-label', 'TOOLS');
     toolHeader.id = 'pf-group-tools';
     const toolGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
@@ -1248,6 +1504,7 @@ export class DevHud {
 
     this.eraseToolBtn = createEl('button', 'pf-btn pf-hotbar-tool');
     this.eraseToolBtn.type = 'button';
+    this.eraseToolBtn.dataset['toolKind'] = 'erase';
     this.eraseToolBtn.title = 'Left-drag or right-drag to remove buildings (50% refund)';
     const eraseTop = createEl('span', 'pf-hotbar-top');
     eraseTop.append(
@@ -1260,7 +1517,8 @@ export class DevHud {
 
     this.centerBtn = createEl('button', 'pf-btn pf-hotbar-tool');
     this.centerBtn.type = 'button';
-    this.centerBtn.title = 'Center camera on Core (C)';
+    this.centerBtn.dataset['toolKind'] = 'center';
+    this.centerBtn.title = 'Center camera on Core while keeping current zoom (C)';
     const centerTop = createEl('span', 'pf-hotbar-top');
     centerTop.append(
       createToolIconSvg('center', 15),
@@ -1272,8 +1530,12 @@ export class DevHud {
 
     const controlsBtn = createEl('button', 'pf-btn pf-hotbar-tool pf-controls-trigger');
     controlsBtn.type = 'button';
+    controlsBtn.dataset['toolKind'] = 'controls';
     controlsBtn.setAttribute('popovertarget', 'pf-controls-popover');
+    controlsBtn.setAttribute('aria-controls', 'pf-controls-popover');
+    controlsBtn.setAttribute('aria-expanded', 'false');
     controlsBtn.title = 'Keyboard & mouse controls';
+    this.controlsBtn = controlsBtn;
     const controlsTop = createEl('span', 'pf-hotbar-top');
     controlsTop.append(createEl('span', 'pf-hotbar-label', '? Controls'));
     const controlsMeta = createEl('span', 'pf-hotbar-meta');
@@ -1333,6 +1595,32 @@ export class DevHud {
 
     hotbarDock.append(blueprintStrip, toolbar);
     bottomStack.append(this.placementBadge, hotbarDock);
+
+    // --- Anchored Hotbar Hover/Focus Spec Card ---
+    this.hotbarCard = createEl('div', 'pf-panel pf-hotbar-card');
+    this.hotbarCard.setAttribute('role', 'tooltip');
+    this.hotbarCard.dataset['visible'] = 'false';
+    this.hotbarCard.dataset['category'] = 'infra';
+    const hcTop = createEl('div', 'pf-hotbar-card-top');
+    this.hotbarCardCat = createEl('span', 'pf-hotbar-card-cat', 'INFRA');
+    this.hotbarCardKey = createEl('kbd', 'pf-kbd', 'Key 1');
+    this.hotbarCardKey.setAttribute('translate', 'no');
+    hcTop.append(this.hotbarCardCat, this.hotbarCardKey);
+    const hcHead = createEl('div', 'pf-hotbar-card-head');
+    const hcIdent = createEl('div', 'pf-hotbar-card-ident');
+    this.hotbarCardIcon = createEl('span', 'pf-blueprint-icon');
+    this.hotbarCardTitle = createEl('h3', 'pf-hotbar-card-title', '');
+    hcIdent.append(this.hotbarCardIcon, this.hotbarCardTitle);
+    this.hotbarCardCost = createEl('span', 'pf-blueprint-cost', '');
+    hcHead.append(hcIdent, this.hotbarCardCost);
+    this.hotbarCardStats = createEl('dl', 'pf-hotbar-card-stats');
+    this.hotbarCardDesc = createEl('p', 'pf-hotbar-card-desc', '');
+    this.hotbarCard.append(
+      hcTop,
+      hcHead,
+      this.hotbarCardStats,
+      this.hotbarCardDesc,
+    );
 
     // --- Native Modal <dialog> for Victory / Defeat Flow ---
     this.matchDialog = createEl('dialog', 'pf-match-dialog');
@@ -1425,6 +1713,7 @@ export class DevHud {
       this.legendDrawer,
       this.inspectorCard,
       bottomStack,
+      this.hotbarCard,
       this.tileLiveRegion,
       this.unaffordableHintEl,
       controlsPopover,
@@ -1540,16 +1829,86 @@ export class DevHud {
   }
 
   public setDevDrawerOpen(open: boolean): void {
-    this.devDrawerOpen = open;
-    this.devDrawer.dataset['open'] = open ? 'true' : 'false';
-    this.devToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (open && this.lastSnapshot !== null) {
-      this.updateDevDrawer(this.lastSnapshot);
+    if (this.devDrawerOpen === open) {
+      return;
     }
+    if (open) {
+      this.devReturnFocusEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      this.devDrawerOpen = true;
+      this.devDrawer.dataset['open'] = 'true';
+      this.devToggleBtn.setAttribute('aria-expanded', 'true');
+      if (this.lastSnapshot !== null) {
+        this.updateDevDrawer(this.lastSnapshot);
+      }
+      return;
+    }
+
+    this.devDrawerOpen = false;
+    this.devDrawer.dataset['open'] = 'false';
+    this.devToggleBtn.setAttribute('aria-expanded', 'false');
+    const returnTarget = this.devReturnFocusEl;
+    this.devReturnFocusEl = null;
+    restoreFocusSafe(returnTarget, this.devDrawer);
   }
 
   public toggleDevDrawer(): void {
     this.setDevDrawerOpen(!this.devDrawerOpen);
+  }
+
+  public isTimelineOpen(): boolean {
+    return this.timelineOpen;
+  }
+
+  public setTimelineOpen(open: boolean): void {
+    if (this.timelineOpen === open) {
+      return;
+    }
+    if (open) {
+      this.timelineReturnFocusEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      this.timelineOpen = true;
+      this.timelinePanel.dataset['open'] = 'true';
+      this.timelinePillBtn.setAttribute('aria-expanded', 'true');
+      if (this.lastSnapshot !== null) {
+        this.updateTimelinePanel(this.lastSnapshot);
+      }
+      this.scrubber.focus({ preventScroll: true });
+      return;
+    }
+
+    this.timelineOpen = false;
+    this.timelinePanel.dataset['open'] = 'false';
+    this.timelinePillBtn.setAttribute('aria-expanded', 'false');
+    const returnTarget = this.timelineReturnFocusEl;
+    this.timelineReturnFocusEl = null;
+    restoreFocusSafe(returnTarget, this.timelinePanel);
+  }
+
+  public toggleTimelinePanel(): void {
+    this.setTimelineOpen(!this.timelineOpen);
+  }
+
+  public clearTimelineBookmarks(): void {
+    if (this.localBookmarks.length === 0) {
+      return;
+    }
+    this.localBookmarks = [];
+    this.lastPinsKey = '';
+    if (this.timelineOpen && this.lastSnapshot !== null) {
+      this.updateTimelinePins(this.lastSnapshot);
+    }
+  }
+
+  public isHotbarCardVisible(): boolean {
+    return this.hotbarCardVisible;
+  }
+
+  public hideHotbarCard(): void {
+    this.clearHotbarCardTimers();
+    this.hotbarCardVisible = false;
+    this.hotbarCardTarget = null;
+    setDataIfChanged(this.hotbarCard, 'visible', 'false');
   }
 
   public isMatchDialogOpen(): boolean {
@@ -1774,9 +2133,64 @@ export class DevHud {
     const showReadyCard =
       isReadyGate && !this.legendDrawerOpen && !this.matchDialog.open;
     if (!showReadyCard && this.readyCard.contains(document.activeElement)) {
-      this.readyStartBtn.blur();
+      const active = document.activeElement;
+      if (active instanceof HTMLElement) {
+        active.blur();
+      }
     }
     setDataIfChanged(this.readyCard, 'visible', showReadyCard ? 'true' : 'false');
+    if (showReadyCard) {
+      if (snapshot.seed !== this.prevReadySeed) {
+        this.prevReadySeed = snapshot.seed;
+        if (document.activeElement !== this.readySeedInput) {
+          this.readySeedInput.value = String(snapshot.seed);
+        }
+      }
+      if (snapshot.presetId !== this.prevReadyPresetId) {
+        this.prevReadyPresetId = snapshot.presetId;
+        for (let i = 0; i < this.readyPresetButtons.length; i++) {
+          const entry = this.readyPresetButtons[i];
+          if (entry === undefined) continue;
+          setAttrIfChanged(
+            entry.btn,
+            'aria-pressed',
+            snapshot.presetId === entry.id ? 'true' : 'false',
+          );
+        }
+      }
+      if (snapshot.mapLayoutId !== this.prevReadyLayoutId) {
+        this.prevReadyLayoutId = snapshot.mapLayoutId;
+        for (let i = 0; i < this.readyLayoutButtons.length; i++) {
+          const entry = this.readyLayoutButtons[i];
+          if (entry === undefined) continue;
+          setAttrIfChanged(
+            entry.btn,
+            'aria-pressed',
+            snapshot.mapLayoutId === entry.id ? 'true' : 'false',
+          );
+        }
+      }
+    }
+
+    const branchId = tel?.branchId ?? 0;
+    const pillSuffix = isRewound ? ' · Rewind' : '';
+    setTextIfChanged(
+      this.timelinePillBtn,
+      `Timeline · ${formatMatchClock(tick)} · Branch #${branchId}${pillSuffix}`,
+    );
+    setDataIfChanged(
+      this.timelinePillBtn,
+      'rewound',
+      isRewound ? 'true' : 'false',
+    );
+    if (snapshot.seed !== this.prevSeedSynced) {
+      this.prevSeedSynced = snapshot.seed;
+      const maxForReadout = maxTick >= 0 ? maxTick : 0;
+      setTextIfChanged(
+        this.timelineReadout,
+        `${formatMatchClock(tick)} / ${formatMatchClock(maxForReadout)} · Tick ${formatInt(tick)} · Branch #${branchId} · Seed ${snapshot.seed}`,
+      );
+    }
 
     const showLegendPausePill = this.legendDrawerOpen && snapshot.pausedByLegend;
     if (this.legendPausePill.hidden !== !showLegendPausePill) {
@@ -2013,21 +2427,41 @@ export class DevHud {
       this.latestSafeSpotTick = -1;
     }
 
+    const isDisconnectedRemote =
+      topCoop !== undefined &&
+      topCoop.phase === 'error' &&
+      isRemote;
+
     if (desyncAlert !== null) {
       this.coopAlertBar.hidden = false;
       setDataIfChanged(this.coopAlertBar, 'tone', 'danger');
       setTextIfChanged(
         this.coopAlertText,
-        `Co-op desync detected at ${formatMatchClock(desyncAlert.tick)} — rewind required to resume.`,
+        isDisconnectedRemote
+          ? `Co-op desync at ${formatMatchClock(desyncAlert.tick)} (${topCoop.lastError ?? 'connection lost'}).`
+          : `Co-op desync detected at ${formatMatchClock(desyncAlert.tick)} — rewind required to resume.`,
       );
       this.topBugBundleBtn.hidden = false;
       this.topSafeSpotBtn.hidden = !hasSafeSpot;
+      this.topRejoinCoopBtn.hidden = !isDisconnectedRemote || topCoop.roomId === null;
+      this.topReturnSoloBtn.hidden = !isDisconnectedRemote;
       if (hasSafeSpot) {
         setTextIfChanged(
           this.topSafeSpotBtn,
           `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
         );
       }
+    } else if (isDisconnectedRemote) {
+      this.coopAlertBar.hidden = false;
+      setDataIfChanged(this.coopAlertBar, 'tone', 'danger');
+      setTextIfChanged(
+        this.coopAlertText,
+        topCoop.lastError ?? 'Co-op connection lost.',
+      );
+      this.topSafeSpotBtn.hidden = true;
+      this.topBugBundleBtn.hidden = true;
+      this.topRejoinCoopBtn.hidden = topCoop.roomId === null;
+      this.topReturnSoloBtn.hidden = false;
     } else if (hasSafeSpot) {
       this.coopAlertBar.hidden = false;
       setDataIfChanged(this.coopAlertBar, 'tone', 'warn');
@@ -2041,18 +2475,30 @@ export class DevHud {
         `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
       );
       this.topBugBundleBtn.hidden = true;
+      this.topRejoinCoopBtn.hidden = true;
+      this.topReturnSoloBtn.hidden = true;
     } else if (!this.coopAlertBar.hidden) {
       this.coopAlertBar.hidden = true;
       this.topSafeSpotBtn.hidden = true;
       this.topBugBundleBtn.hidden = true;
+      this.topRejoinCoopBtn.hidden = true;
+      this.topReturnSoloBtn.hidden = true;
     }
 
     if (this.menuPopoverOpen) {
       this.updateMenuPopover(snapshot);
     }
 
+    if (this.timelineOpen) {
+      this.updateTimelinePanel(snapshot);
+    }
+
     if (this.devDrawerOpen) {
       this.updateDevDrawer(snapshot);
+    }
+
+    if (this.hotbarCardVisible && this.hotbarCardTarget !== null) {
+      this.renderHotbarCardContent(this.hotbarCardTarget, snapshot.credits);
     }
 
     this.syncMatchOverlay(snapshot, phaseDef.label, clampedTick, durationTicks);
@@ -2106,6 +2552,65 @@ export class DevHud {
     setTextIfChanged(this.blueprintSummaryEl, roleMeta.summary);
   }
 
+  private syncReplayButtons(snapshot: DevHudSnapshot): void {
+    const tel = snapshot.telemetry;
+    const minTick = tel?.minReplayableTick ?? 0;
+    const isRemote = tel?.clockMode === 'remote';
+    const coop = snapshot.coopState;
+    const isCoopConnected = coop?.phase === 'connected';
+    const canLateCoopExport =
+      isRemote && isCoopConnected && coop?.roomId !== null && coop?.roomId !== undefined;
+
+    const exportDisabled = minTick > 0 && !canLateCoopExport;
+    const importDisabled = isRemote;
+
+    const exportTitle = exportDisabled
+      ? 'Export unavailable: session started mid-match without an active Co-op history connection'
+      : minTick > 0 && canLateCoopExport
+        ? 'Fetch full tick-0 Co-op command history and download verifiable .swmr replay'
+        : 'Download compact SWMR binary replay (0..currentTick)';
+    const importTitle = importDisabled
+      ? 'Leave Co-op room to import a local .swmr replay'
+      : 'Load a local same-version SWMR binary replay for timeline inspection';
+
+    let hintText = '';
+    if (exportDisabled && importDisabled) {
+      hintText = 'Reconnect to Co-op to export, or return to Solo to import a .swmr replay.';
+    } else if (exportDisabled) {
+      hintText = 'Export requires tick-0 history or an active Co-op room connection.';
+    } else if (importDisabled) {
+      hintText =
+        minTick > 0
+          ? 'Late-joiner export fetches full tick-0 history · Leave Co-op to import.'
+          : 'Leave Co-op room to import a local .swmr replay.';
+    }
+
+    const exportBtns = [this.exportReplayBtn, this.timelineExportBtn];
+    for (let i = 0; i < exportBtns.length; i++) {
+      const btn = exportBtns[i];
+      if (btn === undefined) continue;
+      if (btn.disabled !== exportDisabled) btn.disabled = exportDisabled;
+      if (btn.title !== exportTitle) btn.title = exportTitle;
+    }
+
+    const importBtns = [this.importReplayBtn, this.timelineImportBtn];
+    for (let i = 0; i < importBtns.length; i++) {
+      const btn = importBtns[i];
+      if (btn === undefined) continue;
+      if (btn.disabled !== importDisabled) btn.disabled = importDisabled;
+      if (btn.title !== importTitle) btn.title = importTitle;
+    }
+
+    const hints = [this.menuReplayHint, this.timelineReplayHint];
+    for (let i = 0; i < hints.length; i++) {
+      const hint = hints[i];
+      if (hint === undefined) continue;
+      const shouldHide = hintText.length === 0;
+      if (hint.hidden !== shouldHide) hint.hidden = shouldHide;
+      if (!shouldHide) setTextIfChanged(hint, hintText);
+    }
+  }
+
   private updateMenuPopover(snapshot: DevHudSnapshot): void {
     const tel = snapshot.telemetry;
     const minTick = tel?.minReplayableTick ?? 0;
@@ -2126,13 +2631,7 @@ export class DevHud {
       );
     }
 
-    const exportDisabled = minTick > 0;
-    if (this.exportReplayBtn.disabled !== exportDisabled) {
-      this.exportReplayBtn.disabled = exportDisabled;
-    }
-    if (this.importReplayBtn.disabled !== isRemote) {
-      this.importReplayBtn.disabled = isRemote;
-    }
+    this.syncReplayButtons(snapshot);
 
     setAttrIfChanged(
       this.shakeBtn,
@@ -2172,17 +2671,25 @@ export class DevHud {
             ? 'Spectator'
             : `Slot #${coop.slot} (${coop.role ?? 'player'})`;
         statusText = `Room “${coop.roomId ?? ''}” · ${roleLabel} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online`;
-      } else if (coop.phase === 'error') {
+      } else if (coop.phase === 'error' || coop.lastError !== null) {
         statusText = coop.lastError ?? 'Co-op connection error';
       }
       setTextIfChanged(this.coopStatusReadout, statusText);
 
       const proposal = coop.rewindProposal;
       if (proposal !== null && isCoopConnected && coop.role !== 'spectator') {
+        const localVoted =
+          coop.slot >= 1 &&
+          (proposal.votedMask & (1 << (coop.slot - 1))) !== 0;
         this.coopApproveRewindBtn.hidden = false;
+        if (this.coopApproveRewindBtn.disabled !== localVoted) {
+          this.coopApproveRewindBtn.disabled = localVoted;
+        }
         setTextIfChanged(
           this.coopApproveRewindBtn,
-          `Approve Rewind (${formatMatchClock(proposal.targetTick)})`,
+          localVoted
+            ? `Rewind Vote (${formatMatchClock(proposal.targetTick)})`
+            : `Approve Rewind (${formatMatchClock(proposal.targetTick)})`,
         );
       } else {
         this.coopApproveRewindBtn.hidden = true;
@@ -2210,34 +2717,100 @@ export class DevHud {
     }
   }
 
-  private updateDevDrawer(snapshot: DevHudSnapshot): void {
+  private updateTimelinePins(snapshot: DevHudSnapshot): void {
+    const tel = snapshot.telemetry;
+    const isRemote = tel?.clockMode === 'remote';
+    const minTick = tel?.minReplayableTick ?? 0;
+    const maxTick = tel?.maxRecordedTick ?? 0;
+    const effectiveMin = isRemote ? 0 : minTick;
+    const effectiveMax = maxTick >= effectiveMin ? maxTick : effectiveMin;
+    const coop = snapshot.coopState;
+    const canCoopPin =
+      coop !== undefined &&
+      coop.phase === 'connected' &&
+      coop.role !== 'spectator';
+
+    // Prune bookmarks outside current branch bounds
+    if (this.localBookmarks.length > 0) {
+      const pruned = this.localBookmarks.filter(
+        (t) => t >= effectiveMin && t <= effectiveMax,
+      );
+      if (pruned.length !== this.localBookmarks.length) {
+        this.localBookmarks = pruned;
+      }
+    }
+
+    const safeSpots = canCoopPin
+      ? coop.latestSafeSpots.filter((s) => s.tick <= effectiveMax)
+      : [];
+    const pinsKey = `${safeSpots.map((s) => `${s.id}:${s.tick}`).join(',')}|${this.localBookmarks.join(',')}`;
+    if (pinsKey === this.lastPinsKey) {
+      return;
+    }
+    this.lastPinsKey = pinsKey;
+    this.timelinePinsRow.replaceChildren();
+
+    for (let i = 0; i < safeSpots.length; i++) {
+      const spot = safeSpots[i];
+      if (spot === undefined) continue;
+      const chip = createEl('span', 'pf-timeline-pin-chip');
+      chip.dataset['kind'] = 'safespot';
+      const jumpBtn = createEl(
+        'button',
+        'pf-timeline-pin-jump',
+        `Safe-Spot ${formatMatchClock(spot.tick)}`,
+      );
+      jumpBtn.type = 'button';
+      jumpBtn.title = `Propose co-op rewind to Safe-Spot at ${formatMatchClock(spot.tick)} (${spot.reason})`;
+      jumpBtn.addEventListener('click', () => {
+        this.callbacks.onBranchAtTick(spot.tick);
+      });
+      chip.appendChild(jumpBtn);
+      this.timelinePinsRow.appendChild(chip);
+    }
+
+    for (let i = 0; i < this.localBookmarks.length; i++) {
+      const bmTick = this.localBookmarks[i];
+      if (bmTick === undefined) continue;
+      const chip = createEl('span', 'pf-timeline-pin-chip');
+      chip.dataset['kind'] = 'bookmark';
+      const jumpBtn = createEl(
+        'button',
+        'pf-timeline-pin-jump',
+        `Pin ${formatMatchClock(bmTick)}`,
+      );
+      jumpBtn.type = 'button';
+      jumpBtn.title = `Jump scrubber to bookmarked tick ${formatInt(bmTick)} (${formatMatchClock(bmTick)})`;
+      jumpBtn.addEventListener('click', () => {
+        this.scrubber.value = String(bmTick);
+        this.syncSliderCssVars();
+        if (this.lastSnapshot?.telemetry?.clockMode === 'remote') {
+          this.pendingRemoteScrubTick = bmTick;
+        }
+        this.callbacks.onSeekTick(bmTick);
+      });
+      const delBtn = createEl('button', 'pf-timeline-pin-del', '×');
+      delBtn.type = 'button';
+      delBtn.setAttribute('aria-label', `Remove bookmark at ${formatMatchClock(bmTick)}`);
+      delBtn.addEventListener('click', () => {
+        this.localBookmarks = this.localBookmarks.filter((t) => t !== bmTick);
+        this.lastPinsKey = '';
+        if (this.lastSnapshot !== null) {
+          this.updateTimelinePins(this.lastSnapshot);
+        }
+      });
+      chip.append(jumpBtn, delBtn);
+      this.timelinePinsRow.appendChild(chip);
+    }
+  }
+
+  private updateTimelinePanel(snapshot: DevHudSnapshot): void {
     const tel = snapshot.telemetry;
     const tick = tel?.tick ?? 0;
     const minTick = tel?.minReplayableTick ?? 0;
     const maxTick = tel?.maxRecordedTick ?? 0;
     const branchId = tel?.branchId ?? 0;
     const isRewound = tick < maxTick;
-
-    setTextIfChanged(this.fpsVal, formatInt(Math.round(snapshot.fps)));
-    setTextIfChanged(
-      this.simMsVal,
-      tel !== null ? `${tel.simEmaMs.toFixed(1)} ms` : '0.0 ms',
-    );
-    setTextIfChanged(this.tickVal, formatInt(tick));
-    setTextIfChanged(this.branchVal, `#${branchId}`);
-    setTextIfChanged(
-      this.unitsVal,
-      `${formatInt(tel?.activeUnits ?? 0)} / ${formatInt(snapshot.maxUnits)}`,
-    );
-    setTextIfChanged(
-      this.wallsVal,
-      `${formatInt(snapshot.wallsBuilt)} (-${formatInt(snapshot.wallsDestroyed)})`,
-    );
-    setTextIfChanged(
-      this.hashVal,
-      `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`,
-    );
-
     const isRemote = tel?.clockMode === 'remote';
     const effectiveMin = isRemote ? 0 : minTick;
     const effectiveMax = maxTick >= effectiveMin ? maxTick : effectiveMin;
@@ -2278,28 +2851,74 @@ export class DevHud {
         this.scrubber.value = tickStr;
       }
     }
+    const scrubbedTick = Number.parseInt(this.scrubber.value || '0', 10) || tick;
     setAttrIfChanged(
       this.scrubber,
       'aria-valuetext',
-      `Tick ${formatInt(tick)} of ${formatInt(effectiveMax)}, Branch ${branchId}`,
+      `${formatMatchClock(scrubbedTick)} (Tick ${formatInt(scrubbedTick)} of ${formatInt(effectiveMax)}), Branch ${branchId}`,
     );
     this.syncSliderCssVars();
 
     setTextIfChanged(
       this.timelineReadout,
-      `Tick ${formatInt(tick)} / ${formatInt(effectiveMax)} · Branch #${branchId} · Seed ${snapshot.seed}`,
+      `${formatMatchClock(scrubbedTick)} / ${formatMatchClock(effectiveMax)} · Tick ${formatInt(tick)} · Branch #${branchId} · Seed ${snapshot.seed}`,
     );
     if (tel !== null) {
       const seekSummary =
         tel.lastSeekTicks > 0
-          ? ` · Last seek: ${formatInt(tel.lastSeekTicks)}t in ${tel.lastSeekMs.toFixed(1)} ms`
+          ? ` · Seek ${formatInt(tel.lastSeekTicks)}t (${tel.lastSeekMs.toFixed(1)} ms)`
           : '';
       setTextIfChanged(
         this.seekInfoReadout,
-        `Snapshots: ${formatInt(tel.snapshotCount)} · Pool free: ${tel.freeBufferCount}/3${seekSummary}`,
+        `Snapshots: ${formatInt(tel.snapshotCount)} · Rewinds land paused${seekSummary}`,
       );
     }
 
+    const coop = snapshot.coopState;
+    const isCoopConnected = coop?.phase === 'connected';
+    const branchDisabled =
+      effectiveMax === 0 || (isRemote && (!isCoopConnected || coop.role === 'spectator'));
+    if (this.branchHereBtn.disabled !== branchDisabled) {
+      this.branchHereBtn.disabled = branchDisabled;
+    }
+    const jumpDisabled = !isRewound && this.pendingRemoteScrubTick === null;
+    if (this.jumpLiveBtn.disabled !== jumpDisabled) {
+      this.jumpLiveBtn.disabled = jumpDisabled;
+    }
+    if (this.timelineBookmarkBtn.disabled !== (effectiveMax === 0)) {
+      this.timelineBookmarkBtn.disabled = effectiveMax === 0;
+    }
+
+    this.syncReplayButtons(snapshot);
+    this.updateTimelinePins(snapshot);
+  }
+
+  private updateDevDrawer(snapshot: DevHudSnapshot): void {
+    const tel = snapshot.telemetry;
+    const tick = tel?.tick ?? 0;
+    const branchId = tel?.branchId ?? 0;
+
+    setTextIfChanged(this.fpsVal, formatInt(Math.round(snapshot.fps)));
+    setTextIfChanged(
+      this.simMsVal,
+      tel !== null ? `${tel.simEmaMs.toFixed(1)} ms` : '0.0 ms',
+    );
+    setTextIfChanged(this.tickVal, formatInt(tick));
+    setTextIfChanged(this.branchVal, `#${branchId}`);
+    setTextIfChanged(
+      this.unitsVal,
+      `${formatInt(tel?.activeUnits ?? 0)} / ${formatInt(snapshot.maxUnits)}`,
+    );
+    setTextIfChanged(
+      this.wallsVal,
+      `${formatInt(snapshot.wallsBuilt)} (-${formatInt(snapshot.wallsDestroyed)})`,
+    );
+    setTextIfChanged(
+      this.hashVal,
+      `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`,
+    );
+
+    const isRemote = tel?.clockMode === 'remote';
     const coop = snapshot.coopState;
     const isCoopConnected = coop?.phase === 'connected';
     const debugAllowed =
@@ -2316,14 +2935,230 @@ export class DevHud {
     if (this.stepBtn.disabled !== isRemote) {
       this.stepBtn.disabled = isRemote;
     }
-    const branchDisabled =
-      effectiveMax === 0 || (isRemote && (!isCoopConnected || coop.role === 'spectator'));
-    if (this.branchHereBtn.disabled !== branchDisabled) {
-      this.branchHereBtn.disabled = branchDisabled;
+  }
+
+  private clearHotbarCardTimers(): void {
+    if (this.hotbarCardShowTimer !== null) {
+      window.clearTimeout(this.hotbarCardShowTimer);
+      this.hotbarCardShowTimer = null;
     }
-    const jumpDisabled = !isRewound && this.pendingRemoteScrubTick === null;
-    if (this.jumpLiveBtn.disabled !== jumpDisabled) {
-      this.jumpLiveBtn.disabled = jumpDisabled;
+    if (this.hotbarCardHideTimer !== null) {
+      window.clearTimeout(this.hotbarCardHideTimer);
+      this.hotbarCardHideTimer = null;
+    }
+  }
+
+  private scheduleShowHotbarCard(
+    anchor: HTMLButtonElement,
+    target: HotbarHoverTarget,
+    immediate: boolean,
+  ): void {
+    if (this.disposed || this.matchDialog.open) return;
+    if (this.hotbarCardHideTimer !== null) {
+      window.clearTimeout(this.hotbarCardHideTimer);
+      this.hotbarCardHideTimer = null;
+    }
+    const openNow = (): void => {
+      this.hotbarCardShowTimer = null;
+      if (this.disposed || this.matchDialog.open) return;
+      this.hotbarCardTarget = target;
+      this.renderHotbarCardContent(target, this.lastSnapshot?.credits ?? 500);
+      this.positionHotbarCard(anchor);
+      this.hotbarCardVisible = true;
+      setDataIfChanged(this.hotbarCard, 'visible', 'true');
+    };
+    // 0ms swap when card is already open (adjacent button hover) or on keyboard focus
+    if (immediate || this.hotbarCardVisible) {
+      if (this.hotbarCardShowTimer !== null) {
+        window.clearTimeout(this.hotbarCardShowTimer);
+        this.hotbarCardShowTimer = null;
+      }
+      openNow();
+      return;
+    }
+    if (this.hotbarCardShowTimer !== null) {
+      window.clearTimeout(this.hotbarCardShowTimer);
+    }
+    this.hotbarCardShowTimer = window.setTimeout(openNow, HOTBAR_CARD_SHOW_DELAY_MS);
+  }
+
+  private scheduleHideHotbarCard(): void {
+    if (this.hotbarCardShowTimer !== null) {
+      window.clearTimeout(this.hotbarCardShowTimer);
+      this.hotbarCardShowTimer = null;
+    }
+    if (!this.hotbarCardVisible) return;
+    if (this.hotbarCardHideTimer !== null) {
+      window.clearTimeout(this.hotbarCardHideTimer);
+    }
+    this.hotbarCardHideTimer = window.setTimeout(() => {
+      this.hotbarCardHideTimer = null;
+      this.hideHotbarCard();
+    }, HOTBAR_CARD_HIDE_DELAY_MS);
+  }
+
+  private positionHotbarCard(anchor: HTMLButtonElement): void {
+    const anchorRect = anchor.getBoundingClientRect();
+    const cardW = this.hotbarCard.offsetWidth || 312;
+    const cardH = this.hotbarCard.offsetHeight || 168;
+    const margin = 12;
+    const rawLeft = anchorRect.left + anchorRect.width * 0.5 - cardW * 0.5;
+    const left = Math.round(
+      Math.max(margin, Math.min(window.innerWidth - cardW - margin, rawLeft)),
+    );
+    const top = Math.round(Math.max(margin, anchorRect.top - cardH - 10));
+    this.hotbarCard.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+  }
+
+  private renderHotbarCardContent(
+    target: HotbarHoverTarget,
+    credits: number,
+  ): void {
+    const affordableKey =
+      target.kind === 'building'
+        ? credits >= BUILDING_DEFS[target.buildingId].buildCost
+          ? '1'
+          : '0'
+        : 't';
+    const nextKey =
+      target.kind === 'building'
+        ? `b:${target.buildingId}:${affordableKey}`
+        : `t:${target.tool}`;
+    if (nextKey === this.hotbarCardSpecKey) {
+      return;
+    }
+    this.hotbarCardSpecKey = nextKey;
+
+    const stats: Array<{ readonly label: string; readonly value: string; readonly tone?: string }> = [];
+
+    if (target.kind === 'building') {
+      const id = target.buildingId;
+      const def = BUILDING_DEFS[id];
+      const roleMeta = PLACEABLE_ROLE_META[id];
+      const affordable = credits >= def.buildCost;
+      const category = def.isTurret ? 'turrets' : 'infra';
+
+      setDataIfChanged(this.hotbarCard, 'category', category);
+      setTextIfChanged(this.hotbarCardCat, def.isTurret ? 'TURRETS' : 'INFRA');
+      setTextIfChanged(this.hotbarCardKey, `Key ${def.hotkey}`);
+      this.hotbarCardIcon.replaceChildren(createBuildingIconSvg(id, 22));
+      setTextIfChanged(this.hotbarCardTitle, def.label);
+      setTextIfChanged(
+        this.hotbarCardCost,
+        affordable ? `${formatInt(def.buildCost)} cr` : `Need ${formatInt(def.buildCost)} cr`,
+      );
+      setDataIfChanged(this.hotbarCardCost, 'mode', 'build');
+      setDataIfChanged(this.hotbarCardCost, 'affordable', affordable ? 'true' : 'false');
+
+      const turretDef = getTurretDef(id);
+      if (turretDef !== null) {
+        stats.push(
+          { label: 'Damage', value: formatInt(turretDef.damage), tone: 'accent' },
+          { label: 'Fire Rate', value: formatShotsPerSec(turretDef.fireIntervalTicks) },
+          { label: 'Range', value: `${turretDef.rangeTiles} tiles` },
+        );
+        if (turretDef.armorPierce > 0) {
+          stats.push({ label: 'Armor Pierce', value: formatInt(turretDef.armorPierce), tone: 'ok' });
+        } else if (turretDef.splashRadiusQ10 > 0) {
+          stats.push({ label: 'Splash Cap', value: `${formatInt(turretDef.splashMaxTargets)} foes`, tone: 'warn' });
+        } else if (turretDef.chainCount > 0) {
+          stats.push({ label: 'Arc Chain', value: `${formatInt(turretDef.chainCount + 1)} + Slow`, tone: 'accent' });
+        } else {
+          stats.push({ label: 'HP / Refund', value: `${formatInt(def.maxHp)} / +${formatInt(def.refundCredits)}` });
+        }
+      } else if (id === BUILDING_PYLON) {
+        stats.push(
+          { label: 'Relay Link', value: `${def.relayRangeTiles} tiles`, tone: 'accent' },
+          { label: 'Integrity', value: `${formatInt(def.maxHp)} HP` },
+          { label: 'Refund', value: `+${formatInt(def.refundCredits)} cr` },
+          { label: 'Grid Role', value: 'Extends Power', tone: 'ok' },
+        );
+      } else if (id === BUILDING_EXTRACTOR) {
+        stats.push(
+          {
+            label: 'Ore Yield',
+            value: `+${TILE_DEFS[TILE_ORE].extractorIncomePerSec} / +${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec}/s`,
+            tone: 'ok',
+          },
+          { label: 'Integrity', value: `${formatInt(def.maxHp)} HP` },
+          { label: 'Placement', value: 'Ore Vein', tone: 'warn' },
+          { label: 'Power', value: 'Needs Grid', tone: 'accent' },
+        );
+      } else {
+        stats.push(
+          { label: 'Integrity', value: `${formatInt(def.maxHp)} HP`, tone: 'ok' },
+          { label: 'Refund', value: `+${formatInt(def.refundCredits)} cr` },
+          { label: 'Power', value: 'None' },
+          { label: 'Role', value: roleMeta.shortRole },
+        );
+      }
+      setTextIfChanged(this.hotbarCardDesc, roleMeta.summary);
+    } else if (target.tool === 'erase') {
+      setDataIfChanged(this.hotbarCard, 'category', 'erase');
+      setTextIfChanged(this.hotbarCardCat, 'TOOLS · DISMANTLE');
+      setTextIfChanged(this.hotbarCardKey, 'Key X / RMB');
+      this.hotbarCardIcon.replaceChildren(createToolIconSvg('erase', 20));
+      setTextIfChanged(this.hotbarCardTitle, 'Erase Structure');
+      setTextIfChanged(this.hotbarCardCost, '50% Refund');
+      setDataIfChanged(this.hotbarCardCost, 'mode', 'tool');
+      setDataIfChanged(this.hotbarCardCost, 'affordable', 'true');
+      stats.push(
+        { label: 'Action', value: 'Dismantle', tone: 'danger' },
+        { label: 'Refund', value: '50% Cost', tone: 'ok' },
+      );
+      setTextIfChanged(
+        this.hotbarCardDesc,
+        'Click or drag to dismantle buildings and recover half their credit cost. Right-click works from any tool.',
+      );
+    } else if (target.tool === 'center') {
+      setDataIfChanged(this.hotbarCard, 'category', 'tools');
+      setTextIfChanged(this.hotbarCardCat, 'TOOLS · CAMERA');
+      setTextIfChanged(this.hotbarCardKey, 'Key C');
+      this.hotbarCardIcon.replaceChildren(createToolIconSvg('center', 20));
+      setTextIfChanged(this.hotbarCardTitle, 'Center on Core');
+      setTextIfChanged(this.hotbarCardCost, 'Keeps Zoom');
+      setDataIfChanged(this.hotbarCardCost, 'mode', 'tool');
+      setDataIfChanged(this.hotbarCardCost, 'affordable', 'true');
+      stats.push(
+        { label: 'Target', value: 'Core HQ', tone: 'accent' },
+        { label: 'Zoom Level', value: 'Preserved', tone: 'ok' },
+      );
+      setTextIfChanged(
+        this.hotbarCardDesc,
+        'Pans the camera back to the Core inside the HUD-safe arena while preserving your current zoom level.',
+      );
+    } else {
+      setDataIfChanged(this.hotbarCard, 'category', 'tools');
+      setTextIfChanged(this.hotbarCardCat, 'TOOLS · REFERENCE');
+      setTextIfChanged(this.hotbarCardKey, 'Click / Enter');
+      this.hotbarCardIcon.replaceChildren(createToolIconSvg('legend', 20));
+      setTextIfChanged(this.hotbarCardTitle, 'Controls & Shortcuts');
+      setTextIfChanged(this.hotbarCardCost, 'Popover');
+      setDataIfChanged(this.hotbarCardCost, 'mode', 'tool');
+      setDataIfChanged(this.hotbarCardCost, 'affordable', 'true');
+      stats.push(
+        { label: 'Camera', value: 'WASD + Scroll' },
+        { label: 'Reticle', value: 'Canvas + Arrows' },
+      );
+      setTextIfChanged(
+        this.hotbarCardDesc,
+        'Opens the full keyboard, mouse, and touch shortcut reference popover.',
+      );
+    }
+
+    this.hotbarCardStats.replaceChildren();
+    for (let i = 0; i < stats.length; i++) {
+      const stat = stats[i];
+      if (stat === undefined) continue;
+      const cell = createEl('div', 'pf-inspector-stat');
+      cell.append(
+        createEl('dt', 'pf-inspector-stat-label', stat.label),
+        createEl('dd', 'pf-inspector-stat-val', stat.value),
+      );
+      if (stat.tone !== undefined) {
+        cell.dataset['tone'] = stat.tone;
+      }
+      this.hotbarCardStats.appendChild(cell);
     }
   }
 
@@ -2338,7 +3173,11 @@ export class DevHud {
       window.clearTimeout(this.relayAlertTimerId);
       this.relayAlertTimerId = null;
     }
+    this.clearHotbarCardTimers();
     this.legendReturnFocusEl = null;
+    this.devReturnFocusEl = null;
+    this.timelineReturnFocusEl = null;
+    this.hotbarCardTarget = null;
     hidePopoverSafe(this.menuPopover);
     hidePopoverSafe(this.controlsPopover);
     if (this.matchDialog.open) {
@@ -2391,6 +3230,7 @@ export class DevHud {
     this.newSeedDialogBtn.autofocus = isVictory;
 
     if (!this.matchDialog.open && this.dismissedOutcome !== status) {
+      this.hideHotbarCard();
       if (this.legendDrawerOpen) {
         this.setLegendDrawerOpen(false);
       }
@@ -2427,6 +3267,62 @@ export class DevHud {
 
   private bindEvents(): void {
     this.readyStartBtn.addEventListener('click', () => this.callbacks.onStartMatch());
+    this.readyRandomizeBtn.addEventListener('click', () => {
+      this.callbacks.onResetMap();
+    });
+    const commitReadySeed = (): void => {
+      const parsed = parseUserSeedInput(this.readySeedInput.value);
+      if (parsed === null) {
+        if (this.lastSnapshot !== null) {
+          this.readySeedInput.value = String(this.lastSnapshot.seed);
+        }
+        return;
+      }
+      this.readySeedInput.value = String(parsed);
+      if (this.lastSnapshot === null || parsed !== this.lastSnapshot.seed) {
+        this.callbacks.onSetSeed?.(parsed);
+      }
+    };
+    this.readySeedInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        commitReadySeed();
+      }
+    });
+    this.readySeedInput.addEventListener('blur', () => {
+      commitReadySeed();
+    });
+    for (let i = 0; i < this.readyPresetButtons.length; i++) {
+      const entry = this.readyPresetButtons[i];
+      if (entry === undefined) continue;
+      entry.btn.addEventListener('click', () => {
+        this.callbacks.onSelectPreset(entry.id);
+      });
+    }
+    for (let i = 0; i < this.readyLayoutButtons.length; i++) {
+      const entry = this.readyLayoutButtons[i];
+      if (entry === undefined) continue;
+      entry.btn.addEventListener('click', () => {
+        this.callbacks.onSelectMapLayout?.(entry.id);
+      });
+    }
+
+    this.timelinePillBtn.addEventListener('click', () => this.toggleTimelinePanel());
+    this.timelineCloseBtn.addEventListener('click', () => this.setTimelineOpen(false));
+    this.timelineBookmarkBtn.addEventListener('click', () => {
+      const raw = Number.parseInt(this.scrubber.value, 10);
+      const pinTick = Number.isFinite(raw) ? raw : this.lastKnownTick;
+      if (!this.localBookmarks.includes(pinTick)) {
+        this.localBookmarks = [...this.localBookmarks, pinTick]
+          .sort((a, b) => a - b)
+          .slice(-MAX_LOCAL_BOOKMARKS);
+        this.lastPinsKey = '';
+        if (this.lastSnapshot !== null) {
+          this.updateTimelinePins(this.lastSnapshot);
+        }
+      }
+    });
+
     this.pauseBtn.addEventListener('click', () => this.callbacks.onTogglePause());
     this.legendToggleBtn.addEventListener('click', () => this.toggleLegendDrawer());
     this.legendCloseBtn.addEventListener('click', () => this.setLegendDrawerOpen(false));
@@ -2442,6 +3338,17 @@ export class DevHud {
       setAttrIfChanged(this.menuToggleBtn, 'aria-expanded', open ? 'true' : 'false');
       if (open && this.lastSnapshot !== null) {
         this.updateMenuPopover(this.lastSnapshot);
+      }
+    });
+
+    this.controlsPopover.addEventListener('toggle', (event) => {
+      const open =
+        'newState' in event && typeof event.newState === 'string'
+          ? event.newState === 'open'
+          : isPopoverCurrentlyOpen(this.controlsPopover);
+      setAttrIfChanged(this.controlsBtn, 'aria-expanded', open ? 'true' : 'false');
+      if (open) {
+        this.hideHotbarCard();
       }
     });
 
@@ -2482,13 +3389,47 @@ export class DevHud {
     );
     this.clearUnitsBtn.addEventListener('click', () => this.callbacks.onClearUnits());
 
+    const bindHotbarCard = (
+      btn: HTMLButtonElement,
+      target: HotbarHoverTarget,
+    ): void => {
+      btn.addEventListener('pointerenter', () => {
+        this.scheduleShowHotbarCard(btn, target, false);
+      });
+      btn.addEventListener('pointerleave', () => {
+        this.scheduleHideHotbarCard();
+      });
+      btn.addEventListener('focus', () => {
+        if (btn.matches(':focus-visible')) {
+          this.scheduleShowHotbarCard(btn, target, true);
+        }
+      });
+      btn.addEventListener('blur', () => {
+        this.scheduleHideHotbarCard();
+      });
+    };
+
     for (let i = 0; i < this.buildingButtons.length; i++) {
       const entry = this.buildingButtons[i];
       if (entry === undefined) continue;
       entry.btn.addEventListener('click', () => this.callbacks.onSelectBuilding(entry.id));
+      bindHotbarCard(entry.btn, { kind: 'building', buildingId: entry.id });
     }
     this.eraseToolBtn.addEventListener('click', () => this.callbacks.onSelectTool('remove'));
+    bindHotbarCard(this.eraseToolBtn, { kind: 'tool', tool: 'erase' });
     this.centerBtn.addEventListener('click', () => this.callbacks.onCenterCamera());
+    bindHotbarCard(this.centerBtn, { kind: 'tool', tool: 'center' });
+    bindHotbarCard(this.controlsBtn, { kind: 'tool', tool: 'controls' });
+
+    this.hotbarCard.addEventListener('pointerenter', () => {
+      if (this.hotbarCardHideTimer !== null) {
+        window.clearTimeout(this.hotbarCardHideTimer);
+        this.hotbarCardHideTimer = null;
+      }
+    });
+    this.hotbarCard.addEventListener('pointerleave', () => {
+      this.scheduleHideHotbarCard();
+    });
 
     const releaseScrubberCapture = (pointerId: number): void => {
       this.isScrubbing = false;
@@ -2555,11 +3496,13 @@ export class DevHud {
       }
     });
 
-    this.exportReplayBtn.addEventListener('click', () => {
+    const triggerExportReplay = (): void => {
       this.callbacks.onExportReplay?.();
-    });
+    };
+    this.exportReplayBtn.addEventListener('click', triggerExportReplay);
+    this.timelineExportBtn.addEventListener('click', triggerExportReplay);
 
-    this.importReplayBtn.addEventListener('click', () => {
+    const triggerImportReplay = (): void => {
       if (this.callbacks.onImportReplayBytes === undefined) {
         return;
       }
@@ -2579,9 +3522,11 @@ export class DevHud {
         { once: true },
       );
       picker.click();
-    });
+    };
+    this.importReplayBtn.addEventListener('click', triggerImportReplay);
+    this.timelineImportBtn.addEventListener('click', triggerImportReplay);
 
-    this.coopConnectBtn.addEventListener('click', () => {
+    const submitCoopConnect = (): void => {
       const coop = this.lastSnapshot?.coopState;
       if (coop?.phase === 'connected' || coop?.phase === 'connecting') {
         this.callbacks.onLeaveCoopRoom?.();
@@ -2590,6 +3535,13 @@ export class DevHud {
         if (roomId.length > 0) {
           this.callbacks.onJoinCoopRoom?.(roomId);
         }
+      }
+    };
+    this.coopConnectBtn.addEventListener('click', submitCoopConnect);
+    this.coopRoomInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        submitCoopConnect();
       }
     });
 
@@ -2613,6 +3565,18 @@ export class DevHud {
     };
     this.coopBugBundleBtn.addEventListener('click', triggerBugBundle);
     this.topBugBundleBtn.addEventListener('click', triggerBugBundle);
+
+    this.topRejoinCoopBtn.addEventListener('click', () => {
+      const roomId =
+        this.lastSnapshot?.coopState?.roomId ?? this.coopRoomInput.value.trim();
+      if (roomId.length > 0) {
+        this.callbacks.onJoinCoopRoom?.(roomId);
+      }
+    });
+
+    this.topReturnSoloBtn.addEventListener('click', () => {
+      this.callbacks.onLeaveCoopRoom?.();
+    });
 
     this.matchDialog.addEventListener('close', () => {
       const action = this.matchDialog.returnValue;

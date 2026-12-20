@@ -502,18 +502,19 @@ async function waitFrames(cdp, count = 4) {
   );
 }
 
-async function readHudSafeFrame(cdp, width, height) {
+async function readHudSafeFrame(cdp, width, height, mapTiles = 80) {
   return await evalJs(
     cdp,
     `(() => {
+      const worldPx = ${mapTiles} * 16;
       const topBar = document.querySelector('.pf-top-bar');
       const hotbarDock = document.querySelector('.pf-hotbar-dock');
       const topInset = topBar ? Math.max(0, Math.ceil(topBar.getBoundingClientRect().bottom) + 4) : 0;
       const bottomInset = hotbarDock ? Math.max(0, Math.ceil(${height} - hotbarDock.getBoundingClientRect().top) + 4) : 0;
       const safeH = Math.max(1, ${height} - topInset - bottomInset);
-      const fitZoom = Math.max(0.25, Math.min(2.2, Math.min(${width} / 1280, safeH / 1280) * 0.96));
+      const fitZoom = Math.max(0.16, Math.min(2.2, Math.min(${width} / worldPx, safeH / worldPx) * 0.96));
       const tileCssPx = 16 * fitZoom;
-      const mapHalfPx = 640 * fitZoom;
+      const mapHalfPx = (worldPx * 0.5) * fitZoom;
       const coreX = Math.round(${width} * 0.5);
       const coreY = Math.round(topInset + safeH * 0.5);
       const hasCorePlateDom = document.querySelector('.pf-core-plate') !== null;
@@ -587,6 +588,19 @@ async function readHud(cdp) {
       const waveForecastUrgency = waveCountdownEl?.getAttribute('data-urgency') ?? '';
       const readyCardEl = document.querySelector('.pf-ready-card');
       const readyCardVisible = readyCardEl?.getAttribute('data-visible') === 'true';
+      const readySeedVal = document.getElementById('pf-ready-seed-input')?.value ?? '';
+      const timelinePillEl = document.querySelector('button.pf-timeline-pill');
+      const timelinePillText = timelinePillEl?.textContent?.trim() ?? '';
+      const timelinePanelEl = document.getElementById('pf-timeline-panel');
+      const timelineOpen = timelinePanelEl?.getAttribute('data-open') === 'true';
+      const timelineBookmarkCount = document.querySelectorAll('.pf-timeline-pin-chip[data-kind="bookmark"]').length;
+      const hotbarCardEl = document.querySelector('.pf-hotbar-card');
+      const hotbarCardVisible = hotbarCardEl?.getAttribute('data-visible') === 'true';
+      const hotbarCardTitle = document.querySelector('.pf-hotbar-card-title')?.textContent?.trim() ?? '';
+      const hotbarCardCategory = hotbarCardEl?.getAttribute('data-category') ?? '';
+      const controlsTrigger = document.querySelector('button.pf-controls-trigger');
+      const controlsAriaControls = controlsTrigger?.getAttribute('aria-controls') ?? '';
+      const controlsAriaExpanded = controlsTrigger?.getAttribute('aria-expanded') ?? '';
       const legendEl = document.getElementById('pf-legend-drawer');
       const legendOpen = legendEl?.getAttribute('data-open') === 'true';
       const legendPausePill = document.querySelector('.pf-legend-pause-pill');
@@ -598,6 +612,8 @@ async function readHud(cdp) {
         if (r.width <= 0 || r.height <= 0) return null;
         return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
       };
+      const topBarRect = toBox(topBar);
+      const readyCardRect = readyCardVisible ? toBox(readyCardEl) : null;
       const legendRect = legendOpen ? toBox(legendEl) : null;
       const inspectorEl = document.querySelector('.pf-inspector');
       const inspectorVisible = inspectorEl?.getAttribute('data-visible') === 'true';
@@ -741,6 +757,17 @@ async function readHud(cdp) {
         waveForecastUrgent,
         waveForecastUrgency,
         readyCardVisible,
+        readyCardRect,
+        readySeedVal,
+        topBarRect,
+        timelinePillText,
+        timelineOpen,
+        timelineBookmarkCount,
+        hotbarCardVisible,
+        hotbarCardTitle,
+        hotbarCardCategory,
+        controlsAriaControls,
+        controlsAriaExpanded,
         legendOpen,
         legendPausePillVisible,
         legendRect,
@@ -801,6 +828,14 @@ async function setDevDrawer(cdp, wantOpen) {
     if (!wantOpen) {
       await setMenuPopover(cdp, false);
     }
+  }
+}
+
+async function setTimelinePanel(cdp, wantOpen) {
+  const hud = await readHud(cdp);
+  if (hud.timelineOpen !== wantOpen) {
+    await clickSelectorTrusted(cdp, 'button.pf-timeline-pill');
+    await waitFrames(cdp, 2);
   }
 }
 
@@ -1368,8 +1403,17 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected zero Field Guide / Hover Inspector overlap (legend=${JSON.stringify(legendOpenHud.legendRect)}, inspector=${JSON.stringify(legendOpenHud.inspectorRect)})`,
   );
   await pressKey(cdp, 'Escape', 'Escape', 27);
-  await waitFrames(cdp, 3);
-  const legendClosedHud = await readHud(cdp);
+  const legendResumeDeadline = Date.now() + 1500;
+  let legendClosedHud = await readHud(cdp);
+  while (Date.now() < legendResumeDeadline) {
+    if (!legendClosedHud.legendOpen && legendClosedHud.matchState === 'live') {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    legendClosedHud = await readHud(cdp);
+  }
+  await waitFrames(cdp, 2);
+  legendClosedHud = await readHud(cdp);
   check(
     !legendClosedHud.legendOpen &&
       legendClosedHud.matchState === 'live' &&
@@ -1783,8 +1827,18 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   });
   await waitFrames(cdp, 2);
 
-  // 5. Relay Pylon power-link visual + Zoom-under-cursor anchor + WASD pan + Rewind/Branch visual truth
+  // 5. Relay Pylon power-link visual + Zoom-under-cursor anchor + Zoom-preserving Center + WASD pan + Timeline Rewind/Branch visual truth
   if (testZoomPanRewind) {
+    const startCoreArea = countPixelsNearCss(
+      pausedPng,
+      safeFrame.coreX,
+      safeFrame.coreY,
+      width,
+      height,
+      20,
+      isCoreCyan,
+    );
+
     // Select Relay Pylon tool and place one inside Core power range (~4 tiles from HUD-safe Core)
     await clickButtonByPrefix(cdp, '2: Relay Pylon');
     const pylonTarget = findOpenTerrainPoint(afterErasePng, width, height, [
@@ -1886,8 +1940,36 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       `After WASD pan, wall pixel missing at (${panTarget.x}, ${panTarget.y}) (matched ${panPlaced.matches} wall-blue px)`,
     );
 
-    // Rewind to tick 0 -> wall placed after pan must visually vanish!
-    // Move pointer off panTarget (matching a real user dragging the top Dev scrubber) so hover ghost does not sit on the vacated cell
+    // Verify manual Center (C) re-centers on Core while PRESERVING player zoom level
+    await pressKey(cdp, 'c', 'KeyC', 67);
+    await waitFrames(cdp, 4);
+    const centeredZoomedPng = await capturePng(cdp);
+    const centeredZoomedCore = countPixelsNearCss(
+      centeredZoomedPng,
+      safeFrame.coreX,
+      safeFrame.coreY,
+      width,
+      height,
+      6,
+      isCoreCyan,
+    );
+    const centeredZoomedArea = countPixelsNearCss(
+      centeredZoomedPng,
+      safeFrame.coreX,
+      safeFrame.coreY,
+      width,
+      height,
+      20,
+      isCoreCyan,
+    );
+    check(
+      centeredZoomedCore.matches >= 4 &&
+        centeredZoomedArea.matches > Math.round(startCoreArea.matches * 1.4),
+      `Expected Center (C) to center Core while preserving zoomed-in scale (centerPx=${centeredZoomedCore.matches}, zoomedArea=${centeredZoomedArea.matches} vs fitArea=${startCoreArea.matches})`,
+    );
+
+    // Rewind to tick 0 via promoted player-facing Timeline pill & panel (outside Dev Drawer)
+    // Move pointer off map so hover ghost does not sit on vacated cells
     await cdp.send('Input.dispatchMouseEvent', {
       type: 'mouseMoved',
       x: 16,
@@ -1895,7 +1977,21 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       button: 'none',
       buttons: 0,
     });
-    await setDevDrawer(cdp, true);
+    await setTimelinePanel(cdp, true);
+    const timelineOpenHud = await readHud(cdp);
+    check(
+      timelineOpenHud.timelineOpen &&
+        !timelineOpenHud.devDrawerOpen &&
+        timelineOpenHud.timelinePillText.startsWith('Timeline ·'),
+      `Expected player-facing Timeline panel open outside Dev Drawer (open=${timelineOpenHud.timelineOpen}, devOpen=${timelineOpenHud.devDrawerOpen}, pill="${timelineOpenHud.timelinePillText}")`,
+    );
+    await clickButtonByPrefix(cdp, '+ Bookmark', '#pf-timeline-panel');
+    await waitFrames(cdp, 2);
+    const bookmarkedHud = await readHud(cdp);
+    check(
+      bookmarkedHud.timelineBookmarkCount >= 1,
+      `Expected + Bookmark to pin a local timeline bookmark, count=${bookmarkedHud.timelineBookmarkCount}`,
+    );
     await evalJs(
       cdp,
       `(() => {
@@ -1906,13 +2002,29 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       })()`,
     );
     await waitFrames(cdp, 8);
+    // Test Escape works even while <input type="range"> scrubber is focused (closes Timeline panel)
+    await evalJs(cdp, `document.getElementById('pf-rewind-scrubber')?.focus();`);
+    await pressKey(cdp, 'Escape', 'Escape', 27);
+    await waitFrames(cdp, 2);
+    const escFromRangeHud = await readHud(cdp);
+    check(
+      !escFromRangeHud.timelineOpen,
+      'Expected Escape while <input type="range"> scrubber is focused to close Timeline panel',
+    );
+    await setDevDrawer(cdp, true);
     const rewoundHud = await readHud(cdp);
     await setDevDrawer(cdp, false);
     const rewoundPng = await capturePng(cdp);
+    // Zoom back out to fit zoom & re-center before checking walls / running 5b
+    await mouseWheelZoom(cdp, safeFrame.coreX, safeFrame.coreY, 240);
+    await mouseWheelZoom(cdp, safeFrame.coreX, safeFrame.coreY, 240);
+    await clickButtonByPrefix(cdp, 'Center');
+    await waitFrames(cdp, 4);
+    const rewoundFitPng = await capturePng(cdp);
     const rewoundWall = countPixelsNearCss(
-      rewoundPng,
-      panTarget.x,
-      panTarget.y,
+      rewoundFitPng,
+      target.x,
+      target.y,
       width,
       height,
       4,
@@ -1923,19 +2035,21 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       `Expected tick 0 REWIND state after scrub, got tick=${rewoundHud.tick} state="${rewoundHud.state}"`,
     );
     check(
-      rewoundWall.matches === 0,
+      rewoundWall.matches === 0 && rewoundPng.width > 0,
       `Expected placed wall to disappear after rewind to tick 0, found ${rewoundWall.matches} wall-blue px`,
     );
 
-    // Branch Here -> branchId must increment to #1
-    await setDevDrawer(cdp, true);
-    await clickButtonByPrefix(cdp, 'Branch Here');
+    // Branch Here via Timeline panel -> branchId increments to #1 AND lands PAUSED (pause-on-rewind)
+    await setTimelinePanel(cdp, true);
+    await clickButtonByPrefix(cdp, 'Branch Here', '#pf-timeline-panel');
     await waitFrames(cdp, 6);
+    await setTimelinePanel(cdp, false);
+    await setDevDrawer(cdp, true);
     const branchedHud = await readHud(cdp);
     await setDevDrawer(cdp, false);
     check(
-      branchedHud.branch === '#1',
-      `Expected BRANCH #1 after Branch Here, got "${branchedHud.branch}"`,
+      branchedHud.branch === '#1' && branchedHud.matchState === 'paused',
+      `Expected BRANCH #1 and PAUSED state after Branch Here (pause-on-rewind), got branch="${branchedHud.branch}" matchState="${branchedHud.matchState}"`,
     );
 
     // 5b. Live multi-turret combat check: relay chain + Pulse & Laser turrets firing & killing swarmers
@@ -2290,6 +2404,262 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   };
 }
 
+async function runWave52bLargeAnd1440pScenario(cdp, url) {
+  const width = 2560;
+  const height = 1440;
+  const dpr = 1;
+  const failures = [];
+  const check = (cond, msg) => {
+    if (!cond) failures.push(msg);
+  };
+
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: dpr,
+    mobile: false,
+  });
+  await cdp.send('Page.navigate', { url });
+  const readyHud = await waitForSimReady(cdp, 0);
+
+  // 1. 1440p fluid typography scale + centered Ready-Up card + controls ARIA
+  check(
+    readyHud.minVisibleFontPx >= 14.5,
+    `Expected 1440p fluid typography to scale >=14.5px, got ${readyHud.minVisibleFontPx}px (${readyHud.minVisibleFontSample})`,
+  );
+  check(
+    readyHud.controlsAriaControls === 'pf-controls-popover' &&
+      readyHud.controlsAriaExpanded === 'false',
+    `Expected ? Controls trigger aria-controls/aria-expanded, got controls="${readyHud.controlsAriaControls}" expanded="${readyHud.controlsAriaExpanded}"`,
+  );
+  check(
+    readyHud.readyCardVisible &&
+      readyHud.readyCardRect !== null &&
+      Math.abs((readyHud.readyCardRect.left + readyHud.readyCardRect.right) * 0.5 - width * 0.5) <= 24,
+    `Expected Ready-Up card horizontally centered on 2560x1440, got rect=${JSON.stringify(readyHud.readyCardRect)}`,
+  );
+
+  // 2. Inspector & Legend aligned inside centered 1680px HUD rail with zero overlap
+  const safe80 = await readHudSafeFrame(cdp, width, height, 80);
+  await clickSelectorTrusted(cdp, 'button.pf-legend-toggle');
+  await waitFrames(cdp, 2);
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: safe80.coreX,
+    y: safe80.coreY,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 3);
+  const railHud = await readHud(cdp);
+  check(
+    railHud.topBarRect !== null &&
+      railHud.legendRect !== null &&
+      railHud.inspectorRect !== null &&
+      Math.abs(railHud.legendRect.left - railHud.topBarRect.left) <= 6 &&
+      Math.abs(railHud.inspectorRect.right - railHud.topBarRect.right) <= 6 &&
+      !rectsOverlap(railHud.legendRect, railHud.inspectorRect),
+    `Expected Legend & Inspector aligned to centered 1680px HUD rail at 2560x1440 (topBar=${JSON.stringify(railHud.topBarRect)}, legend=${JSON.stringify(railHud.legendRect)}, inspector=${JSON.stringify(railHud.inspectorRect)})`,
+  );
+  await clickSelectorTrusted(cdp, 'button.pf-legend-toggle');
+  await waitFrames(cdp, 2);
+
+  // 3. Hotbar hover spec card opens above button, swaps immediately on adjacent hover, and dismisses on Escape
+  const pulseBtnRect = await evalJs(
+    cdp,
+    `(() => {
+      const el = document.querySelector('.pf-hotbar-toolbar button[data-building-id="5"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+    })()`,
+  );
+  const gatlingBtnRect = await evalJs(
+    cdp,
+    `(() => {
+      const el = document.querySelector('.pf-hotbar-toolbar button[data-building-id="6"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+    })()`,
+  );
+  if (pulseBtnRect && gatlingBtnRect) {
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: pulseBtnRect.x,
+      y: pulseBtnRect.y,
+      button: 'none',
+      buttons: 0,
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    await waitFrames(cdp, 2);
+    const pulseCardHud = await readHud(cdp);
+    check(
+      pulseCardHud.hotbarCardVisible &&
+        pulseCardHud.hotbarCardTitle.includes('Pulse') &&
+        pulseCardHud.hotbarCardCategory === 'turrets',
+      `Expected hotbar hover spec card for Pulse Turret, got vis=${pulseCardHud.hotbarCardVisible} title="${pulseCardHud.hotbarCardTitle}" cat="${pulseCardHud.hotbarCardCategory}"`,
+    );
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: gatlingBtnRect.x,
+      y: gatlingBtnRect.y,
+      button: 'none',
+      buttons: 0,
+    });
+    await waitFrames(cdp, 1);
+    const gatlingCardHud = await readHud(cdp);
+    check(
+      gatlingCardHud.hotbarCardVisible && gatlingCardHud.hotbarCardTitle.includes('Gatling'),
+      `Expected 0ms adjacent hotbar card swap to Gatling, got vis=${gatlingCardHud.hotbarCardVisible} title="${gatlingCardHud.hotbarCardTitle}"`,
+    );
+    await pressKey(cdp, 'Escape', 'Escape', 27);
+    await waitFrames(cdp, 2);
+    const escCardHud = await readHud(cdp);
+    check(
+      !escCardHud.hotbarCardVisible,
+      'Expected Escape to dismiss hotbar hover spec card',
+    );
+  }
+
+  // 4. Ready-Up quick setup: Randomize seed + Open/Canyon layout + 128x128 Large & 192x192 Stress uncropped maps
+  const seedBefore = readyHud.readySeedVal;
+  await clickButtonByPrefix(cdp, 'Randomize', '.pf-ready-card');
+  await waitFrames(cdp, 4);
+  const afterRandomHud = await readHud(cdp);
+  check(
+    afterRandomHud.readyCardVisible &&
+      afterRandomHud.matchState === 'ready' &&
+      afterRandomHud.readySeedVal !== seedBefore,
+    `Expected Ready-Up Randomize to change seed while staying in READY (before="${seedBefore}", after="${afterRandomHud.readySeedVal}", state="${afterRandomHud.matchState}")`,
+  );
+
+  // Switch to 128x128 Large -> Core at exact center & all 4 portals unobstructed (regression guard for 80x80 crop bug)
+  await clickButtonByPrefix(cdp, '128×128', '.pf-ready-card');
+  await waitFrames(cdp, 8);
+  const frame128 = await readHudSafeFrame(cdp, width, height, 128);
+  const png128 = await capturePng(cdp);
+  const core128 = countPixelsNearCss(
+    png128,
+    frame128.coreX,
+    frame128.coreY,
+    width,
+    height,
+    8,
+    isCoreCyan,
+  );
+  const southPortal128 = countPixelsInBoxCss(
+    png128,
+    Math.round(frame128.coreX - frame128.mapHalfPx),
+    Math.round(frame128.coreY + frame128.mapHalfPx * 0.45),
+    Math.round(frame128.coreX + frame128.mapHalfPx),
+    height - frame128.bottomInset,
+    width,
+    height,
+    isPortalViolet,
+  );
+  check(
+    core128.matches >= 8 && southPortal128 >= 8,
+    `Expected uncropped 128x128 Large map (Core cyan=${core128.matches}, South Portal violet=${southPortal128})`,
+  );
+
+  // Switch to 192x192 Stress -> Core at exact center (50% > 41.7% old crop cutoff!) + lower-right Wall placement check
+  await clickButtonByPrefix(cdp, '192×192', '.pf-ready-card');
+  await waitFrames(cdp, 8);
+  const frame192 = await readHudSafeFrame(cdp, width, height, 192);
+  const png192 = await capturePng(cdp);
+  const core192 = countPixelsNearCss(
+    png192,
+    frame192.coreX,
+    frame192.coreY,
+    width,
+    height,
+    8,
+    isCoreCyan,
+  );
+  const eastPortal192 = countPixelsInBoxCss(
+    png192,
+    Math.round(frame192.coreX + frame192.mapHalfPx * 0.45),
+    frame192.topInset,
+    Math.round(frame192.coreX + frame192.mapHalfPx),
+    height - frame192.bottomInset,
+    width,
+    height,
+    isPortalViolet,
+  );
+  check(
+    core192.matches >= 6 && eastPortal192 >= 6,
+    `Expected uncropped 192x192 Stress map (Core cyan=${core192.matches}, East Portal violet=${eastPortal192})`,
+  );
+
+  // Clicking to build while in READY gate must NOT silently start the wave timer
+  const tile192 = frame192.tileCssPx;
+  const readyBuildPt = findOpenTerrainPoint(png192, width, height, [
+    { x: Math.round(frame192.coreX + 6 * tile192), y: Math.round(frame192.coreY + 4 * tile192) },
+    { x: Math.round(frame192.coreX + 5 * tile192), y: Math.round(frame192.coreY + 5 * tile192) },
+    { x: Math.round(frame192.coreX - 6 * tile192), y: Math.round(frame192.coreY + 4 * tile192) },
+  ]);
+  if (readyBuildPt !== null) {
+    await clickButtonByPrefix(cdp, '1: Wall');
+    await mouseClick(cdp, readyBuildPt.x, readyBuildPt.y, 'left');
+    await waitFrames(cdp, 4);
+    const stillReadyHud = await readHud(cdp);
+    check(
+      stillReadyHud.matchState === 'ready' && stillReadyHud.readyCardVisible,
+      `Expected placing a build during READY gate NOT to silently auto-start timer (matchState="${stillReadyHud.matchState}", card=${stillReadyHud.readyCardVisible})`,
+    );
+    // Start explicitly and confirm the lower-right Wall renders cleanly on 192x192 (uncropped buildingsTexture!)
+    await clickSelectorTrusted(cdp, 'button.pf-ready-start-btn');
+    const wallExecDeadline = Date.now() + 4000;
+    while (Date.now() < wallExecDeadline) {
+      const poll = await readHud(cdp);
+      if (poll.matchState === 'live' && poll.credits < 500) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await waitFrames(cdp, 4);
+    const live192Png = await capturePng(cdp);
+    const wall192 = countPixelsNearCss(
+      live192Png,
+      readyBuildPt.x,
+      readyBuildPt.y,
+      width,
+      height,
+      6,
+      isWallBlue,
+    );
+    check(
+      wall192.matches >= 4,
+      `Expected Wall placed in lower-right quadrant of 192x192 Stress map to render uncropped (matched ${wall192.matches} wall-blue px)`,
+    );
+  }
+
+  // Toggle Open layout on fresh Ready-Up session via Menu New Seed -> Ready-Up Open button
+  await clickSelectorTrusted(cdp, 'button.pf-menu-toggle');
+  await waitFrames(cdp, 2);
+  await clickButtonByPrefix(cdp, 'New Seed', '#pf-player-menu');
+  await waitForSimReady(cdp, 0);
+  await clickButtonByPrefix(cdp, 'Open', '.pf-ready-card');
+  await waitFrames(cdp, 6);
+  const openPressed = await evalJs(
+    cdp,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('.pf-ready-card button')).find(
+        b => (b.textContent ?? '').trim() === 'Open'
+      );
+      return btn?.getAttribute('aria-pressed') === 'true';
+    })()`,
+  );
+  check(openPressed === true, 'Expected Open layout button aria-pressed="true" after selection');
+
+  return {
+    name: '1440p (2560x1440) + Large 128x128 / Stress 192x192 + Ready-Up & Hotbar Card',
+    backend: readyHud.backend,
+    corePx: core192.matches,
+    placedPx: core128.matches,
+    failures,
+  };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   let externalUrl = null;
@@ -2406,6 +2776,16 @@ async function main() {
         console.error(`   - ${f}`);
         totalFailures++;
       }
+    }
+
+    const wave52bResult = await runWave52bLargeAnd1440pScenario(cdp, url);
+    const wave52bStatus = wave52bResult.failures.length === 0 ? 'PASS' : 'FAIL';
+    console.log(
+      `[${wave52bStatus}] ${wave52bResult.name} | backend=${wave52bResult.backend} | core128Px=${wave52bResult.placedPx} | core192Px=${wave52bResult.corePx}`,
+    );
+    for (const f of wave52bResult.failures) {
+      console.error(`   - ${f}`);
+      totalFailures++;
     }
 
     if (consoleErrors.length > 0) {

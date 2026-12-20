@@ -37,7 +37,7 @@ export const OFF_SCREEN_COORD = -1_000_000 as const;
 
 export const CAMERA_THEME = {
   backgroundHex: '#0a0d12',
-  minZoom: 0.25,
+  minZoom: 0.16,
   maxZoom: 4.0,
   defaultZoom: 0.7,
   fitZoomMargin: 0.96,

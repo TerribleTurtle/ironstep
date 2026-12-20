@@ -3,6 +3,7 @@ import { AUDIO_ENGINE_CONFIG } from './game/audio/sfxConfig.ts';
 import { SoundEngine } from './game/audio/soundEngine.ts';
 import { isValidRoomId } from './game/net/protocol.ts';
 import { RoomClient } from './game/net/roomClient.ts';
+import type { TabBroadcastChannel } from './game/net/roomClient.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
 import type { CanvasToolMode, PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
@@ -10,6 +11,7 @@ import {
   inspectSwmrHeader,
 } from './game/sim/codec.ts';
 import {
+  MAP_LAYOUT_CANYON,
   MATCH_STATUS_ACTIVE,
   PRESET_STANDARD,
   SIM_VERSION,
@@ -25,6 +27,7 @@ import {
   getPresetConfig,
 } from './game/sim/config.ts';
 import type {
+  MapLayoutId,
   PlaceableBuildingId,
   SwarmCommand,
   SwarmHudTelemetry,
@@ -69,6 +72,17 @@ function writeStoredRoomToken(roomId: string, token: string): void {
     );
   } catch {
     // Ignore restricted sessionStorage cleanly
+  }
+}
+
+function createBrowserTabChannel(channelName: string): TabBroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') {
+    return null;
+  }
+  try {
+    return new BroadcastChannel(channelName);
+  } catch {
+    return null;
   }
 }
 
@@ -135,13 +149,22 @@ function isEditableKeyTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
   }
+  if (target instanceof HTMLInputElement) {
+    const t = target.type.toLowerCase();
+    if (
+      t === 'range' ||
+      t === 'checkbox' ||
+      t === 'radio' ||
+      t === 'button' ||
+      t === 'submit' ||
+      t === 'reset'
+    ) {
+      return false;
+    }
+    return true;
+  }
   const tag = target.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  );
+  return tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
 interface PfAudioProbe {
@@ -193,8 +216,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   root.appendChild(shell);
 
   let currentPresetId: number = PRESET_STANDARD;
+  let currentMapLayoutId: MapLayoutId = MAP_LAYOUT_CANYON;
   let currentSeed: number = APP_CONFIG.defaultSeed;
-  let currentConfig: SwarmSimConfig = getPresetConfig(currentPresetId);
+  let currentConfig: SwarmSimConfig = {
+    ...getPresetConfig(currentPresetId),
+    mapLayoutId: currentMapLayoutId,
+  };
 
   let latestHud: SwarmHudTelemetry = createInitialHudTelemetry(currentConfig);
   let latestRootHash = 0;
@@ -301,6 +328,13 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         }
         return;
       }
+      if (host.getTelemetry()?.clockMode === 'remote') {
+        hudRef?.showError(
+          roomClient.getState().lastError ??
+            'Co-op disconnected — Rejoin room or Return to Solo.',
+        );
+        return;
+      }
       const cmd =
         tool === 'place'
           ? createPlaceBuildingCmd(
@@ -312,11 +346,6 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
               buildingId,
             )
           : createRemoveBuildingCmd(0, 0, APP_CONFIG.localPlayerId, tileX, tileY);
-      if (tool === 'place' && soloReadyPending) {
-        soloReadyPending = false;
-        pausedByLegend = false;
-        host.setPaused(false);
-      }
       host.enqueue(cmd);
       soundEngine.play(tool === 'place' ? 'place' : 'erase');
     },
@@ -327,6 +356,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (roomClient.isConnected()) {
         const paused = host.getTelemetry()?.paused ?? false;
         roomClient.sendPause(!paused);
+        return;
+      }
+      if (host.getTelemetry()?.clockMode === 'remote') {
         return;
       }
       if (soloReadyPending) {
@@ -358,6 +390,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   const roomClient = new RoomClient(host, {
     readStoredToken: readStoredRoomToken,
     writeStoredToken: writeStoredRoomToken,
+    createTabChannel: createBrowserTabChannel,
     onPendingBlueprintsChange(blueprints) {
       renderer.setPendingBlueprints(blueprints);
     },
@@ -366,6 +399,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       pausedByLegend = false;
       currentSeed = seed >>> 0;
       currentPresetId = config.presetId;
+      currentMapLayoutId = config.mapLayoutId;
       currentConfig = config;
       latestHud = createInitialHudTelemetry(config);
       latestRootHash = 0;
@@ -375,6 +409,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       hudRef?.showError(null);
       hudRef?.setPlacementFeedback(null);
       hudRef?.resetMatchOverlay();
+      hudRef?.clearTimelineBookmarks();
       renderer.setSessionConfig(config);
     },
     onError(message) {
@@ -398,13 +433,18 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     presetId: number,
     seed: number,
     readyGate: boolean,
+    mapLayoutId: MapLayoutId = currentMapLayoutId,
   ): void => {
-    if (roomClient.isActiveOrConnecting()) {
+    if (roomClient.getState().phase !== 'disconnected') {
       roomClient.disconnect();
     }
     currentPresetId = presetId;
+    currentMapLayoutId = mapLayoutId;
     currentSeed = seed >>> 0;
-    currentConfig = getPresetConfig(presetId);
+    currentConfig = {
+      ...getPresetConfig(presetId),
+      mapLayoutId,
+    };
 
     latestHud = createInitialHudTelemetry(currentConfig);
     latestRootHash = 0;
@@ -417,6 +457,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     hud.showError(null);
     hud.setPlacementFeedback(null);
     hud.resetMatchOverlay();
+    hud.clearTimelineBookmarks();
     renderer.setSessionConfig(currentConfig);
     host.init(currentSeed, currentConfig, { clockMode: 'local', paused: readyGate });
   };
@@ -452,6 +493,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (roomClient.isConnected()) {
         const paused = host.getTelemetry()?.paused ?? false;
         roomClient.sendPause(!paused);
+        return;
+      }
+      if (host.getTelemetry()?.clockMode === 'remote') {
         return;
       }
       if (soloReadyPending) {
@@ -503,7 +547,10 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       renderer.setShakeEnabled(shakeEnabled);
     },
     onStepOnce() {
-      if (roomClient.isActiveOrConnecting()) {
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
         return;
       }
       if (soloReadyPending) {
@@ -514,31 +561,45 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     },
     onSelectPreset(presetId) {
       if (presetId !== currentPresetId) {
-        startSession(presetId, currentSeed, true);
+        startSession(presetId, currentSeed, true, currentMapLayoutId);
+      }
+    },
+    onSelectMapLayout(layoutId) {
+      if (layoutId !== currentMapLayoutId) {
+        startSession(currentPresetId, currentSeed, true, layoutId);
+      }
+    },
+    onSetSeed(seed) {
+      const normalized = (seed >>> 0) || 1;
+      if (normalized !== currentSeed) {
+        startSession(currentPresetId, normalized, true, currentMapLayoutId);
       }
     },
     onResetMap() {
-      startSession(currentPresetId, computeNextSeed(), true);
+      startSession(currentPresetId, computeNextSeed(), true, currentMapLayoutId);
     },
     onRestartMatch() {
       if (roomClient.isConnected()) {
-        roomClient.requestRewind(0, false);
+        roomClient.requestRewind(0, true);
         return;
       }
-      startSession(currentPresetId, currentSeed, false);
+      startSession(currentPresetId, currentSeed, false, currentMapLayoutId);
     },
     onNewSeedMatch() {
-      startSession(currentPresetId, computeNextSeed(), true);
+      startSession(currentPresetId, computeNextSeed(), true, currentMapLayoutId);
     },
     onRewindRetry(targetTick) {
       pendingSeekTick = null;
       soloReadyPending = false;
       pausedByLegend = false;
       if (roomClient.isConnected()) {
-        roomClient.requestRewind(targetTick, false);
+        roomClient.requestRewind(targetTick, true);
         return;
       }
-      host.branch(targetTick, false);
+      if (host.getTelemetry()?.clockMode === 'remote') {
+        return;
+      }
+      host.branch(targetTick, true);
     },
     onContinueSandbox() {
       if (roomClient.isConnected()) {
@@ -554,6 +615,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         roomClient.sendCommands(cmds);
         return;
       }
+      if (host.getTelemetry()?.clockMode === 'remote') {
+        return;
+      }
       if (soloReadyPending) {
         soloReadyPending = false;
         pausedByLegend = false;
@@ -565,6 +629,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (roomClient.isConnected()) {
         const slot = roomClient.getState().slot;
         roomClient.sendCommands([createClearUnitsCmd(0, 0, slot)]);
+        return;
+      }
+      if (host.getTelemetry()?.clockMode === 'remote') {
         return;
       }
       host.enqueue(createClearUnitsCmd(0, 0, APP_CONFIG.localPlayerId));
@@ -579,7 +646,10 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       renderer.centerOnCore();
     },
     onSeekTick(targetTick) {
-      if (roomClient.isActiveOrConnecting()) {
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
         pendingSeekTick = null;
         return;
       }
@@ -590,15 +660,21 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       soloReadyPending = false;
       pausedByLegend = false;
       if (roomClient.isConnected()) {
-        roomClient.requestRewind(targetTick, false);
+        roomClient.requestRewind(targetTick, true);
         return;
       }
-      host.branch(targetTick, false);
+      if (host.getTelemetry()?.clockMode === 'remote') {
+        return;
+      }
+      host.branch(targetTick, true);
     },
     onJumpLive() {
       pendingSeekTick = null;
       soloReadyPending = false;
       pausedByLegend = false;
+      if (host.getTelemetry()?.clockMode === 'remote') {
+        return;
+      }
       const maxTick = host.getTelemetry()?.maxRecordedTick ?? 0;
       host.seek(maxTick, false);
     },
@@ -629,6 +705,25 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     },
     onExportReplay() {
       hud.showError(null);
+      if (
+        roomClient.isConnected() ||
+        (host.getTelemetry()?.clockMode === 'remote' &&
+          roomClient.getState().roomId !== null)
+      ) {
+        void roomClient
+          .exportFullSwmrReplay()
+          .then((result) => {
+            downloadBinaryFile(
+              `pylonfall-replay-s${result.seed}-t${result.tick}.swmr`,
+              result.bytes,
+            );
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            hud.showError(msg);
+          });
+        return;
+      }
       void host
         .exportState({ includeCommands: true })
         .then((exported) => {
@@ -659,6 +754,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         }
 
         currentPresetId = replay.config.presetId;
+        currentMapLayoutId = replay.config.mapLayoutId;
         currentSeed = replay.seed >>> 0;
         currentConfig = replay.config;
         latestHud = createInitialHudTelemetry(currentConfig);
@@ -671,6 +767,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         soundEngine.resetSession();
         hud.setPlacementFeedback(null);
         hud.resetMatchOverlay();
+        hud.clearTimelineBookmarks();
+        hud.setTimelineOpen(true);
         renderer.setSessionConfig(currentConfig);
 
         host.init(currentSeed, currentConfig, {
@@ -737,9 +835,19 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (hud.isAnyPopoverOpen()) {
         return;
       }
+      if (hud.isHotbarCardVisible()) {
+        event.preventDefault();
+        hud.hideHotbarCard();
+        return;
+      }
       if (hud.isLegendDrawerOpen()) {
         event.preventDefault();
         hud.setLegendDrawerOpen(false);
+        return;
+      }
+      if (hud.isTimelineOpen()) {
+        event.preventDefault();
+        hud.setTimelineOpen(false);
         return;
       }
       if (hud.isDevDrawerOpen()) {
@@ -747,9 +855,14 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         hud.setDevDrawerOpen(false);
         return;
       }
+      const cancelled = renderer.cancelActiveInteraction();
       if (renderer.getTool() !== 'inspect') {
         event.preventDefault();
         renderer.setTool('inspect');
+        return;
+      }
+      if (cancelled) {
+        event.preventDefault();
         return;
       }
     }
@@ -845,6 +958,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       fps: fpsEma,
       backendName: renderer.getBackendName(),
       presetId: currentPresetId,
+      mapLayoutId: currentMapLayoutId,
       maxUnits: currentConfig.maxUnits,
       seed: currentSeed,
       activeTool: renderer.getTool(),

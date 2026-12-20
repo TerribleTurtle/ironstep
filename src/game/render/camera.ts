@@ -87,6 +87,31 @@ export function computeSafeFitCamera(
 }
 
 /**
+ * Pan the camera onto the world midpoint inside the HUD-safe playable rectangle
+ * while preserving the player's current zoom level.
+ */
+export function computeSafeCenterCamera(
+  worldWidth: number,
+  worldHeight: number,
+  insets: HudSafeInsets,
+  zoom: number,
+): CameraState {
+  const safeWorldW = Math.max(1, worldWidth);
+  const safeWorldH = Math.max(1, worldHeight);
+  const safeZoom = Math.max(1e-4, zoom);
+  const top = Math.max(0, insets.top);
+  const right = Math.max(0, insets.right);
+  const bottom = Math.max(0, insets.bottom);
+  const left = Math.max(0, insets.left);
+
+  return {
+    camX: safeWorldW * 0.5 + (right - left) / (2 * safeZoom),
+    camY: safeWorldH * 0.5 + (bottom - top) / (2 * safeZoom),
+    zoom: safeZoom,
+  };
+}
+
+/**
  * Compute PixiJS v8 worldContainer scale and position in logical stage space.
  * Note: In PixiJS v8, `app.screen.width/height` (and `app.renderer.width/height`)
  * are ALREADY in logical CSS units (`pixelWidth / resolution`), never physical pixels.

@@ -1,8 +1,9 @@
-import { Texture, TextureSource } from 'pixi.js';
+import { Sprite, Texture, TextureSource } from 'pixi.js';
 import { describe, expect, it } from 'vitest';
 import {
   clientToTile,
   clientToWorld,
+  computeSafeCenterCamera,
   computeSafeFitCamera,
   computeWorldContainerTransform,
   panCameraByClientDelta,
@@ -45,6 +46,7 @@ import {
   shouldShowPlacementFeedback,
   shouldUploadBuildingsNow,
   stepKeyboardReticleTile,
+  syncResizedDynamicTexture,
 } from './pixiRenderer.ts';
 import {
   BUILDING_THEMES,
@@ -590,5 +592,99 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(shouldReleasePointerHoverSuppression(true, true, 100, 100, 100.2, 100.1)).toBe(false);
     expect(shouldReleasePointerHoverSuppression(true, true, 100, 100, 101, 100)).toBe(true);
     expect(shouldReleasePointerHoverSuppression(true, true, 100, 100, 100, 102)).toBe(true);
+  });
+
+  it('resizes dynamic terrain/buildings textures symmetrically across 80x80 -> 128x128 -> 192x192 -> 80x80 without cropping', () => {
+    const source = new TextureSource({
+      width: 80 * TILE_PX,
+      height: 80 * TILE_PX,
+      resolution: 1,
+    });
+    const texture = new Texture({ source, dynamic: true });
+    const sprite = new Sprite(texture);
+
+    const sequence: readonly (readonly [number, number])[] = [
+      [80 * TILE_PX, 80 * TILE_PX],
+      [128 * TILE_PX, 128 * TILE_PX],
+      [192 * TILE_PX, 192 * TILE_PX],
+      [128 * TILE_PX, 128 * TILE_PX],
+      [80 * TILE_PX, 80 * TILE_PX],
+    ];
+
+    for (const [pxW, pxH] of sequence) {
+      syncResizedDynamicTexture(source, texture, pxW, pxH);
+      expect(source.width).toBe(pxW);
+      expect(source.height).toBe(pxH);
+      expect(texture.orig.width).toBe(pxW);
+      expect(texture.orig.height).toBe(pxH);
+      expect(texture.frame.x).toBe(0);
+      expect(texture.frame.y).toBe(0);
+      expect(texture.frame.width).toBe(pxW);
+      expect(texture.frame.height).toBe(pxH);
+      expect(texture.width).toBe(pxW);
+      expect(texture.height).toBe(pxH);
+      expect(sprite.width).toBe(pxW);
+      expect(sprite.height).toBe(pxH);
+      expect(texture.uvs.x0).toBeCloseTo(0, 6);
+      expect(texture.uvs.y0).toBeCloseTo(0, 6);
+      expect(texture.uvs.x2).toBeCloseTo(1, 6);
+      expect(texture.uvs.y2).toBeCloseTo(1, 6);
+    }
+
+    sprite.destroy();
+    texture.destroy(true);
+  });
+
+  it('preserves player zoom on manual Center (computeSafeCenterCamera) and fits 192x192 Stress maps with lowered minZoom', () => {
+    const worldW = 80 * TILE_PX;
+    const worldH = 80 * TILE_PX;
+    const insets: HudSafeInsets = { top: 64, right: 0, bottom: 112, left: 0 };
+
+    for (const playerZoom of [0.35, 1.45, 2.8]) {
+      const centered = computeSafeCenterCamera(worldW, worldH, insets, playerZoom);
+      expect(centered.zoom).toBe(playerZoom);
+
+      const metrics: ViewportMetrics = {
+        screenWidth: 1280,
+        screenHeight: 720,
+        rectLeft: 0,
+        rectTop: 0,
+        rectWidth: 1280,
+        rectHeight: 720,
+      };
+      const coreScreen = worldToClient(worldW * 0.5, worldH * 0.5, centered, metrics);
+      const safeCenterY = insets.top + (720 - insets.top - insets.bottom) * 0.5;
+      expect(coreScreen.clientX).toBeCloseTo(640, 5);
+      expect(coreScreen.clientY).toBeCloseTo(safeCenterY, 5);
+    }
+
+    // 192x192 Stress arena (3072x3072px) must fit cleanly inside 1280x720 HUD-safe rect using minZoom=0.16
+    expect(CAMERA_THEME.minZoom).toBeLessThanOrEqual(0.16);
+    const stressW = 192 * TILE_PX;
+    const stressH = 192 * TILE_PX;
+    const stressFit = computeSafeFitCamera(
+      stressW,
+      stressH,
+      1280,
+      720,
+      insets,
+      CAMERA_THEME.fitZoomMargin,
+      CAMERA_THEME.minZoom,
+      CAMERA_THEME.fitZoomMax,
+    );
+    expect(stressFit.zoom).toBeLessThan(0.25);
+    expect(stressFit.zoom).toBeGreaterThanOrEqual(CAMERA_THEME.minZoom);
+    const stressMetrics: ViewportMetrics = {
+      screenWidth: 1280,
+      screenHeight: 720,
+      rectLeft: 0,
+      rectTop: 0,
+      rectWidth: 1280,
+      rectHeight: 720,
+    };
+    const northEdge = worldToClient(stressW * 0.5, 0, stressFit, stressMetrics);
+    const southEdge = worldToClient(stressW * 0.5, stressH, stressFit, stressMetrics);
+    expect(northEdge.clientY).toBeGreaterThanOrEqual(insets.top);
+    expect(southEdge.clientY).toBeLessThanOrEqual(720 - insets.bottom);
   });
 });
