@@ -274,7 +274,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (roomClientRef?.notifySimError(message) === true) {
         return;
       }
-      hudRef?.showError(message);
+      hudRef?.showError(`Worker error: ${message}`);
     },
   });
 
@@ -641,6 +641,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       return;
     }
     if (event.code === 'Escape' && !hud.isMatchDialogOpen()) {
+      if (hud.isAnyPopoverOpen()) {
+        return;
+      }
       if (hud.isLegendDrawerOpen()) {
         event.preventDefault();
         hud.setLegendDrawerOpen(false);

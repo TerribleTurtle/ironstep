@@ -9,7 +9,7 @@ npm install
 npm run dev
 ```
 
-Open the local Vite URL in your browser to start a 5-minute solo defense match, or join a live lockstep co-op room via `?room=<room-code>` (or **Dev** -> **Join Co-op**).
+Open the local Vite URL in your browser to start a 5-minute solo defense match, or join a live lockstep co-op room via `?room=<room-code>` (or **Menu** -> **Join Co-op**).
 
 ### Verification & Build Gates
 
@@ -33,9 +33,9 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim 
 - **Shortcut reference:** Click **? Controls** on the build dock
 - **Pause / Play:** `Space`
 - **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
-- **Toggle camera shake:** Click **Shake** in the top bar (auto-disabled under `prefers-reduced-motion`)
+- **Game Menu:** Click **Menu** in the top rail for map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), **Retry Seed** / **New Seed**, **Join Co-op** / **Leave Co-op** room controls, **Export Replay** / **Import Replay** (`.swmr`), camera **Shake** toggle (auto-disabled under `prefers-reduced-motion`), and **Dev Tools** (urgent co-op **Approve Rewind** votes, disconnect **Safe-Spot** notices, and desync **Export Bug Bundle** alerts stay visible on the top rail even while the Menu is closed)
 - **Center camera on Core:** `C`
-- **Developer telemetry, co-op room controls, replays, sandbox spawners & rewind scrubber:** Press `` ` `` (Backquote) or click **Dev** to expand FPS/sim/hash metrics, **Join Co-op** / **Leave Co-op** room controls (with one-click **Approve Rewind** voting, disconnect **Safe-Spot** bookmarks, and **Export Bug Bundle** diagnostics), **Step +1**, map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms), and the timeline scrubber (**Branch Here** forks or proposes a room rewind, **Jump Live** returns to the latest tick, and **Export Replay** / **Import Replay** saves or loads compact `.swmr` binary replays)
+- **Developer telemetry, sandbox spawners & rewind scrubber:** Press `` ` `` (Backquote) or open **Menu** -> **Dev Tools** to expand renderer backend/FPS/sim/tick/branch/units/walls/hash metrics, **Step +1**, swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms), and the timeline scrubber (**Branch Here** forks or proposes a room rewind, **Jump Live** returns to the latest tick)
 - **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`) and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, or **Continue Sandbox**
 
 ## Architecture
@@ -77,9 +77,10 @@ src/
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
-│   └── DevHud.ts   # Accessible build hotbar, ? Controls popover, directional wave forecast HUD,
-│                   # hover inspector, Field Guide drawer, placement & relay alert badges,
-│                   # co-op & replay controls, Mute/Shake/Dev toggles, 7-metric scorecard
+│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, GRID Ready), live Player Menu
+│                   # popover, grouped INFRA/TURRETS/TOOLS Build Deck + Selected Blueprint Spec Strip,
+│                   # ? Controls popover, hover inspector, Field Guide drawer, placement/relay/co-op
+│                   # alerts, collapsible Dev telemetry drawer, and 7-metric scorecard
 └── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
@@ -112,4 +113,5 @@ src/
   - [x] `SWMR` binary replay export/import (`exportState` + Dev Drawer timeline controls), standalone single-chunk `dist/sim/v<semver>.js` headless ES archive builder (`--freeze` + Workers Static Assets & R2 immutable hosting), and deterministic Daily/Weekly `LeaderboardDO` competitive replay verifier (Wave 4.1)
 - [ ] **Milestone 5:** Tactical presentation, playtest polish & co-op ergonomics
   - [x] HUD-safe arena framing (`computeSafeFitCamera` + live chrome insets), static basalt backdrop, edge-only cliff bevels, world-scaled canvas Core HP rim bar, Wave 1 starter-ore rings, hover tile/building inspector, Field Guide, `? Controls` popover, and click-gated `"Tile Occupied"` feedback
-  - [ ] Tactical HUD hierarchy & player menu, solo pre-match Ready gate & non-colliding Field Guide, keyboard canvas reticle & accessibility polish, and co-op room sizing/challenge UI
+  - [x] Tactical top rail (promoted `CREDITS`/`WAVE`/`CORE`, `GRID Ready`), fluid `clamp()` scale (`>=12px`), live Player `Menu` popover with always-visible co-op alerts, grouped `INFRA`/`TURRETS`/`TOOLS` Build Deck with Selected Blueprint Spec Strip, and `44px` coarse touch targets
+  - [ ] Solo pre-match Ready gate & non-colliding Field Guide, keyboard canvas reticle & accessibility polish, and co-op room sizing/challenge UI

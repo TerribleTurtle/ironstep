@@ -532,7 +532,44 @@ async function readHud(cdp) {
         const val = m.querySelector('.pf-metric-value')?.textContent?.trim() ?? '';
         map[label] = val;
       }
-      const pills = Array.from(document.querySelectorAll('.pf-pill')).map(el => el.textContent?.trim() ?? '');
+      const backend = document.querySelector('.pf-backend-pill')?.textContent?.trim() ?? '';
+      const statePill = document.querySelector('.pf-state-pill');
+      const state = statePill?.textContent?.trim() ?? '';
+      const statePillVisible = statePill instanceof HTMLElement ? !statePill.hidden : false;
+      const topBar = document.querySelector('.pf-top-bar');
+      const matchState = topBar?.getAttribute('data-match-state') ?? '';
+      const matchRow = document.querySelector('.pf-match-row');
+      const primaryRailVisibleTexts = matchRow
+        ? Array.from(matchRow.querySelectorAll('span, button'))
+            .filter((el) => {
+              if (el.closest('#pf-player-menu')) return false;
+              if (el instanceof HTMLElement && el.hidden) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            })
+            .map((el) => (el.textContent ?? '').trim())
+        : [];
+      const menuPopover = document.getElementById('pf-player-menu');
+      let menuOpen = false;
+      if (menuPopover) {
+        try {
+          menuOpen = menuPopover.matches(':popover-open');
+        } catch {
+          menuOpen = menuPopover.classList.contains(':popover-open');
+        }
+      }
+      const menuSeed = document.querySelector('.pf-menu-seed')?.textContent?.trim() ?? '';
+      const menuButtons = menuPopover
+        ? Array.from(menuPopover.querySelectorAll('button')).map((b) => (b.textContent ?? '').trim())
+        : [];
+      const deckGroups = Array.from(document.querySelectorAll('.pf-hotbar-group-label')).map(
+        (el) => (el.textContent ?? '').trim(),
+      );
+      const blueprintSpecName =
+        document.querySelector('.pf-blueprint-name')?.textContent?.trim() ?? '';
+      const blueprintSpecText =
+        document.querySelector('.pf-blueprint-specs')?.textContent?.trim() ?? '';
+      const h1Count = document.querySelectorAll('h1').length;
       const errEl = document.querySelector('.pf-error-banner');
       const errVisible = errEl?.getAttribute('data-visible') === 'true';
       const errText = errVisible ? (errEl?.textContent?.trim() ?? '') : '';
@@ -589,13 +626,23 @@ async function readHud(cdp) {
       });
       const pauseHasAriaPressed = pauseBtn ? pauseBtn.hasAttribute('aria-pressed') : false;
       return {
-        backend: pills[0] ?? '',
-        state: pills[1] ?? '',
+        backend,
+        state,
+        statePillVisible,
+        matchState,
+        primaryRailVisibleTexts,
+        menuOpen,
+        menuSeed,
+        menuButtons,
+        deckGroups,
+        blueprintSpecName,
+        blueprintSpecText,
+        h1Count,
         tick: Number.parseInt(map['TICK'] ?? '0', 10) || 0,
         branch: map['BRANCH'] ?? '',
         units: map['UNITS'] ?? '',
         credits: Number.parseInt((map['CREDITS'] ?? '0').split(' ')[0], 10) || 0,
-        power: map['POWER'] ?? '',
+        grid: map['GRID'] ?? '',
         walls: Number.parseInt((map['WALLS'] ?? '0').split(' ')[0], 10) || 0,
         kills: Number.parseInt((map['KILLS'] ?? '0').split(' ')[0], 10) || 0,
         fps: Number.parseInt(map['FPS'] ?? '0', 10) || 0,
@@ -628,11 +675,23 @@ async function readHud(cdp) {
   );
 }
 
+async function setMenuPopover(cdp, wantOpen) {
+  const hud = await readHud(cdp);
+  if (hud.menuOpen !== wantOpen) {
+    await clickSelectorTrusted(cdp, 'button.pf-menu-toggle');
+    await waitFrames(cdp, 2);
+  }
+}
+
 async function setDevDrawer(cdp, wantOpen) {
   const hud = await readHud(cdp);
   if (hud.devDrawerOpen !== wantOpen) {
-    await clickButtonByPrefix(cdp, 'Dev');
+    await setMenuPopover(cdp, true);
+    await clickSelectorTrusted(cdp, 'button.pf-dev-toggle');
     await waitFrames(cdp, 2);
+    if (!wantOpen) {
+      await setMenuPopover(cdp, false);
+    }
   }
 }
 
@@ -645,7 +704,8 @@ async function waitForSimReady(cdp, minTick = 4) {
       hud.backend !== 'INIT' &&
       hud.backend !== '' &&
       hud.credits > 0 &&
-      hud.units !== '—' &&
+      hud.grid !== '' &&
+      hud.grid !== '—' &&
       devReady
     ) {
       await waitFrames(cdp, 4);
@@ -715,11 +775,15 @@ async function clickSelectorTrusted(cdp, selector) {
   await mouseClick(cdp, rect.x, rect.y, 'left');
 }
 
-async function clickButtonByPrefix(cdp, prefix) {
+async function clickButtonByPrefix(cdp, prefix, scopeSelector = '') {
   const clicked = await evalJs(
     cdp,
     `(() => {
-      const btn = Array.from(document.querySelectorAll('button')).find(
+      const root = ${JSON.stringify(scopeSelector)}
+        ? document.querySelector(${JSON.stringify(scopeSelector)})
+        : document;
+      if (!root) return false;
+      const btn = Array.from(root.querySelectorAll('button')).find(
         b => (b.textContent ?? '').trim().startsWith(${JSON.stringify(prefix)})
       );
       if (!btn) return false;
@@ -728,13 +792,15 @@ async function clickButtonByPrefix(cdp, prefix) {
     })()`,
   );
   if (!clicked) {
-    throw new Error(`HUD button starting with "${prefix}" not found`);
+    throw new Error(
+      `HUD button starting with "${prefix}" not found${scopeSelector ? ` in "${scopeSelector}"` : ''}`,
+    );
   }
 }
 
 async function ensurePaused(cdp) {
   const hud = await readHud(cdp);
-  if (hud.state === 'LIVE') {
+  if (hud.matchState === 'live' || hud.state === 'LIVE') {
     await clickButtonByPrefix(cdp, 'Pause');
     await waitFrames(cdp, 3);
   }
@@ -963,6 +1029,34 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     'Expected exactly one <main> landmark in document',
   );
   check(
+    initialHud.h1Count === 1,
+    `Expected exactly one <h1> heading in document, found ${initialHud.h1Count}`,
+  );
+  check(
+    initialHud.grid === 'Ready',
+    `Expected idle GRID metric to read "Ready", got "${initialHud.grid}"`,
+  );
+  check(
+    !initialHud.statePillVisible && initialHud.matchState === 'live',
+    `Expected LIVE state pill stripped from primary rail while live (visible=${initialHud.statePillVisible}, matchState="${initialHud.matchState}")`,
+  );
+  const forbiddenPrimaryTokens = ['WebGPU', 'WebGL2', 'LIVE', 'UNITS', 'Shake', 'Dev'];
+  const leakedPrimary = initialHud.primaryRailVisibleTexts.filter((t) =>
+    forbiddenPrimaryTokens.some((tok) => t === tok || t.startsWith(`${tok} `)),
+  );
+  check(
+    leakedPrimary.length === 0,
+    `Expected WebGPU/LIVE/UNITS/Shake/Dev stripped from primary top rail, found ${JSON.stringify(leakedPrimary)}`,
+  );
+  check(
+    JSON.stringify(initialHud.deckGroups) === JSON.stringify(['INFRA', 'TURRETS', 'TOOLS']),
+    `Expected Build Deck group headers ["INFRA","TURRETS","TOOLS"], got ${JSON.stringify(initialHud.deckGroups)}`,
+  );
+  check(
+    initialHud.blueprintSpecName === '1: Wall' && initialHud.blueprintSpecText.includes('HP'),
+    `Expected Selected Blueprint Spec Strip initialized to "1: Wall", got name="${initialHud.blueprintSpecName}" specs="${initialHud.blueprintSpecText}"`,
+  );
+  check(
     !initialHud.pauseHasAriaPressed,
     'Expected dynamic Pause/Play button not to combine changing label with aria-pressed',
   );
@@ -971,21 +1065,32 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected default Mute=false & Shake=true toggles on startup, got mute=${initialHud.mutePressed} shake=${initialHud.shakePressed}`,
   );
 
-  // 1c. Verify Mute (M hotkey + button + localStorage), Shake toggle & Web Audio digital signal probe
+  // 1c. Verify live Player Menu popover (decoupled from Dev Drawer), Shake toggle & Web Audio digital signal probe
+  await setMenuPopover(cdp, true);
+  const menuOpenHud = await readHud(cdp);
+  check(
+    menuOpenHud.menuOpen &&
+      !menuOpenHud.devDrawerOpen &&
+      /^Seed\s+\d+$/.test(menuOpenHud.menuSeed) &&
+      menuOpenHud.menuButtons.includes('Retry Seed') &&
+      menuOpenHud.menuButtons.includes('New Seed'),
+    `Expected live Player Menu popover open & populated while Dev Drawer closed (open=${menuOpenHud.menuOpen}, devOpen=${menuOpenHud.devDrawerOpen}, seed="${menuOpenHud.menuSeed}", btns=${JSON.stringify(menuOpenHud.menuButtons)})`,
+  );
   await clickSelectorTrusted(cdp, 'button.pf-btn-shake');
   await waitFrames(cdp, 2);
   const shakeOffHud = await readHud(cdp);
   check(
     !shakeOffHud.shakePressed,
-    'Expected Shake button aria-pressed="false" after clicking Shake toggle',
+    'Expected Shake button aria-pressed="false" after clicking Shake toggle in Menu',
   );
   await clickSelectorTrusted(cdp, 'button.pf-btn-shake');
   await waitFrames(cdp, 2);
   const shakeOnHud = await readHud(cdp);
   check(
     shakeOnHud.shakePressed,
-    'Expected Shake button aria-pressed="true" after re-enabling Shake toggle',
+    'Expected Shake button aria-pressed="true" after re-enabling Shake toggle in Menu',
   );
+  await setMenuPopover(cdp, false);
 
   // Probe digital audio signal after real user gesture (clicking Shake above unlocked AudioContext)
   const audioProbe = await evalJs(
@@ -1065,23 +1170,22 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected unmuting via Mute button to restore audio peak > 0.001 [dpr=${dpr}], got pressed=${unmutedHud.mutePressed} check=${JSON.stringify(unmutedCheck)}`,
   );
 
-  await clickButtonByPrefix(cdp, 'Dev');
-  await waitFrames(cdp, 2);
+  await setDevDrawer(cdp, true);
   const devOpenHud = await waitForDevTick(cdp, 6);
   check(
-    devOpenHud.devDrawerOpen && devOpenHud.devDrawerHeight > 40,
-    `Expected Dev telemetry drawer visible after clicking Dev toggle (open=${devOpenHud.devDrawerOpen}, h=${devOpenHud.devDrawerHeight})`,
+    devOpenHud.devDrawerOpen && devOpenHud.devDrawerHeight > 40 && !devOpenHud.menuOpen,
+    `Expected Dev telemetry drawer visible after clicking Dev toggle in Menu (open=${devOpenHud.devDrawerOpen}, h=${devOpenHud.devDrawerHeight}, menuOpen=${devOpenHud.menuOpen})`,
   );
-  await clickButtonByPrefix(cdp, 'Dev');
-  await waitFrames(cdp, 2);
+  await setDevDrawer(cdp, false);
   const devClosedHud = await readHud(cdp);
   check(
     !devClosedHud.devDrawerOpen && devClosedHud.devDrawerHeight === 0,
-    `Expected Dev telemetry drawer collapsed after second Dev click (open=${devClosedHud.devDrawerOpen}, h=${devClosedHud.devDrawerHeight})`,
+    `Expected Dev telemetry drawer collapsed after second Dev toggle (open=${devClosedHud.devDrawerOpen}, h=${devClosedHud.devDrawerHeight})`,
   );
 
-  // 2. Spawn a mixed 1k sandbox wave and verify all 3 distinct enemy archetypes render on canvas
-  await clickButtonByPrefix(cdp, '+1k');
+  // 2. Spawn a mixed 1k sandbox wave (polling UNITS in Dev Drawer) and verify all 3 distinct enemy archetypes render
+  await setDevDrawer(cdp, true);
+  await clickButtonByPrefix(cdp, '+1k', '#pf-dev-drawer');
   const spawnWaitDeadline = Date.now() + 5000;
   while (Date.now() < spawnWaitDeadline) {
     const h = await readHud(cdp);
@@ -1089,6 +1193,7 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     if (activeCount >= 500) break;
     await new Promise((r) => setTimeout(r, 60));
   }
+  await setDevDrawer(cdp, false);
   await waitFrames(cdp, 4);
   const swarmPng = await capturePng(cdp);
   const unitPx = countPixelsInBoxCss(
@@ -1285,6 +1390,11 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   });
   await waitFrames(cdp, 3);
   const validPowerHoverHud = await readHud(cdp);
+  check(
+    validPowerHoverHud.blueprintSpecName === '4: Pulse' &&
+      validPowerHoverHud.blueprintSpecText.includes('DMG'),
+    `Expected Selected Blueprint Spec Strip to update to "4: Pulse" turret specs, got name="${validPowerHoverHud.blueprintSpecName}" specs="${validPowerHoverHud.blueprintSpecText}"`,
+  );
   const previewPng = await capturePng(cdp);
   const midLinkX = Math.round((safeFrame.coreX + poweredTarget.x) * 0.5);
   const midLinkY = Math.round((safeFrame.coreY + poweredTarget.y) * 0.5);
@@ -1380,8 +1490,8 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       isPylonIndigo,
     );
     check(
-      pylonHud.power.startsWith('1/1'),
-      `Expected POWER HUD "1/1" after placing Relay Pylon near Core, got "${pylonHud.power}"`,
+      pylonHud.grid.startsWith('1/1'),
+      `Expected GRID HUD "1/1" after placing Relay Pylon near Core, got "${pylonHud.grid}"`,
     );
     check(
       pylonPx.matches >= 4,
@@ -1393,8 +1503,8 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     await stepTicks(cdp, 2);
     const afterPylonEraseHud = await readHud(cdp);
     check(
-      afterPylonEraseHud.power.startsWith('0/0'),
-      `Expected POWER HUD "0/0" after erasing Relay Pylon, got "${afterPylonEraseHud.power}"`,
+      afterPylonEraseHud.grid === 'Ready',
+      `Expected GRID HUD "Ready" after erasing Relay Pylon, got "${afterPylonEraseHud.grid}"`,
     );
     await clickButtonByPrefix(cdp, '1: Wall');
 
@@ -1726,32 +1836,33 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
 
       const originalSeed = defeatHud.dialogStats['Map Seed'] ?? '';
 
-      // Click Retry Same Seed -> closes modal, restarts Wave 1 LIVE with the exact same seed
-      await clickButtonByPrefix(cdp, 'Retry Same Seed');
+      // Click Retry Same Seed inside <dialog> -> closes modal, restarts Wave 1 LIVE with the exact same seed
+      await clickButtonByPrefix(cdp, 'Retry Same Seed', 'dialog.pf-match-dialog');
       await waitForSimReady(cdp, 2);
       await setDevDrawer(cdp, true);
       const restartedHud = await readHud(cdp);
       await setDevDrawer(cdp, false);
       check(
         !restartedHud.dialogOpen &&
-          restartedHud.state === 'LIVE' &&
+          restartedHud.matchState === 'live' &&
           restartedHud.waveBadge.includes('WAVE 1/5'),
-        `Expected Retry Same Seed to close Defeat dialog and restart Wave 1 LIVE (open=${restartedHud.dialogOpen}, state="${restartedHud.state}", wave="${restartedHud.waveBadge}")`,
+        `Expected Retry Same Seed to close Defeat dialog and restart Wave 1 LIVE (open=${restartedHud.dialogOpen}, matchState="${restartedHud.matchState}", wave="${restartedHud.waveBadge}")`,
       );
       check(
         originalSeed.length > 0 && restartedHud.devSeed === originalSeed,
         `Expected Retry Same Seed to preserve seed "${originalSeed}", got "${restartedHud.devSeed}"`,
       );
 
-      // Verify New Seed action changes seed cleanly
-      await setDevDrawer(cdp, true);
-      await clickButtonByPrefix(cdp, 'New Seed');
+      // Verify New Seed action in Player Menu changes seed cleanly
+      await setMenuPopover(cdp, true);
+      await clickButtonByPrefix(cdp, 'New Seed', '#pf-player-menu');
       await waitForSimReady(cdp, 2);
+      await setDevDrawer(cdp, true);
       const newSeedHud = await readHud(cdp);
       await setDevDrawer(cdp, false);
       check(
         newSeedHud.devSeed.length > 0 && newSeedHud.devSeed !== originalSeed,
-        `Expected New Seed to generate a fresh seed differing from "${originalSeed}", got "${newSeedHud.devSeed}"`,
+        `Expected Menu New Seed to generate a fresh seed differing from "${originalSeed}", got "${newSeedHud.devSeed}"`,
       );
 
       // Verify JSHeapUsedSize does not regress unboundedly across full match restart cycles

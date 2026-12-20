@@ -1,4 +1,5 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
+import { SIM_TICK_HZ } from '../engine/sim/types.ts';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
@@ -9,6 +10,9 @@ import { JUICE_THEME } from '../game/render/theme.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
+  BUILDING_EXTRACTOR,
+  BUILDING_PYLON,
+  BUILDING_WALL,
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
@@ -52,6 +56,7 @@ const HUD_CONFIG = {
   rewindRetryOffsetTicks: MATCH_CONFIG.rewindRetryOffsetTicks,
   progressScalePct: 100,
   coreCriticalPct: 35,
+  tenthsScale: 10,
 } as const;
 
 export interface DevHudCallbacks {
@@ -147,8 +152,14 @@ function setDataIfChanged(el: HTMLElement, key: string, next: string): void {
   }
 }
 
-function createMetric(label: string): { root: HTMLSpanElement; value: HTMLSpanElement } {
-  const root = createEl('span', 'pf-metric');
+function createMetric(
+  label: string,
+  extraClass?: string,
+): { root: HTMLSpanElement; value: HTMLSpanElement } {
+  const root = createEl(
+    'span',
+    extraClass !== undefined ? `pf-metric ${extraClass}` : 'pf-metric',
+  );
   const labelEl = createEl('span', 'pf-metric-label', label);
   const value = createEl('span', 'pf-metric-value', '—');
   root.append(labelEl, value);
@@ -181,6 +192,79 @@ function createStatPair(label: string): {
   const dd = createEl('dd', 'pf-match-stat-value', '—');
   row.append(dt, dd);
   return { row, value: dd };
+}
+
+function formatShotsPerSec(fireIntervalTicks: number): string {
+  if (fireIntervalTicks <= 0) return '0.0/s';
+  const tenths = Math.trunc(
+    (SIM_TICK_HZ * HUD_CONFIG.tenthsScale + Math.trunc(fireIntervalTicks / 2)) /
+      fireIntervalTicks,
+  );
+  const whole = Math.trunc(tenths / HUD_CONFIG.tenthsScale);
+  const frac = Math.abs(tenths % HUD_CONFIG.tenthsScale);
+  return `${whole}.${frac}/s`;
+}
+
+function formatBlueprintSpecs(buildingId: PlaceableBuildingId): string {
+  const def = BUILDING_DEFS[buildingId];
+  if (buildingId === BUILDING_WALL) {
+    return `HP ${def.maxHp} · Refund +${def.refundCredits} cr`;
+  }
+  if (buildingId === BUILDING_PYLON) {
+    return `Relay ${def.relayRangeTiles}t · HP ${def.maxHp} · Refund +${def.refundCredits} cr`;
+  }
+  if (buildingId === BUILDING_EXTRACTOR) {
+    return `+${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/+${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec} cr/s · Unlimited Ore · Needs Power`;
+  }
+  const turretDef = getTurretDef(buildingId);
+  if (turretDef !== null) {
+    const parts = [
+      `DMG ${turretDef.damage}`,
+      formatShotsPerSec(turretDef.fireIntervalTicks),
+      `Rng ${turretDef.rangeTiles}t`,
+    ];
+    if (turretDef.armorPierce > 0) {
+      parts.push(`AP ${turretDef.armorPierce}`);
+    }
+    if (turretDef.splashRadiusQ10 > 0) {
+      parts.push(`Splash ${turretDef.splashMaxTargets}`);
+    }
+    if (turretDef.chainCount > 0) {
+      parts.push(`Chain ${turretDef.chainCount + 1} Slow`);
+    }
+    return parts.join(' · ');
+  }
+  return `HP ${def.maxHp} · Refund +${def.refundCredits} cr`;
+}
+
+function isPopoverCurrentlyOpen(el: HTMLElement): boolean {
+  try {
+    return el.matches(':popover-open');
+  } catch {
+    return el.classList.contains(':popover-open');
+  }
+}
+
+function hidePopoverSafe(el: HTMLElement): void {
+  if (!isPopoverCurrentlyOpen(el)) return;
+  if (typeof el.hidePopover === 'function') {
+    try {
+      el.hidePopover();
+    } catch {
+      // Ignore if already closed in top layer
+    }
+  }
+}
+
+function showPopoverSafe(el: HTMLElement): void {
+  if (isPopoverCurrentlyOpen(el)) return;
+  if (typeof el.showPopover === 'function') {
+    try {
+      el.showPopover();
+    } catch {
+      // Ignore if detached or unsupported
+    }
+  }
 }
 
 /**
@@ -246,11 +330,13 @@ function installToolbarFocusFallback(
 }
 
 /**
- * Accessible Pylon Fall gameplay HUD + toggleable Developer Telemetry drawer:
- * - Compact top match bar (wave phase, live 5:00 timer & countdown, credits, core, power, kills, units)
- * - Toggleable Dev drawer (FPS, sim-ms, tick, branch, walls, hash, sandbox spawners, rewind scrubber)
- * - Accessible bottom Build Hotbar (`role="toolbar"` with infrastructure, turret, and tool groups)
- * - Native `<dialog>` Victory / Defeat modal overlay with Play Again, Rewind 15s & Retry, and Continue Sandbox
+ * Authored Pylon Fall tactical HUD, live Player Menu popover, Field Guide,
+ * Hover Inspector, and collapsible Developer Telemetry drawer:
+ * - Streamlined tactical top rail (promoted Wave/Clock/Forecast, Credits, Core, Grid, Kills)
+ * - Live Player Menu popover (Co-op, Preset, Retry Seed, New Seed, Replays, Shake, Dev)
+ * - Always-visible co-op rewind vote & desync/Safe-Spot notices outside the closed Menu
+ * - Grouped Build Deck (`INFRA` / `TURRETS` / `TOOLS`) with Selected Blueprint Spec Strip
+ * - Native `<dialog>` Victory / Defeat scorecard modal
  */
 export class DevHud {
   private readonly hostElement: HTMLElement;
@@ -269,14 +355,30 @@ export class DevHud {
   private readonly relayAlertBanner: HTMLDivElement;
   private readonly errorBanner: HTMLDivElement;
 
+  private readonly coopAlertBar: HTMLDivElement;
+  private readonly coopAlertText: HTMLSpanElement;
+  private readonly topSafeSpotBtn: HTMLButtonElement;
+  private readonly topBugBundleBtn: HTMLButtonElement;
+
   private readonly muteBtn: HTMLButtonElement;
   private readonly shakeBtn: HTMLButtonElement;
   private readonly legendToggleBtn: HTMLButtonElement;
+  private readonly menuToggleBtn: HTMLButtonElement;
+  private readonly menuPopover: HTMLDivElement;
+  private readonly menuSeedVal: HTMLSpanElement;
+  private readonly menuRetrySeedBtn: HTMLButtonElement;
   private readonly devToggleBtn: HTMLButtonElement;
   private readonly topApproveRewindBtn: HTMLButtonElement;
   private readonly devDrawer: HTMLElement;
   private readonly legendDrawer: HTMLElement;
   private readonly legendCloseBtn: HTMLButtonElement;
+  private readonly controlsPopover: HTMLDivElement;
+
+  private readonly blueprintIconSlot: HTMLSpanElement;
+  private readonly blueprintNameEl: HTMLSpanElement;
+  private readonly blueprintCostEl: HTMLSpanElement;
+  private readonly blueprintSpecsEl: HTMLSpanElement;
+  private readonly blueprintSummaryEl: HTMLSpanElement;
 
   private readonly inspectorCard: HTMLElement;
   private readonly inspectorIconSlot: HTMLSpanElement;
@@ -297,7 +399,7 @@ export class DevHud {
   private readonly branchVal: HTMLSpanElement;
   private readonly unitsVal: HTMLSpanElement;
   private readonly creditsVal: HTMLSpanElement;
-  private readonly powerVal: HTMLSpanElement;
+  private readonly gridVal: HTMLSpanElement;
   private readonly coreVal: HTMLSpanElement;
   private readonly wallsVal: HTMLSpanElement;
   private readonly killsVal: HTMLSpanElement;
@@ -356,6 +458,7 @@ export class DevHud {
   private pendingRemoteScrubTick: number | null = null;
   private devDrawerOpen = false;
   private legendDrawerOpen = false;
+  private menuPopoverOpen = false;
   private lastKnownTick = 0;
   private lastKnownMinTick = 0;
   private lastKnownMaxTick = 0;
@@ -382,21 +485,22 @@ export class DevHud {
 
     this.layer = createEl('div', 'pf-hud-layer');
 
-    // --- Top stack: compact gameplay HUD bar + collapsible Dev telemetry drawer ---
+    // --- Top stack: streamlined tactical rail + collapsible Dev drawer ---
     const topStack = createEl('div', 'pf-top-stack');
 
-    const topBar = createEl('section', 'pf-panel pf-top-bar');
+    const topBar = createEl('header', 'pf-panel pf-tactical-rail pf-top-bar');
     topBar.setAttribute('aria-label', 'Match status and resources');
+    topBar.dataset['matchState'] = 'live';
     this.topBar = topBar;
 
     const primaryRow = createEl('div', 'pf-row pf-match-row');
 
-    const identityGroup = createEl('div', 'pf-row pf-identity-group');
-    const brand = createEl('span', 'pf-brand', 'PYLON FALL');
-    this.backendPill = createEl('span', 'pf-pill', 'INIT');
-    this.statePill = createEl('span', 'pf-pill', 'LIVE');
+    const identityGroup = createEl('div', 'pf-identity-group');
+    const brand = createEl('h1', 'pf-brand', 'PYLON FALL');
+    this.statePill = createEl('span', 'pf-pill pf-state-pill', 'LIVE');
     this.statePill.dataset['state'] = 'live';
-    identityGroup.append(brand, this.backendPill, this.statePill);
+    this.statePill.hidden = true;
+    identityGroup.append(brand, this.statePill);
 
     const waveCluster = createEl('div', 'pf-wave-cluster');
     const waveHeader = createEl('div', 'pf-wave-header');
@@ -425,38 +529,182 @@ export class DevHud {
     waveCluster.append(waveHeader, waveProgress);
 
     const primaryMetrics = createEl('div', 'pf-metrics pf-primary-metrics');
-    const creditsM = createMetric('CREDITS');
-    const coreM = createMetric('CORE');
-    const powerM = createMetric('POWER');
-    const killsM = createMetric('KILLS');
-    const unitsM = createMetric('UNITS');
+    const creditsM = createMetric('CREDITS', 'pf-metric-credits');
+    const coreM = createMetric('CORE', 'pf-metric-core');
+    const gridM = createMetric('GRID', 'pf-metric-grid');
+    const killsM = createMetric('KILLS', 'pf-metric-kills');
 
     this.creditsVal = creditsM.value;
     this.coreVal = coreM.value;
-    this.powerVal = powerM.value;
+    this.gridVal = gridM.value;
+    this.gridVal.textContent = 'Ready';
+    this.gridVal.dataset['tone'] = 'ok';
     this.killsVal = killsM.value;
-    this.unitsVal = unitsM.value;
 
     primaryMetrics.append(
       creditsM.root,
       coreM.root,
-      powerM.root,
+      gridM.root,
       killsM.root,
-      unitsM.root,
     );
 
     const topActions = createEl('div', 'pf-btn-group pf-top-actions');
+    this.topApproveRewindBtn = createButton(
+      'Approve Rewind',
+      'pf-btn-warn',
+      'Approve teammate rewind vote',
+    );
+    this.topApproveRewindBtn.hidden = true;
+
     this.pauseBtn = createButton('Pause', 'pf-btn-accent pf-pause-btn', 'Pause / Resume (Space)');
     this.legendToggleBtn = createButton(
       'Legend',
       'pf-legend-toggle',
       'Toggle field guide for ore nodes, terrain, enemies & power states (L)',
     );
-    this.legendToggleBtn.prepend(createToolIconSvg('legend', 14));
+    this.legendToggleBtn.prepend(createToolIconSvg('legend', 15));
     this.legendToggleBtn.setAttribute('aria-expanded', 'false');
     this.legendToggleBtn.setAttribute('aria-controls', 'pf-legend-drawer');
+
     this.muteBtn = createButton('Mute', 'pf-btn-mute', 'Toggle procedural audio mute (M)');
     this.muteBtn.setAttribute('aria-pressed', 'false');
+
+    this.menuToggleBtn = createButton(
+      'Menu',
+      'pf-menu-toggle',
+      'Open game menu: Co-op, arena presets, seed restart, replays, shake & developer tools',
+    );
+    this.menuToggleBtn.id = 'pf-menu-trigger';
+    this.menuToggleBtn.setAttribute('popovertarget', 'pf-player-menu');
+    this.menuToggleBtn.setAttribute('aria-expanded', 'false');
+    this.menuToggleBtn.setAttribute('aria-controls', 'pf-player-menu');
+
+    // --- Live Player Menu Popover (placed immediately after trigger; decoupled from Dev Drawer) ---
+    this.menuPopover = createEl('div', 'pf-panel pf-menu-popover');
+    this.menuPopover.id = 'pf-player-menu';
+    this.menuPopover.setAttribute('popover', 'auto');
+    this.menuPopover.setAttribute('aria-labelledby', 'pf-menu-title');
+
+    const menuHeader = createEl('div', 'pf-menu-header');
+    const menuTitleGroup = createEl('div', 'pf-menu-title-group');
+    const menuTitle = createEl('h2', 'pf-menu-title', 'Game Menu');
+    menuTitle.id = 'pf-menu-title';
+    this.menuSeedVal = createEl('span', 'pf-menu-seed', 'Seed —');
+    menuTitleGroup.append(menuTitle, this.menuSeedVal);
+    const menuCloseBtn = createButton('Close', 'pf-btn-sm', 'Close game menu (Esc)');
+    menuCloseBtn.setAttribute('popovertarget', 'pf-player-menu');
+    menuCloseBtn.setAttribute('popovertargetaction', 'hide');
+    menuHeader.append(menuTitleGroup, menuCloseBtn);
+
+    // Menu Section 1: Match & Arena Presets
+    const menuMatchSec = createEl('div', 'pf-menu-section');
+    menuMatchSec.appendChild(createEl('h3', 'pf-menu-section-title', 'Match & Arena'));
+    const presetGroup = createEl('div', 'pf-menu-presets');
+    presetGroup.setAttribute('role', 'group');
+    presetGroup.setAttribute('aria-label', 'Arena size presets');
+    const presetButtons: Array<{
+      readonly id: PresetId;
+      readonly btn: HTMLButtonElement;
+    }> = [];
+    for (let i = 0; i < PRESET_DISPLAY_ORDER.length; i++) {
+      const presetId = PRESET_DISPLAY_ORDER[i];
+      if (presetId === undefined) continue;
+      const presetDef = PRESET_DEFS[presetId];
+      const btn = createButton(presetDef.label, undefined, presetDef.title);
+      btn.setAttribute('aria-pressed', 'false');
+      presetGroup.appendChild(btn);
+      presetButtons.push({ id: presetId, btn });
+    }
+    this.presetButtons = presetButtons;
+
+    const matchActionsRow = createEl('div', 'pf-menu-btn-grid');
+    this.menuRetrySeedBtn = createButton(
+      'Retry Seed',
+      'pf-btn-accent',
+      'Restart the current canyon seed from 0:00',
+    );
+    this.resetBtn = createButton(
+      'New Seed',
+      undefined,
+      'Generate a fresh deterministic canyon seed',
+    );
+    matchActionsRow.append(this.menuRetrySeedBtn, this.resetBtn);
+    menuMatchSec.append(presetGroup, matchActionsRow);
+
+    // Menu Section 2: Co-op Room
+    const menuCoopSec = createEl('div', 'pf-menu-section');
+    menuCoopSec.appendChild(createEl('h3', 'pf-menu-section-title', 'Co-op Room'));
+    const coopLabel = createEl('label', 'pf-coop-label', 'Room ID');
+    coopLabel.htmlFor = 'pf-coop-room-input';
+    const coopFormRow = createEl('div', 'pf-coop-form-row');
+    this.coopRoomInput = createEl('input', 'pf-coop-input');
+    this.coopRoomInput.id = 'pf-coop-room-input';
+    this.coopRoomInput.name = 'coopRoom';
+    this.coopRoomInput.type = 'text';
+    this.coopRoomInput.value = 'canyon-1';
+    this.coopRoomInput.maxLength = 32;
+    this.coopRoomInput.autocomplete = 'off';
+    this.coopRoomInput.spellcheck = false;
+
+    this.coopConnectBtn = createButton(
+      'Join Co-op',
+      'pf-btn-accent',
+      'Connect or disconnect from a Cloudflare Durable Object Co-op Relay Room',
+    );
+    coopFormRow.append(this.coopRoomInput, this.coopConnectBtn);
+
+    this.coopStatusReadout = createEl('span', 'pf-coop-status', 'Offline · Solo 20Hz Clock');
+
+    const coopActionsRow = createEl('div', 'pf-btn-group');
+    this.coopApproveRewindBtn = createButton(
+      'Approve Rewind',
+      'pf-btn-warn',
+      'Vote to approve peer rewind proposal',
+    );
+    this.coopApproveRewindBtn.hidden = true;
+
+    this.coopSafeSpotBtn = createButton(
+      'Safe-Spot Rewind',
+      'pf-btn-warn',
+      'Propose rewind to latest teammate disconnect Safe-Spot tick',
+    );
+    this.coopSafeSpotBtn.hidden = true;
+
+    this.coopBugBundleBtn = createButton(
+      'Export Bug Bundle',
+      'pf-btn-danger',
+      'Download 0..T command stream + subsystem hashes diagnostic JSON',
+    );
+    this.coopBugBundleBtn.hidden = true;
+
+    coopActionsRow.append(
+      this.coopApproveRewindBtn,
+      this.coopSafeSpotBtn,
+      this.coopBugBundleBtn,
+    );
+    menuCoopSec.append(coopLabel, coopFormRow, this.coopStatusReadout, coopActionsRow);
+
+    // Menu Section 3: Replays
+    const menuReplaySec = createEl('div', 'pf-menu-section');
+    menuReplaySec.appendChild(createEl('h3', 'pf-menu-section-title', 'Replays'));
+    const replayActionsRow = createEl('div', 'pf-menu-btn-grid');
+    this.exportReplayBtn = createButton(
+      'Export Replay',
+      undefined,
+      'Download compact SWMR binary replay (0..currentTick)',
+    );
+    this.importReplayBtn = createButton(
+      'Import Replay',
+      undefined,
+      'Load a local same-version SWMR binary replay for timeline inspection',
+    );
+    replayActionsRow.append(this.exportReplayBtn, this.importReplayBtn);
+    menuReplaySec.appendChild(replayActionsRow);
+
+    // Menu Section 4: Display & Developer Tools
+    const menuToolsSec = createEl('div', 'pf-menu-section');
+    menuToolsSec.appendChild(createEl('h3', 'pf-menu-section-title', 'Display & Tools'));
+    const toolsRow = createEl('div', 'pf-menu-btn-grid');
     this.shakeBtn = createButton(
       'Shake',
       'pf-btn-shake',
@@ -464,28 +712,56 @@ export class DevHud {
     );
     this.shakeBtn.setAttribute('aria-pressed', 'true');
     this.devToggleBtn = createButton(
-      'Dev',
+      'Dev Tools',
       'pf-dev-toggle',
       'Toggle developer telemetry, sandbox spawners & rewind scrubber (`)',
     );
     this.devToggleBtn.setAttribute('aria-expanded', 'false');
     this.devToggleBtn.setAttribute('aria-controls', 'pf-dev-drawer');
-    this.topApproveRewindBtn = createButton(
-      'Approve Rewind',
-      'pf-btn-warn',
-      'Approve teammate rewind vote',
+    toolsRow.append(this.shakeBtn, this.devToggleBtn);
+    menuToolsSec.appendChild(toolsRow);
+
+    this.menuPopover.append(
+      menuHeader,
+      menuMatchSec,
+      menuCoopSec,
+      menuReplaySec,
+      menuToolsSec,
     );
-    this.topApproveRewindBtn.hidden = true;
+
     topActions.append(
       this.topApproveRewindBtn,
       this.pauseBtn,
       this.legendToggleBtn,
       this.muteBtn,
-      this.shakeBtn,
-      this.devToggleBtn,
+      this.menuToggleBtn,
+      this.menuPopover,
     );
 
     primaryRow.append(identityGroup, waveCluster, primaryMetrics, topActions);
+
+    // Always-visible co-op desync / Safe-Spot notice outside closed Menu
+    this.coopAlertBar = createEl('div', 'pf-coop-alert-bar');
+    this.coopAlertBar.setAttribute('role', 'status');
+    this.coopAlertBar.setAttribute('aria-live', 'polite');
+    this.coopAlertBar.dataset['tone'] = 'warn';
+    this.coopAlertBar.hidden = true;
+    this.coopAlertText = createEl('span', 'pf-coop-alert-text', '');
+    const coopAlertActions = createEl('div', 'pf-coop-alert-actions');
+    this.topSafeSpotBtn = createButton(
+      'Safe-Spot Rewind',
+      'pf-btn-sm pf-btn-warn',
+      'Propose rewind to latest teammate disconnect Safe-Spot tick',
+    );
+    this.topSafeSpotBtn.hidden = true;
+    this.topBugBundleBtn = createButton(
+      'Export Bug Bundle',
+      'pf-btn-sm pf-btn-danger',
+      'Download 0..T command stream + subsystem hashes diagnostic JSON',
+    );
+    this.topBugBundleBtn.hidden = true;
+    coopAlertActions.append(this.topSafeSpotBtn, this.topBugBundleBtn);
+    this.coopAlertBar.append(this.coopAlertText, coopAlertActions);
 
     this.errorBanner = createEl('div', 'pf-error-banner');
     this.errorBanner.setAttribute('role', 'alert');
@@ -496,7 +772,7 @@ export class DevHud {
     this.relayAlertBanner.setAttribute('aria-atomic', 'true');
     this.relayAlertBanner.dataset['visible'] = 'false';
 
-    topBar.append(primaryRow, this.errorBanner);
+    topBar.append(primaryRow, this.coopAlertBar, this.errorBanner);
 
     // --- Toggleable Developer Telemetry, Sandbox Controls & Rewind Drawer ---
     this.devDrawer = createEl('section', 'pf-panel pf-dev-drawer');
@@ -505,11 +781,13 @@ export class DevHud {
     this.devDrawer.setAttribute('aria-label', 'Developer telemetry, sandbox controls and timeline');
 
     const devMetricsRow = createEl('div', 'pf-row');
+    this.backendPill = createEl('span', 'pf-pill pf-backend-pill', 'INIT');
     const devMetrics = createEl('div', 'pf-metrics pf-dev-metrics');
     const fpsM = createMetric('FPS');
     const simM = createMetric('SIM');
     const tickM = createMetric('TICK');
     const branchM = createMetric('BRANCH');
+    const unitsM = createMetric('UNITS');
     const wallsM = createMetric('WALLS');
     const hashM = createMetric('HASH');
 
@@ -517,6 +795,7 @@ export class DevHud {
     this.simMsVal = simM.value;
     this.tickVal = tickM.value;
     this.branchVal = branchM.value;
+    this.unitsVal = unitsM.value;
     this.wallsVal = wallsM.value;
     this.hashVal = hashM.value;
 
@@ -525,37 +804,17 @@ export class DevHud {
       simM.root,
       tickM.root,
       branchM.root,
+      unitsM.root,
       wallsM.root,
       hashM.root,
     );
-    devMetricsRow.appendChild(devMetrics);
+    devMetricsRow.append(this.backendPill, devMetrics);
 
     const devControlsRow = createEl('div', 'pf-row');
 
     const stepGroup = createEl('div', 'pf-btn-group');
     this.stepBtn = createButton('Step +1', undefined, 'Advance 1 deterministic tick (50 ms)');
     stepGroup.appendChild(this.stepBtn);
-
-    const presetGroup = createEl('div', 'pf-btn-group');
-    const presetButtons: Array<{
-      readonly id: PresetId;
-      readonly btn: HTMLButtonElement;
-    }> = [];
-    for (let i = 0; i < PRESET_DISPLAY_ORDER.length; i++) {
-      const presetId = PRESET_DISPLAY_ORDER[i];
-      if (presetId === undefined) continue;
-      const presetDef = PRESET_DEFS[presetId];
-      const btn = createButton(presetDef.label, undefined, presetDef.title);
-      presetGroup.appendChild(btn);
-      presetButtons.push({ id: presetId, btn });
-    }
-    this.presetButtons = presetButtons;
-    this.resetBtn = createButton(
-      'New Seed',
-      undefined,
-      'Generate a fresh deterministic map seed',
-    );
-    presetGroup.appendChild(this.resetBtn);
 
     const spawnGroup = createEl('div', 'pf-btn-group');
     this.spawn1kBtn = createButton(
@@ -578,8 +837,6 @@ export class DevHud {
 
     devControlsRow.append(
       stepGroup,
-      createEl('span', 'pf-divider'),
-      presetGroup,
       createEl('span', 'pf-divider'),
       spawnGroup,
     );
@@ -616,92 +873,10 @@ export class DevHud {
     );
     this.jumpLiveBtn.disabled = true;
 
-    this.exportReplayBtn = createButton(
-      'Export Replay',
-      undefined,
-      'Download compact SWMR binary replay (0..currentTick)',
-    );
-    this.importReplayBtn = createButton(
-      'Import Replay',
-      undefined,
-      'Load a local same-version SWMR binary replay for timeline inspection',
-    );
-
-    scrubberRow.append(
-      this.scrubber,
-      this.branchHereBtn,
-      this.jumpLiveBtn,
-      this.exportReplayBtn,
-      this.importReplayBtn,
-    );
+    scrubberRow.append(this.scrubber, this.branchHereBtn, this.jumpLiveBtn);
     timelineWrap.append(timelineHeader, scrubberRow);
 
-    const coopWrap = createEl('div', 'pf-timeline-section');
-    const coopRow = createEl('div', 'pf-row');
-    const coopLabel = createEl('label', 'pf-metric-label', 'Co-op Room');
-    coopLabel.htmlFor = 'pf-coop-room-input';
-
-    this.coopRoomInput = createEl('input');
-    this.coopRoomInput.id = 'pf-coop-room-input';
-    this.coopRoomInput.name = 'coopRoom';
-    this.coopRoomInput.type = 'text';
-    this.coopRoomInput.value = 'canyon-1';
-    this.coopRoomInput.maxLength = 32;
-    this.coopRoomInput.autocomplete = 'off';
-    this.coopRoomInput.spellcheck = false;
-    this.coopRoomInput.style.width = '128px';
-    this.coopRoomInput.style.minHeight = '28px';
-    this.coopRoomInput.style.padding = '4px 8px';
-    this.coopRoomInput.style.borderRadius = '6px';
-    this.coopRoomInput.style.border = '1px solid var(--panel-border)';
-    this.coopRoomInput.style.background = 'var(--surface)';
-    this.coopRoomInput.style.color = 'var(--text-primary)';
-    this.coopRoomInput.style.fontFamily = 'inherit';
-    this.coopRoomInput.style.fontSize = '12px';
-
-    this.coopConnectBtn = createButton(
-      'Join Co-op',
-      'pf-btn-accent',
-      'Connect or disconnect from a Cloudflare Durable Object Co-op Relay Room',
-    );
-    this.coopStatusReadout = createEl(
-      'span',
-      'pf-metric-value',
-      'Offline · Local 20Hz Clock',
-    );
-    this.coopApproveRewindBtn = createButton(
-      'Approve Rewind',
-      'pf-btn-warn',
-      'Vote to approve peer rewind proposal',
-    );
-    this.coopApproveRewindBtn.hidden = true;
-
-    this.coopSafeSpotBtn = createButton(
-      'Safe-Spot Rewind',
-      'pf-btn-warn',
-      'Propose rewind to latest teammate disconnect Safe-Spot tick',
-    );
-    this.coopSafeSpotBtn.hidden = true;
-
-    this.coopBugBundleBtn = createButton(
-      'Export Bug Bundle',
-      'pf-btn-danger',
-      'Download 0..T command stream + subsystem hashes diagnostic JSON',
-    );
-    this.coopBugBundleBtn.hidden = true;
-
-    coopRow.append(
-      coopLabel,
-      this.coopRoomInput,
-      this.coopConnectBtn,
-      this.coopStatusReadout,
-      this.coopApproveRewindBtn,
-      this.coopSafeSpotBtn,
-      this.coopBugBundleBtn,
-    );
-    coopWrap.appendChild(coopRow);
-
-    this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap, coopWrap);
+    this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap);
     topStack.append(topBar, this.devDrawer, this.relayAlertBanner);
 
     // --- Toggleable Field Guide / Map Legend Drawer ---
@@ -866,7 +1041,7 @@ export class DevHud {
       this.inspectorDesc,
     );
 
-    // --- Bottom stack: non-blocking placement reason badge + accessible Build Hotbar ---
+    // --- Bottom stack: non-blocking placement reason badge + Build Deck ---
     const bottomStack = createEl('div', 'pf-bottom-stack');
 
     this.placementBadge = createEl('div', 'pf-placement-badge');
@@ -877,22 +1052,51 @@ export class DevHud {
     this.placementBadge.dataset['tone'] = 'error';
     this.placementBadge.dataset['pulse'] = 'false';
 
-    const hotbarDock = createEl('section', 'pf-panel pf-hotbar-dock');
-    hotbarDock.setAttribute('aria-label', 'Build hotbar');
+    const hotbarDock = createEl('section', 'pf-panel pf-tactical-rail pf-hotbar-dock');
+    hotbarDock.setAttribute('aria-label', 'Build deck');
     this.hotbarDock = hotbarDock;
+
+    // Selected Blueprint Spec Strip
+    const blueprintStrip = createEl('div', 'pf-blueprint-strip');
+    blueprintStrip.setAttribute('aria-label', 'Selected blueprint specs');
+    const blueprintIdentity = createEl('div', 'pf-blueprint-identity');
+    this.blueprintIconSlot = createEl('span', 'pf-blueprint-icon');
+    this.blueprintNameEl = createEl('span', 'pf-blueprint-name', '1: Wall');
+    this.blueprintCostEl = createEl('span', 'pf-blueprint-cost', '10 cr');
+    this.blueprintSpecsEl = createEl('span', 'pf-blueprint-specs', formatBlueprintSpecs(BUILDING_WALL));
+    blueprintIdentity.append(
+      this.blueprintIconSlot,
+      this.blueprintNameEl,
+      this.blueprintCostEl,
+      this.blueprintSpecsEl,
+    );
+    this.blueprintSummaryEl = createEl(
+      'span',
+      'pf-blueprint-summary',
+      PLACEABLE_ROLE_META[BUILDING_WALL].summary,
+    );
+    blueprintStrip.append(blueprintIdentity, this.blueprintSummaryEl);
 
     const toolbar = createEl('div', 'pf-hotbar-toolbar');
     toolbar.setAttribute('role', 'toolbar');
     toolbar.setAttribute('focusgroup', 'toolbar wrap');
     toolbar.setAttribute('aria-label', 'Build structures and turrets');
 
+    const infraSection = createEl('div', 'pf-hotbar-section');
+    const infraHeader = createEl('span', 'pf-hotbar-group-label', 'INFRA');
+    infraHeader.id = 'pf-group-infra';
     const infraGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
     infraGroup.setAttribute('role', 'group');
-    infraGroup.setAttribute('aria-label', 'Infrastructure');
+    infraGroup.setAttribute('aria-labelledby', 'pf-group-infra');
+    infraSection.append(infraHeader, infraGroup);
 
+    const turretSection = createEl('div', 'pf-hotbar-section');
+    const turretHeader = createEl('span', 'pf-hotbar-group-label', 'TURRETS');
+    turretHeader.id = 'pf-group-turrets';
     const turretGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
     turretGroup.setAttribute('role', 'group');
-    turretGroup.setAttribute('aria-label', 'Turrets');
+    turretGroup.setAttribute('aria-labelledby', 'pf-group-turrets');
+    turretSection.append(turretHeader, turretGroup);
 
     const buildingButtons: Array<{
       readonly id: PlaceableBuildingId;
@@ -949,9 +1153,13 @@ export class DevHud {
     }
     this.buildingButtons = buildingButtons;
 
+    const toolSection = createEl('div', 'pf-hotbar-section');
+    const toolHeader = createEl('span', 'pf-hotbar-group-label', 'TOOLS');
+    toolHeader.id = 'pf-group-tools';
     const toolGroup = createEl('div', 'pf-btn-group pf-hotbar-group');
     toolGroup.setAttribute('role', 'group');
-    toolGroup.setAttribute('aria-label', 'Tools');
+    toolGroup.setAttribute('aria-labelledby', 'pf-group-tools');
+    toolSection.append(toolHeader, toolGroup);
 
     this.eraseToolBtn = createEl('button', 'pf-btn pf-hotbar-tool');
     this.eraseToolBtn.type = 'button';
@@ -991,6 +1199,8 @@ export class DevHud {
     controlsPopover.id = 'pf-controls-popover';
     controlsPopover.setAttribute('popover', 'auto');
     controlsPopover.setAttribute('aria-label', 'Keyboard and mouse controls');
+    this.controlsPopover = controlsPopover;
+
     const controlsTitle = createEl('h2', 'pf-controls-title', 'Controls');
     const controlsList = createEl('dl', 'pf-controls-list');
     const controlRows: ReadonlyArray<readonly [string, string]> = [
@@ -1028,17 +1238,17 @@ export class DevHud {
     sep2.setAttribute('role', 'separator');
     sep2.setAttribute('aria-orientation', 'vertical');
 
-    toolbar.append(infraGroup, sep1, turretGroup, sep2, toolGroup);
+    toolbar.append(infraSection, sep1, turretSection, sep2, toolSection);
     installToolbarFocusFallback(toolbar, toolbarItems);
 
-    hotbarDock.append(toolbar);
+    hotbarDock.append(blueprintStrip, toolbar);
     bottomStack.append(this.placementBadge, hotbarDock);
 
     // --- Native Modal <dialog> for Victory / Defeat Flow ---
     this.matchDialog = createEl('dialog', 'pf-match-dialog');
     this.matchDialog.setAttribute('aria-labelledby', 'pf-match-title');
 
-    this.matchTitleEl = createEl('h1', 'pf-match-title', 'VICTORY');
+    this.matchTitleEl = createEl('h2', 'pf-match-title', 'VICTORY');
     this.matchTitleEl.id = 'pf-match-title';
     this.matchSubtitleEl = createEl(
       'p',
@@ -1127,6 +1337,7 @@ export class DevHud {
       this.matchDialog,
     );
     this.hostElement.appendChild(this.layer);
+    this.updateBlueprintStrip('place', BUILDING_WALL, 500);
     this.syncSliderCssVars();
     this.bindEvents();
   }
@@ -1144,6 +1355,9 @@ export class DevHud {
       bottomRect.height > 0
         ? Math.max(0, Math.ceil(hostRect.top + stageHeight - bottomRect.top) + 4)
         : 0;
+    if (bottom > 0) {
+      this.layer.style.setProperty('--pf-dock-clearance', `${bottom + 14}px`);
+    }
     return { top, right: 0, bottom, left: 0 };
   }
 
@@ -1160,6 +1374,24 @@ export class DevHud {
     return () => {
       observer.disconnect();
     };
+  }
+
+  public isMenuPopoverOpen(): boolean {
+    return this.menuPopoverOpen || isPopoverCurrentlyOpen(this.menuPopover);
+  }
+
+  public setMenuPopoverOpen(open: boolean): void {
+    if (open) {
+      showPopoverSafe(this.menuPopover);
+    } else {
+      hidePopoverSafe(this.menuPopover);
+    }
+  }
+
+  public isAnyPopoverOpen(): boolean {
+    return (
+      this.isMenuPopoverOpen() || isPopoverCurrentlyOpen(this.controlsPopover)
+    );
   }
 
   public isLegendDrawerOpen(): boolean {
@@ -1234,7 +1466,7 @@ export class DevHud {
       this.errorBanner.dataset['visible'] = 'false';
       return;
     }
-    this.errorBanner.textContent = `Worker error: ${message}`;
+    this.errorBanner.textContent = message;
     this.errorBanner.dataset['visible'] = 'true';
   }
 
@@ -1366,8 +1598,13 @@ export class DevHud {
       stateText = 'LIVE';
       stateKey = 'live';
     }
+    setDataIfChanged(this.topBar, 'matchState', stateKey);
     setTextIfChanged(this.statePill, stateText);
     setDataIfChanged(this.statePill, 'state', stateKey);
+    const hideLivePill = stateKey === 'live';
+    if (this.statePill.hidden !== hideLivePill) {
+      this.statePill.hidden = hideLivePill;
+    }
 
     // Wave badge, match clock, countdown & compositor-only scaleX progress bar
     const phaseDef = getWavePhaseById(snapshot.wave);
@@ -1431,16 +1668,23 @@ export class DevHud {
         : snapshot.unpoweredBuildings > 0
           ? ` (${snapshot.unpoweredBuildings} off)`
           : '';
+    const gridText =
+      totalPowerNodes === 0
+        ? 'Ready'
+        : `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`;
+    const gridTone =
+      snapshot.unpoweredBuildings > 0
+        ? 'danger'
+        : snapshot.drainingBuildings > 0
+          ? 'warn'
+          : 'ok';
 
-    setTextIfChanged(this.unitsVal, `${tel?.activeUnits ?? 0} / ${snapshot.maxUnits}`);
     setTextIfChanged(
       this.creditsVal,
       `${snapshot.credits} (+${snapshot.incomePerSec}/s)`,
     );
-    setTextIfChanged(
-      this.powerVal,
-      `${snapshot.poweredBuildings}/${totalPowerNodes}${powerSuffix}`,
-    );
+    setTextIfChanged(this.gridVal, gridText);
+    setDataIfChanged(this.gridVal, 'tone', gridTone);
     setTextIfChanged(this.coreVal, `${snapshot.coreHp}/${snapshot.coreMaxHp}`);
     const coreCritical =
       snapshot.coreMaxHp > 0 &&
@@ -1505,9 +1749,18 @@ export class DevHud {
         'aria-pressed',
         snapshot.activeTool === 'remove' ? 'true' : 'false',
       );
+      this.updateBlueprintStrip(
+        snapshot.activeTool,
+        snapshot.selectedBuildingId,
+        snapshot.credits,
+      );
     }
 
+    // Always-visible top-rail co-op controls (rewind vote + desync / Safe-Spot alerts)
     const topCoop = snapshot.coopState;
+    const isRemote = tel?.clockMode === 'remote';
+    const effectiveMin = isRemote ? 0 : minTick;
+    const effectiveMax = maxTick >= effectiveMin ? maxTick : effectiveMin;
     const topProposal = topCoop?.rewindProposal ?? null;
     if (
       topCoop !== undefined &&
@@ -1536,11 +1789,202 @@ export class DevHud {
       this.topApproveRewindBtn.hidden = true;
     }
 
+    const isCoopConnected = topCoop?.phase === 'connected';
+    const safeSpot = topCoop?.latestSafeSpots[0];
+    const hasSafeSpot =
+      safeSpot !== undefined &&
+      isCoopConnected &&
+      topCoop.role !== 'spectator' &&
+      safeSpot.tick <= effectiveMax;
+    const desyncAlert = topCoop?.desyncAlert ?? null;
+
+    if (hasSafeSpot) {
+      this.latestSafeSpotTick = safeSpot.tick;
+    } else {
+      this.latestSafeSpotTick = -1;
+    }
+
+    if (desyncAlert !== null) {
+      this.coopAlertBar.hidden = false;
+      setDataIfChanged(this.coopAlertBar, 'tone', 'danger');
+      setTextIfChanged(
+        this.coopAlertText,
+        `Co-op desync detected at ${formatMatchClock(desyncAlert.tick)} — rewind required to resume.`,
+      );
+      this.topBugBundleBtn.hidden = false;
+      this.topSafeSpotBtn.hidden = !hasSafeSpot;
+      if (hasSafeSpot) {
+        setTextIfChanged(
+          this.topSafeSpotBtn,
+          `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
+        );
+      }
+    } else if (hasSafeSpot) {
+      this.coopAlertBar.hidden = false;
+      setDataIfChanged(this.coopAlertBar, 'tone', 'warn');
+      setTextIfChanged(
+        this.coopAlertText,
+        `Co-op Safe-Spot saved at ${formatMatchClock(safeSpot.tick)} (${safeSpot.reason}).`,
+      );
+      this.topSafeSpotBtn.hidden = false;
+      setTextIfChanged(
+        this.topSafeSpotBtn,
+        `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
+      );
+      this.topBugBundleBtn.hidden = true;
+    } else if (!this.coopAlertBar.hidden) {
+      this.coopAlertBar.hidden = true;
+      this.topSafeSpotBtn.hidden = true;
+      this.topBugBundleBtn.hidden = true;
+    }
+
+    if (this.menuPopoverOpen) {
+      this.updateMenuPopover(snapshot);
+    }
+
     if (this.devDrawerOpen) {
       this.updateDevDrawer(snapshot);
     }
 
     this.syncMatchOverlay(snapshot, phaseDef.label, clampedTick, durationTicks);
+  }
+
+  private updateBlueprintStrip(
+    activeTool: PaintToolMode,
+    selectedBuildingId: PlaceableBuildingId,
+    credits: number,
+  ): void {
+    if (activeTool === 'remove') {
+      this.blueprintIconSlot.replaceChildren(createToolIconSvg('erase', 16));
+      setTextIfChanged(this.blueprintNameEl, 'Erase Tool (X)');
+      setTextIfChanged(this.blueprintCostEl, '50% Refund');
+      setDataIfChanged(this.blueprintCostEl, 'mode', 'tool');
+      setDataIfChanged(this.blueprintCostEl, 'affordable', 'true');
+      setTextIfChanged(this.blueprintSpecsEl, 'LMB / RMB Drag');
+      setTextIfChanged(
+        this.blueprintSummaryEl,
+        'Dismantle structures to recover half their credit cost.',
+      );
+      return;
+    }
+
+    const def = BUILDING_DEFS[selectedBuildingId];
+    const roleMeta = PLACEABLE_ROLE_META[selectedBuildingId];
+    const affordable = credits >= def.buildCost;
+    this.blueprintIconSlot.replaceChildren(createBuildingIconSvg(selectedBuildingId, 16));
+    setTextIfChanged(this.blueprintNameEl, `${def.hotkey}: ${def.label}`);
+    setTextIfChanged(
+      this.blueprintCostEl,
+      affordable ? `${def.buildCost} cr` : `Need ${def.buildCost} cr`,
+    );
+    setDataIfChanged(this.blueprintCostEl, 'mode', 'build');
+    setDataIfChanged(this.blueprintCostEl, 'affordable', affordable ? 'true' : 'false');
+    setTextIfChanged(this.blueprintSpecsEl, formatBlueprintSpecs(selectedBuildingId));
+    setTextIfChanged(this.blueprintSummaryEl, roleMeta.summary);
+  }
+
+  private updateMenuPopover(snapshot: DevHudSnapshot): void {
+    const tel = snapshot.telemetry;
+    const minTick = tel?.minReplayableTick ?? 0;
+    const maxTick = tel?.maxRecordedTick ?? 0;
+    const isRemote = tel?.clockMode === 'remote';
+    const effectiveMin = isRemote ? 0 : minTick;
+    const effectiveMax = maxTick >= effectiveMin ? maxTick : effectiveMin;
+
+    setTextIfChanged(this.menuSeedVal, `Seed ${snapshot.seed}`);
+
+    for (let i = 0; i < this.presetButtons.length; i++) {
+      const entry = this.presetButtons[i];
+      if (entry === undefined) continue;
+      setAttrIfChanged(
+        entry.btn,
+        'aria-pressed',
+        snapshot.presetId === entry.id ? 'true' : 'false',
+      );
+    }
+
+    const exportDisabled = minTick > 0;
+    if (this.exportReplayBtn.disabled !== exportDisabled) {
+      this.exportReplayBtn.disabled = exportDisabled;
+    }
+    if (this.importReplayBtn.disabled !== isRemote) {
+      this.importReplayBtn.disabled = isRemote;
+    }
+
+    setAttrIfChanged(
+      this.shakeBtn,
+      'aria-pressed',
+      snapshot.shakeEnabled ? 'true' : 'false',
+    );
+    setAttrIfChanged(
+      this.devToggleBtn,
+      'aria-expanded',
+      this.devDrawerOpen ? 'true' : 'false',
+    );
+
+    const coop = snapshot.coopState;
+    if (coop !== undefined) {
+      const isCoopConnected = coop.phase === 'connected';
+      const activeOrConnecting =
+        coop.phase === 'connecting' || isCoopConnected;
+      setTextIfChanged(
+        this.coopConnectBtn,
+        activeOrConnecting ? 'Leave Co-op' : 'Join Co-op',
+      );
+      if (this.coopRoomInput.disabled !== activeOrConnecting) {
+        this.coopRoomInput.disabled = activeOrConnecting;
+      }
+      if (coop.roomId !== null && document.activeElement !== this.coopRoomInput) {
+        if (this.coopRoomInput.value !== coop.roomId) {
+          this.coopRoomInput.value = coop.roomId;
+        }
+      }
+
+      let statusText = 'Offline · Solo 20Hz Clock';
+      if (coop.phase === 'connecting') {
+        statusText = `Connecting to "${coop.roomId ?? ''}"…`;
+      } else if (isCoopConnected) {
+        const roleLabel =
+          coop.role === 'spectator'
+            ? 'Spectator'
+            : `Slot #${coop.slot} (${coop.role ?? 'player'})`;
+        statusText = `Room "${coop.roomId ?? ''}" · ${roleLabel} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online`;
+      } else if (coop.phase === 'error') {
+        statusText = coop.lastError ?? 'Co-op connection error';
+      }
+      setTextIfChanged(this.coopStatusReadout, statusText);
+
+      const proposal = coop.rewindProposal;
+      if (proposal !== null && isCoopConnected && coop.role !== 'spectator') {
+        this.coopApproveRewindBtn.hidden = false;
+        setTextIfChanged(
+          this.coopApproveRewindBtn,
+          `Approve Rewind (${formatMatchClock(proposal.targetTick)})`,
+        );
+      } else {
+        this.coopApproveRewindBtn.hidden = true;
+      }
+
+      const safeSpot = coop.latestSafeSpots[0];
+      if (
+        safeSpot !== undefined &&
+        isCoopConnected &&
+        coop.role !== 'spectator' &&
+        safeSpot.tick <= effectiveMax
+      ) {
+        this.latestSafeSpotTick = safeSpot.tick;
+        this.coopSafeSpotBtn.hidden = false;
+        setTextIfChanged(
+          this.coopSafeSpotBtn,
+          `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
+        );
+      } else {
+        this.coopSafeSpotBtn.hidden = true;
+      }
+
+      this.coopBugBundleBtn.hidden =
+        !isCoopConnected && coop.desyncAlert === null;
+    }
   }
 
   private updateDevDrawer(snapshot: DevHudSnapshot): void {
@@ -1558,6 +2002,7 @@ export class DevHud {
     );
     setTextIfChanged(this.tickVal, `${tick}`);
     setTextIfChanged(this.branchVal, `#${branchId}`);
+    setTextIfChanged(this.unitsVal, `${tel?.activeUnits ?? 0} / ${snapshot.maxUnits}`);
     setTextIfChanged(
       this.wallsVal,
       `${snapshot.wallsBuilt} (-${snapshot.wallsDestroyed})`,
@@ -1566,16 +2011,6 @@ export class DevHud {
       this.hashVal,
       `0x${(snapshot.rootHash >>> 0).toString(16).padStart(8, '0')}`,
     );
-
-    for (let i = 0; i < this.presetButtons.length; i++) {
-      const entry = this.presetButtons[i];
-      if (entry === undefined) continue;
-      setAttrIfChanged(
-        entry.btn,
-        'aria-pressed',
-        snapshot.presetId === entry.id ? 'true' : 'false',
-      );
-    }
 
     const isRemote = tel?.clockMode === 'remote';
     const effectiveMin = isRemote ? 0 : minTick;
@@ -1664,76 +2099,6 @@ export class DevHud {
     if (this.jumpLiveBtn.disabled !== jumpDisabled) {
       this.jumpLiveBtn.disabled = jumpDisabled;
     }
-    const exportDisabled = minTick > 0;
-    if (this.exportReplayBtn.disabled !== exportDisabled) {
-      this.exportReplayBtn.disabled = exportDisabled;
-    }
-    if (this.importReplayBtn.disabled !== isRemote) {
-      this.importReplayBtn.disabled = isRemote;
-    }
-
-    if (coop !== undefined) {
-      const activeOrConnecting =
-        coop.phase === 'connecting' || coop.phase === 'connected';
-      setTextIfChanged(
-        this.coopConnectBtn,
-        activeOrConnecting ? 'Leave Co-op' : 'Join Co-op',
-      );
-      if (this.coopRoomInput.disabled !== activeOrConnecting) {
-        this.coopRoomInput.disabled = activeOrConnecting;
-      }
-      if (coop.roomId !== null && document.activeElement !== this.coopRoomInput) {
-        if (this.coopRoomInput.value !== coop.roomId) {
-          this.coopRoomInput.value = coop.roomId;
-        }
-      }
-
-      let statusText = 'Offline · Local 20Hz Clock';
-      if (coop.phase === 'connecting') {
-        statusText = `Connecting to "${coop.roomId ?? ''}"…`;
-      } else if (coop.phase === 'connected') {
-        const roleLabel =
-          coop.role === 'spectator'
-            ? 'Spectator'
-            : `Slot #${coop.slot} (${coop.role ?? 'player'})`;
-        statusText = `Room "${coop.roomId ?? ''}" · ${roleLabel} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online`;
-      } else if (coop.phase === 'error') {
-        statusText = coop.lastError ?? 'Co-op connection error';
-      }
-      setTextIfChanged(this.coopStatusReadout, statusText);
-
-      const proposal = coop.rewindProposal;
-      if (proposal !== null && isCoopConnected && coop.role !== 'spectator') {
-        this.coopApproveRewindBtn.hidden = false;
-        setTextIfChanged(
-          this.coopApproveRewindBtn,
-          `Approve Rewind (${formatMatchClock(proposal.targetTick)})`,
-        );
-      } else {
-        this.coopApproveRewindBtn.hidden = true;
-      }
-
-      const safeSpot = coop.latestSafeSpots[0];
-      if (
-        safeSpot !== undefined &&
-        isCoopConnected &&
-        coop.role !== 'spectator' &&
-        safeSpot.tick <= effectiveMax
-      ) {
-        this.latestSafeSpotTick = safeSpot.tick;
-        this.coopSafeSpotBtn.hidden = false;
-        setTextIfChanged(
-          this.coopSafeSpotBtn,
-          `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
-        );
-      } else {
-        this.latestSafeSpotTick = -1;
-        this.coopSafeSpotBtn.hidden = true;
-      }
-
-      this.coopBugBundleBtn.hidden =
-        !isCoopConnected && coop.desyncAlert === null;
-    }
   }
 
   public dispose(): void {
@@ -1747,6 +2112,8 @@ export class DevHud {
       window.clearTimeout(this.relayAlertTimerId);
       this.relayAlertTimerId = null;
     }
+    hidePopoverSafe(this.menuPopover);
+    hidePopoverSafe(this.controlsPopover);
     if (this.matchDialog.open) {
       this.matchDialog.close();
     }
@@ -1797,6 +2164,8 @@ export class DevHud {
     this.newSeedDialogBtn.autofocus = isVictory;
 
     if (!this.matchDialog.open && this.dismissedOutcome !== status) {
+      hidePopoverSafe(this.menuPopover);
+      hidePopoverSafe(this.controlsPopover);
       this.matchDialog.returnValue = '';
       this.matchDialog.showModal();
       const primaryBtn = isVictory ? this.newSeedDialogBtn : this.retrySameSeedBtn;
@@ -1832,14 +2201,45 @@ export class DevHud {
     this.legendCloseBtn.addEventListener('click', () => this.setLegendDrawerOpen(false));
     this.muteBtn.addEventListener('click', () => this.callbacks.onToggleMute());
     this.shakeBtn.addEventListener('click', () => this.callbacks.onToggleShake());
-    this.devToggleBtn.addEventListener('click', () => this.toggleDevDrawer());
+
+    this.menuPopover.addEventListener('toggle', (event) => {
+      const open =
+        'newState' in event && typeof event.newState === 'string'
+          ? event.newState === 'open'
+          : isPopoverCurrentlyOpen(this.menuPopover);
+      this.menuPopoverOpen = open;
+      setAttrIfChanged(this.menuToggleBtn, 'aria-expanded', open ? 'true' : 'false');
+      if (open && this.lastSnapshot !== null) {
+        this.updateMenuPopover(this.lastSnapshot);
+      }
+    });
+
+    this.devToggleBtn.addEventListener('click', () => {
+      const nextOpen = !this.devDrawerOpen;
+      this.setDevDrawerOpen(nextOpen);
+      if (nextOpen) {
+        hidePopoverSafe(this.menuPopover);
+      }
+    });
+
     this.stepBtn.addEventListener('click', () => this.callbacks.onStepOnce());
     for (let i = 0; i < this.presetButtons.length; i++) {
       const entry = this.presetButtons[i];
       if (entry === undefined) continue;
-      entry.btn.addEventListener('click', () => this.callbacks.onSelectPreset(entry.id));
+      entry.btn.addEventListener('click', () => {
+        this.callbacks.onSelectPreset(entry.id);
+        hidePopoverSafe(this.menuPopover);
+      });
     }
-    this.resetBtn.addEventListener('click', () => this.callbacks.onResetMap());
+    this.menuRetrySeedBtn.addEventListener('click', () => {
+      this.callbacks.onRestartMatch();
+      hidePopoverSafe(this.menuPopover);
+    });
+    this.resetBtn.addEventListener('click', () => {
+      this.callbacks.onResetMap();
+      hidePopoverSafe(this.menuPopover);
+    });
+
     this.spawn1kBtn.addEventListener('click', () =>
       this.callbacks.onSpawnUnits(HUD_CONFIG.spawnBatchSmall),
     );
@@ -1942,6 +2342,7 @@ export class DevHud {
           if (file === undefined) return;
           void file.arrayBuffer().then((buf) => {
             this.callbacks.onImportReplayBytes?.(new Uint8Array(buf));
+            hidePopoverSafe(this.menuPopover);
           });
         },
         { once: true },
@@ -1968,15 +2369,19 @@ export class DevHud {
       this.callbacks.onApproveCoopRewind?.();
     });
 
-    this.coopSafeSpotBtn.addEventListener('click', () => {
+    const triggerSafeSpot = (): void => {
       if (this.latestSafeSpotTick >= 0) {
         this.callbacks.onBranchAtTick(this.latestSafeSpotTick);
       }
-    });
+    };
+    this.coopSafeSpotBtn.addEventListener('click', triggerSafeSpot);
+    this.topSafeSpotBtn.addEventListener('click', triggerSafeSpot);
 
-    this.coopBugBundleBtn.addEventListener('click', () => {
+    const triggerBugBundle = (): void => {
       this.callbacks.onExportBugBundle?.();
-    });
+    };
+    this.coopBugBundleBtn.addEventListener('click', triggerBugBundle);
+    this.topBugBundleBtn.addEventListener('click', triggerBugBundle);
 
     this.matchDialog.addEventListener('close', () => {
       const action = this.matchDialog.returnValue;
