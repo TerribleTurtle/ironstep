@@ -806,6 +806,32 @@ export const POWER_OVERLAY_THEME = {
   unpoweredSlashColor: '#f43f5e',
 } as const;
 
+export interface PlayerSlotTheme {
+  readonly slot: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+  readonly label: string;
+  readonly hex: string;
+  readonly color: number;
+}
+
+export const PLAYER_SLOT_THEMES = [
+  { slot: 1, label: 'Cyan', hex: '#34d2f7', color: 0x34d2f7 },
+  { slot: 2, label: 'Amber', hex: '#f59e0b', color: 0xf59e0b },
+  { slot: 3, label: 'Emerald', hex: '#34d399', color: 0x34d399 },
+  { slot: 4, label: 'Violet', hex: '#c084fc', color: 0xc084fc },
+  { slot: 5, label: 'Coral', hex: '#fb7185', color: 0xfb7185 },
+  { slot: 6, label: 'Lime', hex: '#a3e635', color: 0xa3e635 },
+  { slot: 7, label: 'Tangerine', hex: '#fb923c', color: 0xfb923c },
+  { slot: 8, label: 'Magenta', hex: '#f472b6', color: 0xf472b6 },
+] as const satisfies readonly PlayerSlotTheme[];
+
+export function getPlayerSlotTheme(slot: number): PlayerSlotTheme {
+  const safeIdx =
+    (((Math.max(1, Math.trunc(slot)) - 1) % PLAYER_SLOT_THEMES.length) +
+      PLAYER_SLOT_THEMES.length) %
+    PLAYER_SLOT_THEMES.length;
+  return PLAYER_SLOT_THEMES[safeIdx] ?? PLAYER_SLOT_THEMES[0];
+}
+
 export const CURSOR_THEME = {
   placeValidColor: 0x34d2f7,
   placeUnpoweredColor: 0xf59e0b,
@@ -837,9 +863,17 @@ export const CURSOR_THEME = {
   rejectFlashColor: 0xfb7185,
   pendingPlaceColor: 0x34d2f7,
   pendingRemoveColor: 0xf87171,
-  pendingGhostAlpha: 0.48,
-  pendingStrokeWidth: 1.4,
-  pendingStrokeAlpha: 0.86,
+  pendingGhostAlpha: 0.56,
+  pendingStrokeWidth: 1.5,
+  pendingStrokeAlpha: 0.92,
+  pendingCornerPipPx: 4.0,
+  teammateIdleHoldMs: 3200,
+  teammateIdleFadeMs: 1200,
+  teammateStrokeWidth: 1.5,
+  teammateCornerArmPx: 4.5,
+  teammateGhostAlpha: 0.34,
+  placementFlashDurationMs: 1000,
+  placementFlashMaxExpandPx: 4.0,
 } as const;
 
 export const TELEGRAPH_THEME = {

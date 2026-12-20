@@ -1,5 +1,11 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
 import { SIM_TICK_HZ } from '../engine/sim/types.ts';
+import {
+  MAX_DISPLAY_NAME_LEN,
+  formatDefaultPlayerName,
+  sanitizeDisplayName,
+} from '../game/net/protocol.ts';
+import type { RewindProposalReason } from '../game/net/protocol.ts';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
@@ -7,7 +13,7 @@ import type {
   PlacementFeedbackState,
   TileInspectSource,
 } from '../game/render/pixiRenderer.ts';
-import { JUICE_THEME } from '../game/render/theme.ts';
+import { JUICE_THEME, getPlayerSlotTheme } from '../game/render/theme.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -20,6 +26,7 @@ import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
+  MAX_PLAYER_COUNT,
   PLACEABLE_BUILDING_IDS,
   PRESET_DEFS,
   PRESET_DISPLAY_ORDER,
@@ -68,6 +75,13 @@ const HUD_CONFIG = {
   tenthsScale: 10,
 } as const;
 
+export interface CoopJoinIntent {
+  readonly roomId: string;
+  readonly playerCount: number;
+  readonly spectator: boolean;
+  readonly displayName?: string;
+}
+
 export interface DevHudCallbacks {
   readonly onStartMatch: () => void;
   readonly onTogglePause: () => void;
@@ -88,12 +102,17 @@ export interface DevHudCallbacks {
   readonly onSelectBuilding: (buildingId: PlaceableBuildingId) => void;
   readonly onCenterCamera: () => void;
   readonly onSeekTick: (targetTick: number) => void;
-  readonly onBranchAtTick: (targetTick: number) => void;
+  readonly onBranchAtTick: (
+    targetTick: number,
+    reason?: RewindProposalReason,
+  ) => void;
   readonly onJumpLive: () => void;
   readonly onContinueSandbox?: () => void;
-  readonly onJoinCoopRoom?: (roomId: string) => void;
+  readonly onJoinCoopRoom?: (intent: CoopJoinIntent) => void;
   readonly onLeaveCoopRoom?: () => void;
   readonly onApproveCoopRewind?: () => void;
+  readonly onCancelOrDeclineCoopRewind?: () => void;
+  readonly onDismissSafeSpot?: (safeSpotId: number) => void;
   readonly onExportBugBundle?: () => void;
   readonly onExportReplay?: () => void;
   readonly onImportReplayBytes?: (bytes: Uint8Array) => void;
@@ -109,6 +128,7 @@ export interface DevHudSnapshot {
   readonly activeTool: CanvasToolMode;
   readonly selectedBuildingId: PlaceableBuildingId;
   readonly credits: number;
+  readonly reservedCredits?: number;
   readonly incomePerSec: number;
   readonly coreHp: number;
   readonly coreMaxHp: number;
@@ -249,6 +269,80 @@ type HotbarHoverTarget =
 const MAX_LOCAL_BOOKMARKS = 8 as const;
 const HOTBAR_CARD_SHOW_DELAY_MS = 120 as const;
 const HOTBAR_CARD_HIDE_DELAY_MS = 130 as const;
+const COPY_FEEDBACK_RESET_MS = 2000 as const;
+const DISPLAY_NAME_STORAGE_KEY = 'pylonfall.player.displayName' as const;
+const MIN_COOP_TEAM_SIZE = 2 as const;
+
+function readPersistedDisplayName(): string {
+  try {
+    const raw = window.localStorage.getItem(DISPLAY_NAME_STORAGE_KEY);
+    if (raw === null) return '';
+    return sanitizeDisplayName(raw) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writePersistedDisplayName(raw: string): void {
+  try {
+    const clean = sanitizeDisplayName(raw);
+    if (clean === null) {
+      window.localStorage.removeItem(DISPLAY_NAME_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(DISPLAY_NAME_STORAGE_KEY, clean);
+    }
+  } catch {
+    // Ignore restricted storage cleanly
+  }
+}
+
+function countBits32(mask: number): number {
+  let m = mask >>> 0;
+  let c = 0;
+  while (m !== 0) {
+    c += m & 1;
+    m >>>= 1;
+  }
+  return c;
+}
+
+function resolveHudPlayerName(
+  coop: RoomClientState | undefined,
+  slot: number,
+): string {
+  if (coop !== undefined) {
+    for (let i = 0; i < coop.players.length; i++) {
+      const p = coop.players[i];
+      if (p !== undefined && p.slot === slot) {
+        return p.displayName;
+      }
+    }
+  }
+  return formatDefaultPlayerName(slot);
+}
+
+function formatRewindReasonLabel(
+  reason: RewindProposalReason | undefined,
+): string {
+  if (reason === 'safe_spot') return 'Safe-Spot checkpoint';
+  if (reason === 'desync') return 'desync recovery';
+  return 'timeline branch';
+}
+
+function formatSafeSpotNotice(
+  coop: RoomClientState,
+  spot: { readonly tick: number; readonly reason: string },
+): string {
+  const match = /^disconnect:slot-(\d+)$/.exec(spot.reason);
+  if (match !== null) {
+    const slotNum = Number.parseInt(match[1] ?? '0', 10);
+    if (slotNum >= 1) {
+      const peerName = resolveHudPlayerName(coop, slotNum);
+      return `${peerName} disconnected at ${formatMatchClock(spot.tick)} — team Safe-Spot saved.`;
+    }
+  }
+  return `Team Safe-Spot saved at ${formatMatchClock(spot.tick)}.`;
+}
 
 const MAP_LAYOUT_OPTIONS: ReadonlyArray<{
   readonly id: MapLayoutId;
@@ -446,9 +540,15 @@ export class DevHud {
   private readonly relayAlertBanner: HTMLDivElement;
   private readonly errorBanner: HTMLDivElement;
 
+  private readonly coopRewindBar: HTMLDivElement;
+  private readonly coopRewindText: HTMLSpanElement;
+  private readonly topApproveRewindBtn: HTMLButtonElement;
+  private readonly topCancelRewindBtn: HTMLButtonElement;
+
   private readonly coopAlertBar: HTMLDivElement;
   private readonly coopAlertText: HTMLSpanElement;
   private readonly topSafeSpotBtn: HTMLButtonElement;
+  private readonly topDismissSafeSpotBtn: HTMLButtonElement;
   private readonly topBugBundleBtn: HTMLButtonElement;
   private readonly topRejoinCoopBtn: HTMLButtonElement;
   private readonly topReturnSoloBtn: HTMLButtonElement;
@@ -459,10 +559,15 @@ export class DevHud {
   private readonly menuToggleBtn: HTMLButtonElement;
   private readonly menuPopover: HTMLDivElement;
   private readonly menuSeedVal: HTMLSpanElement;
+  private readonly menuLayoutButtons: ReadonlyArray<{
+    readonly id: MapLayoutId;
+    readonly btn: HTMLButtonElement;
+    readonly defaultTitle: string;
+  }>;
   private readonly menuRetrySeedBtn: HTMLButtonElement;
   private readonly devToggleBtn: HTMLButtonElement;
-  private readonly topApproveRewindBtn: HTMLButtonElement;
   private readonly devDrawer: HTMLElement;
+  private readonly coopRosterBar: HTMLElement;
   private readonly timelinePillBtn: HTMLButtonElement;
   private readonly timelinePanel: HTMLElement;
   private readonly timelineCloseBtn: HTMLButtonElement;
@@ -537,6 +642,7 @@ export class DevHud {
   private readonly presetButtons: ReadonlyArray<{
     readonly id: PresetId;
     readonly btn: HTMLButtonElement;
+    readonly defaultTitle: string;
   }>;
   private readonly resetBtn: HTMLButtonElement;
   private readonly spawn1kBtn: HTMLButtonElement;
@@ -560,12 +666,19 @@ export class DevHud {
   private readonly importReplayBtn: HTMLButtonElement;
 
   private readonly coopRoomInput: HTMLInputElement;
+  private readonly coopNameInput: HTMLInputElement;
+  private readonly coopSizeSelect: HTMLSelectElement;
+  private readonly coopSpectatorCheck: HTMLInputElement;
+  private readonly coopCopyInviteBtn: HTMLButtonElement;
+  private readonly coopCopyStatus: HTMLSpanElement;
   private readonly coopConnectBtn: HTMLButtonElement;
   private readonly coopStatusReadout: HTMLSpanElement;
   private readonly coopApproveRewindBtn: HTMLButtonElement;
+  private readonly coopCancelRewindBtn: HTMLButtonElement;
   private readonly coopSafeSpotBtn: HTMLButtonElement;
   private readonly coopBugBundleBtn: HTMLButtonElement;
   private latestSafeSpotTick = -1;
+  private latestSafeSpotId = 0;
 
   private readonly matchDialog: HTMLDialogElement;
   private readonly matchTitleEl: HTMLHeadingElement;
@@ -580,6 +693,7 @@ export class DevHud {
   private readonly retrySameSeedBtn: HTMLButtonElement;
   private readonly newSeedDialogBtn: HTMLButtonElement;
   private readonly rewindRetryBtn: HTMLButtonElement;
+  private readonly continueDialogBtn: HTMLButtonElement;
 
   private isScrubbing = false;
   private pendingRemoteScrubTick: number | null = null;
@@ -613,9 +727,12 @@ export class DevHud {
   private prevHotbarTool: CanvasToolMode | null = null;
   private prevHotbarBuildingId: PlaceableBuildingId | null = null;
   private prevHotbarCredits = -1;
-  private prevPauseBtnMode: 'ready' | 'paused' | 'live' | null = null;
+  private prevHotbarSpectating = false;
+  private prevPauseBtnMode: 'ready' | 'paused' | 'live' | 'spectator' | null = null;
   private prevMuted: boolean | null = null;
   private prevShakeEnabled: boolean | null = null;
+  private prevRosterKey = '';
+  private copyStatusTimerId: number | null = null;
   private lastPlacementPulseSeq = 0;
   private placementBadgeAnimation: Animation | null = null;
   private lastAnnouncedInspectKey = '';
@@ -696,13 +813,6 @@ export class DevHud {
     );
 
     const topActions = createEl('div', 'pf-btn-group pf-top-actions');
-    this.topApproveRewindBtn = createButton(
-      'Approve Rewind',
-      'pf-btn-warn',
-      'Approve teammate rewind vote',
-    );
-    this.topApproveRewindBtn.hidden = true;
-
     this.pauseBtn = createButton('Pause', 'pf-btn-accent pf-pause-btn', 'Pause / Resume (Space)');
     this.legendToggleBtn = createButton(
       'Legend',
@@ -753,6 +863,7 @@ export class DevHud {
     const presetButtons: Array<{
       readonly id: PresetId;
       readonly btn: HTMLButtonElement;
+      readonly defaultTitle: string;
     }> = [];
     for (let i = 0; i < PRESET_DISPLAY_ORDER.length; i++) {
       const presetId = PRESET_DISPLAY_ORDER[i];
@@ -761,9 +872,27 @@ export class DevHud {
       const btn = createButton(presetDef.label, undefined, presetDef.title);
       btn.setAttribute('aria-pressed', 'false');
       presetGroup.appendChild(btn);
-      presetButtons.push({ id: presetId, btn });
+      presetButtons.push({ id: presetId, btn, defaultTitle: presetDef.title });
     }
     this.presetButtons = presetButtons;
+
+    const menuLayoutGroup = createEl('div', 'pf-menu-btn-grid');
+    menuLayoutGroup.setAttribute('role', 'group');
+    menuLayoutGroup.setAttribute('aria-label', 'Arena layout');
+    const menuLayoutButtons: Array<{
+      readonly id: MapLayoutId;
+      readonly btn: HTMLButtonElement;
+      readonly defaultTitle: string;
+    }> = [];
+    for (let i = 0; i < MAP_LAYOUT_OPTIONS.length; i++) {
+      const opt = MAP_LAYOUT_OPTIONS[i];
+      if (opt === undefined) continue;
+      const btn = createButton(opt.label, undefined, opt.title);
+      btn.setAttribute('aria-pressed', 'false');
+      menuLayoutGroup.appendChild(btn);
+      menuLayoutButtons.push({ id: opt.id, btn, defaultTitle: opt.title });
+    }
+    this.menuLayoutButtons = menuLayoutButtons;
 
     const matchActionsRow = createEl('div', 'pf-menu-btn-grid');
     this.menuRetrySeedBtn = createButton(
@@ -777,11 +906,45 @@ export class DevHud {
       'Generate a fresh deterministic canyon seed',
     );
     matchActionsRow.append(this.menuRetrySeedBtn, this.resetBtn);
-    menuMatchSec.append(presetGroup, matchActionsRow);
+    menuMatchSec.append(presetGroup, menuLayoutGroup, matchActionsRow);
 
     // Menu Section 2: Co-op Room
     const menuCoopSec = createEl('div', 'pf-menu-section');
     menuCoopSec.appendChild(createEl('h3', 'pf-menu-section-title', 'Co-op Room'));
+
+    const coopProfileGrid = createEl('div', 'pf-coop-grid-row');
+    const nameField = createEl('div', 'pf-coop-field');
+    const coopNameLabel = createEl('label', 'pf-coop-label', 'Callsign');
+    coopNameLabel.htmlFor = 'pf-coop-name-input';
+    this.coopNameInput = createEl('input', 'pf-coop-input');
+    this.coopNameInput.id = 'pf-coop-name-input';
+    this.coopNameInput.name = 'coopDisplayName';
+    this.coopNameInput.type = 'text';
+    this.coopNameInput.maxLength = MAX_DISPLAY_NAME_LEN;
+    this.coopNameInput.placeholder = 'Player 1..8';
+    this.coopNameInput.autocomplete = 'off';
+    this.coopNameInput.spellcheck = false;
+    this.coopNameInput.value = readPersistedDisplayName();
+    nameField.append(coopNameLabel, this.coopNameInput);
+
+    const sizeField = createEl('div', 'pf-coop-field');
+    const coopSizeLabel = createEl('label', 'pf-coop-label', 'Team Size');
+    coopSizeLabel.htmlFor = 'pf-coop-size-select';
+    this.coopSizeSelect = createEl('select', 'pf-coop-select');
+    this.coopSizeSelect.id = 'pf-coop-size-select';
+    this.coopSizeSelect.name = 'coopPlayerCount';
+    this.coopSizeSelect.title = 'Team slot capacity when creating a new Co-op room (2..8 players)';
+    for (let count = MIN_COOP_TEAM_SIZE; count <= MAX_PLAYER_COUNT; count++) {
+      const opt = createEl('option', undefined, `${count} Players`);
+      opt.value = String(count);
+      if (count === MIN_COOP_TEAM_SIZE) {
+        opt.selected = true;
+      }
+      this.coopSizeSelect.appendChild(opt);
+    }
+    sizeField.append(coopSizeLabel, this.coopSizeSelect);
+    coopProfileGrid.append(nameField, sizeField);
+
     const coopLabel = createEl('label', 'pf-coop-label', 'Room ID');
     coopLabel.htmlFor = 'pf-coop-room-input';
     const coopFormRow = createEl('div', 'pf-coop-form-row');
@@ -802,6 +965,31 @@ export class DevHud {
     );
     coopFormRow.append(this.coopRoomInput, this.coopConnectBtn);
 
+    const coopOptionsRow = createEl('div', 'pf-coop-options-row');
+    const spectatorLabel = createEl('label', 'pf-coop-check-label');
+    this.coopSpectatorCheck = createEl('input', 'pf-coop-checkbox');
+    this.coopSpectatorCheck.id = 'pf-coop-spectator-check';
+    this.coopSpectatorCheck.type = 'checkbox';
+    spectatorLabel.append(
+      this.coopSpectatorCheck,
+      createEl('span', undefined, 'Join as Spectator'),
+    );
+
+    const inviteWrap = createEl('div', 'pf-coop-invite-wrap');
+    this.coopCopyStatus = createEl('span', 'pf-copy-status', 'Copied');
+    this.coopCopyStatus.setAttribute('role', 'status');
+    this.coopCopyStatus.setAttribute('aria-live', 'polite');
+    this.coopCopyStatus.setAttribute('aria-atomic', 'true');
+    this.coopCopyStatus.dataset['visible'] = 'false';
+    this.coopCopyInviteBtn = createButton(
+      'Copy Invite Link',
+      'pf-btn-sm',
+      'Copy shareable room invite link to clipboard',
+    );
+    this.coopCopyInviteBtn.id = 'pf-coop-copy-invite-btn';
+    inviteWrap.append(this.coopCopyStatus, this.coopCopyInviteBtn);
+    coopOptionsRow.append(spectatorLabel, inviteWrap);
+
     this.coopStatusReadout = createEl('span', 'pf-coop-status', 'Offline · Solo 20Hz Clock');
 
     const coopActionsRow = createEl('div', 'pf-btn-group');
@@ -811,6 +999,13 @@ export class DevHud {
       'Vote to approve peer rewind proposal',
     );
     this.coopApproveRewindBtn.hidden = true;
+
+    this.coopCancelRewindBtn = createButton(
+      'Decline',
+      'pf-btn-sm',
+      'Cancel or decline active rewind proposal',
+    );
+    this.coopCancelRewindBtn.hidden = true;
 
     this.coopSafeSpotBtn = createButton(
       'Safe-Spot Rewind',
@@ -828,10 +1023,18 @@ export class DevHud {
 
     coopActionsRow.append(
       this.coopApproveRewindBtn,
+      this.coopCancelRewindBtn,
       this.coopSafeSpotBtn,
       this.coopBugBundleBtn,
     );
-    menuCoopSec.append(coopLabel, coopFormRow, this.coopStatusReadout, coopActionsRow);
+    menuCoopSec.append(
+      coopProfileGrid,
+      coopLabel,
+      coopFormRow,
+      coopOptionsRow,
+      this.coopStatusReadout,
+      coopActionsRow,
+    );
 
     // Menu Section 3: Replays
     const menuReplaySec = createEl('div', 'pf-menu-section');
@@ -881,7 +1084,6 @@ export class DevHud {
     );
 
     topActions.append(
-      this.topApproveRewindBtn,
       this.pauseBtn,
       this.legendToggleBtn,
       this.muteBtn,
@@ -890,6 +1092,26 @@ export class DevHud {
     );
 
     primaryRow.append(identityGroup, waveCluster, primaryMetrics, topActions);
+
+    // Always-visible co-op rewind vote notice outside closed Menu
+    this.coopRewindBar = createEl('div', 'pf-coop-rewind-bar');
+    this.coopRewindBar.setAttribute('role', 'status');
+    this.coopRewindBar.setAttribute('aria-live', 'polite');
+    this.coopRewindBar.hidden = true;
+    this.coopRewindText = createEl('span', 'pf-coop-alert-text', '');
+    const coopRewindActions = createEl('div', 'pf-coop-alert-actions');
+    this.topApproveRewindBtn = createButton(
+      'Approve Rewind',
+      'pf-btn-sm pf-btn-warn',
+      'Approve teammate rewind vote',
+    );
+    this.topCancelRewindBtn = createButton(
+      'Decline',
+      'pf-btn-sm',
+      'Cancel or decline active rewind proposal',
+    );
+    coopRewindActions.append(this.topApproveRewindBtn, this.topCancelRewindBtn);
+    this.coopRewindBar.append(this.coopRewindText, coopRewindActions);
 
     // Always-visible co-op desync / Safe-Spot notice outside closed Menu
     this.coopAlertBar = createEl('div', 'pf-coop-alert-bar');
@@ -905,6 +1127,12 @@ export class DevHud {
       'Propose rewind to latest teammate disconnect Safe-Spot tick',
     );
     this.topSafeSpotBtn.hidden = true;
+    this.topDismissSafeSpotBtn = createButton(
+      'Dismiss',
+      'pf-btn-sm',
+      'Dismiss this disconnect Safe-Spot checkpoint for the team',
+    );
+    this.topDismissSafeSpotBtn.hidden = true;
     this.topBugBundleBtn = createButton(
       'Export Bug Bundle',
       'pf-btn-sm pf-btn-danger',
@@ -925,6 +1153,7 @@ export class DevHud {
     this.topReturnSoloBtn.hidden = true;
     coopAlertActions.append(
       this.topSafeSpotBtn,
+      this.topDismissSafeSpotBtn,
       this.topBugBundleBtn,
       this.topRejoinCoopBtn,
       this.topReturnSoloBtn,
@@ -940,7 +1169,12 @@ export class DevHud {
     this.relayAlertBanner.setAttribute('aria-atomic', 'true');
     this.relayAlertBanner.dataset['visible'] = 'false';
 
-    topBar.append(primaryRow, this.coopAlertBar, this.errorBanner);
+    topBar.append(
+      primaryRow,
+      this.coopRewindBar,
+      this.coopAlertBar,
+      this.errorBanner,
+    );
 
     // --- Toggleable Developer Telemetry, Sandbox Controls & Rewind Drawer ---
     this.devDrawer = createEl('section', 'pf-panel pf-dev-drawer');
@@ -1012,7 +1246,11 @@ export class DevHud {
       spawnGroup,
     );
 
-    // --- Slim Expandable Player Timeline Pill & Linear Rewind Panel ---
+    // --- Compact Subrail: Co-op Player Roster + Slim Expandable Player Timeline Pill ---
+    this.coopRosterBar = createEl('aside', 'pf-panel pf-coop-roster');
+    this.coopRosterBar.setAttribute('aria-label', 'Co-op team roster');
+    this.coopRosterBar.hidden = true;
+
     this.timelinePillBtn = createEl(
       'button',
       'pf-panel pf-timeline-pill',
@@ -1097,10 +1335,13 @@ export class DevHud {
 
     this.timelinePanel.append(timelineHeader, scrubberRow, pinsBar, timelineFooter);
 
+    const topSubrail = createEl('div', 'pf-top-subrail');
+    topSubrail.append(this.coopRosterBar, this.timelinePillBtn);
+
     this.devDrawer.append(devMetricsRow, devControlsRow);
     topStack.append(
       topBar,
-      this.timelinePillBtn,
+      topSubrail,
       this.timelinePanel,
       this.devDrawer,
       this.relayAlertBanner,
@@ -1693,6 +1934,7 @@ export class DevHud {
     const continueBtn = createEl('button', 'pf-btn pf-match-btn', 'Continue Sandbox');
     continueBtn.type = 'submit';
     continueBtn.value = 'continue';
+    this.continueDialogBtn = continueBtn;
 
     actionsForm.append(
       this.retrySameSeedBtn,
@@ -1764,6 +2006,36 @@ export class DevHud {
 
   public isMenuPopoverOpen(): boolean {
     return this.menuPopoverOpen || isPopoverCurrentlyOpen(this.menuPopover);
+  }
+
+  public setCoopRoomDraft(roomId: string): void {
+    if (roomId.trim().length > 0) {
+      this.coopRoomInput.value = roomId.trim();
+    }
+  }
+
+  public setCoopSpectatorDraft(spectator: boolean): void {
+    this.coopSpectatorCheck.checked = spectator;
+  }
+
+  public buildCoopJoinIntent(
+    overrideRoomId?: string,
+    overrideSpectator?: boolean,
+  ): CoopJoinIntent {
+    const roomId = (overrideRoomId ?? this.coopRoomInput.value).trim();
+    const rawCount = Number.parseInt(this.coopSizeSelect.value || '2', 10);
+    const playerCount = Number.isFinite(rawCount)
+      ? Math.max(MIN_COOP_TEAM_SIZE, Math.min(MAX_PLAYER_COUNT, rawCount))
+      : MIN_COOP_TEAM_SIZE;
+    const spectator = overrideSpectator ?? this.coopSpectatorCheck.checked;
+    const cleanName = sanitizeDisplayName(this.coopNameInput.value);
+    writePersistedDisplayName(this.coopNameInput.value);
+    return {
+      roomId,
+      playerCount,
+      spectator,
+      ...(cleanName !== null ? { displayName: cleanName } : {}),
+    };
   }
 
   public setMenuPopoverOpen(open: boolean): void {
@@ -2098,6 +2370,10 @@ export class DevHud {
       snapshot.matchStatus === MATCH_STATUS_ACTIVE;
     const activeUnits = tel?.activeUnits ?? 0;
 
+    const topCoop = snapshot.coopState;
+    const isCoopConnected = topCoop?.phase === 'connected';
+    const isSpectating = isCoopConnected && topCoop?.role === 'spectator';
+
     let stateText: string;
     let stateKey: string;
     if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
@@ -2113,7 +2389,10 @@ export class DevHud {
       stateText = 'READY';
       stateKey = 'ready';
     } else if (paused) {
-      stateText = 'PAUSED';
+      stateText =
+        isCoopConnected && topCoop !== undefined && topCoop.pausedBySlot >= 1
+          ? `Paused by ${resolveHudPlayerName(topCoop, topCoop.pausedBySlot)}`
+          : 'PAUSED';
       stateKey = 'paused';
     } else if (activeUnits > 0) {
       stateText = 'COMBAT';
@@ -2278,9 +2557,20 @@ export class DevHud {
           ? 'warn'
           : 'ok';
 
-    setTextIfChanged(
+    const reservedCredits = Math.max(0, Math.trunc(snapshot.reservedCredits ?? 0));
+    const availableAfterPlan = snapshot.credits - reservedCredits;
+    const effectiveCredits = Math.max(0, availableAfterPlan);
+    const creditsText =
+      reservedCredits > 0
+        ? availableAfterPlan >= 0
+          ? `${formatInt(snapshot.credits)} (-${formatInt(reservedCredits)} plan · ${formatInt(availableAfterPlan)} left)`
+          : `${formatInt(snapshot.credits)} (-${formatInt(reservedCredits)} plan · over ${formatInt(-availableAfterPlan)})`
+        : `${formatInt(snapshot.credits)} (+${formatInt(snapshot.incomePerSec)}/s)`;
+    setTextIfChanged(this.creditsVal, creditsText);
+    setDataIfChanged(
       this.creditsVal,
-      `${formatInt(snapshot.credits)} (+${formatInt(snapshot.incomePerSec)}/s)`,
+      'tone',
+      reservedCredits > 0 && availableAfterPlan < 0 ? 'warn' : '',
     );
     setTextIfChanged(this.gridVal, gridText);
     setDataIfChanged(this.gridVal, 'tone', gridTone);
@@ -2295,30 +2585,42 @@ export class DevHud {
     setDataIfChanged(this.coreVal, 'critical', coreCritical ? 'true' : 'false');
     setTextIfChanged(this.killsVal, formatInt(snapshot.totalKilled));
 
-    // Dynamic action button label ("Start (Space)" <-> "Pause" <-> "Play (Space)") without contradictory aria-pressed
-    const nextPauseBtnMode: 'ready' | 'paused' | 'live' = isReadyGate
-      ? 'ready'
-      : paused
-        ? 'paused'
-        : 'live';
+    // Dynamic action button label ("Start (Space)" <-> "Pause" <-> "Play (Space)" <-> "Spectating")
+    const nextPauseBtnMode: 'ready' | 'paused' | 'live' | 'spectator' =
+      isSpectating
+        ? 'spectator'
+        : isReadyGate
+          ? 'ready'
+          : paused
+            ? 'paused'
+            : 'live';
+    if (this.pauseBtn.disabled !== isSpectating) {
+      this.pauseBtn.disabled = isSpectating;
+    }
     if (nextPauseBtnMode !== this.prevPauseBtnMode) {
       this.prevPauseBtnMode = nextPauseBtnMode;
       this.pauseBtn.textContent =
-        nextPauseBtnMode === 'ready'
-          ? 'Start (Space)'
-          : nextPauseBtnMode === 'paused'
-            ? 'Play (Space)'
-            : 'Pause';
+        nextPauseBtnMode === 'spectator'
+          ? 'Spectating'
+          : nextPauseBtnMode === 'ready'
+            ? 'Start (Space)'
+            : nextPauseBtnMode === 'paused'
+              ? 'Play (Space)'
+              : 'Pause';
       this.pauseBtn.title =
-        nextPauseBtnMode === 'ready'
-          ? 'Start wave timer (Space)'
-          : nextPauseBtnMode === 'paused'
-            ? 'Resume simulation (Space)'
-            : 'Pause simulation (Space)';
+        nextPauseBtnMode === 'spectator'
+          ? 'Spectator mode is read-only'
+          : nextPauseBtnMode === 'ready'
+            ? 'Start wave timer (Space)'
+            : nextPauseBtnMode === 'paused'
+              ? 'Resume simulation (Space)'
+              : 'Pause simulation (Space)';
       setDataIfChanged(
         this.pauseBtn,
         'paused',
-        nextPauseBtnMode !== 'live' ? 'true' : 'false',
+        nextPauseBtnMode === 'ready' || nextPauseBtnMode === 'paused'
+          ? 'true'
+          : 'false',
       );
     }
 
@@ -2345,18 +2647,24 @@ export class DevHud {
     if (
       snapshot.activeTool !== this.prevHotbarTool ||
       snapshot.selectedBuildingId !== this.prevHotbarBuildingId ||
-      snapshot.credits !== this.prevHotbarCredits
+      effectiveCredits !== this.prevHotbarCredits ||
+      isSpectating !== this.prevHotbarSpectating
     ) {
       this.prevHotbarTool = snapshot.activeTool;
       this.prevHotbarBuildingId = snapshot.selectedBuildingId;
-      this.prevHotbarCredits = snapshot.credits;
+      this.prevHotbarCredits = effectiveCredits;
+      this.prevHotbarSpectating = isSpectating;
       for (let i = 0; i < this.buildingButtons.length; i++) {
         const entry = this.buildingButtons[i];
         if (entry === undefined) continue;
         const pressed =
+          !isSpectating &&
           snapshot.activeTool === 'place' &&
           snapshot.selectedBuildingId === entry.id;
-        const affordable = snapshot.credits >= entry.cost;
+        const affordable = effectiveCredits >= entry.cost;
+        if (entry.btn.disabled !== isSpectating) {
+          entry.btn.disabled = isSpectating;
+        }
         setAttrIfChanged(entry.btn, 'aria-pressed', pressed ? 'true' : 'false');
         setDataIfChanged(entry.btn, 'affordable', affordable ? 'true' : 'false');
         if (affordable) {
@@ -2367,55 +2675,86 @@ export class DevHud {
           setAttrIfChanged(entry.btn, 'aria-describedby', 'pf-unaffordable-hint');
         }
       }
+      if (this.eraseToolBtn.disabled !== isSpectating) {
+        this.eraseToolBtn.disabled = isSpectating;
+      }
       setAttrIfChanged(
         this.eraseToolBtn,
         'aria-pressed',
-        snapshot.activeTool === 'remove' ? 'true' : 'false',
+        !isSpectating && snapshot.activeTool === 'remove' ? 'true' : 'false',
       );
       this.updateBlueprintStrip(
-        snapshot.activeTool,
+        isSpectating ? 'inspect' : snapshot.activeTool,
         snapshot.selectedBuildingId,
-        snapshot.credits,
+        effectiveCredits,
       );
     }
 
+    // Compact Subrail Co-op Player Roster
+    this.updateCoopRosterBar(topCoop);
+
     // Always-visible top-rail co-op controls (rewind vote + desync / Safe-Spot alerts)
-    const topCoop = snapshot.coopState;
     const isRemote = tel?.clockMode === 'remote';
     const effectiveMin = isRemote ? 0 : minTick;
     const effectiveMax = maxTick >= effectiveMin ? maxTick : effectiveMin;
     const topProposal = topCoop?.rewindProposal ?? null;
-    if (
-      topCoop !== undefined &&
-      topCoop.phase === 'connected' &&
-      topCoop.role !== 'spectator' &&
-      topProposal !== null
-    ) {
+    if (topCoop !== undefined && isCoopConnected && topProposal !== null) {
+      const proposerName = resolveHudPlayerName(topCoop, topProposal.proposerSlot);
+      const reasonLabel = formatRewindReasonLabel(topProposal.reason);
+      const votedCount = countBits32(topProposal.votedMask);
+      const declinedCount = countBits32(topProposal.declinedMask ?? 0);
+      const declineSuffix =
+        declinedCount > 0 ? ` · ${declinedCount} declined` : '';
+      const isProposer = topCoop.slot === topProposal.proposerSlot;
       const localVoted =
         topCoop.slot >= 1 &&
         (topProposal.votedMask & (1 << (topCoop.slot - 1))) !== 0;
-      this.topApproveRewindBtn.hidden = false;
-      if (this.topApproveRewindBtn.disabled !== localVoted) {
-        this.topApproveRewindBtn.disabled = localVoted;
-      }
+      const localDeclined =
+        topCoop.slot >= 1 &&
+        ((topProposal.declinedMask ?? 0) & (1 << (topCoop.slot - 1))) !== 0;
+
+      this.coopRewindBar.hidden = false;
       setTextIfChanged(
-        this.topApproveRewindBtn,
-        localVoted
-          ? `Rewind Vote (${formatMatchClock(topProposal.targetTick)})`
-          : `Approve Rewind (${formatMatchClock(topProposal.targetTick)})`,
+        this.coopRewindText,
+        `${proposerName} requested rewind to ${formatMatchClock(topProposal.targetTick)} (${reasonLabel}) · ${votedCount}/${topProposal.votesRequired} votes${declineSuffix} · lands paused.`,
       );
-      if (!localVoted && this.matchDialog.open) {
-        this.dismissedOutcome = snapshot.matchStatus;
-        this.matchDialog.close();
+
+      if (topCoop.role === 'spectator') {
+        this.topApproveRewindBtn.hidden = true;
+        this.topCancelRewindBtn.hidden = true;
+      } else {
+        this.topApproveRewindBtn.hidden = isProposer;
+        if (!isProposer) {
+          if (this.topApproveRewindBtn.disabled !== localVoted) {
+            this.topApproveRewindBtn.disabled = localVoted;
+          }
+          setTextIfChanged(
+            this.topApproveRewindBtn,
+            localVoted ? 'Approved' : 'Approve Rewind',
+          );
+        }
+        this.topCancelRewindBtn.hidden = false;
+        const cancelDisabled = !isProposer && localDeclined;
+        if (this.topCancelRewindBtn.disabled !== cancelDisabled) {
+          this.topCancelRewindBtn.disabled = cancelDisabled;
+        }
+        setTextIfChanged(
+          this.topCancelRewindBtn,
+          isProposer ? 'Cancel Rewind' : localDeclined ? 'Declined' : 'Decline',
+        );
+        if (!localVoted && !localDeclined && this.matchDialog.open) {
+          this.dismissedOutcome = snapshot.matchStatus;
+          this.matchDialog.close();
+        }
       }
-    } else if (!this.topApproveRewindBtn.hidden) {
-      this.topApproveRewindBtn.hidden = true;
+    } else if (!this.coopRewindBar.hidden) {
+      this.coopRewindBar.hidden = true;
     }
 
-    const isCoopConnected = topCoop?.phase === 'connected';
     const safeSpot = topCoop?.latestSafeSpots[0];
     const hasSafeSpot =
       safeSpot !== undefined &&
+      topCoop !== undefined &&
       isCoopConnected &&
       topCoop.role !== 'spectator' &&
       safeSpot.tick <= effectiveMax;
@@ -2423,8 +2762,10 @@ export class DevHud {
 
     if (hasSafeSpot) {
       this.latestSafeSpotTick = safeSpot.tick;
+      this.latestSafeSpotId = safeSpot.id;
     } else {
       this.latestSafeSpotTick = -1;
+      this.latestSafeSpotId = 0;
     }
 
     const isDisconnectedRemote =
@@ -2432,7 +2773,7 @@ export class DevHud {
       topCoop.phase === 'error' &&
       isRemote;
 
-    if (desyncAlert !== null) {
+    if (desyncAlert !== null && topCoop !== undefined) {
       this.coopAlertBar.hidden = false;
       setDataIfChanged(this.coopAlertBar, 'tone', 'danger');
       setTextIfChanged(
@@ -2443,6 +2784,7 @@ export class DevHud {
       );
       this.topBugBundleBtn.hidden = false;
       this.topSafeSpotBtn.hidden = !hasSafeSpot;
+      this.topDismissSafeSpotBtn.hidden = true;
       this.topRejoinCoopBtn.hidden = !isDisconnectedRemote || topCoop.roomId === null;
       this.topReturnSoloBtn.hidden = !isDisconnectedRemote;
       if (hasSafeSpot) {
@@ -2451,7 +2793,7 @@ export class DevHud {
           `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
         );
       }
-    } else if (isDisconnectedRemote) {
+    } else if (isDisconnectedRemote && topCoop !== undefined) {
       this.coopAlertBar.hidden = false;
       setDataIfChanged(this.coopAlertBar, 'tone', 'danger');
       setTextIfChanged(
@@ -2459,27 +2801,30 @@ export class DevHud {
         topCoop.lastError ?? 'Co-op connection lost.',
       );
       this.topSafeSpotBtn.hidden = true;
+      this.topDismissSafeSpotBtn.hidden = true;
       this.topBugBundleBtn.hidden = true;
       this.topRejoinCoopBtn.hidden = topCoop.roomId === null;
       this.topReturnSoloBtn.hidden = false;
-    } else if (hasSafeSpot) {
+    } else if (hasSafeSpot && topCoop !== undefined) {
       this.coopAlertBar.hidden = false;
       setDataIfChanged(this.coopAlertBar, 'tone', 'warn');
       setTextIfChanged(
         this.coopAlertText,
-        `Co-op Safe-Spot saved at ${formatMatchClock(safeSpot.tick)} (${safeSpot.reason}).`,
+        formatSafeSpotNotice(topCoop, safeSpot),
       );
       this.topSafeSpotBtn.hidden = false;
       setTextIfChanged(
         this.topSafeSpotBtn,
-        `Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
+        `Rewind to Safe-Spot (${formatMatchClock(safeSpot.tick)})`,
       );
+      this.topDismissSafeSpotBtn.hidden = false;
       this.topBugBundleBtn.hidden = true;
       this.topRejoinCoopBtn.hidden = true;
       this.topReturnSoloBtn.hidden = true;
     } else if (!this.coopAlertBar.hidden) {
       this.coopAlertBar.hidden = true;
       this.topSafeSpotBtn.hidden = true;
+      this.topDismissSafeSpotBtn.hidden = true;
       this.topBugBundleBtn.hidden = true;
       this.topRejoinCoopBtn.hidden = true;
       this.topReturnSoloBtn.hidden = true;
@@ -2498,10 +2843,93 @@ export class DevHud {
     }
 
     if (this.hotbarCardVisible && this.hotbarCardTarget !== null) {
-      this.renderHotbarCardContent(this.hotbarCardTarget, snapshot.credits);
+      this.renderHotbarCardContent(this.hotbarCardTarget, effectiveCredits);
     }
 
     this.syncMatchOverlay(snapshot, phaseDef.label, clampedTick, durationTicks);
+  }
+
+  private updateCoopRosterBar(coop: RoomClientState | undefined): void {
+    if (coop === undefined || coop.phase !== 'connected') {
+      if (!this.coopRosterBar.hidden) {
+        this.coopRosterBar.hidden = true;
+        this.prevRosterKey = '';
+      }
+      return;
+    }
+
+    const playersKey = coop.players
+      .map((p) => `${p.slot}:${p.role}:${p.connected ? 1 : 0}:${p.displayName}`)
+      .join('|');
+    const rosterKey = `${coop.roomId ?? ''}|${coop.slot}|${coop.role ?? ''}|${coop.config.playerCount}|${coop.spectatorCount}|${playersKey}`;
+    if (this.coopRosterBar.hidden) {
+      this.coopRosterBar.hidden = false;
+    }
+    if (rosterKey === this.prevRosterKey) {
+      return;
+    }
+    this.prevRosterKey = rosterKey;
+    this.coopRosterBar.replaceChildren();
+
+    const roomTag = createEl(
+      'span',
+      'pf-roster-room-tag',
+      `${coop.roomId ?? 'Room'} (${coop.connectedPlayerCount}/${coop.config.playerCount})`,
+    );
+    roomTag.setAttribute('translate', 'no');
+    this.coopRosterBar.appendChild(roomTag);
+
+    for (let i = 0; i < coop.players.length; i++) {
+      const player = coop.players[i];
+      if (player === undefined) continue;
+      const slotTheme = getPlayerSlotTheme(player.slot);
+      const chip = createEl('span', 'pf-roster-player-chip');
+      chip.style.setProperty('--slot-color', slotTheme.hex);
+      chip.dataset['slot'] = String(player.slot);
+      chip.dataset['connected'] = player.connected ? 'true' : 'false';
+
+      const swatch = createEl('span', 'pf-roster-swatch');
+      swatch.setAttribute('aria-hidden', 'true');
+
+      const nameEl = createEl('span', 'pf-roster-name', player.displayName);
+      nameEl.setAttribute('translate', 'no');
+
+      const badges: string[] = [];
+      if (player.role === 'host') badges.push('Host');
+      if (coop.slot === player.slot && coop.role !== 'spectator') badges.push('You');
+      if (!player.connected) badges.push('Offline');
+
+      chip.append(swatch, nameEl);
+      if (badges.length > 0) {
+        chip.appendChild(
+          createEl('span', 'pf-roster-meta', `· ${badges.join(' · ')}`),
+        );
+      }
+      this.coopRosterBar.appendChild(chip);
+    }
+
+    const openSeats = Math.max(0, coop.config.playerCount - coop.players.length);
+    if (openSeats > 0) {
+      this.coopRosterBar.appendChild(
+        createEl('span', 'pf-roster-meta', `+${openSeats} open`),
+      );
+    }
+
+    const liveWatchers = Math.max(
+      coop.spectatorCount,
+      coop.role === 'spectator' ? 1 : 0,
+    );
+    if (liveWatchers > 0) {
+      this.coopRosterBar.appendChild(
+        createEl(
+          'span',
+          'pf-roster-meta',
+          coop.role === 'spectator' && liveWatchers === 1
+            ? 'Spectating'
+            : `${liveWatchers} watching`,
+        ),
+      );
+    }
   }
 
   private updateBlueprintStrip(
@@ -2621,6 +3049,12 @@ export class DevHud {
 
     setTextIfChanged(this.menuSeedVal, `Seed ${snapshot.seed}`);
 
+    const coop = snapshot.coopState;
+    const isCoopConnected = coop?.phase === 'connected';
+    const isCoopNonHost = isCoopConnected && coop?.role !== 'host';
+    const hostOnlyHint =
+      'Host-only in Co-op (use Leave Co-op below to start a local Solo session)';
+
     for (let i = 0; i < this.presetButtons.length; i++) {
       const entry = this.presetButtons[i];
       if (entry === undefined) continue;
@@ -2629,7 +3063,43 @@ export class DevHud {
         'aria-pressed',
         snapshot.presetId === entry.id ? 'true' : 'false',
       );
+      if (entry.btn.disabled !== isCoopNonHost) {
+        entry.btn.disabled = isCoopNonHost;
+      }
+      entry.btn.title = isCoopNonHost ? hostOnlyHint : entry.defaultTitle;
     }
+
+    for (let i = 0; i < this.menuLayoutButtons.length; i++) {
+      const entry = this.menuLayoutButtons[i];
+      if (entry === undefined) continue;
+      setAttrIfChanged(
+        entry.btn,
+        'aria-pressed',
+        snapshot.mapLayoutId === entry.id ? 'true' : 'false',
+      );
+      if (entry.btn.disabled !== isCoopNonHost) {
+        entry.btn.disabled = isCoopNonHost;
+      }
+      entry.btn.title = isCoopNonHost ? hostOnlyHint : entry.defaultTitle;
+    }
+
+    if (this.menuRetrySeedBtn.disabled !== isCoopNonHost) {
+      this.menuRetrySeedBtn.disabled = isCoopNonHost;
+    }
+    this.menuRetrySeedBtn.title = isCoopNonHost
+      ? hostOnlyHint
+      : isCoopConnected
+        ? 'Reset Co-op room to 0:00 on the current seed (Host)'
+        : 'Restart the current canyon seed from 0:00';
+
+    if (this.resetBtn.disabled !== isCoopNonHost) {
+      this.resetBtn.disabled = isCoopNonHost;
+    }
+    this.resetBtn.title = isCoopNonHost
+      ? hostOnlyHint
+      : isCoopConnected
+        ? 'Reset Co-op room onto a fresh deterministic seed (Host)'
+        : 'Generate a fresh deterministic canyon seed';
 
     this.syncReplayButtons(snapshot);
 
@@ -2644,17 +3114,35 @@ export class DevHud {
       this.devDrawerOpen ? 'true' : 'false',
     );
 
-    const coop = snapshot.coopState;
     if (coop !== undefined) {
-      const isCoopConnected = coop.phase === 'connected';
       const activeOrConnecting =
         coop.phase === 'connecting' || isCoopConnected;
       setTextIfChanged(
         this.coopConnectBtn,
-        activeOrConnecting ? 'Leave Co-op' : 'Join Co-op',
+        activeOrConnecting
+          ? 'Leave Co-op'
+          : this.coopSpectatorCheck.checked
+            ? 'Watch Co-op'
+            : 'Join Co-op',
       );
       if (this.coopRoomInput.disabled !== activeOrConnecting) {
         this.coopRoomInput.disabled = activeOrConnecting;
+      }
+      if (this.coopNameInput.disabled !== activeOrConnecting) {
+        this.coopNameInput.disabled = activeOrConnecting;
+      }
+      if (this.coopSizeSelect.disabled !== activeOrConnecting) {
+        this.coopSizeSelect.disabled = activeOrConnecting;
+      }
+      if (this.coopSpectatorCheck.disabled !== activeOrConnecting) {
+        this.coopSpectatorCheck.disabled = activeOrConnecting;
+      }
+      if (
+        isCoopConnected &&
+        String(coop.config.playerCount) !== this.coopSizeSelect.value &&
+        coop.config.playerCount >= MIN_COOP_TEAM_SIZE
+      ) {
+        this.coopSizeSelect.value = String(coop.config.playerCount);
       }
       if (coop.roomId !== null && document.activeElement !== this.coopRoomInput) {
         if (this.coopRoomInput.value !== coop.roomId) {
@@ -2666,11 +3154,13 @@ export class DevHud {
       if (coop.phase === 'connecting') {
         statusText = `Connecting to “${coop.roomId ?? ''}”…`;
       } else if (isCoopConnected) {
-        const roleLabel =
+        const localName =
           coop.role === 'spectator'
-            ? 'Spectator'
-            : `Slot #${coop.slot} (${coop.role ?? 'player'})`;
-        statusText = `Room “${coop.roomId ?? ''}” · ${roleLabel} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online`;
+            ? 'Spectator (Read-Only)'
+            : `${resolveHudPlayerName(coop, coop.slot)} (#${coop.slot} ${coop.role ?? 'player'})`;
+        const watcherSuffix =
+          coop.spectatorCount > 0 ? ` · +${coop.spectatorCount} watching` : '';
+        statusText = `Room “${coop.roomId ?? ''}” · ${localName} · ${coop.connectedPlayerCount}/${coop.config.playerCount} online${watcherSuffix}`;
       } else if (coop.phase === 'error' || coop.lastError !== null) {
         statusText = coop.lastError ?? 'Co-op connection error';
       }
@@ -2678,21 +3168,39 @@ export class DevHud {
 
       const proposal = coop.rewindProposal;
       if (proposal !== null && isCoopConnected && coop.role !== 'spectator') {
+        const isProposer = coop.slot === proposal.proposerSlot;
         const localVoted =
           coop.slot >= 1 &&
           (proposal.votedMask & (1 << (coop.slot - 1))) !== 0;
-        this.coopApproveRewindBtn.hidden = false;
-        if (this.coopApproveRewindBtn.disabled !== localVoted) {
-          this.coopApproveRewindBtn.disabled = localVoted;
+        const localDeclined =
+          coop.slot >= 1 &&
+          ((proposal.declinedMask ?? 0) & (1 << (coop.slot - 1))) !== 0;
+
+        this.coopApproveRewindBtn.hidden = isProposer;
+        if (!isProposer) {
+          if (this.coopApproveRewindBtn.disabled !== localVoted) {
+            this.coopApproveRewindBtn.disabled = localVoted;
+          }
+          setTextIfChanged(
+            this.coopApproveRewindBtn,
+            localVoted
+              ? `Approved (${formatMatchClock(proposal.targetTick)})`
+              : `Approve Rewind (${formatMatchClock(proposal.targetTick)})`,
+          );
+        }
+
+        this.coopCancelRewindBtn.hidden = false;
+        const cancelDisabled = !isProposer && localDeclined;
+        if (this.coopCancelRewindBtn.disabled !== cancelDisabled) {
+          this.coopCancelRewindBtn.disabled = cancelDisabled;
         }
         setTextIfChanged(
-          this.coopApproveRewindBtn,
-          localVoted
-            ? `Rewind Vote (${formatMatchClock(proposal.targetTick)})`
-            : `Approve Rewind (${formatMatchClock(proposal.targetTick)})`,
+          this.coopCancelRewindBtn,
+          isProposer ? 'Cancel Rewind' : localDeclined ? 'Declined' : 'Decline',
         );
       } else {
         this.coopApproveRewindBtn.hidden = true;
+        this.coopCancelRewindBtn.hidden = true;
       }
 
       const safeSpot = coop.latestSafeSpots[0];
@@ -2703,6 +3211,7 @@ export class DevHud {
         safeSpot.tick <= effectiveMax
       ) {
         this.latestSafeSpotTick = safeSpot.tick;
+        this.latestSafeSpotId = safeSpot.id;
         this.coopSafeSpotBtn.hidden = false;
         setTextIfChanged(
           this.coopSafeSpotBtn,
@@ -2763,7 +3272,7 @@ export class DevHud {
       jumpBtn.type = 'button';
       jumpBtn.title = `Propose co-op rewind to Safe-Spot at ${formatMatchClock(spot.tick)} (${spot.reason})`;
       jumpBtn.addEventListener('click', () => {
-        this.callbacks.onBranchAtTick(spot.tick);
+        this.callbacks.onBranchAtTick(spot.tick, 'safe_spot');
       });
       chip.appendChild(jumpBtn);
       this.timelinePinsRow.appendChild(chip);
@@ -2851,7 +3360,8 @@ export class DevHud {
         this.scrubber.value = tickStr;
       }
     }
-    const scrubbedTick = Number.parseInt(this.scrubber.value || '0', 10) || tick;
+    const parsedScrub = Number.parseInt(this.scrubber.value, 10);
+    const scrubbedTick = Number.isFinite(parsedScrub) ? parsedScrub : tick;
     setAttrIfChanged(
       this.scrubber,
       'aria-valuetext',
@@ -3173,6 +3683,10 @@ export class DevHud {
       window.clearTimeout(this.relayAlertTimerId);
       this.relayAlertTimerId = null;
     }
+    if (this.copyStatusTimerId !== null) {
+      window.clearTimeout(this.copyStatusTimerId);
+      this.copyStatusTimerId = null;
+    }
     this.clearHotbarCardTimers();
     this.legendReturnFocusEl = null;
     this.devReturnFocusEl = null;
@@ -3216,18 +3730,37 @@ export class DevHud {
     this.matchLostVal.textContent = `${formatInt(snapshot.buildingsDestroyed)} / ${formatInt(snapshot.pylonsLost)}`;
     this.matchSeedVal.textContent = String(snapshot.seed);
     const isRemote = snapshot.telemetry?.clockMode === 'remote';
-    const canRemoteRewind =
-      snapshot.coopState?.phase === 'connected' &&
-      snapshot.coopState.role !== 'spectator';
+    const coop = snapshot.coopState;
+    const isCoopConnected = coop?.phase === 'connected';
+    const isCoopNonHost = isCoopConnected && coop?.role !== 'host';
+    const isSpectator = isCoopConnected && coop?.role === 'spectator';
+    const canRemoteRewind = isCoopConnected && !isSpectator;
     this.rewindRetryBtn.hidden =
       (isRemote ? displayTick <= 0 : displayTick <= this.lastKnownMinTick) ||
       (isRemote && !canRemoteRewind);
 
-    // Emphasize New Seed on Victory and Retry Same Seed on Defeat
-    this.retrySameSeedBtn.classList.toggle('pf-btn-accent', !isVictory);
-    this.newSeedDialogBtn.classList.toggle('pf-btn-accent', isVictory);
-    this.retrySameSeedBtn.autofocus = !isVictory;
-    this.newSeedDialogBtn.autofocus = isVictory;
+    if (this.retrySameSeedBtn.disabled !== isCoopNonHost) {
+      this.retrySameSeedBtn.disabled = isCoopNonHost;
+    }
+    if (this.newSeedDialogBtn.disabled !== isCoopNonHost) {
+      this.newSeedDialogBtn.disabled = isCoopNonHost;
+    }
+    this.retrySameSeedBtn.title = isCoopNonHost
+      ? 'Host-only in Co-op'
+      : 'Restart this seed from 0:00';
+    this.newSeedDialogBtn.title = isCoopNonHost
+      ? 'Host-only in Co-op'
+      : 'Start a new deterministic seed';
+    setTextIfChanged(
+      this.continueDialogBtn,
+      isSpectator ? 'Close Scorecard' : 'Continue Sandbox',
+    );
+
+    // Emphasize New Seed on Victory and Retry Same Seed on Defeat (or Rewind / Close for guests & spectators)
+    this.retrySameSeedBtn.classList.toggle('pf-btn-accent', !isVictory && !isCoopNonHost);
+    this.newSeedDialogBtn.classList.toggle('pf-btn-accent', isVictory && !isCoopNonHost);
+    this.retrySameSeedBtn.autofocus = !isVictory && !isCoopNonHost;
+    this.newSeedDialogBtn.autofocus = isVictory && !isCoopNonHost;
 
     if (!this.matchDialog.open && this.dismissedOutcome !== status) {
       this.hideHotbarCard();
@@ -3238,8 +3771,13 @@ export class DevHud {
       hidePopoverSafe(this.controlsPopover);
       this.matchDialog.returnValue = '';
       this.matchDialog.showModal();
-      const primaryBtn = isVictory ? this.newSeedDialogBtn : this.retrySameSeedBtn;
-      primaryBtn.focus();
+      const preferredBtn = isVictory ? this.newSeedDialogBtn : this.retrySameSeedBtn;
+      const focusTarget = !preferredBtn.disabled
+        ? preferredBtn
+        : !this.rewindRetryBtn.hidden && !this.rewindRetryBtn.disabled
+          ? this.rewindRetryBtn
+          : this.continueDialogBtn;
+      focusTarget.focus();
     }
   }
 
@@ -3369,6 +3907,14 @@ export class DevHud {
         hidePopoverSafe(this.menuPopover);
       });
     }
+    for (let i = 0; i < this.menuLayoutButtons.length; i++) {
+      const entry = this.menuLayoutButtons[i];
+      if (entry === undefined) continue;
+      entry.btn.addEventListener('click', () => {
+        this.callbacks.onSelectMapLayout?.(entry.id);
+        hidePopoverSafe(this.menuPopover);
+      });
+    }
     this.menuRetrySeedBtn.addEventListener('click', () => {
       this.callbacks.onRestartMatch();
       hidePopoverSafe(this.menuPopover);
@@ -3485,7 +4031,7 @@ export class DevHud {
       const target = Number.parseInt(this.scrubber.value, 10);
       const tick = Number.isFinite(target) ? target : this.lastKnownTick;
       this.pendingRemoteScrubTick = null;
-      this.callbacks.onBranchAtTick(tick);
+      this.callbacks.onBranchAtTick(tick, 'manual');
     });
 
     this.jumpLiveBtn.addEventListener('click', () => {
@@ -3526,19 +4072,91 @@ export class DevHud {
     this.importReplayBtn.addEventListener('click', triggerImportReplay);
     this.timelineImportBtn.addEventListener('click', triggerImportReplay);
 
+    this.coopNameInput.addEventListener('change', () => {
+      writePersistedDisplayName(this.coopNameInput.value);
+    });
+    this.coopSpectatorCheck.addEventListener('change', () => {
+      if (this.lastSnapshot !== null) {
+        this.updateMenuPopover(this.lastSnapshot);
+      }
+    });
+
+    const showCopyFeedback = (label: string): void => {
+      setTextIfChanged(this.coopCopyStatus, label);
+      setDataIfChanged(this.coopCopyStatus, 'visible', 'true');
+      if (this.copyStatusTimerId !== null) {
+        window.clearTimeout(this.copyStatusTimerId);
+      }
+      this.copyStatusTimerId = window.setTimeout(() => {
+        this.copyStatusTimerId = null;
+        if (!this.disposed) {
+          setDataIfChanged(this.coopCopyStatus, 'visible', 'false');
+        }
+      }, COPY_FEEDBACK_RESET_MS);
+    };
+
+    this.coopCopyInviteBtn.addEventListener('click', () => {
+      const coop = this.lastSnapshot?.coopState;
+      const activeRoom =
+        coop?.phase === 'connected' || coop?.phase === 'connecting'
+          ? coop.roomId
+          : null;
+      const targetRoom = (activeRoom ?? this.coopRoomInput.value).trim();
+      if (targetRoom.length === 0) {
+        return;
+      }
+      const url = new URL(window.location.href);
+      url.search = '';
+      url.hash = '';
+      url.searchParams.set('room', targetRoom);
+      const isSpectatorLink =
+        activeRoom === null && this.coopSpectatorCheck.checked;
+      if (isSpectatorLink) {
+        url.searchParams.set('spectator', '1');
+      }
+      const inviteUrl = url.toString();
+      this.coopCopyInviteBtn.dataset['lastCopiedUrl'] = inviteUrl;
+      const feedbackText = isSpectatorLink
+        ? 'Spectator link copied'
+        : 'Invite link copied';
+
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard !== undefined &&
+        typeof navigator.clipboard.writeText === 'function'
+      ) {
+        void navigator.clipboard
+          .writeText(inviteUrl)
+          .then(() => {
+            showCopyFeedback(feedbackText);
+          })
+          .catch(() => {
+            showCopyFeedback(feedbackText);
+          });
+      } else {
+        showCopyFeedback(feedbackText);
+      }
+    });
+
     const submitCoopConnect = (): void => {
       const coop = this.lastSnapshot?.coopState;
       if (coop?.phase === 'connected' || coop?.phase === 'connecting') {
         this.callbacks.onLeaveCoopRoom?.();
       } else {
-        const roomId = this.coopRoomInput.value.trim();
-        if (roomId.length > 0) {
-          this.callbacks.onJoinCoopRoom?.(roomId);
+        const intent = this.buildCoopJoinIntent();
+        if (intent.roomId.length > 0) {
+          this.callbacks.onJoinCoopRoom?.(intent);
         }
       }
     };
     this.coopConnectBtn.addEventListener('click', submitCoopConnect);
     this.coopRoomInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        submitCoopConnect();
+      }
+    });
+    this.coopNameInput.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
         event.preventDefault();
         submitCoopConnect();
@@ -3551,14 +4169,25 @@ export class DevHud {
     this.topApproveRewindBtn.addEventListener('click', () => {
       this.callbacks.onApproveCoopRewind?.();
     });
+    this.coopCancelRewindBtn.addEventListener('click', () => {
+      this.callbacks.onCancelOrDeclineCoopRewind?.();
+    });
+    this.topCancelRewindBtn.addEventListener('click', () => {
+      this.callbacks.onCancelOrDeclineCoopRewind?.();
+    });
 
     const triggerSafeSpot = (): void => {
       if (this.latestSafeSpotTick >= 0) {
-        this.callbacks.onBranchAtTick(this.latestSafeSpotTick);
+        this.callbacks.onBranchAtTick(this.latestSafeSpotTick, 'safe_spot');
       }
     };
     this.coopSafeSpotBtn.addEventListener('click', triggerSafeSpot);
     this.topSafeSpotBtn.addEventListener('click', triggerSafeSpot);
+    this.topDismissSafeSpotBtn.addEventListener('click', () => {
+      if (this.latestSafeSpotId > 0) {
+        this.callbacks.onDismissSafeSpot?.(this.latestSafeSpotId);
+      }
+    });
 
     const triggerBugBundle = (): void => {
       this.callbacks.onExportBugBundle?.();
@@ -3570,7 +4199,7 @@ export class DevHud {
       const roomId =
         this.lastSnapshot?.coopState?.roomId ?? this.coopRoomInput.value.trim();
       if (roomId.length > 0) {
-        this.callbacks.onJoinCoopRoom?.(roomId);
+        this.callbacks.onJoinCoopRoom?.(this.buildCoopJoinIntent(roomId));
       }
     });
 
@@ -3591,7 +4220,12 @@ export class DevHud {
           : MATCH_STATUS_ACTIVE;
         this.callbacks.onRestartMatch();
       } else if (action === 'new-seed') {
-        this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+        const isRemote = this.lastSnapshot?.telemetry?.clockMode === 'remote';
+        this.dismissedOutcome = isRemote
+          ? this.matchDialog.dataset['outcome'] === 'victory'
+            ? MATCH_STATUS_VICTORY
+            : MATCH_STATUS_DEFEAT
+          : MATCH_STATUS_ACTIVE;
         this.callbacks.onNewSeedMatch();
       } else if (action === 'rewind-retry') {
         const isRemote = this.lastSnapshot?.telemetry?.clockMode === 'remote';

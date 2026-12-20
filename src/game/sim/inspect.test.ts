@@ -279,4 +279,68 @@ describe('inspectMapTile', () => {
       }
     }
   });
+
+  it('identifies paused co-op planned blueprints and queued erase overlays with planner attribution', () => {
+    const grid = makeGrid();
+    const oreCell = 4 * FIXTURE.width + 2;
+    grid.tiles[oreCell] = TILE_ORE_RICH;
+
+    const plannedExt = inspectMapTile({
+      ...grid,
+      width: FIXTURE.width,
+      height: FIXTURE.height,
+      coreHp: FIXTURE.coreHp,
+      coreMaxHp: FIXTURE.coreMaxHp,
+      tileX: 2,
+      tileY: 4,
+      plannedBlueprint: {
+        tool: 'place',
+        buildingId: BUILDING_EXTRACTOR,
+        playerId: 2,
+        plannerName: 'Lyra',
+        paused: true,
+      },
+    });
+    expect(plannedExt?.subjectKind).toBe('building');
+    expect(plannedExt?.buildingId).toBe(BUILDING_EXTRACTOR);
+    expect(plannedExt?.title).toBe('Extractor');
+    expect(plannedExt?.subtitle).toContain('Planned by Lyra');
+    expect(plannedExt?.statusLabel).toBe('PLANNED · PAUSED');
+    expect(plannedExt?.hp).toBeNull();
+    expect(
+      plannedExt?.stats.some((s) => s.label === 'Planned By' && s.value === 'Lyra'),
+    ).toBe(true);
+    expect(
+      plannedExt?.stats.some((s) => s.label === 'Undo' && s.value.includes('0% burn')),
+    ).toBe(true);
+
+    const wallCell = 5 * FIXTURE.width + 5;
+    grid.buildings[wallCell] = BUILDING_WALL;
+    grid.buildingHp[wallCell] = BUILDING_DEFS[BUILDING_WALL].maxHp;
+    grid.buildingMaxHp[wallCell] = BUILDING_DEFS[BUILDING_WALL].maxHp;
+    const queuedErase = inspectMapTile({
+      ...grid,
+      width: FIXTURE.width,
+      height: FIXTURE.height,
+      coreHp: FIXTURE.coreHp,
+      coreMaxHp: FIXTURE.coreMaxHp,
+      tileX: 5,
+      tileY: 5,
+      plannedBlueprint: {
+        tool: 'remove',
+        buildingId: BUILDING_WALL,
+        playerId: 3,
+        plannerName: 'Orion',
+        paused: true,
+      },
+    });
+    expect(queuedErase?.title).toBe('Wall');
+    expect(queuedErase?.statusLabel).toBe('ERASE QUEUED');
+    expect(queuedErase?.statusTone).toBe('danger');
+    expect(
+      queuedErase?.stats.some(
+        (s) => s.label === 'Erase Queued By' && s.value === 'Orion',
+      ),
+    ).toBe(true);
+  });
 });

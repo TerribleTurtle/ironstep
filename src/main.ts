@@ -11,6 +11,7 @@ import {
   inspectSwmrHeader,
 } from './game/sim/codec.ts';
 import {
+  BUILDING_DEFS,
   MAP_LAYOUT_CANYON,
   MATCH_STATUS_ACTIVE,
   PRESET_STANDARD,
@@ -34,8 +35,10 @@ import type {
   SwarmSimConfig,
   SwarmWorldDelta,
 } from './game/sim/config.ts';
+import type { PendingBlueprint } from './game/net/roomClient.ts';
 import { exportSwmrReplayFromState } from './game/sim/replay.ts';
 import { DevHud } from './ui/DevHud.ts';
+import type { CoopJoinIntent } from './ui/DevHud.ts';
 
 const APP_CONFIG = {
   defaultSeed: 1337,
@@ -145,6 +148,19 @@ function buildMixedSpawnCommands(
   return cmds;
 }
 
+function computePausedReservedCredits(
+  blueprints: readonly PendingBlueprint[],
+): number {
+  let total = 0;
+  for (let i = 0; i < blueprints.length; i++) {
+    const bp = blueprints[i];
+    if (bp !== undefined && bp.paused && bp.tool === 'place') {
+      total += BUILDING_DEFS[bp.buildingId].buildCost;
+    }
+  }
+  return total;
+}
+
 function isEditableKeyTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
@@ -237,6 +253,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let shakeEnabled = readPersistedShakeEnabled();
   let soloReadyPending = false;
   let pausedByLegend = false;
+  let lastHoveredTileX = -1;
+  let lastHoveredTileY = -1;
 
   const soundEngine = new SoundEngine();
   window.__pfAudioProbe = {
@@ -323,6 +341,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         return;
       }
       if (roomClient.isActiveOrConnecting()) {
+        if (roomClient.getState().role === 'spectator') {
+          return;
+        }
         if (roomClient.sendTileAction(tool, tileX, tileY, buildingId)) {
           soundEngine.play(tool === 'place' ? 'place' : 'erase');
         }
@@ -348,6 +369,32 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
           : createRemoveBuildingCmd(0, 0, APP_CONFIG.localPlayerId, tileX, tileY);
       host.enqueue(cmd);
       soundEngine.play(tool === 'place' ? 'place' : 'erase');
+    },
+    onHoverTileChange(tileX, tileY) {
+      lastHoveredTileX = tileX;
+      lastHoveredTileY = tileY;
+      if (roomClient.isConnected()) {
+        roomClient.sendCursorHover(
+          tileX,
+          tileY,
+          renderer.getTool(),
+          renderer.getSelectedBuilding(),
+        );
+      }
+    },
+    onSelectionChange(tool, buildingId) {
+      if (
+        roomClient.isConnected() &&
+        lastHoveredTileX >= 0 &&
+        lastHoveredTileY >= 0
+      ) {
+        roomClient.sendCursorHover(
+          lastHoveredTileX,
+          lastHoveredTileY,
+          tool,
+          buildingId,
+        );
+      }
     },
     onTogglePause() {
       if (hudRef?.isMatchDialogOpen() === true) {
@@ -393,6 +440,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     createTabChannel: createBrowserTabChannel,
     onPendingBlueprintsChange(blueprints) {
       renderer.setPendingBlueprints(blueprints);
+    },
+    onTeammateCursorsChange(cursors) {
+      renderer.setTeammateCursors(cursors);
+    },
+    onPlacementFlashes(flashes) {
+      renderer.addPlacementFlashes(flashes);
     },
     onSessionConfig(seed, config) {
       soloReadyPending = false;
@@ -462,15 +515,24 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     host.init(currentSeed, currentConfig, { clockMode: 'local', paused: readyGate });
   };
 
-  const joinCoopRoom = async (roomId: string): Promise<void> => {
+  const joinCoopRoom = async (intent: CoopJoinIntent): Promise<void> => {
     soloReadyPending = false;
     pausedByLegend = false;
     hud.showError(null);
     try {
-      await roomClient.connect(roomId, {
+      await roomClient.connect(intent.roomId, {
         presetId: currentPresetId,
+        mapLayoutId: currentMapLayoutId,
         seed: currentSeed,
+        playerCount: intent.playerCount,
+        ...(intent.spectator ? { spectator: true } : {}),
+        ...(intent.displayName !== undefined
+          ? { displayName: intent.displayName }
+          : {}),
       });
+      if (roomClient.getState().role === 'spectator') {
+        renderer.setTool('inspect');
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       hud.showError(msg);
@@ -560,32 +622,130 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       host.stepOnce();
     },
     onSelectPreset(presetId) {
+      if (roomClient.isConnected()) {
+        if (roomClient.getState().role === 'host') {
+          roomClient.sendHostReset({
+            presetId,
+            mapLayoutId: currentMapLayoutId,
+            paused: true,
+            seed: currentSeed,
+          });
+        }
+        return;
+      }
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
+        return;
+      }
       if (presetId !== currentPresetId) {
         startSession(presetId, currentSeed, true, currentMapLayoutId);
       }
     },
     onSelectMapLayout(layoutId) {
+      if (roomClient.isConnected()) {
+        if (roomClient.getState().role === 'host') {
+          roomClient.sendHostReset({
+            presetId: currentPresetId,
+            mapLayoutId: layoutId,
+            paused: true,
+            seed: currentSeed,
+          });
+        }
+        return;
+      }
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
+        return;
+      }
       if (layoutId !== currentMapLayoutId) {
         startSession(currentPresetId, currentSeed, true, layoutId);
       }
     },
     onSetSeed(seed) {
       const normalized = (seed >>> 0) || 1;
+      if (roomClient.isConnected()) {
+        if (roomClient.getState().role === 'host') {
+          roomClient.sendHostReset({
+            presetId: currentPresetId,
+            mapLayoutId: currentMapLayoutId,
+            paused: true,
+            seed: normalized,
+          });
+        }
+        return;
+      }
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
+        return;
+      }
       if (normalized !== currentSeed) {
         startSession(currentPresetId, normalized, true, currentMapLayoutId);
       }
     },
     onResetMap() {
+      if (roomClient.isConnected()) {
+        if (roomClient.getState().role === 'host') {
+          roomClient.sendHostReset({
+            presetId: currentPresetId,
+            mapLayoutId: currentMapLayoutId,
+            paused: true,
+            seed: computeNextSeed(),
+          });
+        }
+        return;
+      }
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
+        return;
+      }
       startSession(currentPresetId, computeNextSeed(), true, currentMapLayoutId);
     },
     onRestartMatch() {
       if (roomClient.isConnected()) {
-        roomClient.requestRewind(0, true);
+        if (roomClient.getState().role === 'host') {
+          roomClient.sendHostReset({
+            presetId: currentPresetId,
+            mapLayoutId: currentMapLayoutId,
+            paused: true,
+            seed: currentSeed,
+          });
+        }
+        return;
+      }
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
         return;
       }
       startSession(currentPresetId, currentSeed, false, currentMapLayoutId);
     },
     onNewSeedMatch() {
+      if (roomClient.isConnected()) {
+        if (roomClient.getState().role === 'host') {
+          roomClient.sendHostReset({
+            presetId: currentPresetId,
+            mapLayoutId: currentMapLayoutId,
+            paused: true,
+            seed: computeNextSeed(),
+          });
+        }
+        return;
+      }
+      if (
+        roomClient.isActiveOrConnecting() ||
+        host.getTelemetry()?.clockMode === 'remote'
+      ) {
+        return;
+      }
       startSession(currentPresetId, computeNextSeed(), true, currentMapLayoutId);
     },
     onRewindRetry(targetTick) {
@@ -593,7 +753,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       soloReadyPending = false;
       pausedByLegend = false;
       if (roomClient.isConnected()) {
-        roomClient.requestRewind(targetTick, true);
+        roomClient.requestRewind(targetTick, true, 'manual');
         return;
       }
       if (host.getTelemetry()?.clockMode === 'remote') {
@@ -637,10 +797,40 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       host.enqueue(createClearUnitsCmd(0, 0, APP_CONFIG.localPlayerId));
     },
     onSelectTool(tool: CanvasToolMode) {
+      if (roomClient.isConnected() && roomClient.getState().role === 'spectator') {
+        return;
+      }
       renderer.setTool(tool);
+      if (
+        roomClient.isConnected() &&
+        lastHoveredTileX >= 0 &&
+        lastHoveredTileY >= 0
+      ) {
+        roomClient.sendCursorHover(
+          lastHoveredTileX,
+          lastHoveredTileY,
+          tool,
+          renderer.getSelectedBuilding(),
+        );
+      }
     },
     onSelectBuilding(buildingId) {
+      if (roomClient.isConnected() && roomClient.getState().role === 'spectator') {
+        return;
+      }
       renderer.setSelectedBuilding(buildingId);
+      if (
+        roomClient.isConnected() &&
+        lastHoveredTileX >= 0 &&
+        lastHoveredTileY >= 0
+      ) {
+        roomClient.sendCursorHover(
+          lastHoveredTileX,
+          lastHoveredTileY,
+          'place',
+          buildingId,
+        );
+      }
     },
     onCenterCamera() {
       renderer.centerOnCore();
@@ -655,12 +845,16 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       }
       pendingSeekTick = targetTick;
     },
-    onBranchAtTick(targetTick) {
+    onBranchAtTick(targetTick, reason) {
       pendingSeekTick = null;
       soloReadyPending = false;
       pausedByLegend = false;
       if (roomClient.isConnected()) {
-        roomClient.requestRewind(targetTick, true);
+        const effectiveReason =
+          roomClient.getState().desyncAlert !== null
+            ? 'desync'
+            : (reason ?? 'manual');
+        roomClient.requestRewind(targetTick, true, effectiveReason);
         return;
       }
       if (host.getTelemetry()?.clockMode === 'remote') {
@@ -678,8 +872,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       const maxTick = host.getTelemetry()?.maxRecordedTick ?? 0;
       host.seek(maxTick, false);
     },
-    onJoinCoopRoom(roomId) {
-      void joinCoopRoom(roomId);
+    onJoinCoopRoom(intent) {
+      void joinCoopRoom(intent);
     },
     onLeaveCoopRoom() {
       roomClient.disconnect();
@@ -687,6 +881,12 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     },
     onApproveCoopRewind() {
       roomClient.approvePendingRewind();
+    },
+    onCancelOrDeclineCoopRewind() {
+      roomClient.cancelOrDeclineRewind();
+    },
+    onDismissSafeSpot(safeSpotId) {
+      roomClient.dismissSafeSpot(safeSpotId);
     },
     onExportBugBundle() {
       void roomClient
@@ -895,9 +1095,18 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   const stopObservingChrome = hud.observeChromeLayout(syncHudSafeInsets);
   window.addEventListener('resize', syncHudSafeInsets);
 
-  const initialRoomParam = new URLSearchParams(window.location.search).get('room');
+  const initialSearchParams = new URLSearchParams(window.location.search);
+  const initialRoomParam = initialSearchParams.get('room');
+  const rawSpectatorParam = initialSearchParams.get('spectator');
+  const initialSpectator =
+    rawSpectatorParam === '1' || rawSpectatorParam === 'true';
+  if (initialSpectator) {
+    hud.setCoopSpectatorDraft(true);
+  }
   if (initialRoomParam !== null && isValidRoomId(initialRoomParam.trim())) {
-    void joinCoopRoom(initialRoomParam.trim());
+    const trimmedRoom = initialRoomParam.trim();
+    hud.setCoopRoomDraft(trimmedRoom);
+    void joinCoopRoom(hud.buildCoopJoinIntent(trimmedRoom, initialSpectator));
   } else {
     startSession(currentPresetId, currentSeed, true);
   }
@@ -964,6 +1173,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       activeTool: renderer.getTool(),
       selectedBuildingId: renderer.getSelectedBuilding(),
       credits: latestHud.credits,
+      reservedCredits: computePausedReservedCredits(
+        roomClient.getPendingBlueprints(),
+      ),
       incomePerSec: latestHud.incomePerSec,
       coreHp: latestHud.coreHp,
       coreMaxHp: latestHud.coreMaxHp,

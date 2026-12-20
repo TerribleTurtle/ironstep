@@ -475,6 +475,7 @@ async function startHeadlessChrome() {
 
   return {
     wsUrl: pageTarget.webSocketDebuggerUrl,
+    debugPort,
     stop: cleanupChrome,
   };
 }
@@ -909,6 +910,9 @@ async function clickSelectorTrusted(cdp, selector) {
     `(() => {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return null;
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
       const r = el.getBoundingClientRect();
       return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
     })()`,
@@ -2660,6 +2664,708 @@ async function runWave52bLargeAnd1440pScenario(cdp, url) {
   };
 }
 
+async function openExtraTab(debugPort, attachCdpMonitors) {
+  const verRes = await waitForHttp(`http://127.0.0.1:${debugPort}/json/version`, 10000);
+  const ver = await verRes.json();
+  const browserCdp = new CdpSession(ver.webSocketDebuggerUrl);
+  await browserCdp.connect();
+  let targetId = '';
+  try {
+    const created = await browserCdp.send('Target.createTarget', {
+      url: 'about:blank',
+      newWindow: true,
+      width: 1280,
+      height: 720,
+    });
+    targetId = created.targetId;
+  } finally {
+    browserCdp.close();
+  }
+
+  const deadline = Date.now() + 10000;
+  let targetWsUrl = null;
+  while (Date.now() < deadline) {
+    const listRes = await waitForHttp(`http://127.0.0.1:${debugPort}/json/list`, 5000);
+    const list = await listRes.json();
+    const found = list.find((t) => t.id === targetId && t.webSocketDebuggerUrl);
+    if (found) {
+      targetWsUrl = found.webSocketDebuggerUrl;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  if (!targetWsUrl) {
+    throw new Error(`Timed out locating CDP WebSocket URL for targetId=${targetId}`);
+  }
+
+  const tabCdp = new CdpSession(targetWsUrl);
+  await tabCdp.connect();
+  await attachCdpMonitors(tabCdp);
+
+  let closed = false;
+  return {
+    cdp: tabCdp,
+    targetId,
+    async close() {
+      if (closed) return;
+      closed = true;
+      tabCdp.close();
+      const bCdp = new CdpSession(ver.webSocketDebuggerUrl);
+      await bCdp.connect();
+      try {
+        await bCdp.send('Target.closeTarget', { targetId });
+      } catch {
+        // target may already have closed
+      } finally {
+        bCdp.close();
+      }
+    },
+  };
+}
+
+async function readCoopHud(cdp) {
+  return await evalJs(
+    cdp,
+    `(() => {
+      const parseFmtInt = (raw) => Number.parseInt(String(raw ?? '0').replace(/[^0-9-]/g, ''), 10) || 0;
+      const metrics = {};
+      for (const m of document.querySelectorAll('.pf-metric')) {
+        const label = m.querySelector('.pf-metric-label')?.textContent?.trim() ?? '';
+        const val = m.querySelector('.pf-metric-value')?.textContent?.trim() ?? '';
+        metrics[label] = val;
+      }
+      const statePill = document.querySelector('.pf-state-pill');
+      const stateText = statePill?.textContent?.trim() ?? '';
+      const stateVisible = statePill instanceof HTMLElement ? !statePill.hidden : false;
+      const matchState = document.querySelector('.pf-top-bar')?.getAttribute('data-match-state') ?? '';
+      const pauseBtn = Array.from(document.querySelectorAll('.pf-top-actions button')).find((b) => {
+        const txt = (b.textContent ?? '').trim();
+        return (
+          txt === 'Spectating' ||
+          txt.startsWith('Pause') ||
+          txt.startsWith('Play (') ||
+          txt.startsWith('Start (')
+        );
+      });
+      const buildBtns = Array.from(
+        document.querySelectorAll('.pf-hotbar-toolbar button[data-building-id]'),
+      );
+      const eraseBtn = Array.from(document.querySelectorAll('.pf-hotbar-toolbar button')).find((b) =>
+        (b.textContent ?? '').includes('Erase'),
+      );
+      const allBuildDisabled =
+        buildBtns.length > 0 &&
+        buildBtns.every((b) => b.disabled) &&
+        (eraseBtn ? eraseBtn.disabled : true);
+
+      const rosterEl = document.querySelector('.pf-coop-roster');
+      const rosterVisible = rosterEl instanceof HTMLElement ? !rosterEl.hidden : false;
+      const rosterText = rosterVisible ? (rosterEl?.textContent?.trim() ?? '') : '';
+      const rosterChips = rosterVisible
+        ? Array.from(rosterEl.querySelectorAll('.pf-roster-player-chip')).map((chip) => ({
+            slot: chip.getAttribute('data-slot') ?? '',
+            connected: chip.getAttribute('data-connected') ?? '',
+            color: chip instanceof HTMLElement ? chip.style.getPropertyValue('--slot-color').trim() : '',
+            text: (chip.textContent ?? '').trim(),
+          }))
+        : [];
+
+      const rewindBar = document.querySelector('.pf-coop-rewind-bar');
+      const rewindVisible = rewindBar instanceof HTMLElement ? !rewindBar.hidden : false;
+      const rewindText = rewindVisible
+        ? (rewindBar.querySelector('.pf-coop-alert-text')?.textContent?.trim() ?? '')
+        : '';
+      const rewindButtons = rewindVisible
+        ? Array.from(rewindBar.querySelectorAll('button'))
+            .filter((b) => !b.hidden)
+            .map((b) => ({ text: (b.textContent ?? '').trim(), disabled: b.disabled }))
+        : [];
+
+      const alertBar = document.querySelector('.pf-coop-alert-bar');
+      const alertVisible = alertBar instanceof HTMLElement ? !alertBar.hidden : false;
+      const alertTone = alertBar?.getAttribute('data-tone') ?? '';
+      const alertText = alertVisible
+        ? (alertBar.querySelector('.pf-coop-alert-text')?.textContent?.trim() ?? '')
+        : '';
+      const alertButtons = alertVisible
+        ? Array.from(alertBar.querySelectorAll('button'))
+            .filter((b) => !b.hidden)
+            .map((b) => (b.textContent ?? '').trim())
+        : [];
+
+      const coopStatusText = document.querySelector('.pf-coop-status')?.textContent?.trim() ?? '';
+      const copyStatusEl = document.querySelector('.pf-copy-status');
+      const copyStatusVisible = copyStatusEl?.getAttribute('data-visible') === 'true';
+      const copyStatusText = copyStatusEl?.textContent?.trim() ?? '';
+      const copyStatusRole = copyStatusEl?.getAttribute('role') ?? '';
+      const lastCopiedUrl =
+        document.getElementById('pf-coop-copy-invite-btn')?.getAttribute('data-last-copied-url') ?? '';
+
+      const menuEl = document.getElementById('pf-player-menu');
+      const retryBtn = menuEl
+        ? Array.from(menuEl.querySelectorAll('button')).find((b) =>
+            (b.textContent ?? '').trim().startsWith('Retry Seed'),
+          )
+        : null;
+      const newSeedBtn = menuEl
+        ? Array.from(menuEl.querySelectorAll('button')).find((b) =>
+            (b.textContent ?? '').trim().startsWith('New Seed'),
+          )
+        : null;
+      const menuResetDisabled = Boolean(retryBtn?.disabled && newSeedBtn?.disabled);
+
+      const inspectorEl = document.querySelector('.pf-inspector');
+      const inspectorVisible = inspectorEl?.getAttribute('data-visible') === 'true';
+      const inspectorTitle =
+        document.querySelector('.pf-inspector-title')?.textContent?.trim() ?? '';
+      const inspectorBadge =
+        document.querySelector('.pf-inspector-status')?.textContent?.trim() ?? '';
+      const inspectorText = inspectorVisible ? (inspectorEl?.textContent?.trim() ?? '') : '';
+
+      const timelinePillText =
+        document.querySelector('button.pf-timeline-pill')?.textContent?.trim() ?? '';
+      const errEl = document.querySelector('.pf-error-banner');
+      const errText =
+        errEl?.getAttribute('data-visible') === 'true' ? (errEl?.textContent?.trim() ?? '') : '';
+
+      return {
+        stateText,
+        stateVisible,
+        matchState,
+        creditsFull: metrics['CREDITS'] ?? '',
+        credits: parseFmtInt((metrics['CREDITS'] ?? '0').split(' ')[0]),
+        pauseBtnText: pauseBtn ? (pauseBtn.textContent ?? '').trim() : '',
+        pauseBtnDisabled: pauseBtn ? pauseBtn.disabled : false,
+        allBuildDisabled,
+        rosterVisible,
+        rosterText,
+        rosterChips,
+        rewindVisible,
+        rewindText,
+        rewindButtons,
+        alertVisible,
+        alertTone,
+        alertText,
+        alertButtons,
+        coopStatusText,
+        copyStatusVisible,
+        copyStatusText,
+        copyStatusRole,
+        lastCopiedUrl,
+        menuResetDisabled,
+        inspectorVisible,
+        inspectorTitle,
+        inspectorBadge,
+        inspectorText,
+        timelinePillText,
+        errText,
+      };
+    })()`,
+  );
+}
+
+async function pollCoopCondition(predicate, timeoutMs, description, describeFailure = null) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) {
+      return val;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  const detail = describeFailure ? ` (${await describeFailure()})` : '';
+  throw new Error(`Timed out waiting for ${description}${detail}`);
+}
+
+async function runWave52cCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) {
+  const width = 1280;
+  const height = 720;
+  const dpr = 1;
+  const roomId = `wave52c-${Date.now().toString(36).slice(-6)}`;
+  const failures = [];
+  const check = (cond, msg) => {
+    if (!cond) failures.push(msg);
+  };
+
+  let guestTab = null;
+  let specTab = null;
+
+  try {
+    await hostCdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+    await hostCdp.send('Page.navigate', { url });
+    await waitForSimReady(hostCdp, 0);
+
+    // Select Open layout before creating room so JoinRoomRequest.mapLayoutId is exercised and Core surroundings are open
+    await clickButtonByPrefix(hostCdp, 'Open', '.pf-ready-card');
+    await waitFrames(hostCdp, 4);
+
+    // 1. Host configures Callsign ("Atlas"), Team Size (4 Players), Room ID, tests Copy Invite Link, and joins as Host (Slot #1)
+    await setMenuPopover(hostCdp, true);
+    await evalJs(
+      hostCdp,
+      `(() => {
+        const nameEl = document.getElementById('pf-coop-name-input');
+        const sizeEl = document.getElementById('pf-coop-size-select');
+        const roomEl = document.getElementById('pf-coop-room-input');
+        if (nameEl) {
+          nameEl.value = 'Atlas';
+          nameEl.dispatchEvent(new Event('input', { bubbles: true }));
+          nameEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (sizeEl) {
+          sizeEl.value = '4';
+          sizeEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (roomEl) {
+          roomEl.value = ${JSON.stringify(roomId)};
+          roomEl.dispatchEvent(new Event('input', { bubbles: true }));
+          roomEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await clickButtonByPrefix(hostCdp, 'Copy Invite Link', '#pf-player-menu');
+    await waitFrames(hostCdp, 2);
+    const copyHud = await readCoopHud(hostCdp);
+    check(
+      copyHud.copyStatusVisible &&
+        copyHud.copyStatusRole === 'status' &&
+        copyHud.copyStatusText === 'Invite link copied' &&
+        copyHud.lastCopiedUrl.includes(`room=${roomId}`) &&
+        !copyHud.lastCopiedUrl.includes('spectator=1'),
+      `Expected Copy Invite Link to surface role="status" feedback and ?room=${roomId}, got visible=${copyHud.copyStatusVisible} role="${copyHud.copyStatusRole}" text="${copyHud.copyStatusText}" url="${copyHud.lastCopiedUrl}"`,
+    );
+
+    await clickButtonByPrefix(hostCdp, 'Join Co-op', '#pf-player-menu');
+    await pollCoopCondition(
+      async () => {
+        const h = await readCoopHud(hostCdp);
+        return h.rosterVisible && h.coopStatusText.includes('#1 host') ? h : null;
+      },
+      8000,
+      'Host Co-op Slot #1 connection',
+    );
+    await setMenuPopover(hostCdp, false);
+    await ensurePaused(hostCdp);
+
+    const hostPausedHud = await pollCoopCondition(
+      async () => {
+        const h = await readCoopHud(hostCdp);
+        return h.matchState === 'paused' && h.stateText === 'Paused by Atlas' ? h : null;
+      },
+      4000,
+      'Host "Paused by Atlas" state pill',
+    );
+    check(
+      hostPausedHud.stateVisible && hostPausedHud.stateText === 'Paused by Atlas',
+      `Expected state pill "Paused by Atlas", got "${hostPausedHud.stateText}"`,
+    );
+
+    // 2. Guest ("Lyra") joins Slot #2 and Spectator joins via ?room=<id>&spectator=1
+    guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
+    await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+    await guestTab.cdp.send('Page.navigate', { url });
+    await waitForSimReady(guestTab.cdp, 0);
+    await setMenuPopover(guestTab.cdp, true);
+    await evalJs(
+      guestTab.cdp,
+      `(() => {
+        const nameEl = document.getElementById('pf-coop-name-input');
+        const roomEl = document.getElementById('pf-coop-room-input');
+        if (nameEl) {
+          nameEl.value = 'Lyra';
+          nameEl.dispatchEvent(new Event('input', { bubbles: true }));
+          nameEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (roomEl) {
+          roomEl.value = ${JSON.stringify(roomId)};
+          roomEl.dispatchEvent(new Event('input', { bubbles: true }));
+          roomEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await clickButtonByPrefix(guestTab.cdp, 'Join Co-op', '#pf-player-menu');
+
+    specTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
+    await specTab.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+    const sep = url.includes('?') ? '&' : '?';
+    await specTab.cdp.send('Page.navigate', {
+      url: `${url}${sep}room=${encodeURIComponent(roomId)}&spectator=1`,
+    });
+
+    const syncedTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        const ready =
+          h.rosterChips.length === 2 &&
+          h.rosterText.includes('1 watching') &&
+          g.rosterChips.length === 2 &&
+          g.stateText === 'Paused by Atlas' &&
+          s.rosterChips.length === 2 &&
+          s.pauseBtnText === 'Spectating';
+        return ready ? { h, g, s } : null;
+      },
+      10000,
+      'Host + Guest + Spectator roster & pausedBySlot hydration',
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return JSON.stringify({
+          h: { chips: h.rosterChips.length, roster: h.rosterText, status: h.coopStatusText, state: h.stateText, err: h.errText },
+          g: { chips: g.rosterChips.length, roster: g.rosterText, status: g.coopStatusText, state: g.stateText, err: g.errText },
+          s: { chips: s.rosterChips.length, roster: s.rosterText, status: s.coopStatusText, state: s.stateText, pause: s.pauseBtnText, err: s.errText },
+        });
+      },
+    );
+    await setMenuPopover(guestTab.cdp, false);
+
+    check(
+      syncedTabs.h.rosterText.includes('(2/4)') &&
+        syncedTabs.h.rosterText.includes('Atlas') &&
+        syncedTabs.h.rosterText.includes('Host') &&
+        syncedTabs.h.rosterText.includes('Lyra') &&
+        syncedTabs.h.rosterText.includes('+2 open') &&
+        syncedTabs.h.rosterText.includes('1 watching') &&
+        syncedTabs.h.rosterChips[0]?.color.startsWith('#') &&
+        syncedTabs.h.rosterChips[1]?.color.startsWith('#') &&
+        syncedTabs.h.rosterChips[0]?.color !== syncedTabs.h.rosterChips[1]?.color,
+      `Expected 4-player roster with distinct slot colors, Atlas/Lyra, +2 open & 1 watching, got "${syncedTabs.h.rosterText}" chips=${JSON.stringify(syncedTabs.h.rosterChips)}`,
+    );
+    check(
+      syncedTabs.s.pauseBtnText === 'Spectating' &&
+        syncedTabs.s.pauseBtnDisabled &&
+        syncedTabs.s.allBuildDisabled &&
+        syncedTabs.s.stateText === 'Paused by Atlas',
+      `Expected read-only Spectator HUD ("Spectating" disabled pause, disabled hotbar, "Paused by Atlas"), got pause="${syncedTabs.s.pauseBtnText}" disabled=${syncedTabs.s.pauseBtnDisabled} buildDisabled=${syncedTabs.s.allBuildDisabled} state="${syncedTabs.s.stateText}"`,
+    );
+
+    // Check role-aware reset gating on Guest & Spectator + >=12px font legibility on roster
+    await setMenuPopover(guestTab.cdp, true);
+    await setMenuPopover(specTab.cdp, true);
+    const [hostFullHud, guestMenuHud, specMenuHud] = await Promise.all([
+      readHud(hostCdp),
+      readCoopHud(guestTab.cdp),
+      readCoopHud(specTab.cdp),
+    ]);
+    check(
+      hostFullHud.minVisibleFontPx >= 11.99,
+      `Expected Co-op roster HUD min visible font >= 12px, got ${hostFullHud.minVisibleFontPx}px (${hostFullHud.minVisibleFontSample})`,
+    );
+    check(
+      guestMenuHud.menuResetDisabled && specMenuHud.menuResetDisabled,
+      `Expected Guest & Spectator Menu Retry/New Seed disabled (no silent kick to Solo), got guest=${guestMenuHud.menuResetDisabled} spec=${specMenuHud.menuResetDisabled}`,
+    );
+    await setMenuPopover(guestTab.cdp, false);
+    await setMenuPopover(specTab.cdp, false);
+
+    // 3. Live paused blueprint sync, soft-reserved credits, Guest hover inspection ("Planned by Atlas"),
+    //    teammate hover cursor relay, and 0%-burn right-click cancel-on-undo
+    const safeFrame = await readHudSafeFrame(hostCdp, width, height, 80);
+    const hostBasePng = await capturePng(hostCdp);
+    const tilePx = safeFrame.tileCssPx;
+    const bpPt = findOpenTerrainPoint(hostBasePng, width, height, [
+      { x: Math.round(safeFrame.coreX + 4 * tilePx), y: safeFrame.coreY },
+      { x: Math.round(safeFrame.coreX - 4 * tilePx), y: safeFrame.coreY },
+      { x: safeFrame.coreX, y: Math.round(safeFrame.coreY + 4 * tilePx) },
+      { x: safeFrame.coreX, y: Math.round(safeFrame.coreY - 4 * tilePx) },
+    ]);
+    assert(bpPt !== null, 'Could not locate open tile near Core for Co-op paused blueprint test');
+
+    const guestBeforeBpPng = await capturePng(guestTab.cdp);
+    const openBeforeOnGuest = countPixelsNearCss(
+      guestBeforeBpPng,
+      bpPt.x,
+      bpPt.y,
+      width,
+      height,
+      6,
+      isOpenTerrain,
+    );
+
+    await clickButtonByPrefix(hostCdp, '2: Relay Pylon');
+    await mouseClick(hostCdp, bpPt.x, bpPt.y, 'left');
+    // Move Host cursor to an opposite tile to exercise ephemeral WS_C2S_CURSOR -> WS_S2C_PEER_CURSOR relay
+    await hostCdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: Math.round(safeFrame.coreX - 5 * tilePx),
+      y: Math.round(safeFrame.coreY - 3 * tilePx),
+      button: 'none',
+      buttons: 0,
+    });
+
+    const afterBpTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.creditsFull.includes('plan') &&
+          g.creditsFull.includes('plan') &&
+          s.creditsFull.includes('plan')
+          ? { h, g, s }
+          : null;
+      },
+      4000,
+      'Paused blueprint soft-reserved credit broadcast across Host, Guest, and Spectator',
+    );
+    await waitFrames(guestTab.cdp, 4);
+    const guestWithBpPng = await capturePng(guestTab.cdp);
+    const openDuringBpOnGuest = countPixelsNearCss(
+      guestWithBpPng,
+      bpPt.x,
+      bpPt.y,
+      width,
+      height,
+      6,
+      isOpenTerrain,
+    );
+    check(
+      afterBpTabs.g.creditsFull.includes('plan ·') &&
+        afterBpTabs.g.creditsFull.includes('left)') &&
+        openDuringBpOnGuest.matches < openBeforeOnGuest.matches - 8,
+      `Expected Guest to render paused Relay Pylon blueprint silhouette & soft-reserved credits, credits="${afterBpTabs.g.creditsFull}" openPxBefore=${openBeforeOnGuest.matches} openPxDuring=${openDuringBpOnGuest.matches}`,
+    );
+
+    // Hover the paused blueprint on Guest -> Hover Inspector identifies "Relay Pylon" & "Planned by Atlas"
+    await guestTab.cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: bpPt.x,
+      y: bpPt.y,
+      button: 'none',
+      buttons: 0,
+    });
+    await waitFrames(guestTab.cdp, 4);
+    const guestInspectBp = await readCoopHud(guestTab.cdp);
+    check(
+      guestInspectBp.inspectorVisible &&
+        guestInspectBp.inspectorTitle === 'Relay Pylon' &&
+        guestInspectBp.inspectorBadge === 'PLANNED · PAUSED' &&
+        guestInspectBp.inspectorText.includes('Planned by Atlas'),
+      `Expected Guest hover inspector on paused blueprint to show "Relay Pylon" / "PLANNED · PAUSED" / "Planned by Atlas", got vis=${guestInspectBp.inspectorVisible} title="${guestInspectBp.inspectorTitle}" badge="${guestInspectBp.inspectorBadge}" text="${guestInspectBp.inspectorText}"`,
+    );
+
+    // Host right-clicks the same paused tile -> cancels queued blueprint across all tabs with 0% credit burn
+    await mouseClick(hostCdp, bpPt.x, bpPt.y, 'right');
+    const afterUndoTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return !h.creditsFull.includes('plan') &&
+          !g.creditsFull.includes('plan') &&
+          !s.creditsFull.includes('plan') &&
+          g.credits === 500
+          ? { h, g, s }
+          : null;
+      },
+      4000,
+      '0%-burn paused blueprint cancel-on-undo across all tabs',
+    );
+    check(
+      afterUndoTabs.h.credits === 500 &&
+        afterUndoTabs.g.credits === 500 &&
+        afterUndoTabs.s.credits === 500,
+      `Expected 0%-burn paused cancel-on-undo to keep team credits at 500, got h=${afterUndoTabs.h.credits} g=${afterUndoTabs.g.credits} s=${afterUndoTabs.s.credits}`,
+    );
+
+    // 4. Unpause briefly, propose rewind from Guest -> verify named banner + Cancel Rewind + Majority Approve landing PAUSED on Branch #1
+    await clickButtonByPrefix(hostCdp, 'Play');
+    await pollCoopCondition(
+      async () => {
+        const g = await readCoopHud(guestTab.cdp);
+        return !g.timelinePillText.includes('0:00') ? g : null;
+      },
+      5000,
+      'Co-op match clock advancing past 0:00s (tick >= 20)',
+    );
+    await clickButtonByPrefix(hostCdp, 'Pause');
+    await pollCoopCondition(
+      async () => ((await readCoopHud(guestTab.cdp)).matchState === 'paused' ? true : null),
+      4000,
+      'Paused state before rewind proposal',
+    );
+
+    await setTimelinePanel(guestTab.cdp, true);
+    const scrubGuestToZeroAndPropose = async () => {
+      await evalJs(
+        guestTab.cdp,
+        `(() => {
+          const el = document.getElementById('pf-rewind-scrubber');
+          if (el) {
+            el.value = '0';
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        })()`,
+      );
+      await waitFrames(guestTab.cdp, 2);
+      await clickButtonByPrefix(guestTab.cdp, 'Branch Here', '#pf-timeline-panel');
+    };
+
+    await scrubGuestToZeroAndPropose();
+    const proposalTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.rewindVisible && g.rewindVisible && s.rewindVisible ? { h, g, s } : null;
+      },
+      4000,
+      'Rewind proposal banner across Host, Guest, and Spectator',
+    );
+    check(
+      proposalTabs.h.rewindText.includes('Lyra requested rewind to 0:00') &&
+        proposalTabs.h.rewindText.includes('1/2 votes') &&
+        proposalTabs.h.rewindText.includes('lands paused') &&
+        proposalTabs.h.rewindButtons.some((b) => b.text === 'Approve Rewind') &&
+        proposalTabs.h.rewindButtons.some((b) => b.text === 'Decline') &&
+        proposalTabs.g.rewindButtons.some((b) => b.text === 'Cancel Rewind') &&
+        proposalTabs.s.rewindButtons.length === 0,
+      `Expected named rewind banner (Host: Approve/Decline, Guest: Cancel Rewind, Spectator: 0 vote buttons), got text="${proposalTabs.h.rewindText}" hostBtns=${JSON.stringify(proposalTabs.h.rewindButtons)} guestBtns=${JSON.stringify(proposalTabs.g.rewindButtons)} specBtns=${JSON.stringify(proposalTabs.s.rewindButtons)}`,
+    );
+
+    // Guest cancels own proposal -> clears banner across all tabs
+    await clickButtonByPrefix(guestTab.cdp, 'Cancel Rewind', '.pf-coop-rewind-bar');
+    await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return !h.rewindVisible && !g.rewindVisible && !s.rewindVisible ? true : null;
+      },
+      4000,
+      'Cancelled rewind banner clearing across all tabs',
+    );
+
+    // Guest re-proposes rewind to 0:00 -> Host clicks Approve Rewind -> lands PAUSED on Branch #1 at 0:00
+    await scrubGuestToZeroAndPropose();
+    await pollCoopCondition(
+      async () => ((await readCoopHud(hostCdp)).rewindVisible ? true : null),
+      4000,
+      'Re-proposed rewind banner on Host',
+    );
+    await clickButtonByPrefix(hostCdp, 'Approve Rewind', '.pf-coop-rewind-bar');
+    const rewoundTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.timelinePillText.includes('0:00 · Branch #1') &&
+          g.timelinePillText.includes('0:00 · Branch #1') &&
+          s.timelinePillText.includes('0:00 · Branch #1') &&
+          h.matchState === 'paused'
+          ? { h, g, s }
+          : null;
+      },
+      5000,
+      'Majority rewind commit to 0:00 · Branch #1 (paused)',
+    );
+    check(
+      rewoundTabs.h.matchState === 'paused' &&
+        rewoundTabs.g.matchState === 'paused' &&
+        !rewoundTabs.h.rewindVisible,
+      `Expected rewind commit to land paused on Branch #1 and clear rewind bar, got hState="${rewoundTabs.h.matchState}" gState="${rewoundTabs.g.matchState}"`,
+    );
+    await setTimelinePanel(guestTab.cdp, false);
+
+    // 5. Guest tab closes -> named Safe-Spot disconnect banner + Offline roster chip -> Host clicks Dismiss -> Host Reset (New Seed) keeps Co-op Room & Spectator intact on Branch #2
+    await guestTab.close();
+    guestTab = null;
+
+    const safeSpotHost = await pollCoopCondition(
+      async () => {
+        const h = await readCoopHud(hostCdp);
+        return h.alertVisible && h.alertTone === 'warn' ? h : null;
+      },
+      5000,
+      'Named disconnect Safe-Spot banner on Host',
+    );
+    const lyraChipAfterClose = safeSpotHost.rosterChips.find((c) => c.text.includes('Lyra'));
+    check(
+      safeSpotHost.alertText.includes('Lyra disconnected at') &&
+        safeSpotHost.alertText.includes('Safe-Spot') &&
+        safeSpotHost.alertButtons.includes('Dismiss') &&
+        lyraChipAfterClose?.connected === 'false' &&
+        lyraChipAfterClose?.text.includes('Offline'),
+      `Expected named Safe-Spot banner with Dismiss & Offline roster chip for Lyra, got alert="${safeSpotHost.alertText}" btns=${JSON.stringify(safeSpotHost.alertButtons)} chip=${JSON.stringify(lyraChipAfterClose)}`,
+    );
+
+    await clickButtonByPrefix(hostCdp, 'Dismiss', '.pf-coop-alert-bar');
+    await pollCoopCondition(
+      async () => (!(await readCoopHud(hostCdp)).alertVisible ? true : null),
+      4000,
+      'Safe-Spot banner dismissal on Host',
+    );
+
+    // Host clicks New Seed inside Menu -> atomic WS_C2S_HOST_RESET / WS_S2C_ROOM_RESET (Branch #2, 0:00, paused, still in Co-op!)
+    await setMenuPopover(hostCdp, true);
+    await clickButtonByPrefix(hostCdp, 'New Seed', '#pf-player-menu');
+    const resetTabs = await pollCoopCondition(
+      async () => {
+        const [h, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.timelinePillText.includes('0:00 · Branch #2') &&
+          s.timelinePillText.includes('0:00 · Branch #2') &&
+          h.rosterVisible &&
+          s.rosterVisible
+          ? { h, s }
+          : null;
+      },
+      5000,
+      'Atomic Host Reset to Branch #2 across Host and Spectator',
+    );
+    check(
+      resetTabs.h.matchState === 'paused' &&
+        resetTabs.h.errText === '' &&
+        resetTabs.s.errText === '' &&
+        resetTabs.s.pauseBtnText === 'Spectating',
+      `Expected Host Reset to keep Host & Spectator connected in Co-op on Branch #2 paused without errors, got hState="${resetTabs.h.matchState}" hErr="${resetTabs.h.errText}" sErr="${resetTabs.s.errText}" sPause="${resetTabs.s.pauseBtnText}"`,
+    );
+  } catch (err) {
+    failures.push(err instanceof Error ? err.message : String(err));
+  } finally {
+    await guestTab?.close();
+    await specTab?.close();
+  }
+
+  return {
+    name: 'Multi-Tab Co-op Room Sizing (4P), Spectator, Paused Blueprints, Rewind/Safe-Spot & Host Reset',
+    failures,
+  };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   let externalUrl = null;
@@ -2681,62 +3387,65 @@ async function main() {
   const auditIssues = [];
 
   try {
+    const attachCdpMonitors = async (session) => {
+      await session.send('Page.enable');
+      await session.send('Runtime.enable');
+      await session.send('Network.enable');
+      await session.send('Performance.enable');
+      await session.send('Audits.enable');
+      try {
+        await session.send('HeapProfiler.enable');
+      } catch {
+        // Optional in restricted CDP builds
+      }
+
+      session.on('Audits.issueAdded', (params) => {
+        const issue = params.issue;
+        if (issue) {
+          auditIssues.push(`${issue.code ?? 'UnknownIssue'}: ${JSON.stringify(issue.details ?? {})}`);
+        }
+      });
+
+      session.on('Runtime.consoleAPICalled', (params) => {
+        if (params.type === 'error') {
+          const text = (params.args ?? [])
+            .map((a) => a.value ?? a.description ?? '')
+            .join(' ');
+          consoleErrors.push(text);
+        }
+      });
+      session.on('Runtime.exceptionThrown', (params) => {
+        const desc =
+          params.exceptionDetails?.exception?.description ??
+          params.exceptionDetails?.text ??
+          'Uncaught exception';
+        pageExceptions.push(desc);
+      });
+      const requestUrls = new Map();
+      session.on('Network.requestWillBeSent', (params) => {
+        if (typeof params.requestId === 'string') {
+          requestUrls.set(params.requestId, params.request?.url ?? '');
+        }
+      });
+      session.on('Network.responseReceived', (params) => {
+        const status = params.response?.status ?? 0;
+        if (status >= 400) {
+          failedResponses.push(`${status} ${params.response?.url ?? ''}`);
+        }
+      });
+      session.on('Network.loadingFailed', (params) => {
+        if (params.canceled === true) {
+          return;
+        }
+        const reqUrl = requestUrls.get(params.requestId) ?? params.requestId ?? 'unknown';
+        failedResponses.push(`${params.errorText ?? 'loadingFailed'} ${reqUrl}`);
+      });
+    };
+
     chrome = await startHeadlessChrome();
     cdp = new CdpSession(chrome.wsUrl);
     await cdp.connect();
-
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Network.enable');
-    await cdp.send('Performance.enable');
-    await cdp.send('Audits.enable');
-    try {
-      await cdp.send('HeapProfiler.enable');
-    } catch {
-      // Optional in restricted CDP builds
-    }
-
-    cdp.on('Audits.issueAdded', (params) => {
-      const issue = params.issue;
-      if (issue) {
-        auditIssues.push(`${issue.code ?? 'UnknownIssue'}: ${JSON.stringify(issue.details ?? {})}`);
-      }
-    });
-
-    cdp.on('Runtime.consoleAPICalled', (params) => {
-      if (params.type === 'error') {
-        const text = (params.args ?? [])
-          .map((a) => a.value ?? a.description ?? '')
-          .join(' ');
-        consoleErrors.push(text);
-      }
-    });
-    cdp.on('Runtime.exceptionThrown', (params) => {
-      const desc =
-        params.exceptionDetails?.exception?.description ??
-        params.exceptionDetails?.text ??
-        'Uncaught exception';
-      pageExceptions.push(desc);
-    });
-    const requestUrls = new Map();
-    cdp.on('Network.requestWillBeSent', (params) => {
-      if (typeof params.requestId === 'string') {
-        requestUrls.set(params.requestId, params.request?.url ?? '');
-      }
-    });
-    cdp.on('Network.responseReceived', (params) => {
-      const status = params.response?.status ?? 0;
-      if (status >= 400) {
-        failedResponses.push(`${status} ${params.response?.url ?? ''}`);
-      }
-    });
-    cdp.on('Network.loadingFailed', (params) => {
-      if (params.canceled === true) {
-        return;
-      }
-      const reqUrl = requestUrls.get(params.requestId) ?? params.requestId ?? 'unknown';
-      failedResponses.push(`${params.errorText ?? 'loadingFailed'} ${reqUrl}`);
-    });
+    await attachCdpMonitors(cdp);
 
     const scenarios = [
       {
@@ -2784,6 +3493,19 @@ async function main() {
       `[${wave52bStatus}] ${wave52bResult.name} | backend=${wave52bResult.backend} | core128Px=${wave52bResult.placedPx} | core192Px=${wave52bResult.corePx}`,
     );
     for (const f of wave52bResult.failures) {
+      console.error(`   - ${f}`);
+      totalFailures++;
+    }
+
+    const wave52cResult = await runWave52cCoopMultiTabScenario(
+      cdp,
+      chrome,
+      url,
+      attachCdpMonitors,
+    );
+    const wave52cStatus = wave52cResult.failures.length === 0 ? 'PASS' : 'FAIL';
+    console.log(`[${wave52cStatus}] ${wave52cResult.name}`);
+    for (const f of wave52cResult.failures) {
       console.error(`   - ${f}`);
       totalFailures++;
     }

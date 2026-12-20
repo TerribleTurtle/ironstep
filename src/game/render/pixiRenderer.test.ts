@@ -36,6 +36,8 @@ import {
   allocateFxRingSlot,
   computeCoreHpBarLayout,
   computeOffscreenEdgeArrow,
+  computePlacementFlashEnvelope,
+  computeTeammateCursorAlpha,
   computeTraumaShakeOffset,
   createArchetypeAtlasTextures,
   createMultiArchetypeParticleContainers,
@@ -55,6 +57,7 @@ import {
   CURSOR_THEME,
   FX_THEMES,
   JUICE_THEME,
+  PLAYER_SLOT_THEMES,
   RENDER_TIMING,
   TELEGRAPH_THEME,
   TILE_THEMES,
@@ -62,6 +65,7 @@ import {
   UNIT_ATLAS_THEME,
   getBuildingTheme,
   getFxTheme,
+  getPlayerSlotTheme,
   getTileTheme,
   getUnitArchetypeTheme,
   hexColorToNumber,
@@ -686,5 +690,34 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     const southEdge = worldToClient(stressW * 0.5, stressH, stressFit, stressMetrics);
     expect(northEdge.clientY).toBeGreaterThanOrEqual(insets.top);
     expect(southEdge.clientY).toBeLessThanOrEqual(720 - insets.bottom);
+  });
+
+  it('provides 8 distinct deterministic co-op player slot colors, smooth cursor idle-fade, and ~1s placement flash decay', () => {
+    expect(PLAYER_SLOT_THEMES).toHaveLength(8);
+    const hexes = new Set(PLAYER_SLOT_THEMES.map((t) => t.hex));
+    expect(hexes.size).toBe(8);
+    for (let slot = 1; slot <= 8; slot++) {
+      const theme = getPlayerSlotTheme(slot);
+      expect(theme.slot).toBe(slot);
+      expect(theme.color).toBe(hexColorToNumber(theme.hex));
+    }
+    expect(getPlayerSlotTheme(9).slot).toBe(1);
+
+    // Teammate cursor holds full alpha, fades smoothly across idle window, then hits 0
+    expect(computeTeammateCursorAlpha(0, 3200, 1200)).toBe(1);
+    expect(computeTeammateCursorAlpha(3200, 3200, 1200)).toBe(1);
+    expect(computeTeammateCursorAlpha(3800, 3200, 1200)).toBeCloseTo(0.5, 5);
+    expect(computeTeammateCursorAlpha(4400, 3200, 1200)).toBe(0);
+
+    // Placement flash decays smoothly over ~1s and respects prefers-reduced-motion
+    const startEnv = computePlacementFlashEnvelope(0, false, 1000, 4);
+    expect(startEnv?.alpha).toBeCloseTo(1, 5);
+    expect(startEnv?.expandPx).toBeCloseTo(0.75, 5);
+    const midEnv = computePlacementFlashEnvelope(500, false, 1000, 4);
+    expect(midEnv?.alpha).toBeCloseTo(0.25, 5);
+    expect(midEnv?.expandPx).toBeCloseTo(2.75, 5);
+    const reducedEnv = computePlacementFlashEnvelope(500, true, 1000, 4);
+    expect(reducedEnv?.expandPx).toBe(1.5);
+    expect(computePlacementFlashEnvelope(1000, false, 1000, 4)).toBeNull();
   });
 });

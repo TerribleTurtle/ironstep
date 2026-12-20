@@ -23,6 +23,8 @@ import type {
 } from '../../engine/sim/types.ts';
 import type {
   PendingBlueprint,
+  PlacementFlashEvent,
+  TeammateCursorState,
 } from '../net/roomClient.ts';
 import {
   BUILDING_DEFS,
@@ -102,6 +104,7 @@ import {
   UNIT_ATLAS_THEME,
   getBuildingTheme,
   getFxTheme,
+  getPlayerSlotTheme,
   getTileTheme,
   getUnitArchetypeTheme,
   hexColorToNumber,
@@ -193,6 +196,47 @@ export interface PixiRendererOptions extends PixiRendererCallbacks {
 interface ActivePointer {
   x: number;
   y: number;
+}
+
+interface ActivePlacementFlash {
+  readonly tileX: number;
+  readonly tileY: number;
+  readonly playerId: number;
+  readonly buildingId: PlaceableBuildingId;
+  readonly startMs: number;
+}
+
+const MAX_ACTIVE_PLACEMENT_FLASHES = 64 as const;
+
+export function computeTeammateCursorAlpha(
+  elapsedMs: number,
+  holdMs: number = CURSOR_THEME.teammateIdleHoldMs,
+  fadeMs: number = CURSOR_THEME.teammateIdleFadeMs,
+): number {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= holdMs) {
+    return 1;
+  }
+  if (fadeMs <= 0 || elapsedMs >= holdMs + fadeMs) {
+    return 0;
+  }
+  return Math.max(0, Math.min(1, 1 - (elapsedMs - holdMs) / fadeMs));
+}
+
+export function computePlacementFlashEnvelope(
+  elapsedMs: number,
+  reducedMotion: boolean,
+  durationMs: number = CURSOR_THEME.placementFlashDurationMs,
+  maxExpandPx: number = CURSOR_THEME.placementFlashMaxExpandPx,
+): { readonly alpha: number; readonly expandPx: number } | null {
+  if (!Number.isFinite(elapsedMs) || durationMs <= 0 || elapsedMs >= durationMs) {
+    return null;
+  }
+  const progress = Math.max(0, Math.min(1, elapsedMs / durationMs));
+  const rem = 1 - progress;
+  return {
+    alpha: rem * rem,
+    expandPx: reducedMotion ? 1.5 : 0.75 + progress * maxExpandPx,
+  };
 }
 
 /**
@@ -1045,6 +1089,7 @@ export class PixiSwarmRenderer
   private readonly telegraphGraphics: Graphics;
   private readonly fxGraphics: Graphics;
   private readonly pendingBlueprintsGraphics: Graphics;
+  private readonly teammateOverlayGraphics: Graphics;
   private readonly cursorGraphics: Graphics;
   private readonly edgeArrowsGraphics: Graphics;
   private readonly vignetteGraphics: Graphics;
@@ -1125,6 +1170,9 @@ export class PixiSwarmRenderer
   private lastEmittedInspectKey = '';
   private pendingBlueprints: readonly PendingBlueprint[] = [];
   private pendingBlueprintsHasGeometry = false;
+  private teammateCursors: readonly TeammateCursorState[] = [];
+  private placementFlashes: ActivePlacementFlash[] = [];
+  private teammateOverlayHasGeometry = false;
   private prefersReducedMotion = false;
 
   private terrainUploadCount = 0;
@@ -1220,6 +1268,7 @@ export class PixiSwarmRenderer
     this.telegraphGraphics = new Graphics();
     this.fxGraphics = new Graphics();
     this.pendingBlueprintsGraphics = new Graphics();
+    this.teammateOverlayGraphics = new Graphics();
     this.cursorGraphics = new Graphics();
     this.edgeArrowsGraphics = new Graphics();
     this.vignetteGraphics = new Graphics();
@@ -1239,6 +1288,7 @@ export class PixiSwarmRenderer
     this.worldContainer.addChild(this.telegraphGraphics);
     this.worldContainer.addChild(this.fxGraphics);
     this.worldContainer.addChild(this.pendingBlueprintsGraphics);
+    this.worldContainer.addChild(this.teammateOverlayGraphics);
     this.worldContainer.addChild(this.cursorGraphics);
 
     this.redrawBackdrop(this.mapWidth * TILE_PX, this.mapHeight * TILE_PX);
@@ -1376,6 +1426,44 @@ export class PixiSwarmRenderer
   public setPendingBlueprints(blueprints: readonly PendingBlueprint[]): void {
     this.pendingBlueprints = blueprints;
     this.redrawPendingBlueprints();
+    if (this.hoverTileX >= 0 && this.hoverTileY >= 0) {
+      this.redrawHoverCursor();
+    }
+  }
+
+  public setTeammateCursors(cursors: readonly TeammateCursorState[]): void {
+    this.teammateCursors = cursors;
+    this.renderTeammateOverlayLayer(performance.now());
+  }
+
+  public addPlacementFlashes(flashes: readonly PlacementFlashEvent[]): void {
+    if (flashes.length === 0) return;
+    const nowMs = performance.now();
+    for (let i = 0; i < flashes.length; i++) {
+      const f = flashes[i];
+      if (f === undefined) continue;
+      if (
+        f.tileX < 0 ||
+        f.tileY < 0 ||
+        f.tileX >= this.mapWidth ||
+        f.tileY >= this.mapHeight
+      ) {
+        continue;
+      }
+      this.placementFlashes.push({
+        tileX: f.tileX,
+        tileY: f.tileY,
+        playerId: f.playerId,
+        buildingId: f.buildingId,
+        startMs: nowMs,
+      });
+    }
+    if (this.placementFlashes.length > MAX_ACTIVE_PLACEMENT_FLASHES) {
+      this.placementFlashes = this.placementFlashes.slice(
+        this.placementFlashes.length - MAX_ACTIVE_PLACEMENT_FLASHES,
+      );
+    }
+    this.renderTeammateOverlayLayer(nowMs);
   }
 
   public setHudSafeInsets(insets: HudSafeInsets): void {
@@ -1470,6 +1558,12 @@ export class PixiSwarmRenderer
       this.pendingBlueprintsGraphics.clear();
       this.pendingBlueprintsHasGeometry = false;
     }
+    this.teammateCursors = [];
+    this.placementFlashes = [];
+    if (this.teammateOverlayHasGeometry) {
+      this.teammateOverlayGraphics.clear();
+      this.teammateOverlayHasGeometry = false;
+    }
     if (this.initialized && this.hadActiveShakeOffset) {
       this.applyCameraTransform(performance.now());
     }
@@ -1554,8 +1648,8 @@ export class PixiSwarmRenderer
       this.keyboardReticleActive = false;
       this.suppressPointerHover = false;
       if (!this.hasPointerInCanvas) {
-        this.hoverTileX = -1;
-        this.hoverTileY = -1;
+        this.updateHoverTile(-1, -1);
+        return true;
       }
     }
     if (hadDrag || hadReticle) {
@@ -1774,8 +1868,9 @@ export class PixiSwarmRenderer
     this.renderTelegraphLayer(nowMs);
     this.renderEdgeArrowsLayer(nowMs);
 
-    // 5. Redraw transient projectile/beam/splash/arc/combat FX, slow halos & Core-hit danger vignette
+    // 5. Redraw transient projectile/beam/splash/arc/combat FX, slow halos, teammate cursors/flashes & Core-hit danger vignette
     this.renderFxLayer(nowMs);
+    this.renderTeammateOverlayLayer(nowMs);
     this.renderVignetteLayer(nowMs);
 
     this.app.renderer.render(this.app.stage);
@@ -1784,6 +1879,13 @@ export class PixiSwarmRenderer
   /** Render current stage even before the first simulation frame arrives. */
   public renderIdle(): void {
     if (!this.initialized || this.disposed) return;
+    if (
+      this.teammateCursors.length > 0 ||
+      this.placementFlashes.length > 0 ||
+      this.teammateOverlayHasGeometry
+    ) {
+      this.renderTeammateOverlayLayer(performance.now());
+    }
     this.app.renderer.render(this.app.stage);
   }
 
@@ -1811,6 +1913,7 @@ export class PixiSwarmRenderer
     this.telegraphGraphics.destroy();
     this.fxGraphics.destroy();
     this.pendingBlueprintsGraphics.destroy();
+    this.teammateOverlayGraphics.destroy();
     this.cursorGraphics.destroy();
     this.edgeArrowsGraphics.destroy();
     this.vignetteGraphics.destroy();
@@ -3115,6 +3218,19 @@ export class PixiSwarmRenderer
     );
   }
 
+  private findPendingBlueprintAt(
+    tx: number,
+    ty: number,
+  ): PendingBlueprint | null {
+    for (let i = this.pendingBlueprints.length - 1; i >= 0; i--) {
+      const bp = this.pendingBlueprints[i];
+      if (bp !== undefined && bp.tileX === tx && bp.tileY === ty) {
+        return bp;
+      }
+    }
+    return null;
+  }
+
   private emitTileInspection(): void {
     if (this.callbacks.onTileInspect === undefined) {
       return;
@@ -3139,7 +3255,12 @@ export class PixiSwarmRenderer
     const maxHp = this.latestBuildingMaxHp?.[cell] ?? 0;
     const pwr = this.latestBuildingPowerState?.[cell] ?? 0;
     const cap = this.latestBuildingCapacitor?.[cell] ?? 0;
-    const key = `${source}|${this.hoverTileX}|${this.hoverTileY}|${tile}|${bld}|${hp}|${maxHp}|${pwr}|${cap}|${this.latestCoreHp}|${this.latestCoreMaxHp}`;
+    const hoveredBp = this.findPendingBlueprintAt(this.hoverTileX, this.hoverTileY);
+    const bpKey =
+      hoveredBp === null
+        ? 'none'
+        : `${hoveredBp.tool}:${hoveredBp.buildingId}:${hoveredBp.playerId}:${hoveredBp.plannerName}:${hoveredBp.paused ? 1 : 0}`;
+    const key = `${source}|${this.hoverTileX}|${this.hoverTileY}|${tile}|${bld}|${hp}|${maxHp}|${pwr}|${cap}|${this.latestCoreHp}|${this.latestCoreMaxHp}|${bpKey}`;
     if (key === this.lastEmittedInspectKey) {
       return;
     }
@@ -3157,6 +3278,16 @@ export class PixiSwarmRenderer
       coreMaxHp: this.latestCoreMaxHp,
       tileX: this.hoverTileX,
       tileY: this.hoverTileY,
+      plannedBlueprint:
+        hoveredBp === null
+          ? null
+          : {
+              tool: hoveredBp.tool,
+              buildingId: hoveredBp.buildingId,
+              playerId: hoveredBp.playerId,
+              plannerName: hoveredBp.plannerName,
+              paused: hoveredBp.paused,
+            },
     });
     this.callbacks.onTileInspect(inspection, source);
   }
@@ -3247,9 +3378,13 @@ export class PixiSwarmRenderer
       this.emitPlacementFeedback(null);
       this.drawHoveredBuildingRanges(g, bld, cx, cy);
     } else if (this.activeTool === 'remove') {
-      strokeColor = getBuildingDef(bld).removable
-        ? CURSOR_THEME.removeValidColor
-        : CURSOR_THEME.removeInvalidColor;
+      const hasPlannedBuild =
+        this.findPendingBlueprintAt(this.hoverTileX, this.hoverTileY)?.tool ===
+        'place';
+      strokeColor =
+        getBuildingDef(bld).removable || hasPlannedBuild
+          ? CURSOR_THEME.removeValidColor
+          : CURSOR_THEME.removeInvalidColor;
       this.emitPlacementFeedback(null);
       this.drawHoveredBuildingRanges(g, bld, cx, cy);
     } else {
@@ -3508,6 +3643,7 @@ export class PixiSwarmRenderer
     }
 
     g.clear();
+    const pip = CURSOR_THEME.pendingCornerPipPx;
     for (let i = 0; i < this.pendingBlueprints.length; i++) {
       const bp = this.pendingBlueprints[i];
       if (bp === undefined) continue;
@@ -3521,36 +3657,177 @@ export class PixiSwarmRenderer
       }
       const px = bp.tileX * TILE_PX;
       const py = bp.tileY * TILE_PX;
+      const slotColor =
+        bp.playerId >= 1
+          ? getPlayerSlotTheme(bp.playerId).color
+          : CURSOR_THEME.pendingPlaceColor;
+
       if (bp.tool === 'place') {
+        // Natural building colors at blueprint alpha inside teammate-colored slot outline
         drawHoverBuildingGhost(
           g,
           bp.buildingId,
           px,
           py,
-          CURSOR_THEME.pendingPlaceColor,
+          null,
           CURSOR_THEME.pendingGhostAlpha,
         );
-        g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+        g.rect(px + 0.75, py + 0.75, TILE_PX - 1.5, TILE_PX - 1.5);
         g.stroke({
           width: CURSOR_THEME.pendingStrokeWidth,
-          color: CURSOR_THEME.pendingPlaceColor,
+          color: slotColor,
           alpha: CURSOR_THEME.pendingStrokeAlpha,
         });
+        g.poly(
+          [px + 1, py + 1, px + 1 + pip, py + 1, px + 1, py + 1 + pip],
+          true,
+        );
+        g.fill({ color: slotColor, alpha: 0.96 });
       } else {
         const ins = CURSOR_THEME.invalidCrossInsetPx;
-        g.rect(px + 1, py + 1, TILE_PX - 2, TILE_PX - 2);
+        g.rect(px + 0.75, py + 0.75, TILE_PX - 1.5, TILE_PX - 1.5);
+        g.stroke({
+          width: CURSOR_THEME.pendingStrokeWidth,
+          color: slotColor,
+          alpha: CURSOR_THEME.pendingStrokeAlpha,
+        });
         g.moveTo(px + ins, py + ins);
         g.lineTo(px + TILE_PX - ins, py + TILE_PX - ins);
         g.moveTo(px + TILE_PX - ins, py + ins);
         g.lineTo(px + ins, py + TILE_PX - ins);
         g.stroke({
-          width: CURSOR_THEME.pendingStrokeWidth,
+          width: 1.5,
           color: CURSOR_THEME.pendingRemoveColor,
-          alpha: CURSOR_THEME.pendingStrokeAlpha,
+          alpha: 0.94,
         });
       }
     }
     this.pendingBlueprintsHasGeometry = true;
+  }
+
+  private renderTeammateOverlayLayer(nowMs: number): void {
+    if (
+      this.teammateCursors.length === 0 &&
+      this.placementFlashes.length === 0
+    ) {
+      if (this.teammateOverlayHasGeometry) {
+        this.teammateOverlayGraphics.clear();
+        this.teammateOverlayHasGeometry = false;
+      }
+      return;
+    }
+
+    const g = this.teammateOverlayGraphics;
+    g.clear();
+    let drewAny = false;
+
+    // 1. ~1s colored placement pulses from confirmed live building commands (cmd.playerId)
+    if (this.placementFlashes.length > 0) {
+      let writeIdx = 0;
+      for (let i = 0; i < this.placementFlashes.length; i++) {
+        const flash = this.placementFlashes[i];
+        if (flash === undefined) continue;
+        const env = computePlacementFlashEnvelope(
+          nowMs - flash.startMs,
+          this.prefersReducedMotion,
+        );
+        if (env === null) {
+          continue;
+        }
+        this.placementFlashes[writeIdx++] = flash;
+        const slotColor = getPlayerSlotTheme(flash.playerId).color;
+        const fx = flash.tileX * TILE_PX;
+        const fy = flash.tileY * TILE_PX;
+        const exp = env.expandPx;
+        g.rect(fx - exp, fy - exp, TILE_PX + exp * 2, TILE_PX + exp * 2);
+        g.fill({ color: slotColor, alpha: 0.16 * env.alpha });
+        g.stroke({
+          width: 1.9,
+          color: slotColor,
+          alpha: 0.92 * env.alpha,
+        });
+        drewAny = true;
+      }
+      this.placementFlashes.length = writeIdx;
+    }
+
+    // 2. Ephemeral teammate hover cursors with smooth idle-fade (0 timers / 0 SQLite)
+    const arm = CURSOR_THEME.teammateCornerArmPx;
+    for (let i = 0; i < this.teammateCursors.length; i++) {
+      const cur = this.teammateCursors[i];
+      if (cur === undefined) continue;
+      if (
+        cur.tileX < 0 ||
+        cur.tileY < 0 ||
+        cur.tileX >= this.mapWidth ||
+        cur.tileY >= this.mapHeight
+      ) {
+        continue;
+      }
+      const fade = computeTeammateCursorAlpha(nowMs - cur.updatedAtMs);
+      if (fade <= 0.01) {
+        continue;
+      }
+      const slotColor = getPlayerSlotTheme(cur.slot).color;
+      const px = cur.tileX * TILE_PX;
+      const py = cur.tileY * TILE_PX;
+      const cell = cur.tileY * this.mapWidth + cur.tileX;
+      const occupied =
+        (this.latestBuildings?.[cell] ?? BUILDING_NONE) !== BUILDING_NONE;
+
+      if (cur.tool === 'place' && !occupied) {
+        const placeId =
+          PLACEABLE_BUILDING_IDS.find((id) => id === cur.buildingId) ??
+          BUILDING_WALL;
+        drawHoverBuildingGhost(
+          g,
+          placeId,
+          px,
+          py,
+          null,
+          CURSOR_THEME.teammateGhostAlpha * fade,
+        );
+      } else if (cur.tool === 'remove') {
+        const ins = CURSOR_THEME.invalidCrossInsetPx + 0.5;
+        g.moveTo(px + ins, py + ins);
+        g.lineTo(px + TILE_PX - ins, py + TILE_PX - ins);
+        g.moveTo(px + TILE_PX - ins, py + ins);
+        g.lineTo(px + ins, py + TILE_PX - ins);
+        g.stroke({
+          width: 1.3,
+          color: CURSOR_THEME.pendingRemoveColor,
+          alpha: 0.78 * fade,
+        });
+      }
+
+      const x0 = px + 0.5;
+      const y0 = py + 0.5;
+      const x1 = px + TILE_PX - 0.5;
+      const y1 = py + TILE_PX - 0.5;
+      g.moveTo(x0, y0 + arm);
+      g.lineTo(x0, y0);
+      g.lineTo(x0 + arm, y0);
+      g.moveTo(x1 - arm, y0);
+      g.lineTo(x1, y0);
+      g.lineTo(x1, y0 + arm);
+      g.moveTo(x1, y1 - arm);
+      g.lineTo(x1, y1);
+      g.lineTo(x1 - arm, y1);
+      g.moveTo(x0 + arm, y1);
+      g.lineTo(x0, y1);
+      g.lineTo(x0, y1 - arm);
+      g.stroke({
+        width: CURSOR_THEME.teammateStrokeWidth,
+        color: slotColor,
+        alpha: 0.94 * fade,
+      });
+
+      g.circle(px + TILE_PX - 2, py + 2, 2.0);
+      g.fill({ color: slotColor, alpha: 0.96 * fade });
+      drewAny = true;
+    }
+
+    this.teammateOverlayHasGeometry = drewAny;
   }
 
   private drawRejectedFlash(g: Graphics, nowMs: number): void {
@@ -3809,9 +4086,7 @@ export class PixiSwarmRenderer
     this.keyboardReticleActive = false;
     this.suppressPointerHover = false;
     if (wasKeyboard && !this.hasPointerInCanvas && this.dragMode === 'none') {
-      this.hoverTileX = -1;
-      this.hoverTileY = -1;
-      this.redrawHoverCursor();
+      this.updateHoverTile(-1, -1);
     } else if (wasKeyboard) {
       this.redrawHoverCursor();
     }
@@ -4168,9 +4443,7 @@ export class PixiSwarmRenderer
   private readonly onPointerLeave = (): void => {
     this.hasPointerInCanvas = false;
     if (this.dragMode === 'none' && !this.keyboardReticleActive) {
-      this.hoverTileX = -1;
-      this.hoverTileY = -1;
-      this.redrawHoverCursor();
+      this.updateHoverTile(-1, -1);
     }
   };
 

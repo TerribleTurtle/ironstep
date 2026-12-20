@@ -174,6 +174,14 @@ function buildResourceNote(tileId: TileId, hasExtractor: boolean): string | null
   return null;
 }
 
+export interface InspectedBlueprintPlan {
+  readonly tool: 'place' | 'remove';
+  readonly buildingId: PlaceableBuildingId;
+  readonly playerId: number;
+  readonly plannerName: string;
+  readonly paused: boolean;
+}
+
 export interface InspectTileInput {
   readonly tiles: Uint8Array | null;
   readonly buildings: Uint8Array | null;
@@ -187,6 +195,99 @@ export interface InspectTileInput {
   readonly coreMaxHp: number;
   readonly tileX: number;
   readonly tileY: number;
+  readonly plannedBlueprint?: InspectedBlueprintPlan | null;
+}
+
+function formatPlannerLabel(plan: InspectedBlueprintPlan): string {
+  const trimmed = plan.plannerName.trim();
+  if (trimmed.length > 0) {
+    return trimmed;
+  }
+  return plan.playerId >= 1 ? `Player ${plan.playerId}` : 'Local';
+}
+
+function inspectPlannedPlacement(
+  tileX: number,
+  tileY: number,
+  tileId: TileId,
+  tileLabel: string,
+  extractorYieldPerSec: number,
+  plan: InspectedBlueprintPlan,
+): TileInspection {
+  const plannedDef = BUILDING_DEFS[plan.buildingId];
+  const turretDef = getTurretDef(plannedDef.id);
+  const planner = formatPlannerLabel(plan);
+  const stats: TileInspectionStat[] = [
+    { label: 'Planned By', value: planner, tone: 'accent' },
+    { label: 'Build Cost', value: `${plannedDef.buildCost} cr` },
+  ];
+
+  if (plannedDef.id === BUILDING_PYLON) {
+    stats.push({
+      label: 'Relay Range',
+      value: `${plannedDef.relayRangeTiles} tiles`,
+      tone: 'accent',
+    });
+  } else if (plannedDef.id === BUILDING_EXTRACTOR) {
+    stats.push({
+      label: 'Expected Yield',
+      value:
+        extractorYieldPerSec > 0
+          ? `+${extractorYieldPerSec} cr/s`
+          : `+${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/+${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec} cr/s`,
+      tone: 'ok',
+    });
+  } else if (turretDef !== null) {
+    stats.push(
+      { label: 'Damage', value: `${turretDef.damage}` },
+      { label: 'Rate', value: formatShotsPerSec(turretDef.fireIntervalTicks) },
+      { label: 'Range', value: `${turretDef.rangeTiles} tiles` },
+    );
+  } else {
+    stats.push({ label: 'Max HP', value: `${plannedDef.maxHp}` });
+  }
+
+  if (plan.paused) {
+    stats.push({ label: 'Undo', value: 'Right-click (0% burn)', tone: 'ok' });
+  }
+
+  const title = turretDef !== null ? turretDef.label : plannedDef.label;
+  return {
+    tileX,
+    tileY,
+    subjectKind: 'building',
+    buildingId: plannedDef.id,
+    tileId,
+    title,
+    subtitle: `Planned by ${planner} · ${tileLabel}`,
+    statusLabel: plan.paused ? 'PLANNED · PAUSED' : 'QUEUED',
+    statusTone: 'accent',
+    hp: null,
+    maxHp: null,
+    stats,
+    resourceNote: buildResourceNote(
+      tileId,
+      plannedDef.id === BUILDING_EXTRACTOR,
+    ),
+    description: BUILDING_DESCRIPTIONS[plannedDef.id],
+  };
+}
+
+function applyQueuedEraseOverlay(
+  base: TileInspection,
+  plan: InspectedBlueprintPlan,
+): TileInspection {
+  const planner = formatPlannerLabel(plan);
+  return {
+    ...base,
+    subtitle: `Erase queued by ${planner}`,
+    statusLabel: 'ERASE QUEUED',
+    statusTone: 'danger',
+    stats: [
+      { label: 'Erase Queued By', value: planner, tone: 'danger' },
+      ...base.stats,
+    ],
+  };
 }
 
 /**
@@ -204,6 +305,11 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
   const tileDef = getTileDef(rawTile);
   const rawBuilding = input.buildings?.[cell] ?? BUILDING_NONE;
   const buildingDef = getBuildingDef(rawBuilding);
+  const plan = input.plannedBlueprint ?? null;
+  const decorateBuilt = (built: TileInspection): TileInspection =>
+    plan !== null && plan.tool === 'remove' && built.buildingId !== BUILDING_CORE
+      ? applyQueuedEraseOverlay(built, plan)
+      : built;
 
   if (buildingDef.id !== BUILDING_NONE) {
     const resourceNote = buildResourceNote(
@@ -248,7 +354,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
     const capTicks = input.buildingCapacitor?.[cell] ?? 0;
 
     if (buildingDef.id === BUILDING_WALL) {
-      return {
+      return decorateBuilt({
         tileX,
         tileY,
         subjectKind: 'building',
@@ -266,12 +372,12 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         ],
         resourceNote,
         description: BUILDING_DESCRIPTIONS[BUILDING_WALL],
-      };
+      });
     }
 
     if (buildingDef.id === BUILDING_PYLON) {
       const power = resolvePowerStatus(powerState, capTicks);
-      return {
+      return decorateBuilt({
         tileX,
         tileY,
         subjectKind: 'building',
@@ -293,7 +399,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         ],
         resourceNote,
         description: BUILDING_DESCRIPTIONS[BUILDING_PYLON],
-      };
+      });
     }
 
     if (buildingDef.id === BUILDING_EXTRACTOR) {
@@ -301,7 +407,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
       const operational =
         powerState === POWER_STATE_POWERED || powerState === POWER_STATE_DRAINING;
       const yieldPerSec = tileDef.extractorIncomePerSec;
-      return {
+      return decorateBuilt({
         tileX,
         tileY,
         subjectKind: 'building',
@@ -324,7 +430,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         ],
         resourceNote,
         description: BUILDING_DESCRIPTIONS[BUILDING_EXTRACTOR],
-      };
+      });
     }
 
     const turretDef = getTurretDef(buildingDef.id);
@@ -361,7 +467,7 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         value: `+${buildingDef.refundCredits} cr`,
       });
 
-      return {
+      return decorateBuilt({
         tileX,
         tileY,
         subjectKind: 'building',
@@ -376,8 +482,19 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
         stats,
         resourceNote,
         description: BUILDING_DESCRIPTIONS[buildingDef.id],
-      };
+      });
     }
+  }
+
+  if (plan !== null && plan.tool === 'place') {
+    return inspectPlannedPlacement(
+      tileX,
+      tileY,
+      tileDef.id,
+      tileDef.label,
+      tileDef.extractorIncomePerSec,
+      plan,
+    );
   }
 
   // Bare terrain inspection

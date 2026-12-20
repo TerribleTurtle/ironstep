@@ -242,6 +242,12 @@
         white-space: nowrap;
       }
 
+      .pf-state-pill {
+        max-inline-size: clamp(140px, 15vw, 240px);
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
       .pf-pill[data-state='ready'] {
         background: rgba(52, 210, 247, 0.18);
         border-color: rgba(52, 210, 247, 0.65);
@@ -595,6 +601,8 @@
 
       .pf-btn:focus-visible,
       .pf-coop-input:focus-visible,
+      .pf-coop-select:focus-visible,
+      .pf-coop-checkbox:focus-visible,
       .pf-ready-seed-input:focus-visible {
         outline: 2px solid var(--accent);
         outline-offset: 2px;
@@ -788,13 +796,105 @@
         font-size: var(--text-sm);
       }
 
+      .pf-coop-grid-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+        gap: 8px;
+        align-items: end;
+      }
+
+      .pf-coop-field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-inline-size: 0;
+      }
+
+      .pf-coop-select {
+        inline-size: 100%;
+        min-block-size: 34px;
+        padding: 5px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--panel-border-strong);
+        background: rgba(13, 18, 26, 0.92);
+        color: var(--text-primary);
+        font-family: inherit;
+        font-size: var(--text-sm);
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .pf-coop-select:disabled,
+      .pf-coop-input:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .pf-coop-options-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .pf-coop-check-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: var(--text-xs);
+        font-weight: 600;
+        color: var(--text-secondary);
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .pf-coop-checkbox {
+        inline-size: 16px;
+        block-size: 16px;
+        margin: 0;
+        accent-color: var(--accent);
+        cursor: pointer;
+      }
+
+      .pf-coop-checkbox:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .pf-coop-invite-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .pf-copy-status {
+        font-size: var(--text-xs);
+        font-weight: 700;
+        color: #86efac;
+        opacity: 0;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+
+      .pf-copy-status[data-visible='true'] {
+        opacity: 1;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .pf-copy-status {
+          transition: opacity 150ms var(--ease-out);
+        }
+      }
+
       .pf-coop-status {
         font-size: var(--text-xs);
         color: var(--text-secondary);
         line-height: 1.35;
       }
 
-      /* --- Always-Visible Co-op Desync / Safe-Spot Notice Strip --- */
+      /* --- Always-Visible Co-op Rewind Vote & Desync / Safe-Spot Notice Strips --- */
+      .pf-coop-rewind-bar,
       .pf-coop-alert-bar {
         display: flex;
         flex-wrap: wrap;
@@ -807,6 +907,18 @@
         border: 1px solid rgba(245, 183, 49, 0.52);
         color: #fef3c7;
         font-size: var(--text-xs);
+      }
+
+      .pf-coop-rewind-bar {
+        background: rgba(14, 165, 233, 0.16);
+        border-color: rgba(52, 210, 247, 0.58);
+        color: #e0f7fe;
+      }
+
+      .pf-coop-rewind-bar[hidden],
+      .pf-coop-alert-bar[hidden],
+      .pf-coop-roster[hidden] {
+        display: none !important;
       }
 
       .pf-coop-alert-bar[data-tone='danger'] {
@@ -826,10 +938,86 @@
         gap: 6px;
       }
 
-      /* --- Slim Expandable Player Timeline Pill & Linear Rewind Panel --- */
+      /* --- Subrail: Co-op Team Roster & Slim Expandable Player Timeline Pill --- */
+      .pf-top-subrail {
+        pointer-events: none;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 6px 8px;
+        width: 100%;
+      }
+
+      .pf-coop-roster {
+        pointer-events: auto;
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px 7px;
+        min-block-size: 30px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: var(--panel-bg);
+        border: 1px solid var(--panel-border-strong);
+        color: var(--text-primary);
+        font-size: var(--text-xs);
+        font-weight: 600;
+        box-shadow: 0 8px 20px rgba(4, 7, 12, 0.45);
+        user-select: none;
+      }
+
+      .pf-roster-room-tag {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: var(--text-xs);
+        font-weight: 700;
+        color: var(--accent);
+        white-space: nowrap;
+      }
+
+      .pf-roster-player-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 1px 7px 1px 5px;
+        border-radius: 999px;
+        background: rgba(13, 18, 26, 0.88);
+        border: 1px solid var(--slot-color, var(--panel-border-strong));
+        font-size: var(--text-xs);
+        line-height: 1.2;
+        white-space: nowrap;
+      }
+
+      .pf-roster-player-chip[data-connected='false'] {
+        opacity: 0.58;
+        border-style: dashed;
+      }
+
+      .pf-roster-swatch {
+        inline-size: 8px;
+        block-size: 8px;
+        border-radius: 999px;
+        background: var(--slot-color, var(--accent));
+        flex-shrink: 0;
+      }
+
+      .pf-roster-name {
+        max-inline-size: 132px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--text-primary);
+        font-weight: 700;
+      }
+
+      .pf-roster-meta {
+        font-size: var(--text-xs);
+        font-weight: 600;
+        color: var(--text-muted);
+        white-space: nowrap;
+      }
+
       .pf-timeline-pill {
         pointer-events: auto;
-        align-self: flex-end;
         display: inline-flex;
         align-items: center;
         gap: 7px;
