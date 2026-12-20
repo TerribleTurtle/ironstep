@@ -1,4 +1,4 @@
-import { DEFAULT_TICK_MS } from '../sim/types.ts';
+import { DEFAULT_TICK_HZ, tickHzToMs, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
@@ -42,6 +42,7 @@ export interface WorkerHostCallbacks<TWorldDelta, THud = undefined> {
 
 export interface WorkerHostOptions<TWorldDelta, THud = undefined>
   extends WorkerHostCallbacks<TWorldDelta, THud> {
+  readonly tickHz?: number;
   readonly now?: () => number;
 }
 
@@ -87,12 +88,14 @@ export class WorkerHost<
   THud = undefined,
 > {
   private readonly worker: WorkerLike<TConfig, TCmd, TWorldDelta, THud>;
+  private readonly defaultTickHz: number;
   private readonly now: () => number;
   private readonly onFrame: WorkerHostCallbacks<TWorldDelta, THud>['onFrame'];
   private readonly onStatus: WorkerHostCallbacks<TWorldDelta, THud>['onStatus'];
   private readonly onError: WorkerHostCallbacks<TWorldDelta, THud>['onError'];
 
   private sessionId = 0;
+  private tickMs: number;
   private nextExportRequestId = 1;
   private disposed = false;
   private frontFrame: RenderFrame<TWorldDelta, THud> | null = null;
@@ -110,6 +113,8 @@ export class WorkerHost<
     options: WorkerHostOptions<TWorldDelta, THud> = {},
   ) {
     this.worker = worker;
+    this.defaultTickHz = validateTickHz(options.tickHz ?? DEFAULT_TICK_HZ);
+    this.tickMs = tickHzToMs(this.defaultTickHz);
     this.now = options.now ?? (() => performance.now());
     this.onFrame = options.onFrame;
     this.onStatus = options.onStatus;
@@ -153,8 +158,8 @@ export class WorkerHost<
     }
     const elapsed = nowMs - this.lastFrameReceivedMs;
     if (elapsed <= 0) return 0;
-    if (elapsed >= DEFAULT_TICK_MS) return 1;
-    return elapsed / DEFAULT_TICK_MS;
+    if (elapsed >= this.tickMs) return 1;
+    return elapsed / this.tickMs;
   }
 
   public init(
@@ -162,6 +167,8 @@ export class WorkerHost<
     config: TConfig,
     options: InitSessionOptions = {},
   ): number {
+    const resolvedTickHz = validateTickHz(config.tickHz ?? this.defaultTickHz);
+    this.tickMs = tickHzToMs(resolvedTickHz);
     const sessionId = this.beginSession();
 
     const msg: HostToWorkerMessage<TConfig, TCmd> = {
@@ -181,6 +188,8 @@ export class WorkerHost<
     config: TConfig,
     options: InitFromSnapshotOptions<TCmd>,
   ): number {
+    const resolvedTickHz = validateTickHz(config.tickHz ?? this.defaultTickHz);
+    this.tickMs = tickHzToMs(resolvedTickHz);
     const sessionId = this.beginSession();
 
     const snap = options.snapshot;
@@ -420,7 +429,8 @@ export class WorkerHost<
       return;
     }
 
-    // Retire the previous front buffer immediately and transfer ownership back to the Worker.
+    // Retire the previous front buffer and return non-empty Transferables to the Worker.
+    // 0-byte frames use no-transfer mode on WorkerRuntime and are intentionally not recycled.
     const previousFrame = this.frontFrame;
     this.frontFrame = null;
     if (previousFrame !== null) {

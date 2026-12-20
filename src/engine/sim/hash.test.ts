@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   FNV1A_OFFSET_BASIS,
-  combineSubsystemHashes,
-  firstDivergingSubsystem,
+  cloneStateDigest,
+  createStateDigest,
+  digestsEqual,
+  firstDivergingDigestSlot,
   fnv1aBytes,
   fnv1aI32,
   fnv1aI32Array,
@@ -11,7 +13,6 @@ import {
   fnv1aU32,
   fnv1aU32Array,
   fnv1aU8,
-  hashesEqual,
 } from './hash.ts';
 
 describe('hash.ts 32-bit FNV-1a subsystem hashing', () => {
@@ -57,38 +58,50 @@ describe('hash.ts 32-bit FNV-1a subsystem hashing', () => {
     expect(fnv1aU8(FNV1A_OFFSET_BASIS, 0x61)).toBe(0xe40c292c);
   });
 
-  it('combines subsystem hashes into a deterministic unsigned root and pinpoints divergence', () => {
-    const base = combineSubsystemHashes({
-      units: 0x11111111,
-      buildings: 0x22222222,
-      economy: 0x33333333,
-      rng: 0x44444444,
-      flow: 0x55555555,
-    });
-    const same = combineSubsystemHashes({
-      units: 0x11111111,
-      buildings: 0x22222222,
-      economy: 0x33333333,
-      rng: 0x44444444,
-      flow: 0x55555555,
-    });
+  it('combines 5 digest slots into a deterministic unsigned root and pinpoints divergence', () => {
+    const base = createStateDigest(
+      0x11111111,
+      0x22222222,
+      0x33333333,
+      0x44444444,
+      0x55555555,
+    );
+    const same = createStateDigest(
+      0x11111111,
+      0x22222222,
+      0x33333333,
+      0x44444444,
+      0x55555555,
+    );
 
     expect(base.root).toBe(same.root);
     expect(base.root).toBeGreaterThanOrEqual(0);
     expect(base.root).toBeLessThanOrEqual(0xffffffff);
-    expect(hashesEqual(base, same)).toBe(true);
-    expect(firstDivergingSubsystem(base, same)).toBeNull();
+    expect(digestsEqual(base, same)).toBe(true);
+    expect(firstDivergingDigestSlot(base, same)).toBeNull();
 
-    // Changing any single subsystem changes root and reports exact subsystem
-    const diffEconomy = combineSubsystemHashes({
-      units: base.units,
-      buildings: base.buildings,
-      economy: (base.economy + 1) >>> 0,
-      rng: base.rng,
-      flow: base.flow,
-    });
-    expect(diffEconomy.root).not.toBe(base.root);
-    expect(hashesEqual(base, diffEconomy)).toBe(false);
-    expect(firstDivergingSubsystem(base, diffEconomy)).toBe('economy');
+    const cloned = cloneStateDigest(base);
+    expect(cloned).toEqual(base);
+    expect(cloned.slots).not.toBe(base.slots);
+
+    // Changing any single slot changes root and reports exact slot index
+    const diffSlot2 = createStateDigest(
+      base.slots[0],
+      base.slots[1],
+      (base.slots[2] + 1) >>> 0,
+      base.slots[3],
+      base.slots[4],
+    );
+    expect(diffSlot2.root).not.toBe(base.root);
+    expect(digestsEqual(base, diffSlot2)).toBe(false);
+    expect(firstDivergingDigestSlot(base, diffSlot2)).toBe(2);
+
+    // Root-only mismatch reports 'root'
+    const diffRootOnly = {
+      root: (base.root ^ 1) >>> 0,
+      slots: base.slots,
+    };
+    expect(digestsEqual(base, diffRootOnly)).toBe(false);
+    expect(firstDivergingDigestSlot(base, diffRootOnly)).toBe('root');
   });
 });

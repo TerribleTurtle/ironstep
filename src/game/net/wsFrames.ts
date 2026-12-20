@@ -214,11 +214,11 @@ export function encodeClientHeartbeatFrame(hb: ClientHeartbeatPayload): Uint8Arr
   view.setUint32(2, hb.branchId >>> 0, true);
   view.setUint32(6, hb.tick >>> 0, true);
   view.setUint32(10, hb.hashes.root >>> 0, true);
-  view.setUint32(14, hb.hashes.units >>> 0, true);
-  view.setUint32(18, hb.hashes.buildings >>> 0, true);
-  view.setUint32(22, hb.hashes.economy >>> 0, true);
-  view.setUint32(26, hb.hashes.rng >>> 0, true);
-  view.setUint32(30, hb.hashes.flow >>> 0, true);
+  view.setUint32(14, hb.hashes.slots[0] >>> 0, true);
+  view.setUint32(18, hb.hashes.slots[1] >>> 0, true);
+  view.setUint32(22, hb.hashes.slots[2] >>> 0, true);
+  view.setUint32(26, hb.hashes.slots[3] >>> 0, true);
+  view.setUint32(30, hb.hashes.slots[4] >>> 0, true);
   return out;
 }
 
@@ -370,11 +370,13 @@ export function decodeClientWsFrame(
         matchStatus,
         hashes: {
           root: view.getUint32(10, true),
-          units: view.getUint32(14, true),
-          buildings: view.getUint32(18, true),
-          economy: view.getUint32(22, true),
-          rng: view.getUint32(26, true),
-          flow: view.getUint32(30, true),
+          slots: [
+            view.getUint32(14, true),
+            view.getUint32(18, true),
+            view.getUint32(22, true),
+            view.getUint32(26, true),
+            view.getUint32(30, true),
+          ],
         },
       };
     }

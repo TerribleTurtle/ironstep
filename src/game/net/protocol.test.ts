@@ -130,26 +130,38 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
       tick: 80,
       matchStatus: MATCH_STATUS_VICTORY,
       hashes: {
-        units: 0x11111111,
-        buildings: 0x22222222,
-        economy: 0x33333333,
-        rng: 0x44444444,
-        flow: 0x55555555,
         root: 0xabcdef01,
+        slots: [
+          0x11111111,
+          0x22222222,
+          0x33333333,
+          0x44444444,
+          0x55555555,
+        ],
       },
     });
+    expect(hbBytes.byteLength).toBe(34);
+    const hbView = new DataView(hbBytes.buffer, hbBytes.byteOffset, hbBytes.byteLength);
+    expect(hbView.getUint32(10, true)).toBe(0xabcdef01);
+    expect(hbView.getUint32(14, true)).toBe(0x11111111);
+    expect(hbView.getUint32(18, true)).toBe(0x22222222);
+    expect(hbView.getUint32(22, true)).toBe(0x33333333);
+    expect(hbView.getUint32(26, true)).toBe(0x44444444);
+    expect(hbView.getUint32(30, true)).toBe(0x55555555);
     expect(decodeClientWsFrame(hbBytes)).toEqual({
       type: 'heartbeat',
       branchId: 2,
       tick: 80,
       matchStatus: MATCH_STATUS_VICTORY,
       hashes: {
-        units: 0x11111111,
-        buildings: 0x22222222,
-        economy: 0x33333333,
-        rng: 0x44444444,
-        flow: 0x55555555,
         root: 0xabcdef01,
+        slots: [
+          0x11111111,
+          0x22222222,
+          0x33333333,
+          0x44444444,
+          0x55555555,
+        ],
       },
     });
 
@@ -432,16 +444,15 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
 
   it('pinpoints the first diverging subsystem deterministically', () => {
     const base = {
-      units: 10,
-      buildings: 20,
-      economy: 30,
-      rng: 40,
-      flow: 50,
       root: 60,
+      slots: [10, 20, 30, 40, 50] as const,
     };
     expect(findFirstDivergingSubsystem(base, { ...base })).toBeNull();
     expect(
-      findFirstDivergingSubsystem(base, { ...base, economy: 99, root: 77 }),
+      findFirstDivergingSubsystem(base, {
+        root: 77,
+        slots: [10, 20, 99, 40, 50],
+      }),
     ).toEqual({
       name: 'economy',
       code: 3,
@@ -843,20 +854,12 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
         slotB: 2,
         subsystem: 'economy',
         hashesA: {
-          units: 1,
-          buildings: 2,
-          economy: 3,
-          rng: 4,
-          flow: 5,
           root: 6,
+          slots: [1, 2, 3, 4, 5],
         },
         hashesB: {
-          units: 1,
-          buildings: 2,
-          economy: 99,
-          rng: 4,
-          flow: 5,
           root: 77,
+          slots: [1, 2, 99, 4, 5],
         },
       },
       safeSpots: [
@@ -871,6 +874,41 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
       ],
     });
     expect(parsed).toEqual({
+      roomId: 'alpha-room',
+      simVersion: SIM_VERSION,
+      seed: 4242,
+      configHex: 'deadbeef',
+      branchId: 2,
+      currentTick: 120,
+      replayStreamHex: '001122',
+      desync: {
+        branchId: 2,
+        tick: 118,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'economy',
+        hashesA: {
+          root: 6,
+          slots: [1, 2, 3, 4, 5],
+        },
+        hashesB: {
+          root: 77,
+          slots: [1, 2, 99, 4, 5],
+        },
+      },
+      safeSpots: [
+        {
+          id: 7,
+          branchId: 2,
+          tick: 90,
+          reason: 'disconnect:slot-2',
+          createdAt: 1700000000000,
+        },
+      ],
+    });
+
+    // Legacy bug-bundle JSON with named subsystem fields normalizes into StateDigest
+    const parsedLegacy = parseRoomBugBundle({
       roomId: 'alpha-room',
       simVersion: SIM_VERSION,
       seed: 4242,
@@ -901,16 +939,9 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
           root: 77,
         },
       },
-      safeSpots: [
-        {
-          id: 7,
-          branchId: 2,
-          tick: 90,
-          reason: 'disconnect:slot-2',
-          createdAt: 1700000000000,
-        },
-      ],
+      safeSpots: [],
     });
+    expect(parsedLegacy.desync).toEqual(parsed.desync);
 
     // Shared protocolTypes helpers
     expect(MAX_ROOM_ID_LEN).toBe(32);

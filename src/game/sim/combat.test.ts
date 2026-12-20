@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { tileCenterQ10 } from '../../engine/sim/fixed.ts';
-import { firstDivergingSubsystem, hashesEqual } from '../../engine/sim/hash.ts';
+import { firstDivergingDigestSlot, digestsEqual } from '../../engine/sim/hash.ts';
 import { FX_STRIDE_I32, Q10_SCALE, UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
 import {
   BUILDING_DEFS,
@@ -530,8 +530,8 @@ describe('Wave 2.1b combat registries, turret targeting, effects, flanking & det
 
     const splitB = new SwarmSim();
     splitB.deserialize(snapBytes);
-    expect(firstDivergingSubsystem(splitA.hash(), splitB.hash())).toBeNull();
-    expect(hashesEqual(splitA.hash(), splitB.hash())).toBe(true);
+    expect(firstDivergingDigestSlot(splitA.hash(), splitB.hash())).toBeNull();
+    expect(digestsEqual(splitA.hash(), splitB.hash())).toBe(true);
 
     for (
       let t = COMBAT_FIXTURES.paritySplitTick + 1;
@@ -542,8 +542,8 @@ describe('Wave 2.1b combat registries, turret targeting, effects, flanking & det
     }
     const restoredHash = splitB.hash();
 
-    expect(firstDivergingSubsystem(uninterruptedHash, restoredHash)).toBeNull();
-    expect(hashesEqual(uninterruptedHash, restoredHash)).toBe(true);
+    expect(firstDivergingDigestSlot(uninterruptedHash, restoredHash)).toBeNull();
+    expect(digestsEqual(uninterruptedHash, restoredHash)).toBe(true);
     expect(splitB.getState().totalKilled).toBeGreaterThan(40);
   });
 });

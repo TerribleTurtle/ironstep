@@ -1,4 +1,4 @@
-import type { SubsystemHashes } from './types.ts';
+import type { StateDigest, StateDigestSlotIndex } from './types.ts';
 
 export const FNV1A_OFFSET_BASIS: number = 0x811c9dc5;
 export const FNV1A_PRIME: number = 0x01000193;
@@ -88,48 +88,69 @@ export function fnv1aI32Array(
   return h;
 }
 
-/** Combine the 5 subsystem hashes in canonical order into a complete SubsystemHashes record. */
-export function combineSubsystemHashes(
-  parts: Omit<SubsystemHashes, 'root'>,
-): SubsystemHashes {
-  const units = parts.units >>> 0;
-  const buildings = parts.buildings >>> 0;
-  const economy = parts.economy >>> 0;
-  const rng = parts.rng >>> 0;
-  const flow = parts.flow >>> 0;
+/**
+ * Combine 5 game-defined unsigned 32-bit subsystem slot hashes in canonical order
+ * into a fixed-width 24-byte `StateDigest`.
+ */
+export function createStateDigest(
+  slot0: number,
+  slot1 = 0,
+  slot2 = 0,
+  slot3 = 0,
+  slot4 = 0,
+): StateDigest {
+  const s0 = slot0 >>> 0;
+  const s1 = slot1 >>> 0;
+  const s2 = slot2 >>> 0;
+  const s3 = slot3 >>> 0;
+  const s4 = slot4 >>> 0;
 
   let root: number = FNV1A_OFFSET_BASIS;
-  root = fnv1aU32(root, units);
-  root = fnv1aU32(root, buildings);
-  root = fnv1aU32(root, economy);
-  root = fnv1aU32(root, rng);
-  root = fnv1aU32(root, flow);
+  root = fnv1aU32(root, s0);
+  root = fnv1aU32(root, s1);
+  root = fnv1aU32(root, s2);
+  root = fnv1aU32(root, s3);
+  root = fnv1aU32(root, s4);
 
-  return { units, buildings, economy, rng, flow, root };
+  return { root, slots: [s0, s1, s2, s3, s4] };
 }
 
-/** Check exact equality across all subsystem hashes and root. */
-export function hashesEqual(a: SubsystemHashes, b: SubsystemHashes): boolean {
+/** Create a defensive copy of a `StateDigest` (including its 5-slot tuple). */
+export function cloneStateDigest(digest: StateDigest): StateDigest {
+  return {
+    root: digest.root >>> 0,
+    slots: [
+      digest.slots[0] >>> 0,
+      digest.slots[1] >>> 0,
+      digest.slots[2] >>> 0,
+      digest.slots[3] >>> 0,
+      digest.slots[4] >>> 0,
+    ],
+  };
+}
+
+/** Check exact equality across root and all 5 digest slots. */
+export function digestsEqual(a: StateDigest, b: StateDigest): boolean {
   return (
-    a.root === b.root &&
-    a.units === b.units &&
-    a.buildings === b.buildings &&
-    a.economy === b.economy &&
-    a.rng === b.rng &&
-    a.flow === b.flow
+    (a.root >>> 0) === (b.root >>> 0) &&
+    (a.slots[0] >>> 0) === (b.slots[0] >>> 0) &&
+    (a.slots[1] >>> 0) === (b.slots[1] >>> 0) &&
+    (a.slots[2] >>> 0) === (b.slots[2] >>> 0) &&
+    (a.slots[3] >>> 0) === (b.slots[3] >>> 0) &&
+    (a.slots[4] >>> 0) === (b.slots[4] >>> 0)
   );
 }
 
-/** Return the first subsystem key that differs between two snapshots, or null if identical. */
-export function firstDivergingSubsystem(
-  a: SubsystemHashes,
-  b: SubsystemHashes,
-): keyof SubsystemHashes | null {
-  if (a.units !== b.units) return 'units';
-  if (a.buildings !== b.buildings) return 'buildings';
-  if (a.economy !== b.economy) return 'economy';
-  if (a.rng !== b.rng) return 'rng';
-  if (a.flow !== b.flow) return 'flow';
-  if (a.root !== b.root) return 'root';
+/** Return the first slot index (`0..4`) or `'root'` that differs between two digests, or `null` if identical. */
+export function firstDivergingDigestSlot(
+  a: StateDigest,
+  b: StateDigest,
+): StateDigestSlotIndex | 'root' | null {
+  if ((a.slots[0] >>> 0) !== (b.slots[0] >>> 0)) return 0;
+  if ((a.slots[1] >>> 0) !== (b.slots[1] >>> 0)) return 1;
+  if ((a.slots[2] >>> 0) !== (b.slots[2] >>> 0)) return 2;
+  if ((a.slots[3] >>> 0) !== (b.slots[3] >>> 0)) return 3;
+  if ((a.slots[4] >>> 0) !== (b.slots[4] >>> 0)) return 4;
+  if ((a.root >>> 0) !== (b.root >>> 0)) return 'root';
   return null;
 }

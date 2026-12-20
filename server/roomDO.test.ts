@@ -7,7 +7,7 @@ import {
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { Timeline } from '../src/engine/sim/timeline.ts';
-import type { SubsystemHashes } from '../src/engine/sim/types.ts';
+import type { StateDigest } from '../src/engine/sim/types.ts';
 import {
   WS_KEEPALIVE_PING,
   WS_KEEPALIVE_PONG,
@@ -78,7 +78,7 @@ type HeadlessClientRig = {
   readonly getTick: () => number;
   readonly getBranchId: () => number;
   readonly getMinReplayableTick: () => number;
-  readonly getHashes: () => SubsystemHashes;
+  readonly getHashes: () => StateDigest;
   readonly getLastError: () => string | null;
   readonly sendRawBinary: (bytes: Uint8Array) => void;
   readonly sendRawText: (text: string) => void;
@@ -116,13 +116,9 @@ function createHeadlessClientRig(options: {
   let maxRecordedTick = 0;
   let paused = false;
   let clockMode: 'local' | 'remote' = 'remote';
-  let latestHashes: SubsystemHashes = {
-    units: 0,
-    buildings: 0,
-    economy: 0,
-    rng: 0,
-    flow: 0,
+  let latestHashes: StateDigest = {
     root: 0,
+    slots: [0, 0, 0, 0, 0],
   };
   let lastError: string | null = null;
   let activeRawWs: WebSocket | null = null;
@@ -1014,9 +1010,14 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
             tick: dTick,
             matchStatus: MATCH_STATUS_ACTIVE,
             hashes: {
-              ...realH,
-              economy: (realH.economy ^ 0xdead0001) >>> 0,
               root: (realH.root ^ 0xdead0001) >>> 0,
+              slots: [
+                realH.slots[0],
+                realH.slots[1],
+                (realH.slots[2] ^ 0xdead0001) >>> 0,
+                realH.slots[3],
+                realH.slots[4],
+              ],
             },
           }),
         );
@@ -1305,7 +1306,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
 
       await stub.stepAuthoritativeTicks(1);
       await waitUntil(() => rig1.getTick() === baseTick + 1);
-      expect(rig1.getHashes().economy).toBe(expectedZeroBurnHash.economy);
+      expect(rig1.getHashes().slots[2]).toBe(expectedZeroBurnHash.slots[2]);
       expect(rig1.getHashes().root).toBe(expectedZeroBurnHash.root);
 
       // Step to checkpointTick with a real building, then step 6 more ticks
@@ -1841,12 +1842,8 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
             tick: 2,
             matchStatus: MATCH_STATUS_VICTORY,
             hashes: {
-              units: 0xdeadbeef,
-              buildings: 0xdeadbeef,
-              economy: 0xdeadbeef,
-              rng: 0xdeadbeef,
-              flow: 0xdeadbeef,
               root: 0xdeadbeef,
+              slots: [0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef],
             },
           }),
           encodeClientSnapshotUploadFrame({

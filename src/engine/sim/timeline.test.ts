@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { BaseSimCommand, SubsystemHashes } from './types.ts';
-import { combineSubsystemHashes, fnv1aI32, FNV1A_OFFSET_BASIS } from './hash.ts';
+import type { BaseSimCommand, StateDigest } from './types.ts';
+import { createStateDigest, fnv1aI32, FNV1A_OFFSET_BASIS } from './hash.ts';
 import { Prng } from './prng.ts';
 import { Timeline, compareCommands } from './timeline.ts';
 
@@ -35,15 +35,9 @@ class ToyDeterministicSim {
     this.value = v;
   }
 
-  public hash(): SubsystemHashes {
+  public hash(): StateDigest {
     const h = fnv1aI32(fnv1aI32(FNV1A_OFFSET_BASIS, this.tick), this.value);
-    return combineSubsystemHashes({
-      units: h,
-      buildings: 0,
-      economy: 0,
-      rng: 0,
-      flow: 0,
-    });
+    return createStateDigest(h, 0, 0, 0, 0);
   }
 
   public serialize(): Uint8Array {
@@ -175,13 +169,7 @@ describe('timeline.ts command log, snapshot ring buffer, and branchId rewind', (
 
   it('evicts oldest ring snapshots while pinning tick-0 genesis snapshot', () => {
     const timeline = new Timeline<TestCmd>({ maxSnapshots: 3 });
-    const dummyHashes = combineSubsystemHashes({
-      units: 1,
-      buildings: 2,
-      economy: 3,
-      rng: 4,
-      flow: 5,
-    });
+    const dummyHashes = createStateDigest(1, 2, 3, 4, 5);
 
     timeline.saveSnapshot(0, new Uint8Array([0]), dummyHashes);
     timeline.saveSnapshot(100, new Uint8Array([1]), dummyHashes);
@@ -259,13 +247,7 @@ describe('timeline.ts command log, snapshot ring buffer, and branchId rewind', (
 
   it('defensively copies snapshot bytes so caller mutation cannot corrupt stored snapshots', () => {
     const timeline = new Timeline<TestCmd>({ maxSnapshots: 4 });
-    const dummyHashes = combineSubsystemHashes({
-      units: 0,
-      buildings: 0,
-      economy: 0,
-      rng: 0,
-      flow: 0,
-    });
+    const dummyHashes = createStateDigest(0, 0, 0, 0, 0);
     const raw = new Uint8Array([10, 20, 30, 40]);
     timeline.saveSnapshot(10, raw, dummyHashes);
     raw.fill(0);
@@ -276,13 +258,7 @@ describe('timeline.ts command log, snapshot ring buffer, and branchId rewind', (
 
   it('maintains O(1) getSnapshotCount across genesis, ring eviction, overwrite, branch, and clear', () => {
     const timeline = new Timeline<TestCmd>({ maxSnapshots: 2 });
-    const dummyHashes = combineSubsystemHashes({
-      units: 0,
-      buildings: 0,
-      economy: 0,
-      rng: 0,
-      flow: 0,
-    });
+    const dummyHashes = createStateDigest(0, 0, 0, 0, 0);
 
     expect(timeline.getSnapshotCount()).toBe(0);
     timeline.saveSnapshot(0, new Uint8Array([0]), dummyHashes);
@@ -310,13 +286,7 @@ describe('timeline.ts command log, snapshot ring buffer, and branchId rewind', (
   });
 
   it('satisfies canonical ordering, range-partition, snapshot-ring, and branch-replay properties across a deterministic PBT corpus', () => {
-    const dummyHashes = combineSubsystemHashes({
-      units: 11,
-      buildings: 22,
-      economy: 33,
-      rng: 44,
-      flow: 55,
-    });
+    const dummyHashes = createStateDigest(11, 22, 33, 44, 55);
 
     for (const trial of PBT_TIMELINE_CORPUS) {
       const rng = new Prng(trial.seed);

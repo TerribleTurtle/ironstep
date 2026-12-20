@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   FNV1A_OFFSET_BASIS,
-  combineSubsystemHashes,
+  createStateDigest,
   fnv1aI32,
   fnv1aU32,
 } from '../sim/hash.ts';
@@ -15,7 +15,7 @@ import type {
   BaseSimConfig,
   PackedFrameMeta,
   SimModule,
-  SubsystemHashes,
+  StateDigest,
 } from '../sim/types.ts';
 import { WorkerHost } from './workerHost.ts';
 import type { ViteHotLike, WorkerLike } from './workerHost.ts';
@@ -29,6 +29,10 @@ import type {
 } from './workerRuntime.ts';
 
 interface TestConfig extends BaseSimConfig {
+  readonly width: number;
+  readonly height: number;
+  readonly maxUnits: number;
+  readonly presetId: number;
   readonly stride: number;
 }
 
@@ -62,6 +66,7 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
   private worldVersion = 1;
   private terrainVersion = 1;
   private activeUnits = 0;
+  private maxUnits = 1;
   private stride = 1;
 
   public init(seed: number, config: TestConfig): void {
@@ -73,8 +78,13 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
     this.wallCount = 0;
     this.worldVersion = 1;
     this.terrainVersion = ((this.terrainVersion + 1) >>> 0) || 1;
+    this.maxUnits = Math.max(1, config.maxUnits);
     this.activeUnits = Math.min(config.maxUnits, 4);
     this.stride = config.stride;
+  }
+
+  public getRenderBufferByteLength(): number {
+    return this.maxUnits * UNIT_STRIDE_BYTES;
   }
 
   public getTick(): number {
@@ -105,13 +115,13 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
     }
   }
 
-  public hash(): SubsystemHashes {
+  public hash(): StateDigest {
     const units = fnv1aI32(fnv1aU32(FNV1A_OFFSET_BASIS, this.tick), this.accumulator);
     const buildings = fnv1aI32(fnv1aU32(FNV1A_OFFSET_BASIS, this.worldVersion), this.wallCount);
     const economy = fnv1aI32(FNV1A_OFFSET_BASIS, this.activeUnits);
     const rng = fnv1aU32(FNV1A_OFFSET_BASIS, this.seed);
     const flow = fnv1aI32(FNV1A_OFFSET_BASIS, this.stride);
-    return combineSubsystemHashes({ units, buildings, economy, rng, flow });
+    return createStateDigest(units, buildings, economy, rng, flow);
   }
 
   public serialize(): Uint8Array {
@@ -139,6 +149,7 @@ class DeterministicMockSim implements SimModule<TestConfig, TestCommand, TestWor
     this.wallCount = view.getInt32(12, true);
     this.worldVersion = view.getUint32(16, true);
     this.activeUnits = view.getUint32(20, true);
+    this.maxUnits = Math.max(this.maxUnits, this.activeUnits);
     this.stride = view.getInt32(24, true);
     this.terrainVersion = view.getUint32(28, true);
     this.branchId = view.getUint32(32, true);

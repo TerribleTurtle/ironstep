@@ -3,7 +3,7 @@ import type {
   BaseSimConfig,
   ClockMode,
   PackedFrameMeta,
-  SubsystemHashes,
+  StateDigest,
 } from '../sim/types.ts';
 
 export interface WorkerTelemetry {
@@ -36,7 +36,7 @@ export interface ExportedWorkerState<TCmd extends BaseSimCommand = BaseSimComman
   readonly branchId: number;
   readonly minReplayableTick: number;
   readonly maxRecordedTick: number;
-  readonly hashes: SubsystemHashes;
+  readonly hashes: StateDigest;
   readonly snapshot: Uint8Array;
   readonly commands?: readonly TCmd[];
 }

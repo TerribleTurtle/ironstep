@@ -1,5 +1,5 @@
 import { FNV1A_OFFSET_BASIS, fnv1aU32 } from '../../engine/sim/hash.ts';
-import type { SubsystemHashes } from '../../engine/sim/types.ts';
+import type { StateDigest } from '../../engine/sim/types.ts';
 import {
   MAX_SWMR_FINAL_TICK,
   decodeSwmrReplay,
@@ -45,11 +45,52 @@ export const SCORE_WEIGHTS = {
   perBuildingDestroyedPenalty: 25,
 } as const;
 
+export interface LegacySubsystemHashes {
+  readonly units: number;
+  readonly buildings: number;
+  readonly economy: number;
+  readonly rng: number;
+  readonly flow: number;
+  readonly root: number;
+}
+
+/**
+ * Normalize either a canonical `StateDigest` or a legacy frozen R2 archive
+ * `{ units, buildings, economy, rng, flow, root }` hash object (`sim/v0.2.0.js`, `sim/v0.3.0.js`)
+ * into a canonical fixed-width `StateDigest`.
+ */
+export function normalizeHeadlessStateDigest(
+  raw: StateDigest | LegacySubsystemHashes,
+): StateDigest {
+  if ('slots' in raw) {
+    return {
+      root: raw.root >>> 0,
+      slots: [
+        (raw.slots[0] ?? 0) >>> 0,
+        (raw.slots[1] ?? 0) >>> 0,
+        (raw.slots[2] ?? 0) >>> 0,
+        (raw.slots[3] ?? 0) >>> 0,
+        (raw.slots[4] ?? 0) >>> 0,
+      ],
+    };
+  }
+  return {
+    root: raw.root >>> 0,
+    slots: [
+      raw.units >>> 0,
+      raw.buildings >>> 0,
+      raw.economy >>> 0,
+      raw.rng >>> 0,
+      raw.flow >>> 0,
+    ],
+  };
+}
+
 export interface ReplayExportStateInput {
   readonly tick: number;
   readonly branchId: number;
   readonly minReplayableTick: number;
-  readonly hashes: SubsystemHashes;
+  readonly hashes: StateDigest;
   readonly snapshot: Uint8Array;
   readonly commands?: readonly SwarmCommand[];
 }
@@ -74,7 +115,7 @@ export interface HeadlessSimStateView {
 export interface HeadlessSimInstance {
   init(seed: number, config: SwarmSimConfig): void;
   step(tick: number, commands: readonly SwarmCommand[]): void;
-  hash(): SubsystemHashes;
+  hash(): StateDigest | LegacySubsystemHashes;
   getState(): HeadlessSimStateView;
 }
 
@@ -110,7 +151,7 @@ export interface HeadlessReplaySummary {
   readonly branchId: number;
   readonly finalTick: number;
   readonly claimedRootHash: number;
-  readonly actualHashes: SubsystemHashes;
+  readonly actualHashes: StateDigest;
   readonly rootHashMatches: boolean;
   readonly matchStatus: MatchStatus;
   readonly matchEndTick: number;
@@ -335,7 +376,7 @@ export function runHeadlessSwmrReplay(
     sim.step(tick, commands.slice(start, cursor));
   }
 
-  const actualHashes = sim.hash();
+  const actualHashes = normalizeHeadlessStateDigest(sim.hash());
   const st = sim.getState();
   const score = computeCompetitiveScore({
     matchStatus: st.matchStatus,

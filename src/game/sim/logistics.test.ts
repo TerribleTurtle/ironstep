@@ -5,7 +5,7 @@ import type {
   RuntimeTimerHandle,
   WorkerToHostMessage,
 } from '../../engine/runtime/workerRuntime.ts';
-import { firstDivergingSubsystem } from '../../engine/sim/hash.ts';
+import { firstDivergingDigestSlot } from '../../engine/sim/hash.ts';
 import { UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
 import type { PackedFrameMeta } from '../../engine/sim/types.ts';
 import {
@@ -318,7 +318,7 @@ describe('Wave 2.1a building registry, Relay Pylon BFS power, capacitor drain & 
     const bytes = sim.serialize();
     const restored = new SwarmSim();
     restored.deserialize(bytes);
-    expect(firstDivergingSubsystem(sim.hash(), restored.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(sim.hash(), restored.hash())).toBeNull();
     expect(restored.getState().buildingPowerState[extractorCell]).toBe(POWER_STATE_DRAINING);
     expect(restored.getState().buildingCapacitor[extractorCell]).toBe(
       sim.getState().buildingCapacitor[extractorCell],
@@ -333,7 +333,7 @@ describe('Wave 2.1a building registry, Relay Pylon BFS power, capacitor drain & 
     }
 
     // Exact bit-for-bit parity across all 5 subsystems after full capacitor drain
-    expect(firstDivergingSubsystem(sim.hash(), restored.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(sim.hash(), restored.hash())).toBeNull();
     expect(restored.hash()).toEqual(sim.hash());
 
     const starved = restored.getState();

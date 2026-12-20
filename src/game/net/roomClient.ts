@@ -1,4 +1,4 @@
-import type { SubsystemHashes } from '../../engine/sim/types.ts';
+import type { StateDigest } from '../../engine/sim/types.ts';
 import {
   decodeTickCommands,
   encodeSwmrReplay,
@@ -114,7 +114,7 @@ export interface RoomSimExportView {
   readonly branchId: number;
   readonly minReplayableTick: number;
   readonly maxRecordedTick: number;
-  readonly hashes: SubsystemHashes;
+  readonly hashes: StateDigest;
   readonly snapshot: Uint8Array;
   readonly commands?: readonly SwarmCommand[];
 }
@@ -194,7 +194,7 @@ export interface ClientDiagnosticBugBundle {
   readonly clientSlot: number;
   readonly clientTick: number;
   readonly clientBranchId: number;
-  readonly clientHashes: SubsystemHashes | null;
+  readonly clientHashes: StateDigest | null;
   readonly desyncSubsystem: DesyncSubsystemName | null;
   readonly serverBundle: RoomBugBundle;
 }
@@ -212,6 +212,7 @@ export interface RoomClientOptions {
   readonly fetchFn?: RoomFetchFn;
   readonly openSocketFn?: OpenRoomSocketFn;
   readonly jitterBufferTicks?: number;
+  readonly tickHz?: number;
   readonly heartbeatIntervalTicks?: number;
   readonly snapshotUploadIntervalTicks?: number;
   readonly autoUploadSnapshots?: boolean;
@@ -244,7 +245,7 @@ interface PendingHydrationGate {
 interface VerifiedHashSample {
   readonly branchId: number;
   readonly tick: number;
-  readonly hashes: SubsystemHashes;
+  readonly hashes: StateDigest;
 }
 
 function deduplicateSafeSpots(
@@ -385,6 +386,7 @@ export class RoomClient {
           this.host.pushRemoteCatchup(this.branchId, batch);
         },
       },
+      options.tickHz !== undefined ? { tickHz: options.tickHz } : {},
     );
   }
 
@@ -665,7 +667,7 @@ export class RoomClient {
     sessionId: number,
     tick: number,
     branchId: number,
-    hashes: SubsystemHashes,
+    hashes: StateDigest,
     matchStatus: MatchStatus,
   ): void {
     if (this.disposed) return;
@@ -1032,7 +1034,7 @@ export class RoomClient {
 
   /**
    * Build a complete desync/repro diagnostic bundle combining `RoomDO`'s `0..T`
-   * canonical command stream & diverging peer `SubsystemHashes` with local `WorkerHost.exportState()`.
+   * canonical command stream & diverging peer `StateDigest` with local `WorkerHost.exportState()`.
    */
   public async exportDesyncBugBundle(): Promise<ClientDiagnosticBugBundle> {
     if (this.roomId === null) {

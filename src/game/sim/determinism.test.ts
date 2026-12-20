@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { firstDivergingSubsystem, hashesEqual } from '../../engine/sim/hash.ts';
+import { firstDivergingDigestSlot, digestsEqual } from '../../engine/sim/hash.ts';
 import { Timeline } from '../../engine/sim/timeline.ts';
 import { UNIT_STRIDE_BYTES, UNIT_STRIDE_I32 } from '../../engine/sim/types.ts';
 import {
@@ -165,19 +165,19 @@ describe('SwarmSim Day-1 determinism gate', () => {
     splitB.deserialize(snapshotBytes);
     const restoredAt1000 = splitB.hash();
 
-    expect(firstDivergingSubsystem(uninterruptedAt1000, restoredAt1000)).toBeNull();
+    expect(firstDivergingDigestSlot(uninterruptedAt1000, restoredAt1000)).toBeNull();
     expect(restoredAt1000).toEqual(uninterruptedAt1000);
 
     runTicks(splitB, 1001, 2000, timeline);
     const restoredAt2000 = splitB.hash();
 
-    expect(firstDivergingSubsystem(uninterruptedAt2000, restoredAt2000)).toBeNull();
-    expect(hashesEqual(uninterruptedAt2000, restoredAt2000)).toBe(true);
-    expect(restoredAt2000.units).toBe(uninterruptedAt2000.units);
-    expect(restoredAt2000.buildings).toBe(uninterruptedAt2000.buildings);
-    expect(restoredAt2000.economy).toBe(uninterruptedAt2000.economy);
-    expect(restoredAt2000.rng).toBe(uninterruptedAt2000.rng);
-    expect(restoredAt2000.flow).toBe(uninterruptedAt2000.flow);
+    expect(firstDivergingDigestSlot(uninterruptedAt2000, restoredAt2000)).toBeNull();
+    expect(digestsEqual(uninterruptedAt2000, restoredAt2000)).toBe(true);
+    expect(restoredAt2000.slots[0]).toBe(uninterruptedAt2000.slots[0]);
+    expect(restoredAt2000.slots[1]).toBe(uninterruptedAt2000.slots[1]);
+    expect(restoredAt2000.slots[2]).toBe(uninterruptedAt2000.slots[2]);
+    expect(restoredAt2000.slots[3]).toBe(uninterruptedAt2000.slots[3]);
+    expect(restoredAt2000.slots[4]).toBe(uninterruptedAt2000.slots[4]);
     expect(restoredAt2000.root).toBe(uninterruptedAt2000.root);
 
     // Sanity-check that real simulation activity happened (not a degenerate no-op)
@@ -268,12 +268,12 @@ describe('SwarmSim Day-1 determinism gate', () => {
     runTicks(cleanReplay, 1, 1000, cleanTimeline);
     const cleanAt1000 = cleanReplay.hash();
     // Branch 1 must have actually diverged from Branch 0 by tick 1000
-    expect(hashesEqual(branch0HashAt1000, cleanAt1000)).toBe(false);
+    expect(digestsEqual(branch0HashAt1000, cleanAt1000)).toBe(false);
 
     runTicks(cleanReplay, 1001, 1200, cleanTimeline);
     const cleanHashAt1200 = cleanReplay.hash();
 
-    expect(firstDivergingSubsystem(branchedHashAt1200, cleanHashAt1200)).toBeNull();
+    expect(firstDivergingDigestSlot(branchedHashAt1200, cleanHashAt1200)).toBeNull();
     expect(branchedHashAt1200).toEqual(cleanHashAt1200);
   });
 
@@ -326,7 +326,7 @@ describe('SwarmSim Day-1 determinism gate', () => {
     restored.deserialize(bytes);
     const roundTripMs = performance.now() - snapStart;
 
-    expect(hashesEqual(sim.hash(), restored.hash())).toBe(true);
+    expect(digestsEqual(sim.hash(), restored.hash())).toBe(true);
     expect(bytes.byteLength).toBeLessThan(320 * 1024);
     expect(roundTripMs).toBeLessThan(50);
   });
@@ -370,7 +370,7 @@ describe('SwarmSim Day-1 determinism gate', () => {
     // Snapshot immediately after breach must match flow field bit-for-bit
     const cloned = new SwarmSim();
     cloned.deserialize(sim.serialize());
-    expect(firstDivergingSubsystem(sim.hash(), cloned.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(sim.hash(), cloned.hash())).toBeNull();
   });
 
   it('packs 24-byte render frames with dirty-versioned world deltas and swap-remove safety', () => {
@@ -442,7 +442,7 @@ describe('SwarmSim Day-1 determinism gate', () => {
     const bytes = sim.serialize();
     const copy = new SwarmSim();
     copy.deserialize(bytes);
-    expect(firstDivergingSubsystem(sim.hash(), copy.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(sim.hash(), copy.hash())).toBeNull();
 
     // Corrupt magic
     const badMagic = bytes.slice();
@@ -532,19 +532,19 @@ describe('SwarmSim Day-1 determinism gate', () => {
     expect(stdSim.getState().width).toBe(STRESS_CONFIG.width);
     expect(stdSim.getState().height).toBe(STRESS_CONFIG.height);
     expect(stdSim.getState().maxUnits).toBe(STRESS_CONFIG.maxUnits);
-    expect(firstDivergingSubsystem(stdSim.hash(), stressHash)).toBeNull();
+    expect(firstDivergingDigestSlot(stdSim.hash(), stressHash)).toBeNull();
 
     // Step both forward to verify derived flow/spatial/power buffers resized cleanly
     stdSim.step(3, []);
     stressSim.step(3, []);
-    expect(firstDivergingSubsystem(stdSim.hash(), stressSim.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(stdSim.hash(), stressSim.hash())).toBeNull();
 
     // Deserialize 128x128 snapshot back into the 192x192 sim instance
     stdSim.deserialize(stdSnap);
     expect(stdSim.getState().width).toBe(STANDARD_CONFIG.width);
     expect(stdSim.getState().height).toBe(STANDARD_CONFIG.height);
     expect(stdSim.getState().maxUnits).toBe(STANDARD_CONFIG.maxUnits);
-    expect(firstDivergingSubsystem(stdSim.hash(), stdHash)).toBeNull();
+    expect(firstDivergingDigestSlot(stdSim.hash(), stdHash)).toBeNull();
   });
 
   it('enforces createCompetitiveConfig debug-command blocking, unsigned >>> 0 command factories, and full 25-field config + seed hashing', () => {
@@ -758,13 +758,13 @@ describe('SwarmSim Day-1 determinism gate', () => {
 
       const splitB = new SwarmSim();
       splitB.deserialize(snapBytes);
-      expect(firstDivergingSubsystem(splitA.hash(), splitB.hash())).toBeNull();
+      expect(firstDivergingDigestSlot(splitA.hash(), splitB.hash())).toBeNull();
 
       for (let t = 751; t <= 1500; t++) {
         splitB.step(t, []);
       }
-      expect(firstDivergingSubsystem(uninterrupted.hash(), splitB.hash())).toBeNull();
-      expect(hashesEqual(uninterrupted.hash(), splitB.hash())).toBe(true);
+      expect(firstDivergingDigestSlot(uninterrupted.hash(), splitB.hash())).toBeNull();
+      expect(digestsEqual(uninterrupted.hash(), splitB.hash())).toBe(true);
       expect(splitB.getState().totalSpawned).toBe(uninterrupted.getState().totalSpawned);
     }
   });

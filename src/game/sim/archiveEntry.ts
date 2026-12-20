@@ -68,6 +68,7 @@ export {
   exportSwmrReplayFromState,
   isHeadlessSimBundle,
   isValidChallengeId,
+  normalizeHeadlessStateDigest,
   resolveChallengeDefinition,
   runHeadlessSwmrReplay,
   verifyCompetitiveReplay,
@@ -83,6 +84,7 @@ export type {
   HeadlessSimBundleResolver,
   HeadlessSimInstance,
   HeadlessSimStateView,
+  LegacySubsystemHashes,
 } from './replay.ts';
 
 export {

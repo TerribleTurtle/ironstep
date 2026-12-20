@@ -1,4 +1,5 @@
-import { SIM_TICK_MS } from '../sim/config.ts';
+import { tickHzToMs, validateTickHz } from '../../engine/sim/types.ts';
+import { SIM_TICK_HZ } from '../sim/config.ts';
 import type { SwarmCommand } from '../sim/config.ts';
 import type { CatchupTickEntry } from './protocol.ts';
 
@@ -8,24 +9,65 @@ export interface TickJitterBufferCallbacks {
   readonly onDrainBatch: (entries: readonly CatchupTickEntry[]) => void;
 }
 
+export interface TickJitterBufferOptions {
+  readonly tickHz?: number;
+  readonly now?: () => number;
+  readonly scheduleTimeout?: (cb: () => void, delayMs: number) => () => void;
+}
+
+const MAX_DRIFT_RESET_TICKS = 4 as const;
+
 /**
- * Fixed-cadence playback cushion that absorbs small WebSocket jitter bursts
- * before draining authoritative server ticks into `RoomSimHost`.
+ * Drift-corrected fixed-cadence playback cushion (`20..60 Hz`) that absorbs small
+ * WebSocket jitter bursts before draining authoritative server ticks into `RoomSimHost`.
  */
 export class TickJitterBuffer {
   private readonly jitterBufferTicks: number;
   private readonly callbacks: TickJitterBufferCallbacks;
+  private readonly now: () => number;
+  private readonly scheduleTimeout: (cb: () => void, delayMs: number) => () => void;
 
+  private tickHz: number;
+  private tickMs: number;
   private queue: CatchupTickEntry[] = [];
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private cancelTimer: (() => void) | null = null;
   private cushionPrimed = false;
+  private drainAnchorMs: number | null = null;
+  private drainStepCount = 0;
 
   public constructor(
     jitterBufferTicks: number,
     callbacks: TickJitterBufferCallbacks,
+    options: TickJitterBufferOptions = {},
   ) {
     this.jitterBufferTicks = Math.max(0, jitterBufferTicks);
     this.callbacks = callbacks;
+    this.tickHz = validateTickHz(options.tickHz ?? SIM_TICK_HZ);
+    this.tickMs = tickHzToMs(this.tickHz);
+    this.now = options.now ?? (() => performance.now());
+    this.scheduleTimeout =
+      options.scheduleTimeout ??
+      ((cb, delayMs) => {
+        const handle = setTimeout(cb, delayMs);
+        return () => clearTimeout(handle);
+      });
+  }
+
+  public getTickHz(): number {
+    return this.tickHz;
+  }
+
+  public setTickHz(tickHz: number): void {
+    const validated = validateTickHz(tickHz);
+    if (validated === this.tickHz) {
+      return;
+    }
+    this.tickHz = validated;
+    this.tickMs = tickHzToMs(validated);
+    if (this.drainAnchorMs !== null) {
+      this.drainAnchorMs = this.now();
+      this.drainStepCount = 1;
+    }
   }
 
   public enqueue(
@@ -65,6 +107,8 @@ export class TickJitterBuffer {
   public flushAll(): void {
     this.clearTimer();
     this.cushionPrimed = false;
+    this.drainAnchorMs = null;
+    this.drainStepCount = 0;
     if (this.queue.length === 0) {
       return;
     }
@@ -80,35 +124,77 @@ export class TickJitterBuffer {
   public clear(): void {
     this.clearTimer();
     this.cushionPrimed = false;
+    this.drainAnchorMs = null;
+    this.drainStepCount = 0;
     this.queue = [];
   }
 
   private scheduleDrain(): void {
-    if (this.timer !== null || this.queue.length === 0) {
+    if (this.cancelTimer !== null || this.queue.length === 0) {
       return;
     }
-    this.timer = setTimeout(() => {
-      this.timer = null;
+    const now = this.now();
+    if (this.drainAnchorMs === null) {
+      this.drainAnchorMs = now;
+      this.drainStepCount = 1;
+    }
+    const nextDeadlineMs =
+      this.drainAnchorMs + (this.drainStepCount * 1000) / this.tickHz;
+    const delayMs = Math.max(0, Math.ceil(nextDeadlineMs - now));
+
+    this.cancelTimer = this.scheduleTimeout(() => {
+      this.cancelTimer = null;
       if (this.callbacks.isDisposed() || this.queue.length === 0) {
         this.cushionPrimed = false;
+        this.drainAnchorMs = null;
+        this.drainStepCount = 0;
         return;
       }
-      const next = this.queue.shift();
-      if (next !== undefined) {
-        this.callbacks.onDrainSingle(next);
+
+      const wakeNow = this.now();
+      const anchor = this.drainAnchorMs ?? wakeNow;
+      let dueCount = 1;
+      while (dueCount < this.queue.length) {
+        const nextDueMs =
+          anchor + ((this.drainStepCount + dueCount) * 1000) / this.tickHz;
+        if (wakeNow < nextDueMs) {
+          break;
+        }
+        dueCount++;
       }
+
+      if (dueCount === 1) {
+        const next = this.queue.shift();
+        if (next !== undefined) {
+          this.callbacks.onDrainSingle(next);
+        }
+      } else {
+        const batch = this.queue.splice(0, dueCount);
+        this.callbacks.onDrainBatch(batch);
+      }
+
+      this.drainStepCount += dueCount;
       if (this.queue.length > 0) {
+        const upcomingDeadlineMs =
+          anchor + (this.drainStepCount * 1000) / this.tickHz;
+        if (wakeNow - upcomingDeadlineMs > this.tickMs * MAX_DRIFT_RESET_TICKS) {
+          this.drainAnchorMs = wakeNow;
+          this.drainStepCount = 1;
+        }
         this.scheduleDrain();
       } else {
         this.cushionPrimed = false;
+        this.drainAnchorMs = null;
+        this.drainStepCount = 0;
       }
-    }, SIM_TICK_MS);
+    }, delayMs);
   }
 
   private clearTimer(): void {
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    if (this.cancelTimer !== null) {
+      const cancel = this.cancelTimer;
+      this.cancelTimer = null;
+      cancel();
     }
   }
 }

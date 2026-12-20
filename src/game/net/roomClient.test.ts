@@ -199,12 +199,8 @@ describe('RoomClient integration with WorkerHost (initFromSnapshot, pushRemoteBr
           tick,
           branchId,
           {
-            units: rootHash,
-            buildings: rootHash,
-            economy: rootHash,
-            rng: rootHash,
-            flow: rootHash,
             root: rootHash,
+            slots: [rootHash, rootHash, rootHash, rootHash, rootHash],
           },
           MATCH_STATUS_ACTIVE,
         );
@@ -385,12 +381,8 @@ describe('RoomClient integration with WorkerHost (initFromSnapshot, pushRemoteBr
           tick,
           branchId,
           {
-            units: rootHash,
-            buildings: rootHash,
-            economy: rootHash,
-            rng: rootHash,
-            flow: rootHash,
             root: rootHash,
+            slots: [rootHash, rootHash, rootHash, rootHash, rootHash],
           },
           MATCH_STATUS_ACTIVE,
         );
@@ -727,12 +719,8 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
           tick,
           branchId,
           {
-            units: rootHash,
-            buildings: rootHash,
-            economy: rootHash,
-            rng: rootHash,
-            flow: rootHash,
             root: rootHash,
+            slots: [rootHash, rootHash, rootHash, rootHash, rootHash],
           },
           MATCH_STATUS_ACTIVE,
         );
@@ -1506,20 +1494,15 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     let clientRef: RoomClient | null = null;
 
     const makeHashes = (seedTag: number): {
-      readonly units: number;
-      readonly buildings: number;
-      readonly economy: number;
-      readonly rng: number;
-      readonly flow: number;
       readonly root: number;
-    } => ({
-      units: seedTag >>> 0,
-      buildings: seedTag >>> 0,
-      economy: seedTag >>> 0,
-      rng: seedTag >>> 0,
-      flow: seedTag >>> 0,
-      root: seedTag >>> 0,
-    });
+      readonly slots: readonly [number, number, number, number, number];
+    } => {
+      const h = seedTag >>> 0;
+      return {
+        root: h,
+        slots: [h, h, h, h, h],
+      };
+    };
 
     const asyncHost: RoomSimHost = {
       init() {

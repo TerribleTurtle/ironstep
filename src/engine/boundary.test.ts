@@ -5,10 +5,15 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_TICK_HZ,
   DEFAULT_TICK_MS,
+  MAX_TICK_HZ,
+  MIN_TICK_HZ,
   Q10_SCALE,
   Q10_SHIFT,
+  STATE_DIGEST_SLOT_COUNT,
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
+  tickHzToMs,
+  validateTickHz,
 } from './sim/types.ts';
 import { SIM_TICK_HZ, SIM_TICK_MS } from '../game/sim/config.ts';
 
@@ -179,6 +184,16 @@ describe('engine/game architecture boundary & sim purity', () => {
   it('locks core fixed-timestep and packed render-stride constants', () => {
     expect(DEFAULT_TICK_HZ).toBe(20);
     expect(DEFAULT_TICK_MS).toBe(50);
+    expect(MIN_TICK_HZ).toBe(20);
+    expect(MAX_TICK_HZ).toBe(60);
+    expect(validateTickHz(20)).toBe(20);
+    expect(validateTickHz(60)).toBe(60);
+    expect(() => validateTickHz(19)).toThrow(RangeError);
+    expect(() => validateTickHz(61)).toThrow(RangeError);
+    expect(() => validateTickHz(30.5)).toThrow(RangeError);
+    expect(tickHzToMs(20)).toBe(50);
+    expect(tickHzToMs(60)).toBe(1000 / 60);
+    expect(STATE_DIGEST_SLOT_COUNT).toBe(5);
     expect(SIM_TICK_HZ).toBe(20);
     expect(SIM_TICK_MS).toBe(50);
     expect(1 << Q10_SHIFT).toBe(Q10_SCALE);

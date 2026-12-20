@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { firstDivergingSubsystem } from '../../engine/sim/hash.ts';
+import { firstDivergingDigestSlot } from '../../engine/sim/hash.ts';
 import { Prng } from '../../engine/sim/prng.ts';
 import { Timeline, compareCommands } from '../../engine/sim/timeline.ts';
 import {
@@ -433,7 +433,7 @@ describe('codec.ts 100-byte SwarmSimConfig block & bounded LEB128/ZigZag varint 
         simFromWire.step(t, decodedTimeline.getCommandsForTick(t));
       }
 
-      expect(firstDivergingSubsystem(simDirect.hash(), simFromWire.hash())).toBeNull();
+      expect(firstDivergingDigestSlot(simDirect.hash(), simFromWire.hash())).toBeNull();
       expect(simFromWire.hash()).toEqual(simDirect.hash());
     }
   });
@@ -526,7 +526,7 @@ describe('codec.ts 100-byte SwarmSimConfig block & bounded LEB128/ZigZag varint 
     // Full round-trip preserves all 5 subsystem hashes bit-for-bit
     const restored = new SwarmSim();
     restored.deserialize(snapBytes);
-    expect(firstDivergingSubsystem(sim.hash(), restored.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(sim.hash(), restored.hash())).toBeNull();
 
     // Non-zero payloadFlags, non-zero reserved word, and invalid embedded config words fail closed without mutating target state
     const existingSim = createSwarmSim();

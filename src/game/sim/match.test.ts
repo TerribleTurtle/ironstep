@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { firstDivergingSubsystem, hashesEqual } from '../../engine/sim/hash.ts';
+import { firstDivergingDigestSlot, digestsEqual } from '../../engine/sim/hash.ts';
 import { FX_STRIDE_I32, UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
 import {
   BUILDING_EXTRACTOR,
@@ -350,8 +350,8 @@ describe('Wave 2.1c declarative 5-minute Wave Director & match loop', () => {
           const restored = new SwarmSim();
           restored.deserialize(snapBytes);
 
-          expect(firstDivergingSubsystem(uninterrupted.hash(), restored.hash())).toBeNull();
-          expect(hashesEqual(uninterrupted.hash(), restored.hash())).toBe(true);
+          expect(firstDivergingDigestSlot(uninterrupted.hash(), restored.hash())).toBeNull();
+          expect(digestsEqual(uninterrupted.hash(), restored.hash())).toBe(true);
           expect(restored.getState().wave).toBe(getWavePhaseForTick(t).id);
           expect(restored.getState().matchStatus).toBe(MATCH_STATUS_ACTIVE);
 
@@ -362,8 +362,8 @@ describe('Wave 2.1c declarative 5-minute Wave Director & match loop', () => {
 
       const uninterruptedFinalHash = uninterrupted.hash();
       const splitFinalHash = split.hash();
-      expect(firstDivergingSubsystem(uninterruptedFinalHash, splitFinalHash)).toBeNull();
-      expect(hashesEqual(uninterruptedFinalHash, splitFinalHash)).toBe(true);
+      expect(firstDivergingDigestSlot(uninterruptedFinalHash, splitFinalHash)).toBeNull();
+      expect(digestsEqual(uninterruptedFinalHash, splitFinalHash)).toBe(true);
 
       const finalState = split.getState();
       expect(finalState.tick).toBe(endTick);
@@ -377,7 +377,7 @@ describe('Wave 2.1c declarative 5-minute Wave Director & match loop', () => {
       // Verify post-victory snapshot & render-frame HUD telemetry parity
       const postVictoryCopy = new SwarmSim();
       postVictoryCopy.deserialize(split.serialize());
-      expect(firstDivergingSubsystem(splitFinalHash, postVictoryCopy.hash())).toBeNull();
+      expect(firstDivergingDigestSlot(splitFinalHash, postVictoryCopy.hash())).toBeNull();
       expect(postVictoryCopy.getState().matchStatus).toBe(MATCH_STATUS_VICTORY);
       expect(postVictoryCopy.getState().matchEndTick).toBe(endTick);
 
@@ -451,7 +451,7 @@ describe('Wave 2.1c declarative 5-minute Wave Director & match loop', () => {
     const defeatBytes = sim.serialize();
     const restoredDefeat = new SwarmSim();
     restoredDefeat.deserialize(defeatBytes);
-    expect(firstDivergingSubsystem(sim.hash(), restoredDefeat.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(sim.hash(), restoredDefeat.hash())).toBeNull();
     expect(restoredDefeat.getState().matchStatus).toBe(MATCH_STATUS_DEFEAT);
     expect(restoredDefeat.getState().matchEndTick).toBe(defeatTick);
 
@@ -580,7 +580,7 @@ describe('Wave 2.1c declarative 5-minute Wave Director & match loop', () => {
     const snap = sim.serialize();
     const restored = new SwarmSim();
     restored.deserialize(snap);
-    expect(firstDivergingSubsystem(sim.hash(), restored.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(sim.hash(), restored.hash())).toBeNull();
     expect(restored.getState().peakIncomePerSec).toBe(expectedPeak);
     expect(restored.getState().pylonsLost).toBe(st.pylonsLost);
     expect(restored.getState().coreDamageTaken).toBe(config.coreMaxHp);

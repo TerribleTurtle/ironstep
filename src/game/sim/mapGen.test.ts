@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { tileCenterQ10 } from '../../engine/sim/fixed.ts';
 import { INTEGRATION_UNREACHABLE } from '../../engine/spatial/flowField.ts';
-import { firstDivergingSubsystem } from '../../engine/sim/hash.ts';
+import { firstDivergingDigestSlot } from '../../engine/sim/hash.ts';
 import { Q10_SCALE, UNIT_STRIDE_BYTES } from '../../engine/sim/types.ts';
 import {
   BUILDING_CORE,
@@ -459,7 +459,7 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
     const snapBytes = canyonSim.serialize();
     const restored = new SwarmSim();
     restored.deserialize(snapBytes);
-    expect(firstDivergingSubsystem(canyonSim.hash(), restored.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(canyonSim.hash(), restored.hash())).toBeNull();
     expect(restored.getState().portalCount).toBe(4);
     expect(restored.getState().config.mapLayoutId).toBe(MAP_LAYOUT_CANYON);
 
@@ -486,7 +486,7 @@ describe('Wave 2.2a registries, canyon map generator, tiered ore, rough slow & S
     const openSnap = openSim.serialize();
     const restoredOpen = new SwarmSim();
     restoredOpen.deserialize(openSnap);
-    expect(firstDivergingSubsystem(openSim.hash(), restoredOpen.hash())).toBeNull();
+    expect(firstDivergingDigestSlot(openSim.hash(), restoredOpen.hash())).toBeNull();
     expect(restoredOpen.getState().portalCount).toBe(0);
     expect(restoredOpen.getState().config.mapLayoutId).toBe(MAP_LAYOUT_OPEN);
   });

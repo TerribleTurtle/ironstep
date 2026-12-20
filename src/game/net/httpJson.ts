@@ -1,3 +1,4 @@
+import type { StateDigest } from '../../engine/sim/types.ts';
 import {
   decodeMatchStatusChecked,
   isPlainRecord,
@@ -109,6 +110,35 @@ export function parseJoinRoomResponse(raw: unknown): JoinRoomResponse {
   };
 }
 
+function parseStateDigestField(raw: unknown): StateDigest | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const rawSlots = raw['slots'];
+  if (Array.isArray(rawSlots) && rawSlots.length === 5) {
+    return {
+      root: typeof raw['root'] === 'number' ? raw['root'] >>> 0 : 0,
+      slots: [
+        typeof rawSlots[0] === 'number' ? rawSlots[0] >>> 0 : 0,
+        typeof rawSlots[1] === 'number' ? rawSlots[1] >>> 0 : 0,
+        typeof rawSlots[2] === 'number' ? rawSlots[2] >>> 0 : 0,
+        typeof rawSlots[3] === 'number' ? rawSlots[3] >>> 0 : 0,
+        typeof rawSlots[4] === 'number' ? rawSlots[4] >>> 0 : 0,
+      ],
+    };
+  }
+  return {
+    root: typeof raw['root'] === 'number' ? raw['root'] >>> 0 : 0,
+    slots: [
+      typeof raw['units'] === 'number' ? raw['units'] >>> 0 : 0,
+      typeof raw['buildings'] === 'number' ? raw['buildings'] >>> 0 : 0,
+      typeof raw['economy'] === 'number' ? raw['economy'] >>> 0 : 0,
+      typeof raw['rng'] === 'number' ? raw['rng'] >>> 0 : 0,
+      typeof raw['flow'] === 'number' ? raw['flow'] >>> 0 : 0,
+    ],
+  };
+}
+
 export function parseRoomBugBundle(raw: unknown): RoomBugBundle {
   if (!isPlainRecord(raw)) {
     throw new TypeError('Invalid RoomBugBundle response');
@@ -127,8 +157,8 @@ export function parseRoomBugBundle(raw: unknown): RoomBugBundle {
   const rawDesync = raw['desync'];
   if (isPlainRecord(rawDesync)) {
     const sub = rawDesync['subsystem'];
-    const hA = rawDesync['hashesA'];
-    const hB = rawDesync['hashesB'];
+    const parsedA = parseStateDigestField(rawDesync['hashesA']);
+    const parsedB = parseStateDigestField(rawDesync['hashesB']);
     if (
       (sub === 'units' ||
         sub === 'buildings' ||
@@ -136,8 +166,8 @@ export function parseRoomBugBundle(raw: unknown): RoomBugBundle {
         sub === 'rng' ||
         sub === 'flow' ||
         sub === 'root') &&
-      isPlainRecord(hA) &&
-      isPlainRecord(hB)
+      parsedA !== null &&
+      parsedB !== null
     ) {
       desync = {
         branchId:
@@ -148,22 +178,8 @@ export function parseRoomBugBundle(raw: unknown): RoomBugBundle {
         slotA: typeof rawDesync['slotA'] === 'number' ? rawDesync['slotA'] : 0,
         slotB: typeof rawDesync['slotB'] === 'number' ? rawDesync['slotB'] : 0,
         subsystem: sub,
-        hashesA: {
-          units: typeof hA['units'] === 'number' ? hA['units'] >>> 0 : 0,
-          buildings: typeof hA['buildings'] === 'number' ? hA['buildings'] >>> 0 : 0,
-          economy: typeof hA['economy'] === 'number' ? hA['economy'] >>> 0 : 0,
-          rng: typeof hA['rng'] === 'number' ? hA['rng'] >>> 0 : 0,
-          flow: typeof hA['flow'] === 'number' ? hA['flow'] >>> 0 : 0,
-          root: typeof hA['root'] === 'number' ? hA['root'] >>> 0 : 0,
-        },
-        hashesB: {
-          units: typeof hB['units'] === 'number' ? hB['units'] >>> 0 : 0,
-          buildings: typeof hB['buildings'] === 'number' ? hB['buildings'] >>> 0 : 0,
-          economy: typeof hB['economy'] === 'number' ? hB['economy'] >>> 0 : 0,
-          rng: typeof hB['rng'] === 'number' ? hB['rng'] >>> 0 : 0,
-          flow: typeof hB['flow'] === 'number' ? hB['flow'] >>> 0 : 0,
-          root: typeof hB['root'] === 'number' ? hB['root'] >>> 0 : 0,
-        },
+        hashesA: parsedA,
+        hashesB: parsedB,
       };
     }
   }

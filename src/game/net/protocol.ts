@@ -49,6 +49,7 @@ export {
   findFirstDivergingSubsystem,
   formatDefaultPlayerName,
   formatDisconnectSafeSpotReason,
+  getDigestHashForSubsystem,
   hasSlotInMask,
   hexToBytes,
   isPlainRecord,

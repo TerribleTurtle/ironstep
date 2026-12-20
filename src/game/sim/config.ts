@@ -13,6 +13,22 @@ export const SIM_VERSION = '0.3.0' as const;
 export const SIM_TICK_HZ = 20 as const;
 export const SIM_TICK_MS = 50 as const;
 
+export const SWARM_DIGEST_SLOT_LABELS = [
+  'units',
+  'buildings',
+  'economy',
+  'rng',
+  'flow',
+] as const;
+
+export const SWARM_DIGEST_SLOT = {
+  units: 0,
+  buildings: 1,
+  economy: 2,
+  rng: 3,
+  flow: 4,
+} as const;
+
 export const PRESET_STANDARD = 0 as const;
 /** Preserved stable wire ID for 192x192 stress preset. */
 export const PRESET_STRESS = 1 as const;
@@ -1468,6 +1484,10 @@ export const SIM_TUNING = {
 } as const;
 
 export interface SwarmSimConfig extends BaseSimConfig {
+  readonly width: number;
+  readonly height: number;
+  readonly maxUnits: number;
+  readonly presetId: number;
   /** Half-extent of the square Core footprint (1 => 3x3 tiles). */
   readonly coreHalfExtent: number;
   readonly startingCredits: number;

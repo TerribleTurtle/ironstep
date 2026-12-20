@@ -1,4 +1,4 @@
-import type { SubsystemHashes } from '../src/engine/sim/types.ts';
+import type { StateDigest } from '../src/engine/sim/types.ts';
 import {
   HEX_TOKEN_RE,
   NET_TUNING,
@@ -274,15 +274,11 @@ export function resolvePausedBySlot(paused: boolean, slot: number): number {
   return paused && slot >= 1 && slot <= MAX_PLAYER_COUNT ? slot : 0;
 }
 
-export function createSyntheticRootHashes(rootHash: number): SubsystemHashes {
+export function createSyntheticRootHashes(rootHash: number): StateDigest {
   const h = rootHash >>> 0;
   return {
-    units: h,
-    buildings: h,
-    economy: h,
-    rng: h,
-    flow: h,
     root: h,
+    slots: [h, h, h, h, h],
   };
 }
 

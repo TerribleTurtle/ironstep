@@ -1,10 +1,13 @@
-import type { SubsystemHashes } from '../../engine/sim/types.ts';
+import { firstDivergingDigestSlot } from '../../engine/sim/hash.ts';
+import type { StateDigest } from '../../engine/sim/types.ts';
 import type { SwarmCommandPacket } from '../sim/codec.ts';
 import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   MAX_PLAYER_COUNT,
+  SWARM_DIGEST_SLOT,
+  SWARM_DIGEST_SLOT_LABELS,
 } from '../sim/config.ts';
 import type { MatchStatus, SwarmCommand, SwarmSimConfig } from '../sim/config.ts';
 
@@ -100,7 +103,7 @@ export interface ClientHeartbeatPayload {
   readonly branchId: number;
   readonly tick: number;
   readonly matchStatus: MatchStatus;
-  readonly hashes: SubsystemHashes;
+  readonly hashes: StateDigest;
 }
 
 export interface ClientSnapshotUploadPayload {
@@ -414,8 +417,8 @@ export interface RoomDesyncRecord {
   readonly slotA: number;
   readonly slotB: number;
   readonly subsystem: DesyncSubsystemName;
-  readonly hashesA: SubsystemHashes;
-  readonly hashesB: SubsystemHashes;
+  readonly hashesA: StateDigest;
+  readonly hashesB: StateDigest;
 }
 
 export interface RoomBugBundle {
@@ -708,37 +711,43 @@ export function extractWsSessionToken(protocolHeader: string | null): string | n
   return null;
 }
 
+export function getDigestHashForSubsystem(
+  digest: StateDigest,
+  subsystem: DesyncSubsystemName,
+): number {
+  if (subsystem === 'root') {
+    return digest.root >>> 0;
+  }
+  const slotIndex = SWARM_DIGEST_SLOT[subsystem];
+  return (digest.slots[slotIndex] ?? 0) >>> 0;
+}
+
 export function findFirstDivergingSubsystem(
-  a: SubsystemHashes,
-  b: SubsystemHashes,
+  a: StateDigest,
+  b: StateDigest,
 ): {
   readonly name: DesyncSubsystemName;
   readonly code: number;
   readonly hashA: number;
   readonly hashB: number;
 } | null {
-  if ((a.units >>> 0) !== (b.units >>> 0)) {
-    return { name: 'units', code: 1, hashA: a.units >>> 0, hashB: b.units >>> 0 };
+  const diff = firstDivergingDigestSlot(a, b);
+  if (diff === null) {
+    return null;
   }
-  if ((a.buildings >>> 0) !== (b.buildings >>> 0)) {
+  if (diff === 'root') {
     return {
-      name: 'buildings',
-      code: 2,
-      hashA: a.buildings >>> 0,
-      hashB: b.buildings >>> 0,
+      name: 'root',
+      code: 6,
+      hashA: a.root >>> 0,
+      hashB: b.root >>> 0,
     };
   }
-  if ((a.economy >>> 0) !== (b.economy >>> 0)) {
-    return { name: 'economy', code: 3, hashA: a.economy >>> 0, hashB: b.economy >>> 0 };
-  }
-  if ((a.rng >>> 0) !== (b.rng >>> 0)) {
-    return { name: 'rng', code: 4, hashA: a.rng >>> 0, hashB: b.rng >>> 0 };
-  }
-  if ((a.flow >>> 0) !== (b.flow >>> 0)) {
-    return { name: 'flow', code: 5, hashA: a.flow >>> 0, hashB: b.flow >>> 0 };
-  }
-  if ((a.root >>> 0) !== (b.root >>> 0)) {
-    return { name: 'root', code: 6, hashA: a.root >>> 0, hashB: b.root >>> 0 };
-  }
-  return null;
+  const name = SWARM_DIGEST_SLOT_LABELS[diff];
+  return {
+    name,
+    code: diff + 1,
+    hashA: a.slots[diff] >>> 0,
+    hashB: b.slots[diff] >>> 0,
+  };
 }

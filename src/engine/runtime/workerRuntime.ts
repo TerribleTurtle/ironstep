@@ -1,7 +1,8 @@
 import { Timeline } from '../sim/timeline.ts';
 import {
-  DEFAULT_TICK_MS,
-  UNIT_STRIDE_BYTES,
+  DEFAULT_TICK_HZ,
+  tickHzToMs,
+  validateTickHz,
 } from '../sim/types.ts';
 import type {
   BaseSimCommand,
@@ -47,6 +48,7 @@ export interface WorkerRuntimeOptions {
   readonly snapshotIntervalTicks?: number;
   readonly maxSnapshots?: number;
   readonly maxStepsPerPump?: number;
+  readonly tickHz?: number;
   readonly scheduler?: RuntimeScheduler;
 }
 
@@ -81,6 +83,7 @@ export class WorkerRuntime<
   private readonly bufferPoolSize: number;
   private readonly snapshotIntervalTicks: number;
   private readonly maxStepsPerPump: number;
+  private readonly defaultTickHz: number;
   private readonly timeline: Timeline<TCmd>;
 
   private sessionId = 0;
@@ -88,6 +91,8 @@ export class WorkerRuntime<
   private disposed = false;
   private seed = 0;
   private config: TConfig | null = null;
+  private tickHz: number;
+  private tickMs: number;
 
   private clockMode: ClockMode = 'local';
   private paused = false;
@@ -96,13 +101,15 @@ export class WorkerRuntime<
   private activeUnits = 0;
   private nextLocalSeq = 0;
 
-  private unitBufferBytes: number = UNIT_STRIDE_BYTES;
+  private unitBufferBytes = 0;
   private freeBuffers: ArrayBuffer[] = [];
   private lastPackedWorldVersion = -1;
   private lastPackedTerrainVersion = -1;
   private pendingFrameFlush = false;
 
   private timerHandle: RuntimeTimerHandle | null = null;
+  private loopAnchorMs = 0;
+  private loopStepCount = 0;
   private nextTickDeadlineMs = 0;
 
   private lastSimMs = 0;
@@ -121,6 +128,7 @@ export class WorkerRuntime<
       options.snapshotIntervalTicks ?? DEFAULT_SNAPSHOT_INTERVAL_TICKS;
     const maxSnapshots = options.maxSnapshots ?? DEFAULT_MAX_SNAPSHOTS;
     const maxStepsPerPump = options.maxStepsPerPump ?? DEFAULT_MAX_STEPS_PER_PUMP;
+    const defaultTickHz = validateTickHz(options.tickHz ?? DEFAULT_TICK_HZ);
 
     if (!Number.isInteger(bufferPoolSize) || bufferPoolSize < 1) {
       throw new RangeError(`bufferPoolSize must be >= 1, got ${bufferPoolSize}`);
@@ -140,6 +148,9 @@ export class WorkerRuntime<
     this.bufferPoolSize = bufferPoolSize;
     this.snapshotIntervalTicks = snapshotIntervalTicks;
     this.maxStepsPerPump = maxStepsPerPump;
+    this.defaultTickHz = defaultTickHz;
+    this.tickHz = defaultTickHz;
+    this.tickMs = tickHzToMs(defaultTickHz);
     this.timeline = new Timeline<TCmd>({ maxSnapshots });
   }
 
@@ -279,6 +290,9 @@ export class WorkerRuntime<
     this.clearTimer();
     this.sessionId = sessionId >>> 0;
     this.seed = seed >>> 0;
+    const resolvedTickHz = validateTickHz(config.tickHz ?? this.defaultTickHz);
+    this.tickHz = resolvedTickHz;
+    this.tickMs = tickHzToMs(resolvedTickHz);
     this.config = { ...config };
     this.clockMode = clockMode;
     this.paused = paused;
@@ -289,7 +303,7 @@ export class WorkerRuntime<
     this.sim.setBranchId?.(0);
     this.timeline.saveSnapshot(0, this.sim.serialize(), this.sim.hash());
 
-    this.allocateBufferPool(config.maxUnits);
+    this.allocateBufferPool();
 
     this.initialized = true;
     this.emitFrame();
@@ -332,6 +346,9 @@ export class WorkerRuntime<
       );
     }
 
+    const resolvedTickHz = validateTickHz(message.config.tickHz ?? this.defaultTickHz);
+    this.tickHz = resolvedTickHz;
+    this.tickMs = tickHzToMs(resolvedTickHz);
     this.sim.setBranchId?.(nextBranchId);
     this.seed = message.seed >>> 0;
     this.config = { ...message.config };
@@ -345,7 +362,7 @@ export class WorkerRuntime<
       hashes,
       nextBranchId,
     );
-    this.allocateBufferPool(message.config.maxUnits);
+    this.allocateBufferPool();
 
     const catchupTicks = message.catchupTicks;
     if (catchupTicks !== undefined && catchupTicks.length > 0) {
@@ -379,15 +396,21 @@ export class WorkerRuntime<
     this.pendingFrameFlush = false;
   }
 
-  private allocateBufferPool(maxUnits: number): void {
-    const requiredBytes = Math.max(
-      UNIT_STRIDE_BYTES,
-      Math.max(1, maxUnits) * UNIT_STRIDE_BYTES,
-    );
-    this.unitBufferBytes = requiredBytes;
+  private allocateBufferPool(): void {
+    const requestedBytes = this.sim.getRenderBufferByteLength();
+    if (!Number.isInteger(requestedBytes) || requestedBytes < 0) {
+      throw new RangeError(
+        `SimModule.getRenderBufferByteLength() must return a non-negative integer, got ${requestedBytes}`,
+      );
+    }
+    this.unitBufferBytes = requestedBytes;
     this.freeBuffers = [];
+    if (requestedBytes === 0) {
+      // Explicit no-transfer mode: 0-byte frames never borrow from or drain the recycle pool.
+      return;
+    }
     for (let i = 0; i < this.bufferPoolSize; i++) {
-      this.freeBuffers.push(new ArrayBuffer(requiredBytes));
+      this.freeBuffers.push(new ArrayBuffer(requestedBytes));
     }
   }
 
@@ -682,7 +705,7 @@ export class WorkerRuntime<
     if (!this.initialized || (sessionId >>> 0) !== this.sessionId) {
       return;
     }
-    if (buf.byteLength !== this.unitBufferBytes) {
+    if (this.unitBufferBytes === 0 || buf.byteLength !== this.unitBufferBytes) {
       return;
     }
     if (this.freeBuffers.length < this.bufferPoolSize) {
@@ -772,8 +795,10 @@ export class WorkerRuntime<
     if (!this.initialized || this.disposed || this.paused || this.clockMode !== 'local') {
       return;
     }
-    this.nextTickDeadlineMs = this.scheduler.now() + DEFAULT_TICK_MS;
-    this.scheduleNextPump(DEFAULT_TICK_MS);
+    this.loopAnchorMs = this.scheduler.now();
+    this.loopStepCount = 1;
+    this.nextTickDeadlineMs = this.loopAnchorMs + 1000 / this.tickHz;
+    this.scheduleNextPump(this.tickMs);
   }
 
   private scheduleNextPump(delayMs: number): void {
@@ -793,14 +818,18 @@ export class WorkerRuntime<
     let steps = 0;
     while (now >= this.nextTickDeadlineMs && steps < this.maxStepsPerPump) {
       this.advanceSingleTick();
-      this.nextTickDeadlineMs += DEFAULT_TICK_MS;
+      this.loopStepCount++;
+      this.nextTickDeadlineMs =
+        this.loopAnchorMs + (this.loopStepCount * 1000) / this.tickHz;
       steps++;
     }
 
     // Clamp drift if the host woke from a long sleep/suspension.
     const afterNow = this.scheduler.now();
-    if (afterNow - this.nextTickDeadlineMs > DEFAULT_TICK_MS * this.maxStepsPerPump) {
-      this.nextTickDeadlineMs = afterNow + DEFAULT_TICK_MS;
+    if (afterNow - this.nextTickDeadlineMs > this.tickMs * this.maxStepsPerPump) {
+      this.loopAnchorMs = afterNow;
+      this.loopStepCount = 1;
+      this.nextTickDeadlineMs = afterNow + 1000 / this.tickHz;
     }
 
     if (steps > 0) {
@@ -831,12 +860,23 @@ export class WorkerRuntime<
   }
 
   private emitFrame(): boolean {
-    const unitBuf = this.popFreeBuffer();
-    if (unitBuf === null) {
-      this.droppedFrameCount = (this.droppedFrameCount + 1) >>> 0;
-      this.pendingFrameFlush = true;
-      this.emitStatus();
-      return false;
+    let unitBuf: ArrayBuffer;
+    let transfer: Transferable[] | undefined;
+
+    if (this.unitBufferBytes === 0) {
+      // No-transfer mode: 0-byte frames skip the recycle pool so WorkerHost cannot deadlock it.
+      unitBuf = new ArrayBuffer(0);
+      transfer = undefined;
+    } else {
+      const pooled = this.popFreeBuffer();
+      if (pooled === null) {
+        this.droppedFrameCount = (this.droppedFrameCount + 1) >>> 0;
+        this.pendingFrameFlush = true;
+        this.emitStatus();
+        return false;
+      }
+      unitBuf = pooled;
+      transfer = [unitBuf];
     }
 
     this.pendingFrameFlush = false;
@@ -857,16 +897,18 @@ export class WorkerRuntime<
         ? packed
         : { ...packed, branchId: activeBranch };
 
-    this.transport.postMessage(
-      {
-        type: 'frame',
-        sessionId: this.sessionId,
-        meta,
-        unitBuf,
-        telemetry: this.getTelemetry(),
-      },
-      [unitBuf],
-    );
+    const message: WorkerToHostMessage<TWorldDelta, THud, TCmd> = {
+      type: 'frame',
+      sessionId: this.sessionId,
+      meta,
+      unitBuf,
+      telemetry: this.getTelemetry(),
+    };
+    if (transfer !== undefined) {
+      this.transport.postMessage(message, transfer);
+    } else {
+      this.transport.postMessage(message);
+    }
     return true;
   }
 

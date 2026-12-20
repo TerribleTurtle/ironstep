@@ -1,6 +1,6 @@
 import {
   FNV1A_OFFSET_BASIS,
-  combineSubsystemHashes,
+  createStateDigest,
   fnv1aBytes,
   fnv1aI32,
   fnv1aI32Array,
@@ -15,7 +15,7 @@ import {
 import type {
   PackedFrameMeta,
   SimModule,
-  SubsystemHashes,
+  StateDigest,
 } from '../../engine/sim/types.ts';
 import { sortCommandsIfNeeded } from './codec.ts';
 import { stepTurrets, stepUnits } from './combat.ts';
@@ -343,7 +343,7 @@ export class SwarmSim
     stepMatchOutcome(state);
   }
 
-  public hash(): SubsystemHashes {
+  public hash(): StateDigest {
     const state = this.getState();
     const count = state.activeUnits;
 
@@ -448,13 +448,13 @@ export class SwarmSim
       flowHash = fnv1aU32(flowHash, state.pylonFlowField.hash());
     }
 
-    return combineSubsystemHashes({
-      units: unitsHash,
-      buildings: buildingsHash,
-      economy: economyHash,
-      rng: rngHash,
-      flow: flowHash,
-    });
+    return createStateDigest(
+      unitsHash,
+      buildingsHash,
+      economyHash,
+      rngHash,
+      flowHash,
+    );
   }
 
   public serialize(): Uint8Array {
@@ -463,6 +463,10 @@ export class SwarmSim
 
   public deserialize(bytes: Uint8Array): void {
     this.state = deserializeSwarmState(bytes, this.state, this.simVersion);
+  }
+
+  public getRenderBufferByteLength(): number {
+    return Math.max(1, this.getState().config.maxUnits) * UNIT_STRIDE_BYTES;
   }
 
   public packRenderFrame(

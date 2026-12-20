@@ -1,10 +1,11 @@
-import type { BaseSimCommand, SubsystemHashes } from './types.ts';
+import { cloneStateDigest } from './hash.ts';
+import type { BaseSimCommand, StateDigest } from './types.ts';
 
 export interface TimelineSnapshot {
   readonly tick: number;
   readonly branchId: number;
   readonly bytes: Uint8Array;
-  readonly hashes: SubsystemHashes;
+  readonly hashes: StateDigest;
 }
 
 export interface TimelineOptions {
@@ -164,7 +165,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
   public hydrateFromSnapshot(
     tick: number,
     bytes: Uint8Array,
-    hashes: SubsystemHashes,
+    hashes: StateDigest,
     branchId = 0,
   ): void {
     if (!Number.isInteger(tick) || tick < 0 || tick > 0xffffffff) {
@@ -184,7 +185,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
       tick: floorTick,
       branchId: nextBranch,
       bytes: bytes.slice(),
-      hashes: { ...hashes },
+      hashes: cloneStateDigest(hashes),
     };
   }
 
@@ -196,7 +197,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
   public saveSnapshot(
     tick: number,
     bytes: Uint8Array,
-    hashes: SubsystemHashes,
+    hashes: StateDigest,
   ): void {
     if (!Number.isInteger(tick) || tick < this._minReplayableTick || tick > 0xffffffff) {
       throw new RangeError(
@@ -209,7 +210,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
       tick: normalizedTick,
       branchId: this._branchId,
       bytes: bytes.slice(),
-      hashes: { ...hashes },
+      hashes: cloneStateDigest(hashes),
     };
 
     if (normalizedTick === this._minReplayableTick) {

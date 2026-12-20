@@ -77,6 +77,7 @@ import {
   exportSwmrReplayFromState,
   isHeadlessSimBundle,
   isValidChallengeId,
+  normalizeHeadlessStateDigest,
   resolveChallengeDefinition,
   runHeadlessSwmrReplay,
   verifyCompetitiveReplay,
@@ -1017,5 +1018,67 @@ describe('Wave 4.1 SWMR binary replay codec, headless verifier & archived sim bu
         ver === '0.1.0' ? archivedV010Bundle : null,
     });
     expect(resolvedArchive.verified).toBe(true);
+  });
+
+  it('normalizes legacy { units, buildings, economy, rng, flow, root } hash objects from frozen R2 sim archives (v0.2.0 / v0.3.0)', () => {
+    const sim = createSwarmSim();
+    const cfg = createCompetitiveConfig(STANDARD_CONFIG, {
+      playerCount: 1,
+      mapLayoutId: MAP_LAYOUT_CANYON,
+    });
+    sim.init(REPLAY_FIXTURES.seedCanyon, cfg);
+    for (let t = 1; t <= 25; t++) {
+      sim.step(t, []);
+    }
+    const expectedDigest = sim.hash();
+
+    const normalizedDirect = normalizeHeadlessStateDigest({
+      units: expectedDigest.slots[0],
+      buildings: expectedDigest.slots[1],
+      economy: expectedDigest.slots[2],
+      rng: expectedDigest.slots[3],
+      flow: expectedDigest.slots[4],
+      root: expectedDigest.root,
+    });
+    expect(normalizedDirect).toEqual(expectedDigest);
+
+    const replayBytes = encodeSwmrReplay({
+      simVersion: '0.2.0',
+      seed: REPLAY_FIXTURES.seedCanyon,
+      config: cfg,
+      finalTick: 25,
+      claimedRootHash: expectedDigest.root,
+      commands: [],
+    });
+
+    const legacyFrozenBundle: HeadlessSimBundle = {
+      SIM_VERSION: '0.2.0',
+      createSwarmSim: () => {
+        const inner = createSwarmSim();
+        return {
+          init: (seed, config) => inner.init(seed, config),
+          step: (tick, commands) => inner.step(tick, commands),
+          getState: () => inner.getState(),
+          hash: () => {
+            const d = inner.hash();
+            return {
+              units: d.slots[0],
+              buildings: d.slots[1],
+              economy: d.slots[2],
+              rng: d.slots[3],
+              flow: d.slots[4],
+              root: d.root,
+            };
+          },
+        };
+      },
+    };
+
+    const summary = runHeadlessSwmrReplay(replayBytes, {
+      bundle: legacyFrozenBundle,
+    });
+    expect(summary.executedSimVersion).toBe('0.2.0');
+    expect(summary.rootHashMatches).toBe(true);
+    expect(summary.actualHashes).toEqual(expectedDigest);
   });
 });

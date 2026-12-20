@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { SubsystemHashes } from '../src/engine/sim/types.ts';
+import { tickHzToMs, validateTickHz } from '../src/engine/sim/types.ts';
+import type { StateDigest } from '../src/engine/sim/types.ts';
 import {
   CLOSE_REASON_SUPERSEDED,
   HEX_TOKEN_RE,
@@ -39,6 +40,7 @@ import {
   findFirstDivergingSubsystem,
   formatDefaultPlayerName,
   formatDisconnectSafeSpotReason,
+  getDigestHashForSubsystem,
   sanitizeDisplayName,
   toUint8Array,
 } from '../src/game/net/protocol.ts';
@@ -72,7 +74,7 @@ import {
   MATCH_STATUS_ACTIVE,
   MAX_PLAYER_COUNT,
   RULE_FLAG_ALLOW_DEBUG_COMMANDS,
-  SIM_TICK_MS,
+  SIM_TICK_HZ,
   SIM_VERSION,
 } from '../src/game/sim/config.ts';
 import type { MatchStatus, SwarmCommand, SwarmSimConfig } from '../src/game/sim/config.ts';
@@ -178,7 +180,7 @@ interface ActiveRewindProposal {
 }
 
 interface PeerHeartbeatReport {
-  readonly hashes: SubsystemHashes;
+  readonly hashes: StateDigest;
   readonly matchStatus: MatchStatus;
 }
 
@@ -276,6 +278,10 @@ export class RoomDO extends DurableObject<Env> {
   private nextPendingSeq = 0;
 
   private metronomeTimer: ReturnType<typeof setTimeout> | null = null;
+  private tickHz: number = SIM_TICK_HZ;
+  private tickMs: number = tickHzToMs(SIM_TICK_HZ);
+  private metronomeAnchorMs = 0;
+  private metronomeStepCount = 0;
   private nextTickDeadlineMs = 0;
   private unreportedWsMessages = 0;
   private unreportedDirectRequests = 0;
@@ -821,8 +827,14 @@ export class RoomDO extends DurableObject<Env> {
           subsystem: this.activeDesync.subsystem,
           branchId: this.activeDesync.branchId,
           tick: this.activeDesync.tick,
-          hashA: this.activeDesync.hashesA[this.activeDesync.subsystem],
-          hashB: this.activeDesync.hashesB[this.activeDesync.subsystem],
+          hashA: getDigestHashForSubsystem(
+            this.activeDesync.hashesA,
+            this.activeDesync.subsystem,
+          ),
+          hashB: getDigestHashForSubsystem(
+            this.activeDesync.hashesB,
+            this.activeDesync.subsystem,
+          ),
         }),
       );
     }
@@ -1717,11 +1729,16 @@ export class RoomDO extends DurableObject<Env> {
     if (this.metronomeTimer !== null) {
       return;
     }
-    this.nextTickDeadlineMs = performance.now() + SIM_TICK_MS;
-    this.scheduleNextMetronomeWake(SIM_TICK_MS);
+    this.tickHz = validateTickHz(this.roomConfig.tickHz ?? SIM_TICK_HZ);
+    this.tickMs = tickHzToMs(this.tickHz);
+    this.metronomeAnchorMs = performance.now();
+    this.metronomeStepCount = 1;
+    this.nextTickDeadlineMs = this.metronomeAnchorMs + 1000 / this.tickHz;
+    this.scheduleNextMetronomeWake(Math.max(1, Math.ceil(this.tickMs)));
   }
 
   private scheduleNextMetronomeWake(delayMs: number): void {
+    const maxStepsPerWake = 4;
     this.metronomeTimer = setTimeout(() => {
       this.metronomeTimer = null;
       if (!this.shouldRunMetronome()) {
@@ -1729,7 +1746,19 @@ export class RoomDO extends DurableObject<Env> {
         return;
       }
 
-      this.closeNextTickSync();
+      const wakeNow = performance.now();
+      let steps = 0;
+      do {
+        this.closeNextTickSync();
+        this.metronomeStepCount++;
+        this.nextTickDeadlineMs =
+          this.metronomeAnchorMs + (this.metronomeStepCount * 1000) / this.tickHz;
+        steps++;
+      } while (
+        this.shouldRunMetronome() &&
+        steps < maxStepsPerWake &&
+        wakeNow >= this.nextTickDeadlineMs
+      );
 
       if (!this.shouldRunMetronome()) {
         this.stopMetronome(true);
@@ -1737,11 +1766,12 @@ export class RoomDO extends DurableObject<Env> {
       }
 
       const now = performance.now();
-      this.nextTickDeadlineMs += SIM_TICK_MS;
-      if (now > this.nextTickDeadlineMs + SIM_TICK_MS * 2) {
-        this.nextTickDeadlineMs = now + SIM_TICK_MS;
+      if (now - this.nextTickDeadlineMs > this.tickMs * maxStepsPerWake) {
+        this.metronomeAnchorMs = now;
+        this.metronomeStepCount = 1;
+        this.nextTickDeadlineMs = now + 1000 / this.tickHz;
       }
-      const nextDelay = Math.max(1, Math.round(this.nextTickDeadlineMs - now));
+      const nextDelay = Math.max(1, Math.ceil(this.nextTickDeadlineMs - now));
       this.scheduleNextMetronomeWake(nextDelay);
     }, delayMs);
   }
@@ -1877,8 +1907,8 @@ export class RoomDO extends DurableObject<Env> {
     slotA: number,
     slotB: number,
     subsystem: DesyncSubsystemName,
-    hashesA: SubsystemHashes,
-    hashesB: SubsystemHashes,
+    hashesA: StateDigest,
+    hashesB: StateDigest,
     hashA: number,
     hashB: number,
   ): void {
@@ -1924,7 +1954,7 @@ export class RoomDO extends DurableObject<Env> {
   private handlePeerHeartbeatSync(
     slot: number,
     tick: number,
-    hashes: SubsystemHashes,
+    hashes: StateDigest,
     reportedStatus: MatchStatus,
   ): void {
     const sql = this.ctx.storage.sql;
