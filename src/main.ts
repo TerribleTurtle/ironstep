@@ -1,13 +1,14 @@
 import { WorkerHost } from './engine/runtime/workerHost.ts';
 import { SoundEngine } from './game/audio/soundEngine.ts';
+import {
+  applyLocalPausedBlueprint,
+  computeReservedBlueprintCredits,
+} from './game/net/blueprintPlanner.ts';
+import type { PendingBlueprint } from './game/net/overlayTypes.ts';
 import { isValidRoomId } from './game/net/protocol.ts';
 import { RoomClient } from './game/net/roomClient.ts';
 import type { TabBroadcastChannel } from './game/net/roomClient.ts';
-import {
-  PixiSwarmRenderer,
-  applyLocalPausedBlueprint,
-  computeReservedBlueprintCredits,
-} from './game/render/pixiRenderer.ts';
+import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
 import type { CanvasToolMode, PaintToolMode } from './game/render/pixiRenderer.ts';
 import { JUICE_THEME } from './game/render/theme.ts';
 import {
@@ -38,7 +39,6 @@ import type {
   SwarmWorldDelta,
 } from './game/sim/config.ts';
 import { createInitialHudTelemetry } from './game/sim/hudFormat.ts';
-import type { PendingBlueprint } from './game/net/roomClient.ts';
 import { exportSwmrReplayFromState } from './game/sim/replay.ts';
 import { DevHud } from './ui/DevHud.ts';
 import type { CoopJoinIntent } from './ui/DevHud.ts';

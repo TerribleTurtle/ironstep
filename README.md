@@ -76,10 +76,12 @@ src/
 ├── game/
 │   ├── audio/      # Zero-asset procedural Web Audio synth (SFX_CONFIG, SoundEngine with
 │   │               # DynamicsCompressorNode headroom, voice priority cap, forward-tick gating)
-│   ├── net/        # Pure binary WebSocket & PFCB v2 catch-up protocol (protocol.ts) + RoomClient
-│   │               # coordinator (2-tick jitter buffer, BroadcastChannel duplicate-tab isolation,
-│   │               # epoch-safe reconnects, (branchId, tick)-tagged hash checks, ~6 Hz cursor relay,
-│   │               # snapshot fallback, late-joiner tick-0 SWMR export, shared paused blueprints)
+│   ├── net/        # Modular binary WebSocket & PFCB v2 catch-up protocol (protocol.ts barrel over
+│   │               # protocolTypes.ts, wsFrames.ts, catchupBundle.ts, httpJson.ts), headless overlay
+│   │               # types & paused blueprint planner (overlayTypes.ts, blueprintPlanner.ts), plus
+│   │               # RoomClient coordinator (2-tick jitter buffer, BroadcastChannel duplicate-tab
+│   │               # isolation, epoch-safe reconnects, (branchId, tick)-tagged hash checks, ~6 Hz
+│   │               # cursor relay, snapshot fallback, late-joiner tick-0 SWMR export, blueprints)
 │   ├── sim/        # Acyclic sim modules: data-driven config.ts registries (TILE/PRESET/MAP_LAYOUT/
 │   │               # BUILDING/TURRET/UNIT/WAVE_PHASE_DEFS, COOP_WAVE_SCALE_Q10), SoA state.ts
 │   │               # (BFS Relay Pylon power, shared FX packing), 0-GC combat.ts, waves.ts,

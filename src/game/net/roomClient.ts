@@ -44,6 +44,7 @@ import {
   hexToBytes,
   isValidRoomId,
   parseJoinRoomResponse,
+  parseRoomBugBundle,
   toUint8Array,
 } from './protocol.ts';
 import type {
@@ -63,36 +64,18 @@ import type {
   ServerRewindProposalPayload,
 } from './protocol.ts';
 
-export type BlueprintToolMode = 'place' | 'remove';
-
-export interface PendingBlueprint {
-  readonly tileX: number;
-  readonly tileY: number;
-  readonly tool: BlueprintToolMode;
-  readonly buildingId: PlaceableBuildingId;
-  readonly playerId: number;
-  readonly plannerName: string;
-  readonly paused: boolean;
-  readonly createdTick: number;
-  readonly expiresAtTick: number;
-}
-
-export interface TeammateCursorState {
-  readonly slot: number;
-  readonly displayName: string;
-  readonly tool: PeerCursorTool;
-  readonly buildingId: number;
-  readonly tileX: number;
-  readonly tileY: number;
-  readonly updatedAtMs: number;
-}
-
-export interface PlacementFlashEvent {
-  readonly tileX: number;
-  readonly tileY: number;
-  readonly playerId: number;
-  readonly buildingId: PlaceableBuildingId;
-}
+import type {
+  BlueprintToolMode,
+  PendingBlueprint,
+  PlacementFlashEvent,
+  TeammateCursorState,
+} from './overlayTypes.ts';
+export type {
+  BlueprintToolMode,
+  PendingBlueprint,
+  PlacementFlashEvent,
+  TeammateCursorState,
+} from './overlayTypes.ts';
 
 export interface RoomSimTelemetryView {
   readonly sessionId: number;
@@ -363,101 +346,6 @@ function countBits(mask: number): number {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function parseRoomBugBundleChecked(raw: unknown): RoomBugBundle {
-  if (!isPlainRecord(raw)) {
-    throw new TypeError('Invalid RoomBugBundle response');
-  }
-  const roomId = typeof raw['roomId'] === 'string' ? raw['roomId'] : '';
-  const simVersion = typeof raw['simVersion'] === 'string' ? raw['simVersion'] : '';
-  const seed = typeof raw['seed'] === 'number' ? raw['seed'] >>> 0 : 0;
-  const configHex = typeof raw['configHex'] === 'string' ? raw['configHex'] : '';
-  const branchId = typeof raw['branchId'] === 'number' ? raw['branchId'] >>> 0 : 0;
-  const currentTick =
-    typeof raw['currentTick'] === 'number' ? raw['currentTick'] >>> 0 : 0;
-  const replayStreamHex =
-    typeof raw['replayStreamHex'] === 'string' ? raw['replayStreamHex'] : '';
-
-  let desync: RoomBugBundle['desync'] = null;
-  const rawDesync = raw['desync'];
-  if (isPlainRecord(rawDesync)) {
-    const sub = rawDesync['subsystem'];
-    const hA = rawDesync['hashesA'];
-    const hB = rawDesync['hashesB'];
-    if (
-      (sub === 'units' ||
-        sub === 'buildings' ||
-        sub === 'economy' ||
-        sub === 'rng' ||
-        sub === 'flow' ||
-        sub === 'root') &&
-      isPlainRecord(hA) &&
-      isPlainRecord(hB)
-    ) {
-      desync = {
-        branchId:
-          typeof rawDesync['branchId'] === 'number'
-            ? rawDesync['branchId'] >>> 0
-            : 0,
-        tick: typeof rawDesync['tick'] === 'number' ? rawDesync['tick'] >>> 0 : 0,
-        slotA: typeof rawDesync['slotA'] === 'number' ? rawDesync['slotA'] : 0,
-        slotB: typeof rawDesync['slotB'] === 'number' ? rawDesync['slotB'] : 0,
-        subsystem: sub,
-        hashesA: {
-          units: typeof hA['units'] === 'number' ? hA['units'] >>> 0 : 0,
-          buildings: typeof hA['buildings'] === 'number' ? hA['buildings'] >>> 0 : 0,
-          economy: typeof hA['economy'] === 'number' ? hA['economy'] >>> 0 : 0,
-          rng: typeof hA['rng'] === 'number' ? hA['rng'] >>> 0 : 0,
-          flow: typeof hA['flow'] === 'number' ? hA['flow'] >>> 0 : 0,
-          root: typeof hA['root'] === 'number' ? hA['root'] >>> 0 : 0,
-        },
-        hashesB: {
-          units: typeof hB['units'] === 'number' ? hB['units'] >>> 0 : 0,
-          buildings: typeof hB['buildings'] === 'number' ? hB['buildings'] >>> 0 : 0,
-          economy: typeof hB['economy'] === 'number' ? hB['economy'] >>> 0 : 0,
-          rng: typeof hB['rng'] === 'number' ? hB['rng'] >>> 0 : 0,
-          flow: typeof hB['flow'] === 'number' ? hB['flow'] >>> 0 : 0,
-          root: typeof hB['root'] === 'number' ? hB['root'] >>> 0 : 0,
-        },
-      };
-    }
-  }
-
-  const safeSpots: RoomSafeSpotRecord[] = [];
-  if (Array.isArray(raw['safeSpots'])) {
-    for (let i = 0; i < raw['safeSpots'].length; i++) {
-      const item: unknown = raw['safeSpots'][i];
-      if (!isPlainRecord(item)) continue;
-      if (
-        typeof item['id'] === 'number' &&
-        typeof item['branchId'] === 'number' &&
-        typeof item['tick'] === 'number' &&
-        typeof item['reason'] === 'string' &&
-        typeof item['createdAt'] === 'number'
-      ) {
-        safeSpots.push({
-          id: item['id'] >>> 0,
-          branchId: item['branchId'] >>> 0,
-          tick: item['tick'] >>> 0,
-          reason: item['reason'],
-          createdAt: item['createdAt'],
-        });
-      }
-    }
-  }
-
-  return {
-    roomId,
-    simVersion,
-    seed,
-    configHex,
-    branchId,
-    currentTick,
-    replayStreamHex,
-    desync,
-    safeSpots,
-  };
 }
 
 function defaultOpenBrowserSocket(
@@ -1496,7 +1384,7 @@ export class RoomClient {
     if (!res.ok) {
       throw new Error(`Failed to fetch room bug bundle (${res.status})`);
     }
-    const serverBundle = parseRoomBugBundleChecked(await res.json());
+    const serverBundle = parseRoomBugBundle(await res.json());
 
     const sample = this.latestHashes;
     let localHashes =

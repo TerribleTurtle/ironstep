@@ -21,11 +21,16 @@ import type {
   RenderFrame,
   RendererModule,
 } from '../../engine/sim/types.ts';
+import {
+  applyLocalPausedBlueprint,
+  computeReservedBlueprintCredits,
+} from '../net/blueprintPlanner.ts';
+import type { LocalPausedBlueprintAction } from '../net/blueprintPlanner.ts';
 import type {
   PendingBlueprint,
   PlacementFlashEvent,
   TeammateCursorState,
-} from '../net/roomClient.ts';
+} from '../net/overlayTypes.ts';
 import {
   BUILDING_DEFS,
   BUILDING_NONE,
@@ -56,7 +61,6 @@ import {
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
   WAVE_SPAWN_BURSTS,
-  getBuildingBuildCost,
   getBuildingDef,
   getTurretDef,
 } from '../sim/config.ts';
@@ -113,7 +117,12 @@ import {
 } from './theme.ts';
 import type { BuildingPalette } from './theme.ts';
 
-export { TILE_PX };
+export {
+  TILE_PX,
+  applyLocalPausedBlueprint,
+  computeReservedBlueprintCredits,
+};
+export type { LocalPausedBlueprintAction };
 
 export type PaintToolMode = 'place' | 'remove';
 export type CanvasToolMode = 'inspect' | PaintToolMode;
@@ -200,125 +209,6 @@ export function classifyCanvasKeyDown(input: CanvasKeyInputState): CanvasKeyActi
     return 'pan_key';
   }
   return 'ignore';
-}
-
-export function computeReservedBlueprintCredits(
-  blueprints: readonly PendingBlueprint[],
-  config: SwarmSimConfig,
-): number {
-  let total = 0;
-  for (let i = 0; i < blueprints.length; i++) {
-    const bp = blueprints[i];
-    if (bp !== undefined && bp.paused && bp.tool === 'place') {
-      total += getBuildingBuildCost(config, bp.buildingId);
-    }
-  }
-  return total;
-}
-
-export interface LocalPausedBlueprintAction {
-  readonly tool: PaintToolMode;
-  readonly tileX: number;
-  readonly tileY: number;
-  readonly buildingId: PlaceableBuildingId;
-  readonly playerId: number;
-  readonly plannerName: string;
-  readonly currentTick: number;
-  readonly canQueueRemove: boolean;
-}
-
-export function applyLocalPausedBlueprint(
-  blueprints: readonly PendingBlueprint[],
-  action: LocalPausedBlueprintAction,
-): { readonly blueprints: readonly PendingBlueprint[]; readonly changed: boolean } {
-  if (action.tool === 'remove') {
-    const existingPlaceIdx = blueprints.findIndex(
-      (bp) =>
-        bp.tool === 'place' &&
-        bp.tileX === action.tileX &&
-        bp.tileY === action.tileY,
-    );
-    if (existingPlaceIdx !== -1) {
-      // Same-tile cancel-on-undo while paused: remove the staged build with 0% credit burn
-      const next = blueprints.slice();
-      next.splice(existingPlaceIdx, 1);
-      return { blueprints: next, changed: true };
-    }
-    if (!action.canQueueRemove) {
-      return { blueprints, changed: false };
-    }
-    const existingRemoveIdx = blueprints.findIndex(
-      (bp) =>
-        bp.tool === 'remove' &&
-        bp.tileX === action.tileX &&
-        bp.tileY === action.tileY,
-    );
-    if (existingRemoveIdx !== -1) {
-      return { blueprints, changed: false };
-    }
-    return {
-      blueprints: [
-        ...blueprints,
-        {
-          tileX: action.tileX,
-          tileY: action.tileY,
-          tool: 'remove',
-          buildingId: BUILDING_WALL,
-          playerId: action.playerId,
-          plannerName: action.plannerName,
-          paused: true,
-          createdTick: action.currentTick,
-          expiresAtTick: action.currentTick + 1,
-        },
-      ],
-      changed: true,
-    };
-  }
-
-  const existingPlaceIdx = blueprints.findIndex(
-    (bp) =>
-      bp.tool === 'place' &&
-      bp.tileX === action.tileX &&
-      bp.tileY === action.tileY,
-  );
-  if (existingPlaceIdx !== -1) {
-    const existing = blueprints[existingPlaceIdx];
-    if (existing !== undefined && existing.buildingId === action.buildingId) {
-      return { blueprints, changed: false };
-    }
-    const next = blueprints.slice();
-    next.splice(existingPlaceIdx, 1);
-    next.push({
-      tileX: action.tileX,
-      tileY: action.tileY,
-      tool: 'place',
-      buildingId: action.buildingId,
-      playerId: action.playerId,
-      plannerName: action.plannerName,
-      paused: true,
-      createdTick: action.currentTick,
-      expiresAtTick: action.currentTick + 1,
-    });
-    return { blueprints: next, changed: true };
-  }
-
-  return {
-    blueprints: [
-      ...blueprints,
-      {
-        tileX: action.tileX,
-        tileY: action.tileY,
-        tool: 'place',
-        buildingId: action.buildingId,
-        playerId: action.playerId,
-        plannerName: action.plannerName,
-        paused: true,
-        createdTick: action.currentTick,
-        expiresAtTick: action.currentTick + 1,
-      },
-    ],
-    changed: true,
-  };
 }
 
 export interface PlacementFeedbackState {

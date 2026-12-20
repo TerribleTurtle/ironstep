@@ -14,11 +14,17 @@ import {
   createSpawnSwarmCmd,
 } from '../sim/config.ts';
 import { createSwarmSim } from '../sim/swarmSim.ts';
+import * as protocolBarrel from './protocol.ts';
 import {
   CATCHUP_BUNDLE_MAGIC,
-  CATCHUP_BUNDLE_VERSION_V1,
+  CLOSE_REASON_SUPERSEDED,
+  HEX_TOKEN_RE,
+  MAX_ROOM_ID_LEN,
+  SNAPSHOT_MODE_INLINE_RAW,
+  SNAPSHOT_MODE_NONE,
   WS_SUBPROTOCOL_V1,
   buildClientWsProtocols,
+  countMaskBits,
   decodeCatchupBundle,
   decodeClientWsFrame,
   decodeServerWsFrame,
@@ -52,8 +58,13 @@ import {
   extractWsSessionToken,
   findFirstDivergingSubsystem,
   formatDefaultPlayerName,
+  formatDisconnectSafeSpotReason,
+  hasSlotInMask,
+  isPlainRecord,
   isValidRoomId,
+  parseDisconnectSafeSpotSlot,
   parseJoinRoomRequest,
+  parseRoomBugBundle,
   sanitizeDisplayName,
 } from './protocol.ts';
 import { writeSwarmConfigLE } from '../sim/codec.ts';
@@ -472,7 +483,7 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
     ).toEqual({});
   });
 
-  it('round-trips Wave 5.2c C2S/S2C frames and CatchupBundle v1/v2 metadata', () => {
+  it('round-trips Wave 5.2c C2S/S2C frames and CatchupBundle v2 metadata while rejecting legacy v1', () => {
     const config = createCompetitiveConfig(STANDARD_CONFIG, 4);
     const cmdPlace = createPlaceBuildingCmd(31, 0, 1, 20, 24, BUILDING_PYLON);
     const cmdRemove = createRemoveBuildingCmd(31, 1, 2, 21, 24);
@@ -749,12 +760,12 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
       { slot: 2, role: 'guest', displayName: 'Lyra', connected: true },
     ]);
 
-    // Backwards-compatibility: legacy v1 PFCB payload still decodes cleanly
+    // Legacy v1 PFCB payload is rejected cleanly after removing v1 compat shim
     const verBytes = new TextEncoder().encode(SIM_VERSION);
     const v1Bytes = new Uint8Array(8 + verBytes.byteLength + 16 + 100 + 4 + 2);
     const v1View = new DataView(v1Bytes.buffer);
     v1View.setUint32(0, CATCHUP_BUNDLE_MAGIC, true);
-    v1View.setUint16(4, CATCHUP_BUNDLE_VERSION_V1, true);
+    v1View.setUint16(4, 1, true);
     v1View.setUint16(6, verBytes.byteLength, true);
     v1Bytes.set(verBytes, 8);
     const hdrOff = 8 + verBytes.byteLength;
@@ -763,17 +774,169 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
     v1View.setUint32(hdrOff + 8, 10, true);
     v1Bytes[hdrOff + 12] = 1;
     v1Bytes[hdrOff + 13] = MATCH_STATUS_ACTIVE;
-    v1Bytes[hdrOff + 14] = 0;
+    v1Bytes[hdrOff + 14] = SNAPSHOT_MODE_NONE;
     v1Bytes[hdrOff + 15] = 0;
     writeSwarmConfigLE(config, v1Bytes, hdrOff + 16);
     v1View.setUint32(hdrOff + 116, 0, true);
     v1View.setUint16(hdrOff + 120, 0, true);
-    const decodedV1 = decodeCatchupBundle(v1Bytes);
-    expect(decodedV1.seed).toBe(1234);
-    expect(decodedV1.paused).toBe(true);
-    expect(decodedV1.rewindProposal).toBeNull();
-    expect(decodedV1.pendingCommands).toEqual([]);
-    expect(decodedV1.players).toEqual([]);
-    expect(decodedV1.spectatorCount).toBe(0);
+    expect(() => decodeCatchupBundle(v1Bytes)).toThrow(
+      /Unsupported catch-up bundle version: 1/,
+    );
+
+    // Snapshot transport mode byte encodes SNAPSHOT_MODE_NONE / SNAPSHOT_MODE_INLINE_RAW with 0 extra wire bytes
+    const noSnapEncoded = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed: TEST_FIXTURES.seed,
+      config,
+      branchId: 2,
+      currentTick: 30,
+      paused: false,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+    expect(noSnapEncoded[hdrOff + 14]).toBe(SNAPSHOT_MODE_NONE);
+
+    const inlineSnapEncoded = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed: TEST_FIXTURES.seed,
+      config,
+      branchId: 2,
+      currentTick: 30,
+      paused: false,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: {
+        tick: 10,
+        branchId: 2,
+        rootHash: 0x12345678,
+        stateBlob: new Uint8Array([1, 2, 3, 4]),
+      },
+      tickCommands: [],
+      safeSpots: [],
+    });
+    expect(inlineSnapEncoded[hdrOff + 14]).toBe(SNAPSHOT_MODE_INLINE_RAW);
+
+    const invalidModeBytes = noSnapEncoded.slice();
+    invalidModeBytes[hdrOff + 14] = 2;
+    expect(() => decodeCatchupBundle(invalidModeBytes)).toThrow(
+      /Invalid catch-up snapshotMode: 2/,
+    );
+  });
+
+  it('parses RoomBugBundle JSON safely and exposes shared protocol helpers without leaking internal codecs', () => {
+    expect(() => parseRoomBugBundle(null)).toThrow(TypeError);
+    expect(() => parseRoomBugBundle([])).toThrow(TypeError);
+
+    const parsed = parseRoomBugBundle({
+      roomId: 'alpha-room',
+      simVersion: SIM_VERSION,
+      seed: 4242,
+      configHex: 'deadbeef',
+      branchId: 2,
+      currentTick: 120,
+      replayStreamHex: '001122',
+      desync: {
+        branchId: 2,
+        tick: 118,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'economy',
+        hashesA: {
+          units: 1,
+          buildings: 2,
+          economy: 3,
+          rng: 4,
+          flow: 5,
+          root: 6,
+        },
+        hashesB: {
+          units: 1,
+          buildings: 2,
+          economy: 99,
+          rng: 4,
+          flow: 5,
+          root: 77,
+        },
+      },
+      safeSpots: [
+        {
+          id: 7,
+          branchId: 2,
+          tick: 90,
+          reason: formatDisconnectSafeSpotReason(2),
+          createdAt: 1700000000000,
+        },
+        { id: 'bad' },
+      ],
+    });
+    expect(parsed).toEqual({
+      roomId: 'alpha-room',
+      simVersion: SIM_VERSION,
+      seed: 4242,
+      configHex: 'deadbeef',
+      branchId: 2,
+      currentTick: 120,
+      replayStreamHex: '001122',
+      desync: {
+        branchId: 2,
+        tick: 118,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'economy',
+        hashesA: {
+          units: 1,
+          buildings: 2,
+          economy: 3,
+          rng: 4,
+          flow: 5,
+          root: 6,
+        },
+        hashesB: {
+          units: 1,
+          buildings: 2,
+          economy: 99,
+          rng: 4,
+          flow: 5,
+          root: 77,
+        },
+      },
+      safeSpots: [
+        {
+          id: 7,
+          branchId: 2,
+          tick: 90,
+          reason: 'disconnect:slot-2',
+          createdAt: 1700000000000,
+        },
+      ],
+    });
+
+    // Shared protocolTypes helpers
+    expect(MAX_ROOM_ID_LEN).toBe(32);
+    expect(CLOSE_REASON_SUPERSEDED).toBe('Superseded by reconnect');
+    expect(HEX_TOKEN_RE.test(TEST_FIXTURES.sessionToken)).toBe(true);
+    expect(HEX_TOKEN_RE.test('not-hex')).toBe(false);
+    expect(isPlainRecord({ ok: true })).toBe(true);
+    expect(isPlainRecord(null)).toBe(false);
+    expect(isPlainRecord([])).toBe(false);
+    expect(countMaskBits(0)).toBe(0);
+    expect(countMaskBits(0b1011)).toBe(3);
+    expect(countMaskBits(0xffffffff)).toBe(32);
+    expect(hasSlotInMask(0b0101, 1)).toBe(true);
+    expect(hasSlotInMask(0b0101, 2)).toBe(false);
+    expect(hasSlotInMask(0b0101, 3)).toBe(true);
+    expect(hasSlotInMask(0xffffffff, 0)).toBe(false);
+    expect(hasSlotInMask(0xffffffff, 33)).toBe(false);
+    expect(formatDisconnectSafeSpotReason(3)).toBe('disconnect:slot-3');
+    expect(parseDisconnectSafeSpotSlot('disconnect:slot-3')).toBe(3);
+    expect(parseDisconnectSafeSpotSlot('disconnect:slot-0')).toBeNull();
+    expect(parseDisconnectSafeSpotSlot('manual')).toBeNull();
+
+    // Public barrel hygiene: internal codec helpers & dropped legacy symbols stay off protocol.ts
+    expect('encodePlayerDirectoryRecords' in protocolBarrel).toBe(false);
+    expect('assertU32' in protocolBarrel).toBe(false);
+    expect('encodeServerTickFrameFromBlob' in protocolBarrel).toBe(false);
+    expect('CATCHUP_BUNDLE_VERSION_V1' in protocolBarrel).toBe(false);
   });
 });
