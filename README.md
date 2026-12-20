@@ -55,7 +55,9 @@ vite.config.ts        # Vite 8 Rolldown client/Worker build (entriesAware pixi s
 scripts/
 ├── build-sim-archive.mjs # Standalone single-chunk headless sim/v<semver>.js ES bundle builder + write-once
 │                         # cf r2 objects freeze & SHA-256 verification bridge (--freeze --r2 [--dry-run|--local], --check-r2)
-└── verify-browser.mjs    # Zero-dep CDP real-Chrome pixel-truth, audio, a11y & heap verification harness
+├── verify-browser.mjs    # Thin CLI entrypoint for zero-dep CDP real-Chrome pixel-truth, audio, a11y & heap checks
+└── browser/              # Shared CDP harness (cdpHarness.mjs, pageHelpers.mjs, pixels.mjs) & 4 scenario modules
+                          # (desktopScenario, large1440pScenario, coopMultiTabScenario, mobileLandscapeScenario)
 server/
 ├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/challenges/*,
 │                     # /api/leaderboards/:challengeId/*, /api/rooms/:roomId/*)
@@ -120,7 +122,7 @@ src/
 
 ### Core Guarantees
 
-- **Strict module boundary:** `src/engine/` never imports `src/game/`, `server/`, `src/ui/`, `src/main.ts`, or `pixi.js`; `src/game/sim/` and `server/` stay strictly headless with zero `pixi.js`, UI, renderer, audio, or `src/main.ts` imports (`src/game/sim/` also forbids `server/`), enforced by ESLint and static/side-effect/dynamic `import()` boundary tests.
+- **Strict module boundary:** `src/engine/` never imports `src/game/`, `server/`, `src/ui/`, `src/main.ts`, or `pixi.js`; pure `src/engine/sim/` and `src/game/sim/` also forbid `src/engine/runtime/`, `src/game/net/`, and `src/game/worker.ts`; `src/game/sim/` and `server/` stay strictly headless with zero `pixi.js`, UI, renderer, audio, or `src/main.ts` imports (`src/game/sim/` also forbids `server/`), and client main-thread modules (`src/main.ts`, `src/ui/`, `src/game/render/`, `src/game/audio/`, `src/game/net/`) never import archived headless sim bundles—enforced depth-independently by ESLint and static/side-effect/dynamic `import()` boundary tests.
 - **Deterministic fixed-point simulation:** 20 Hz (`50 ms`) integer Q10 (`1,024` sub-units/tile) SoA buffers with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
 - **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring (`24 bytes/unit`, packing `prevX, prevY, currX, currY, kindAndFlags, hp`) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
 - **Data-driven arena, combat juice & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second `playerCount`-scaled directional wave forecasts and flow-path threat chevrons, priority-budgeted combat FX (kill pops, breach sparks, Core-hit vignette, `"RELAY SEVERED!"` alerts, `trauma^2` camera shake), zero-asset procedural Web Audio synth SFX gated on live forward ticks, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax) with pure Q10 sub-linear co-op scaling (`1.0x` solo identity up to `2.25x` at 8 players under the `8,192` unit cap), a 7-metric "One More Run" scorecard, and exact `0->6000` Snapshot v6 round-trip parity.

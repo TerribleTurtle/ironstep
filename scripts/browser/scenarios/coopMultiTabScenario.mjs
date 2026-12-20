@@ -1,0 +1,515 @@
+import { openExtraTab, pollUntil } from '../cdpHarness.mjs';
+import {
+  assert,
+  capturePng,
+  clickButtonByPrefix,
+  ensurePaused,
+  evalJs,
+  mouseClick,
+  mouseMove,
+  pressKey,
+  readCoopHud,
+  readHud,
+  readHudSafeFrame,
+  readMinVisibleFont,
+  scrubRewindToTick,
+  setMenuPopover,
+  setTimelinePanel,
+  waitForSimReady,
+  waitFrames,
+} from '../pageHelpers.mjs';
+import { countPixelsNearCss, findOpenTerrainPoint, isOpenTerrain } from '../pixels.mjs';
+
+async function pollCoopCondition(predicate, timeoutMs, description, describeFailure = null) {
+  return await pollUntil(predicate, {
+    timeoutMs,
+    intervalMs: 60,
+    description,
+    describeFailure,
+    throwOnTimeout: true,
+  });
+}
+
+export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) {
+  const width = 1280;
+  const height = 720;
+  const dpr = 1;
+  const roomId = `wave52c-${Date.now().toString(36).slice(-6)}`;
+  const failures = [];
+  const check = (cond, msg) => {
+    if (!cond) failures.push(msg);
+  };
+
+  let guestTab = null;
+  let specTab = null;
+
+  try {
+    await hostCdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+    await hostCdp.send('Page.navigate', { url });
+    await waitForSimReady(hostCdp, 0);
+
+    // Select Open layout before creating room so JoinRoomRequest.mapLayoutId is exercised and Core surroundings are open
+    await clickButtonByPrefix(hostCdp, 'Open', '.pf-ready-card');
+    await waitFrames(hostCdp, 4);
+
+    // 1. Host configures Callsign ("Atlas"), Team Size (4 Players), Room ID, tests Copy Invite Link, and joins as Host (Slot #1)
+    await setMenuPopover(hostCdp, true);
+    await evalJs(
+      hostCdp,
+      `(() => {
+        const nameEl = document.getElementById('pf-coop-name-input');
+        const sizeEl = document.getElementById('pf-coop-size-select');
+        const roomEl = document.getElementById('pf-coop-room-input');
+        if (nameEl) {
+          nameEl.value = 'Atlas';
+          nameEl.dispatchEvent(new Event('input', { bubbles: true }));
+          nameEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (sizeEl) {
+          sizeEl.value = '4';
+          sizeEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (roomEl) {
+          roomEl.value = ${JSON.stringify(roomId)};
+          roomEl.dispatchEvent(new Event('input', { bubbles: true }));
+          roomEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await clickButtonByPrefix(hostCdp, 'Copy Invite Link', '#pf-player-menu');
+    await waitFrames(hostCdp, 2);
+    const copyHud = await readCoopHud(hostCdp);
+    check(
+      copyHud.copyStatusVisible &&
+        copyHud.copyStatusRole === 'status' &&
+        copyHud.copyStatusText === 'Invite link copied' &&
+        copyHud.lastCopiedUrl.includes(`room=${roomId}`) &&
+        !copyHud.lastCopiedUrl.includes('spectator=1'),
+      `Expected Copy Invite Link to surface role="status" feedback and ?room=${roomId}, got visible=${copyHud.copyStatusVisible} role="${copyHud.copyStatusRole}" text="${copyHud.copyStatusText}" url="${copyHud.lastCopiedUrl}"`,
+    );
+
+    await clickButtonByPrefix(hostCdp, 'Join Co-op', '#pf-player-menu');
+    await pollCoopCondition(
+      async () => {
+        const h = await readCoopHud(hostCdp);
+        return h.rosterVisible && h.coopStatusText.includes('#1 host') ? h : null;
+      },
+      8000,
+      'Host Co-op Slot #1 connection',
+    );
+    await setMenuPopover(hostCdp, false);
+    await ensurePaused(hostCdp);
+
+    const hostPausedHud = await pollCoopCondition(
+      async () => {
+        const h = await readCoopHud(hostCdp);
+        return h.matchState === 'paused' && h.stateText === 'Paused by Atlas' ? h : null;
+      },
+      4000,
+      'Host "Paused by Atlas" state pill',
+    );
+    check(
+      hostPausedHud.stateVisible && hostPausedHud.stateText === 'Paused by Atlas',
+      `Expected state pill "Paused by Atlas", got "${hostPausedHud.stateText}"`,
+    );
+
+    // 2. Guest ("Lyra") joins Slot #2 and Spectator joins via ?room=<id>&spectator=1
+    guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
+    await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+    await guestTab.cdp.send('Page.navigate', { url });
+    await waitForSimReady(guestTab.cdp, 0);
+    await setMenuPopover(guestTab.cdp, true);
+    await evalJs(
+      guestTab.cdp,
+      `(() => {
+        const nameEl = document.getElementById('pf-coop-name-input');
+        const roomEl = document.getElementById('pf-coop-room-input');
+        if (nameEl) {
+          nameEl.value = 'Lyra';
+          nameEl.dispatchEvent(new Event('input', { bubbles: true }));
+          nameEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        if (roomEl) {
+          roomEl.value = ${JSON.stringify(roomId)};
+          roomEl.dispatchEvent(new Event('input', { bubbles: true }));
+          roomEl.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await clickButtonByPrefix(guestTab.cdp, 'Join Co-op', '#pf-player-menu');
+
+    specTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
+    await specTab.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+    const sep = url.includes('?') ? '&' : '?';
+    await specTab.cdp.send('Page.navigate', {
+      url: `${url}${sep}room=${encodeURIComponent(roomId)}&spectator=1`,
+    });
+
+    const syncedTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        const ready =
+          h.rosterChips.length === 2 &&
+          h.rosterText.includes('1 watching') &&
+          g.rosterChips.length === 2 &&
+          g.stateText === 'Paused by Atlas' &&
+          s.rosterChips.length === 2 &&
+          s.pauseBtnText === 'Spectating';
+        return ready ? { h, g, s } : null;
+      },
+      10000,
+      'Host + Guest + Spectator roster & pausedBySlot hydration',
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return JSON.stringify({
+          h: { chips: h.rosterChips.length, roster: h.rosterText, status: h.coopStatusText, state: h.stateText, err: h.errText },
+          g: { chips: g.rosterChips.length, roster: g.rosterText, status: g.coopStatusText, state: g.stateText, err: g.errText },
+          s: { chips: s.rosterChips.length, roster: s.rosterText, status: s.coopStatusText, state: s.stateText, pause: s.pauseBtnText, err: s.errText },
+        });
+      },
+    );
+    await setMenuPopover(guestTab.cdp, false);
+
+    check(
+      syncedTabs.h.rosterText.includes('(2/4)') &&
+        syncedTabs.h.rosterText.includes('Atlas') &&
+        syncedTabs.h.rosterText.includes('Host') &&
+        syncedTabs.h.rosterText.includes('Lyra') &&
+        syncedTabs.h.rosterText.includes('+2 open') &&
+        syncedTabs.h.rosterText.includes('1 watching') &&
+        syncedTabs.h.rosterChips[0]?.color.startsWith('#') &&
+        syncedTabs.h.rosterChips[1]?.color.startsWith('#') &&
+        syncedTabs.h.rosterChips[0]?.color !== syncedTabs.h.rosterChips[1]?.color,
+      `Expected 4-player roster with distinct slot colors, Atlas/Lyra, +2 open & 1 watching, got "${syncedTabs.h.rosterText}" chips=${JSON.stringify(syncedTabs.h.rosterChips)}`,
+    );
+    check(
+      syncedTabs.s.pauseBtnText === 'Spectating' &&
+        syncedTabs.s.pauseBtnDisabled &&
+        syncedTabs.s.allBuildDisabled &&
+        syncedTabs.s.stateText === 'Paused by Atlas',
+      `Expected read-only Spectator HUD ("Spectating" disabled pause, disabled hotbar, "Paused by Atlas"), got pause="${syncedTabs.s.pauseBtnText}" disabled=${syncedTabs.s.pauseBtnDisabled} buildDisabled=${syncedTabs.s.allBuildDisabled} state="${syncedTabs.s.stateText}"`,
+    );
+
+    // Check role-aware reset gating on Guest & Spectator + >=12px font legibility on roster
+    await setMenuPopover(guestTab.cdp, true);
+    await setMenuPopover(specTab.cdp, true);
+    const [hostFont, guestMenuHud, specMenuHud] = await Promise.all([
+      readMinVisibleFont(hostCdp),
+      readCoopHud(guestTab.cdp),
+      readCoopHud(specTab.cdp),
+    ]);
+    check(
+      hostFont.minVisibleFontPx >= 11.99,
+      `Expected Co-op roster HUD min visible font >= 12px, got ${hostFont.minVisibleFontPx}px (${hostFont.minVisibleFontSample})`,
+    );
+    check(
+      guestMenuHud.menuResetDisabled && specMenuHud.menuResetDisabled,
+      `Expected Guest & Spectator Menu Retry/New Seed disabled (no silent kick to Solo), got guest=${guestMenuHud.menuResetDisabled} spec=${specMenuHud.menuResetDisabled}`,
+    );
+    await setMenuPopover(guestTab.cdp, false);
+    await setMenuPopover(specTab.cdp, false);
+
+    // Spectator canvas keyboard hotkeys (1-8 / X / Space) must remain blocked (no build ghost or rejection badge)
+    await pressKey(specTab.cdp, '3', 'Digit3', 51);
+    await pressKey(specTab.cdp, 'x', 'KeyX', 88);
+    const specFrame = await readHudSafeFrame(specTab.cdp, width, height, 80);
+    await mouseClick(specTab.cdp, specFrame.coreX, specFrame.coreY, 'left');
+    await waitFrames(specTab.cdp, 3);
+    const specAfterKeyHud = await readHud(specTab.cdp);
+    check(
+      specAfterKeyHud.pressedHotbarCount === 0 &&
+        !specAfterKeyHud.placementBadgeVisible,
+      `Expected Spectator canvas hotkeys to stay read-only without arming tools or pulsing badges (pressed=${specAfterKeyHud.pressedHotbarCount}, badgeVis=${specAfterKeyHud.placementBadgeVisible}, text="${specAfterKeyHud.placementBadgeText}")`,
+    );
+
+    // 3. Live paused blueprint sync, soft-reserved credits, Guest hover inspection ("Planned by Atlas"),
+    //    teammate hover cursor relay, and 0%-burn right-click cancel-on-undo
+    const safeFrame = await readHudSafeFrame(hostCdp, width, height, 80);
+    const hostBasePng = await capturePng(hostCdp);
+    const tilePx = safeFrame.tileCssPx;
+    const bpPt = findOpenTerrainPoint(hostBasePng, width, height, [
+      { x: Math.round(safeFrame.coreX + 4 * tilePx), y: safeFrame.coreY },
+      { x: Math.round(safeFrame.coreX - 4 * tilePx), y: safeFrame.coreY },
+      { x: safeFrame.coreX, y: Math.round(safeFrame.coreY + 4 * tilePx) },
+      { x: safeFrame.coreX, y: Math.round(safeFrame.coreY - 4 * tilePx) },
+    ]);
+    assert(bpPt !== null, 'Could not locate open tile near Core for Co-op paused blueprint test');
+
+    const guestBeforeBpPng = await capturePng(guestTab.cdp);
+    const openBeforeOnGuest = countPixelsNearCss(
+      guestBeforeBpPng,
+      bpPt.x,
+      bpPt.y,
+      width,
+      height,
+      6,
+      isOpenTerrain,
+    );
+
+    await clickButtonByPrefix(hostCdp, '2: Relay Pylon');
+    await mouseClick(hostCdp, bpPt.x, bpPt.y, 'left');
+    // Move Host cursor to an opposite tile to exercise ephemeral WS_C2S_CURSOR -> WS_S2C_PEER_CURSOR relay
+    await mouseMove(
+      hostCdp,
+      Math.round(safeFrame.coreX - 5 * tilePx),
+      Math.round(safeFrame.coreY - 3 * tilePx),
+    );
+
+    const afterBpTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.creditsFull.includes('plan') &&
+          g.creditsFull.includes('plan') &&
+          s.creditsFull.includes('plan')
+          ? { h, g, s }
+          : null;
+      },
+      4000,
+      'Paused blueprint soft-reserved credit broadcast across Host, Guest, and Spectator',
+    );
+    await waitFrames(guestTab.cdp, 4);
+    const guestWithBpPng = await capturePng(guestTab.cdp);
+    const openDuringBpOnGuest = countPixelsNearCss(
+      guestWithBpPng,
+      bpPt.x,
+      bpPt.y,
+      width,
+      height,
+      6,
+      isOpenTerrain,
+    );
+    check(
+      afterBpTabs.g.creditsFull.includes('plan ·') &&
+        afterBpTabs.g.creditsFull.includes('left)') &&
+        openDuringBpOnGuest.matches < openBeforeOnGuest.matches - 8,
+      `Expected Guest to render paused Relay Pylon blueprint silhouette & soft-reserved credits, credits="${afterBpTabs.g.creditsFull}" openPxBefore=${openBeforeOnGuest.matches} openPxDuring=${openDuringBpOnGuest.matches}`,
+    );
+
+    // Hover the paused blueprint on Guest -> Hover Inspector identifies "Relay Pylon" & "Planned by Atlas"
+    await mouseMove(guestTab.cdp, bpPt.x, bpPt.y);
+    await waitFrames(guestTab.cdp, 4);
+    const guestInspectBp = await readCoopHud(guestTab.cdp);
+    check(
+      guestInspectBp.inspectorVisible &&
+        guestInspectBp.inspectorTitle === 'Relay Pylon' &&
+        guestInspectBp.inspectorBadge === 'PLANNED · PAUSED' &&
+        guestInspectBp.inspectorText.includes('Planned by Atlas'),
+      `Expected Guest hover inspector on paused blueprint to show "Relay Pylon" / "PLANNED · PAUSED" / "Planned by Atlas", got vis=${guestInspectBp.inspectorVisible} title="${guestInspectBp.inspectorTitle}" badge="${guestInspectBp.inspectorBadge}" text="${guestInspectBp.inspectorText}"`,
+    );
+
+    // Host right-clicks the same paused tile -> cancels queued blueprint across all tabs with 0% credit burn
+    await mouseClick(hostCdp, bpPt.x, bpPt.y, 'right');
+    const afterUndoTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return !h.creditsFull.includes('plan') &&
+          !g.creditsFull.includes('plan') &&
+          !s.creditsFull.includes('plan') &&
+          g.credits === 500
+          ? { h, g, s }
+          : null;
+      },
+      4000,
+      '0%-burn paused blueprint cancel-on-undo across all tabs',
+    );
+    check(
+      afterUndoTabs.h.credits === 500 &&
+        afterUndoTabs.g.credits === 500 &&
+        afterUndoTabs.s.credits === 500,
+      `Expected 0%-burn paused cancel-on-undo to keep team credits at 500, got h=${afterUndoTabs.h.credits} g=${afterUndoTabs.g.credits} s=${afterUndoTabs.s.credits}`,
+    );
+
+    // 4. Unpause briefly, propose rewind from Guest -> verify named banner + Cancel Rewind + Majority Approve landing PAUSED on Branch #1
+    await clickButtonByPrefix(hostCdp, 'Play');
+    await pollCoopCondition(
+      async () => {
+        const g = await readCoopHud(guestTab.cdp);
+        return !g.timelinePillText.includes('0:00') ? g : null;
+      },
+      5000,
+      'Co-op match clock advancing past 0:00s (tick >= 20)',
+    );
+    await clickButtonByPrefix(hostCdp, 'Pause');
+    await pollCoopCondition(
+      async () => ((await readCoopHud(guestTab.cdp)).matchState === 'paused' ? true : null),
+      4000,
+      'Paused state before rewind proposal',
+    );
+
+    await setTimelinePanel(guestTab.cdp, true);
+    const scrubGuestToZeroAndPropose = async () => {
+      await scrubRewindToTick(guestTab.cdp, 0);
+      await waitFrames(guestTab.cdp, 2);
+      await clickButtonByPrefix(guestTab.cdp, 'Branch Here', '#pf-timeline-panel');
+    };
+
+    await scrubGuestToZeroAndPropose();
+    const proposalTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.rewindVisible && g.rewindVisible && s.rewindVisible ? { h, g, s } : null;
+      },
+      4000,
+      'Rewind proposal banner across Host, Guest, and Spectator',
+    );
+    check(
+      proposalTabs.h.rewindText.includes('Lyra requested rewind to 0:00') &&
+        proposalTabs.h.rewindText.includes('1/2 votes') &&
+        proposalTabs.h.rewindText.includes('lands paused') &&
+        proposalTabs.h.rewindButtons.some((b) => b.text === 'Approve Rewind') &&
+        proposalTabs.h.rewindButtons.some((b) => b.text === 'Decline') &&
+        proposalTabs.g.rewindButtons.some((b) => b.text === 'Cancel Rewind') &&
+        proposalTabs.s.rewindButtons.length === 0,
+      `Expected named rewind banner (Host: Approve/Decline, Guest: Cancel Rewind, Spectator: 0 vote buttons), got text="${proposalTabs.h.rewindText}" hostBtns=${JSON.stringify(proposalTabs.h.rewindButtons)} guestBtns=${JSON.stringify(proposalTabs.g.rewindButtons)} specBtns=${JSON.stringify(proposalTabs.s.rewindButtons)}`,
+    );
+
+    // Guest cancels own proposal -> clears banner across all tabs
+    await clickButtonByPrefix(guestTab.cdp, 'Cancel Rewind', '.pf-coop-rewind-bar');
+    await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return !h.rewindVisible && !g.rewindVisible && !s.rewindVisible ? true : null;
+      },
+      4000,
+      'Cancelled rewind banner clearing across all tabs',
+    );
+
+    // Guest re-proposes rewind to 0:00 -> Host clicks Approve Rewind -> lands PAUSED on Branch #1 at 0:00
+    await scrubGuestToZeroAndPropose();
+    await pollCoopCondition(
+      async () => ((await readCoopHud(hostCdp)).rewindVisible ? true : null),
+      4000,
+      'Re-proposed rewind banner on Host',
+    );
+    await clickButtonByPrefix(hostCdp, 'Approve Rewind', '.pf-coop-rewind-bar');
+    const rewoundTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.timelinePillText.includes('0:00 · Branch #1') &&
+          g.timelinePillText.includes('0:00 · Branch #1') &&
+          s.timelinePillText.includes('0:00 · Branch #1') &&
+          h.matchState === 'paused'
+          ? { h, g, s }
+          : null;
+      },
+      5000,
+      'Majority rewind commit to 0:00 · Branch #1 (paused)',
+    );
+    check(
+      rewoundTabs.h.matchState === 'paused' &&
+        rewoundTabs.g.matchState === 'paused' &&
+        !rewoundTabs.h.rewindVisible,
+      `Expected rewind commit to land paused on Branch #1 and clear rewind bar, got hState="${rewoundTabs.h.matchState}" gState="${rewoundTabs.g.matchState}"`,
+    );
+    await setTimelinePanel(guestTab.cdp, false);
+
+    // 5. Guest tab closes -> named Safe-Spot disconnect banner + Offline roster chip -> Host clicks Dismiss -> Host Reset (New Seed) keeps Co-op Room & Spectator intact on Branch #2
+    await guestTab.close();
+    guestTab = null;
+
+    const safeSpotHost = await pollCoopCondition(
+      async () => {
+        const h = await readCoopHud(hostCdp);
+        return h.alertVisible && h.alertTone === 'warn' ? h : null;
+      },
+      5000,
+      'Named disconnect Safe-Spot banner on Host',
+    );
+    const lyraChipAfterClose = safeSpotHost.rosterChips.find((c) => c.text.includes('Lyra'));
+    check(
+      safeSpotHost.alertText.includes('Lyra disconnected at') &&
+        safeSpotHost.alertText.includes('Safe-Spot') &&
+        safeSpotHost.alertButtons.includes('Dismiss') &&
+        lyraChipAfterClose?.connected === 'false' &&
+        lyraChipAfterClose?.text.includes('Offline'),
+      `Expected named Safe-Spot banner with Dismiss & Offline roster chip for Lyra, got alert="${safeSpotHost.alertText}" btns=${JSON.stringify(safeSpotHost.alertButtons)} chip=${JSON.stringify(lyraChipAfterClose)}`,
+    );
+
+    await clickButtonByPrefix(hostCdp, 'Dismiss', '.pf-coop-alert-bar');
+    await pollCoopCondition(
+      async () => (!(await readCoopHud(hostCdp)).alertVisible ? true : null),
+      4000,
+      'Safe-Spot banner dismissal on Host',
+    );
+
+    // Host clicks New Seed inside Menu -> atomic WS_C2S_HOST_RESET / WS_S2C_ROOM_RESET (Branch #2, 0:00, paused, still in Co-op!)
+    await setMenuPopover(hostCdp, true);
+    await clickButtonByPrefix(hostCdp, 'New Seed', '#pf-player-menu');
+    const resetTabs = await pollCoopCondition(
+      async () => {
+        const [h, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return h.timelinePillText.includes('0:00 · Branch #2') &&
+          s.timelinePillText.includes('0:00 · Branch #2') &&
+          h.rosterVisible &&
+          s.rosterVisible
+          ? { h, s }
+          : null;
+      },
+      5000,
+      'Atomic Host Reset to Branch #2 across Host and Spectator',
+    );
+    check(
+      resetTabs.h.matchState === 'paused' &&
+        resetTabs.h.errText === '' &&
+        resetTabs.s.errText === '' &&
+        resetTabs.s.pauseBtnText === 'Spectating',
+      `Expected Host Reset to keep Host & Spectator connected in Co-op on Branch #2 paused without errors, got hState="${resetTabs.h.matchState}" hErr="${resetTabs.h.errText}" sErr="${resetTabs.s.errText}" sPause="${resetTabs.s.pauseBtnText}"`,
+    );
+  } catch (err) {
+    failures.push(err instanceof Error ? err.message : String(err));
+  } finally {
+    await guestTab?.close();
+    await specTab?.close();
+  }
+
+  return {
+    name: 'Multi-Tab Co-op Room Sizing (4P), Spectator, Paused Blueprints, Rewind/Safe-Spot & Host Reset',
+    failures,
+  };
+}

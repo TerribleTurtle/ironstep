@@ -23,6 +23,44 @@ const SIM_FORBIDDEN_MATH_PROPS = [
   message: 'Deterministic sim modules must use src/engine/sim/fixed.ts or seeded PRNG instead of floating-point Math helpers.',
 }));
 
+const ENGINE_RESTRICTED_IMPORT_PATTERNS = [
+  {
+    regex: '(?:^|/)game(?:/|$)',
+    message: 'src/engine/ must never import from src/game/.',
+  },
+  {
+    regex: '(?:^|/)ui(?:/|$)',
+    message: 'src/engine/ must never import from src/ui/.',
+  },
+  {
+    regex: '(?:^|/)main(?:\\.[^/]+)?$',
+    message: 'src/engine/ must never import src/main.ts.',
+  },
+  {
+    regex: '(?:^|/)server(?:/|$)',
+    message: 'src/engine/ must never import from server/.',
+  },
+  {
+    group: ['pixi.js', 'pixi.js/**'],
+    message: 'src/engine/ must remain renderer-agnostic and never import pixi.js.',
+  },
+];
+
+const PURE_SIM_RUNTIME_RESTRICTED_PATTERNS = [
+  {
+    regex: '(?:^|/)runtime(?:/|$)',
+    message: 'Pure sim modules must never import runtime/Worker plumbing from src/engine/runtime/.',
+  },
+  {
+    regex: '(?:^|/)net(?:/|$)',
+    message: 'Pure sim modules must never import networking modules from src/game/net/.',
+  },
+  {
+    regex: '(?:^|/)worker(?:\\.[^/]+)?$',
+    message: 'Pure sim modules must never import the Worker entrypoint src/game/worker.ts.',
+  },
+];
+
 export default tseslint.config(
   {
     ignores: [
@@ -72,42 +110,21 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
+          patterns: [...ENGINE_RESTRICTED_IMPORT_PATTERNS],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/engine/sim/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
           patterns: [
-            {
-              group: ['../game', '../game/**', '../../game', '../../game/**', '**/game/**'],
-              message: 'src/engine/ must never import from src/game/.',
-            },
-            {
-              group: ['../ui', '../ui/**', '../../ui', '../../ui/**', '**/ui/**'],
-              message: 'src/engine/ must never import from src/ui/.',
-            },
-            {
-              group: [
-                '../main',
-                '../main.*',
-                '../../main',
-                '../../main.*',
-                '../../../main',
-                '../../../main.*',
-                '**/src/main',
-                '**/src/main.*',
-              ],
-              message: 'src/engine/ must never import src/main.ts.',
-            },
-            {
-              group: [
-                '../../server',
-                '../../server/**',
-                '../../../server',
-                '../../../server/**',
-                '**/server/**',
-              ],
-              message: 'src/engine/ must never import from server/.',
-            },
-            {
-              group: ['pixi.js', 'pixi.js/**'],
-              message: 'src/engine/ must remain renderer-agnostic and never import pixi.js.',
-            },
+            ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
+            ...PURE_SIM_RUNTIME_RESTRICTED_PATTERNS,
           ],
         },
       ],
@@ -122,32 +139,39 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: [
-                'pixi.js',
-                'pixi.js/**',
-                '../render',
-                '../render/**',
-                '**/game/render/**',
-                '../audio',
-                '../audio/**',
-                '**/game/audio/**',
-                '../../ui',
-                '../../ui/**',
-                '**/ui/**',
-                '../../server',
-                '../../server/**',
-                '../../../server',
-                '../../../server/**',
-                '**/server/**',
-                '../../main',
-                '../../main.*',
-                '../../../main',
-                '../../../main.*',
-                '**/src/main',
-                '**/src/main.*',
-              ],
+              group: ['pixi.js', 'pixi.js/**'],
               message:
                 'src/game/sim/ must stay headless and pure (never import pixi.js, render, audio, ui, main, or server modules).',
+            },
+            {
+              regex: '(?:^|/)(?:render|audio|ui|server)(?:/|$)|(?:^|/)main(?:\\.[^/]+)?$',
+              message:
+                'src/game/sim/ must stay headless and pure (never import pixi.js, render, audio, ui, main, or server modules).',
+            },
+            ...PURE_SIM_RUNTIME_RESTRICTED_PATTERNS,
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: [
+      'src/main.ts',
+      'src/ui/**/*.ts',
+      'src/game/render/**/*.ts',
+      'src/game/audio/**/*.ts',
+      'src/game/net/**/*.ts',
+    ],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              regex: '(?:^|/)archiveEntry(?:\\.[^/]+)?$',
+              message:
+                'Client main-thread UI, renderer, audio, and net modules must never import archived headless sim entrypoints.',
             },
           ],
         },
@@ -204,17 +228,12 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: [
-                'pixi.js',
-                'pixi.js/**',
-                '**/game/render/**',
-                '**/game/audio/**',
-                '**/ui/**',
-                '../src/main',
-                '../src/main.*',
-                '**/src/main',
-                '**/src/main.*',
-              ],
+              group: ['pixi.js', 'pixi.js/**'],
+              message:
+                'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
+            },
+            {
+              regex: '(?:^|/)(?:game/render|game/audio|ui)(?:/|$)|(?:^|/)main(?:\\.[^/]+)?$',
               message:
                 'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
             },

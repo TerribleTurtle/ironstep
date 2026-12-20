@@ -13,14 +13,16 @@ import {
 const SRC_ROOT = resolve(import.meta.dirname, '..');
 const REPO_ROOT = resolve(SRC_ROOT, '..');
 const ENGINE_ROOT = join(SRC_ROOT, 'engine');
+const ENGINE_SIM_ROOT = join(ENGINE_ROOT, 'sim');
 const GAME_SIM_ROOT = join(SRC_ROOT, 'game', 'sim');
 const SERVER_ROOT = join(REPO_ROOT, 'server');
-const SIM_DIRS = [join(SRC_ROOT, 'engine', 'sim'), GAME_SIM_ROOT];
+const SIM_DIRS = [ENGINE_SIM_ROOT, GAME_SIM_ROOT];
 const CLIENT_UI_FILES = [
   join(SRC_ROOT, 'main.ts'),
   ...collectProductionTsFiles(join(SRC_ROOT, 'ui')),
   ...collectProductionTsFiles(join(SRC_ROOT, 'game', 'render')),
   ...collectProductionTsFiles(join(SRC_ROOT, 'game', 'audio')),
+  ...collectProductionTsFiles(join(SRC_ROOT, 'game', 'net')),
 ];
 
 function collectProductionTsFiles(dir: string): string[] {
@@ -74,12 +76,41 @@ function matchesPrefix(target: string, prefix: string): boolean {
 }
 
 function isMainEntryTarget(target: string): boolean {
-  return target === 'src/main' || target === 'src/main.ts';
+  return target === 'src/main' || /^src\/main\.[^/]+$/.test(target);
+}
+
+function isWorkerEntryTarget(target: string): boolean {
+  return target === 'src/game/worker' || /^src\/game\/worker\.[^/]+$/.test(target);
 }
 
 function isPixiTarget(spec: string, target: string): boolean {
   return matchesPrefix(spec, 'pixi.js') || matchesPrefix(target, 'pixi.js');
 }
+
+function isForbiddenForEngine(spec: string, target: string): boolean {
+  return (
+    isPixiTarget(spec, target) ||
+    matchesPrefix(target, 'src/game') ||
+    matchesPrefix(target, 'server') ||
+    matchesPrefix(target, 'src/ui') ||
+    isMainEntryTarget(target)
+  );
+}
+
+function isForbiddenForPureSim(spec: string, target: string): boolean {
+  return (
+    matchesPrefix(target, 'src/engine/runtime') ||
+    matchesPrefix(target, 'src/game/net') ||
+    isWorkerEntryTarget(target) ||
+    isPixiTarget(spec, target) ||
+    matchesPrefix(target, 'src/ui') ||
+    matchesPrefix(target, 'src/game/render') ||
+    matchesPrefix(target, 'src/game/audio') ||
+    matchesPrefix(target, 'server') ||
+    isMainEntryTarget(target)
+  );
+}
+
 const FORBIDDEN_SIM_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
   { label: 'Math.random', re: /\bMath\.random\b/ },
   { label: 'Math.sin/cos/tan/atan2/pow/sqrt', re: /\bMath\.(?:sin|cos|tan|asin|acos|atan|atan2|pow|exp|log|log2|log10|sqrt)\b/ },
@@ -121,6 +152,53 @@ describe('engine/game architecture boundary & sim purity', () => {
     ]);
   });
 
+  it('normalizes and flags nested boundary escapes across engine, pure sim, and main.ts', () => {
+    const nestedGameSimFile = join(GAME_SIM_ROOT, 'sub', 'deep', 'nested.ts');
+    const nestedEngineSimFile = join(ENGINE_SIM_ROOT, 'sub', 'nested.ts');
+
+    const gameSimForbiddenSpecs = [
+      '../../../render/theme.ts',
+      '../../../audio/soundEngine.ts',
+      '../../../../main.ts',
+      '../../../../main',
+      '../../../../engine/runtime/workerRuntime.ts',
+      '../../../net/protocol.ts',
+      '../../../worker.ts',
+      '../../../worker',
+      '../../../../ui/DevHud.ts',
+      '../../../../../server/roomDO.ts',
+      'pixi.js',
+    ];
+    for (const spec of gameSimForbiddenSpecs) {
+      const target = normalizeSpecifierTarget(nestedGameSimFile, spec);
+      expect(isForbiddenForPureSim(spec, target), `expected ${spec} (-> ${target}) forbidden`).toBe(
+        true,
+      );
+    }
+
+    const engineSimForbiddenSpecs = [
+      '../../runtime/workerHost.ts',
+      '../../../main.ts',
+      '../../../game/sim/config.ts',
+      '../../../../server/roomDO.ts',
+    ];
+    for (const spec of engineSimForbiddenSpecs) {
+      const target = normalizeSpecifierTarget(nestedEngineSimFile, spec);
+      expect(
+        isForbiddenForEngine(spec, target) || isForbiddenForPureSim(spec, target),
+        `expected ${spec} (-> ${target}) forbidden`,
+      ).toBe(true);
+    }
+
+    const allowedGameSimTarget = normalizeSpecifierTarget(
+      nestedGameSimFile,
+      '../../../../engine/sim/fixed.ts',
+    );
+    expect(isForbiddenForPureSim('../../../../engine/sim/fixed.ts', allowedGameSimTarget)).toBe(
+      false,
+    );
+  });
+
   it('forbids src/engine/** from importing src/game/**, server/**, src/ui/**, src/main.ts, or pixi.js', () => {
     const engineFiles = collectProductionTsFiles(ENGINE_ROOT);
     expect(engineFiles.length).toBeGreaterThan(0);
@@ -130,13 +208,7 @@ describe('engine/game architecture boundary & sim purity', () => {
       const content = readFileSync(file, 'utf8');
       for (const spec of extractImportSpecifiers(content)) {
         const target = normalizeSpecifierTarget(file, spec);
-        if (
-          isPixiTarget(spec, target) ||
-          matchesPrefix(target, 'src/game') ||
-          matchesPrefix(target, 'server') ||
-          matchesPrefix(target, 'src/ui') ||
-          isMainEntryTarget(target)
-        ) {
+        if (isForbiddenForEngine(spec, target)) {
           violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
         }
       }
@@ -145,23 +217,18 @@ describe('engine/game architecture boundary & sim purity', () => {
     expect(violations).toEqual([]);
   });
 
-  it('forbids src/game/sim/** from importing pixi.js, src/ui/**, src/game/render/**, src/game/audio/**, server/**, or src/main.ts', () => {
+  it('forbids pure sim/** (src/engine/sim/** and src/game/sim/**) from importing runtime, net, worker.ts, pixi.js, ui, render, audio, server, or main.ts', () => {
+    const engineSimFiles = collectProductionTsFiles(ENGINE_SIM_ROOT);
     const gameSimFiles = collectProductionTsFiles(GAME_SIM_ROOT);
+    expect(engineSimFiles.length).toBeGreaterThan(0);
     expect(gameSimFiles.length).toBeGreaterThan(0);
 
     const violations: string[] = [];
-    for (const file of gameSimFiles) {
+    for (const file of [...engineSimFiles, ...gameSimFiles]) {
       const content = readFileSync(file, 'utf8');
       for (const spec of extractImportSpecifiers(content)) {
         const target = normalizeSpecifierTarget(file, spec);
-        if (
-          isPixiTarget(spec, target) ||
-          matchesPrefix(target, 'src/ui') ||
-          matchesPrefix(target, 'src/game/render') ||
-          matchesPrefix(target, 'src/game/audio') ||
-          matchesPrefix(target, 'server') ||
-          isMainEntryTarget(target)
-        ) {
+        if (isForbiddenForPureSim(spec, target)) {
           violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
         }
       }
@@ -211,8 +278,13 @@ describe('engine/game architecture boundary & sim purity', () => {
     expect(violations).toEqual([]);
   });
 
-  it('forbids main-thread UI, renderer, and audio modules from loading archived headless sim bundles', () => {
+  it('forbids main-thread UI, renderer, audio, and net modules from loading archived headless sim bundles', () => {
     expect(CLIENT_UI_FILES.length).toBeGreaterThan(0);
+    expect(
+      CLIENT_UI_FILES.some((f) =>
+        relative(REPO_ROOT, f).replace(/\\/g, '/').startsWith('src/game/net/'),
+      ),
+    ).toBe(true);
 
     const forbiddenArchiveRefs: readonly { readonly label: string; readonly re: RegExp }[] = [
       { label: 'archiveEntry import', re: /\barchiveEntry\b/ },
