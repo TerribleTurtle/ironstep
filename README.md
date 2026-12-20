@@ -16,15 +16,15 @@ Open the local Vite URL in your browser to tune map setup (`Seed`, **Randomize**
 ```bash
 npm run verify        # strict tsc (client + server), eslint boundary/purity rules, Vitest unit + workerd DO suites, Vite build
 npm run build:sim     # standalone pure headless dist/sim/v<semver>.js ES archive bundle (--freeze for write-once release checks)
-npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, 128x128/192x192 maps, and multi-window co-op
+npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, 128x128/192x192 maps, multi-window co-op, and 844x390 @3x landscape mobile touch
 npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle
 ```
 
 ## Controls
 
-- **Pan camera:** `W A S D` (always pans), Arrow keys (when canvas is not focused), Middle-mouse drag, or `Shift` + Left-drag
+- **Pan camera:** `W A S D` (always pans), Arrow keys (when canvas is not focused), Middle-mouse drag, `Shift` + Left-drag, or 1-finger touch drag in **Pan / Inspect** mode
 - **Keyboard canvas reticle:** `Tab` to focus the arena canvas (`role="application"`), `Arrow` keys step the tile reticle without panning (suppressing stale pointer hover until real mouse motion and announcing inspected tiles via `aria-live="polite"`), `Enter` places the selected structure, and `Delete` / `Backspace` erases
-- **Zoom:** Mouse wheel, trackpad pinch, or two-finger touch pinch
+- **Zoom & touch controls:** Mouse wheel, trackpad pinch, or two-finger touch pinch (with `10 px` tap-slop and pinch-grace deferral so finger-1 never accidentally builds before pinch); on landscape phones (`<= 500 px` height), a compact single-row top rail, horizontally scrollable `44 px` Build Deck with touch cost/role spec cue, scrollable `100dvh` dialogs, dismissible portrait rotate nudge, `visualViewport`/`orientationchange` refit, and solo background-tab (`visibilitychange`) auto-pause keep mobile play responsive
 - **Select & place buildings (`1–8`):** Left-click or Left-drag continuous placement
   - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+5/s` basic ore, `+8/s` rich ore)
   - `4` Pulse · `5` Gatling · `6` Mortar (AoE splash) · `7` Laser (armor-piercing) · `8` Arc (chain slow)
@@ -77,29 +77,35 @@ src/
 │   │               # pure tile/building inspect.ts, and Snapshot v6
 │   ├── render/     # PixiJS v8 renderer (HUD-safe computeSafeFitCamera & zoom-preserving
 │   │               # computeSafeCenterCamera, dynamic symmetric 80/128/192 texture resize,
-│   │               # static basalt backdrop, edge-only cliff bevels, vector Core HP rim bar,
-│   │               # 3 pre-allocated ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX
-│   │               # themes, pulsing portals, opening North-lane preview, starter-ore rings, threat
-│   │               # chevrons, neutral inspect cursor, focusable keyboard canvas reticle with
-│   │               # spectator & modal dialog hotkey guards, effectiveCredits hover previews,
-│   │               # slot-outlined paused blueprint ghosts, teammate cursors, placement flashes,
-│   │               # FX ring pool, trauma^2 shake)
+│   │               # visualViewport/orientationchange refit, static basalt backdrop, edge-only
+│   │               # cliff bevels, vector Core HP rim bar, 3 pre-allocated ParticleContainers
+│   │               # sharing 1 atlas, exhaustive TILE/BUILDING/FX themes, pulsing portals,
+│   │               # opening North-lane preview, starter-ore rings, threat chevrons, neutral
+│   │               # inspect cursor, 10 px touch tap-slop & 0-build pinch-grace reducer,
+│   │               # 1-finger Inspect pan & touch-pinned tile inspection, focusable keyboard
+│   │               # canvas reticle with spectator & modal dialog hotkey guards, effectiveCredits
+│   │               # hover previews, slot-outlined paused blueprint ghosts, teammate cursors,
+│   │               # placement flashes, FX ring pool, trauma^2 shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
 │   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, playerCount-scaled wave
 │                   # forecasts, soft-reserved plan credits, GRID Ready, T-10s urgency pulse,
-│                   # live COMBAT / "Paused by <Name>" pill, 1440p fluid scale & 1680px rail
-│                   # alignment), centered Sector Ready setup card (Seed/Randomize/Size/Canyon-Open), subrail co-op roster + slim expandable
-│                   # linear Timeline pill (scrubber, bookmarks, Safe-Spot pins, pause-on-rewind,
-│                   # .swmr export/import), live Player Menu popover (Callsign/Team Size/Spectator/
-│                   # Copy Invite Link/role-gated resets), named rewind & Safe-Spot dismiss bars,
-│                   # color-accented INFRA/TURRETS/TOOLS Build Deck + anchored hover/focus spec
-│                   # cards + ARIA affordability hints, ? Controls popover, docked hover & aria-live
+│                   # live COMBAT / "Paused by <Name>" pill, 1440p fluid scale, 1680px rail
+│                   # alignment & short-landscape compact mobile mode), dismissible portrait
+│                   # rotate nudge, centered Sector Ready setup card (Seed/Randomize/Size/Canyon-Open),
+│                   # subrail co-op roster + slim expandable linear Timeline pill (scrubber,
+│                   # bookmarks, Safe-Spot pins, pause-on-rewind, .swmr export/import), live
+│                   # Player Menu popover (Callsign/Team Size/Spectator/Copy Invite Link/role-gated
+│                   # resets), named rewind & Safe-Spot dismiss bars, color-accented
+│                   # INFRA/TURRETS/TOOLS Build Deck (44 px coarse pan-x scroll, touch role/cost
+│                   # spec cue, Pan / Inspect toggle, anchored hover/focus spec cards & ARIA
+│                   # affordability hints), ? Controls popover, docked hover & aria-live
 │                   # tile/blueprint inspector, non-colliding 2-column Field Guide, collapsible Dev
-│                   # drawer, and 7-metric scorecard
-└── main.ts         # App lifecycle (init-failure cleanup & Escape isolation), solo paused blueprints,
-                    # RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
+│                   # drawer, and scrollable 100dvh 7-metric scorecard
+└── main.ts         # App lifecycle (init-failure cleanup, Escape isolation, visualViewport /
+                    # orientationchange inset sync, solo visibilitychange auto-pause), solo paused
+                    # blueprints, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
 ### Core Guarantees
@@ -139,4 +145,5 @@ src/
   - [x] Co-op relay & lockstep hardening: atomic `65,520 B` cumulative command budget & map/building ingress bounds, `transactionSync` tick closes, `ws.serializeAttachment(null)` supersede/close hygiene, indexed/capped `room_spectators` & all-opcode spectator guards, `(branchId, tick)`-tagged Worker hash verification, and epoch-safe client reconnects (Wave 5.2c.1a)
   - [x] UI, input & browser-gate polish: spectator & open `<dialog>` canvas hotkey guards, solo `READY`/`PAUSED` blueprints with `0%`-burn cancel & config-aware `effectiveCredits` previews, `Escape` propagation isolation, `mountApp()` init-failure cleanup, safe pointer capture & replay-import error handling, and hardened CDP assertions (Wave 5.2c.1b)
   - [x] Deterministic co-op team wave scaling (`1..8` Q10 sub-linear table, `1.0x` solo identity, `<= 2.25x` 8P cap shared by `stepWaveDirector` & HUD forecasts, archived `v0.2.0` parity) and closed import-boundary guards (`src/engine/`, `src/game/sim/`, headless `server/`, and dynamic `import()` scanning) (Wave 5.2d)
-  - [ ] Landscape mobile compact HUD & touch controls, and Cloudflare production deploy prep & `v0.2.0` R2 archive freeze (Waves 5.2m–5.2e)
+  - [x] Landscape mobile compact HUD (`max-height: 500px`), coarse `pan-x` 44 px Build Deck with touch spec cue & `Pan / Inspect` toggle, `100dvh` scrollable dialogs, dismissible portrait rotate nudge, `10 px` tap-slop & 0-build pinch-grace deferral, 1-finger Inspect pan & touch-pinned inspection, `visualViewport`/`orientationchange` refit, solo `visibilitychange` auto-pause, and `844×390` `@3x` mobile browser gate (Wave 5.2m)
+  - [ ] Cloudflare production deploy prep, bundle split & `v0.2.0` R2 archive freeze (Waves 5.2e.1–5.2e.2)
