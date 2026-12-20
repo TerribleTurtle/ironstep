@@ -27,16 +27,21 @@ import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   PORTAL_FRONT_MASK_NORTH,
+  STANDARD_CONFIG,
   TILE_IDS,
   UNIT_KIND_COUNT,
   UNIT_KIND_IDS,
 } from '../sim/config.ts';
+import { formatShotsPerSec } from '../sim/inspect.ts';
 import {
   TILE_PX,
   allocateFxRingSlot,
+  applyLocalPausedBlueprint,
+  classifyCanvasKeyDown,
   computeCoreHpBarLayout,
   computeOffscreenEdgeArrow,
   computePlacementFlashEnvelope,
+  computeReservedBlueprintCredits,
   computeTeammateCursorAlpha,
   computeTraumaShakeOffset,
   createArchetypeAtlasTextures,
@@ -57,6 +62,7 @@ import {
   CURSOR_THEME,
   FX_THEMES,
   JUICE_THEME,
+  OPENING_PREVIEW_STYLE,
   PLAYER_SLOT_THEMES,
   RENDER_TIMING,
   TELEGRAPH_THEME,
@@ -719,5 +725,199 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     const reducedEnv = computePlacementFlashEnvelope(500, true, 1000, 4);
     expect(reducedEnv?.expandPx).toBe(1.5);
     expect(computePlacementFlashEnvelope(1000, false, 1000, 4)).toBeNull();
+  });
+
+  it('blocks canvas hotkeys behind an open modal dialog and blocks mutating hotkeys in spectator mode', () => {
+    const base = {
+      repeat: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      canvasFocused: true,
+      isEditable: false,
+      isInputBlocked: false,
+      isReadOnly: false,
+      hasBuildingHotkey: false,
+    };
+
+    // Open Victory/Defeat <dialog> blocks ALL canvas hotkeys (including Escape, Space, C, 1-8, X, WASD, Arrows, Enter, Delete)
+    for (const [code, hasBuildingHotkey] of [
+      ['Digit1', true],
+      ['KeyX', false],
+      ['Space', false],
+      ['KeyC', false],
+      ['KeyW', false],
+      ['ArrowRight', false],
+      ['Enter', false],
+      ['Delete', false],
+      ['Backspace', false],
+      ['Escape', false],
+    ] as const) {
+      expect(
+        classifyCanvasKeyDown({
+          ...base,
+          code,
+          hasBuildingHotkey,
+          isInputBlocked: true,
+        }),
+      ).toBe('ignore');
+    }
+
+    // Spectator mode blocks build/erase/pause hotkeys while permitting camera pan, Center (C), Arrow reticle & Escape
+    expect(
+      classifyCanvasKeyDown({
+        ...base,
+        code: 'Digit1',
+        hasBuildingHotkey: true,
+        isReadOnly: true,
+      }),
+    ).toBe('ignore');
+    expect(classifyCanvasKeyDown({ ...base, code: 'KeyX', isReadOnly: true })).toBe('ignore');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Space', isReadOnly: true })).toBe('ignore');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Enter', isReadOnly: true })).toBe('ignore');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Delete', isReadOnly: true })).toBe('ignore');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Backspace', isReadOnly: true })).toBe('ignore');
+    expect(classifyCanvasKeyDown({ ...base, code: 'KeyC', isReadOnly: true })).toBe(
+      'center_camera',
+    );
+    expect(classifyCanvasKeyDown({ ...base, code: 'KeyW', isReadOnly: true })).toBe('pan_key');
+    expect(classifyCanvasKeyDown({ ...base, code: 'ArrowRight', isReadOnly: true })).toBe(
+      'reticle_step',
+    );
+    expect(classifyCanvasKeyDown({ ...base, code: 'Escape', isReadOnly: true })).toBe('cancel');
+
+    // Active player mode resolves every hotkey cleanly
+    expect(
+      classifyCanvasKeyDown({
+        ...base,
+        code: 'Digit2',
+        hasBuildingHotkey: true,
+      }),
+    ).toBe('select_building');
+    expect(classifyCanvasKeyDown({ ...base, code: 'KeyX' })).toBe('select_remove');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Space' })).toBe('toggle_pause');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Enter' })).toBe('reticle_place_or_remove');
+    expect(classifyCanvasKeyDown({ ...base, code: 'Delete' })).toBe('reticle_remove');
+    expect(classifyCanvasKeyDown({ ...base, code: 'KeyW', isEditable: true })).toBe('ignore');
+  });
+
+  it('stages solo paused blueprints with config-aware reserved credits and 0%-burn same-tile cancel', () => {
+    const customConfig = {
+      ...STANDARD_CONFIG,
+      wallBuildCost: 25,
+    };
+
+    // Stage Wall at (42, 40) -> reserves config-overridden wallBuildCost (25)
+    const step1 = applyLocalPausedBlueprint([], {
+      tool: 'place',
+      tileX: 42,
+      tileY: 40,
+      buildingId: BUILDING_WALL,
+      playerId: 1,
+      plannerName: 'You',
+      currentTick: 0,
+      canQueueRemove: false,
+    });
+    expect(step1.changed).toBe(true);
+    expect(step1.blueprints).toHaveLength(1);
+    expect(computeReservedBlueprintCredits(step1.blueprints, STANDARD_CONFIG)).toBe(
+      STANDARD_CONFIG.wallBuildCost,
+    );
+    expect(computeReservedBlueprintCredits(step1.blueprints, customConfig)).toBe(25);
+
+    // Clicking the same tile with the same building is a no-op
+    const stepDup = applyLocalPausedBlueprint(step1.blueprints, {
+      tool: 'place',
+      tileX: 42,
+      tileY: 40,
+      buildingId: BUILDING_WALL,
+      playerId: 1,
+      plannerName: 'You',
+      currentTick: 0,
+      canQueueRemove: false,
+    });
+    expect(stepDup.changed).toBe(false);
+    expect(stepDup.blueprints).toHaveLength(1);
+
+    // Replacing same tile with Pulse Turret updates blueprint & reserved credits
+    const stepReplace = applyLocalPausedBlueprint(step1.blueprints, {
+      tool: 'place',
+      tileX: 42,
+      tileY: 40,
+      buildingId: BUILDING_TURRET_PULSE,
+      playerId: 1,
+      plannerName: 'You',
+      currentTick: 0,
+      canQueueRemove: false,
+    });
+    expect(stepReplace.changed).toBe(true);
+    expect(stepReplace.blueprints).toHaveLength(1);
+    expect(stepReplace.blueprints[0]?.buildingId).toBe(BUILDING_TURRET_PULSE);
+    expect(computeReservedBlueprintCredits(stepReplace.blueprints, STANDARD_CONFIG)).toBeGreaterThan(
+      STANDARD_CONFIG.wallBuildCost,
+    );
+
+    // Right-click / remove on same tile cancels staged build with 0%-burn
+    const stepCancel = applyLocalPausedBlueprint(stepReplace.blueprints, {
+      tool: 'remove',
+      tileX: 42,
+      tileY: 40,
+      buildingId: BUILDING_WALL,
+      playerId: 1,
+      plannerName: 'You',
+      currentTick: 0,
+      canQueueRemove: false,
+    });
+    expect(stepCancel.changed).toBe(true);
+    expect(stepCancel.blueprints).toHaveLength(0);
+    expect(computeReservedBlueprintCredits(stepCancel.blueprints, STANDARD_CONFIG)).toBe(0);
+
+    // Removing an empty tile (canQueueRemove=false) is a no-op; removing a real building stages once
+    const stepEmptyRemove = applyLocalPausedBlueprint([], {
+      tool: 'remove',
+      tileX: 45,
+      tileY: 40,
+      buildingId: BUILDING_WALL,
+      playerId: 1,
+      plannerName: 'You',
+      currentTick: 10,
+      canQueueRemove: false,
+    });
+    expect(stepEmptyRemove.changed).toBe(false);
+    expect(stepEmptyRemove.blueprints).toHaveLength(0);
+
+    const stepRealRemove = applyLocalPausedBlueprint([], {
+      tool: 'remove',
+      tileX: 45,
+      tileY: 40,
+      buildingId: BUILDING_WALL,
+      playerId: 1,
+      plannerName: 'You',
+      currentTick: 10,
+      canQueueRemove: true,
+    });
+    expect(stepRealRemove.changed).toBe(true);
+    expect(stepRealRemove.blueprints).toHaveLength(1);
+    expect(stepRealRemove.blueprints[0]?.tool).toBe('remove');
+    expect(computeReservedBlueprintCredits(stepRealRemove.blueprints, STANDARD_CONFIG)).toBe(0);
+
+    const stepDupRemove = applyLocalPausedBlueprint(stepRealRemove.blueprints, {
+      tool: 'remove',
+      tileX: 45,
+      tileY: 40,
+      buildingId: BUILDING_WALL,
+      playerId: 1,
+      plannerName: 'You',
+      currentTick: 10,
+      canQueueRemove: true,
+    });
+    expect(stepDupRemove.changed).toBe(false);
+    expect(stepDupRemove.blueprints).toHaveLength(1);
+
+    // Shared theme & inspect exports remain canonical
+    expect(OPENING_PREVIEW_STYLE.chevronCountPerPortal).toBeGreaterThan(0);
+    expect(formatShotsPerSec(10)).toBe('2.0/s');
+    expect(formatShotsPerSec(4)).toBe('5.0/s');
+    expect(formatShotsPerSec(0)).toBe('0.0/s');
   });
 });

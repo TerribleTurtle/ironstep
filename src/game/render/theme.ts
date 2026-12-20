@@ -876,6 +876,24 @@ export const CURSOR_THEME = {
   placementFlashMaxExpandPx: 4.0,
 } as const;
 
+export const OPENING_PREVIEW_STYLE = {
+  ringColor: 0xf5b731,
+  ringHighlightColor: 0xfde047,
+  ringMinRadiusPx: 25,
+  ringMaxRadiusPx: 33,
+  pulseSpeedRadPerMs: 0.0024,
+  pathGuideColor: 0xf5b731,
+  pathGuideAlpha: 0.24,
+  pathGuideWidth: 1.4,
+  chevronColor: 0xf5b731,
+  chevronHighlightColor: 0xfef08a,
+  chevronAlpha: 0.62,
+  chevronSizePx: 5.5,
+  chevronStrokeWidth: 1.8,
+  chevronSpeedCyclesPerSec: 0.85,
+  chevronCountPerPortal: 4,
+} as const;
+
 export const TELEGRAPH_THEME = {
   idleRingColor: 0x7c3aed,
   idleInnerColor: 0x8b5cf6,

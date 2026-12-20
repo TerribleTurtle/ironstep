@@ -4,14 +4,17 @@ import { SoundEngine } from './game/audio/soundEngine.ts';
 import { isValidRoomId } from './game/net/protocol.ts';
 import { RoomClient } from './game/net/roomClient.ts';
 import type { TabBroadcastChannel } from './game/net/roomClient.ts';
-import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
+import {
+  PixiSwarmRenderer,
+  applyLocalPausedBlueprint,
+  computeReservedBlueprintCredits,
+} from './game/render/pixiRenderer.ts';
 import type { CanvasToolMode, PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
   decodeSwmrReplay,
   inspectSwmrHeader,
 } from './game/sim/codec.ts';
 import {
-  BUILDING_DEFS,
   MAP_LAYOUT_CANYON,
   MATCH_STATUS_ACTIVE,
   PRESET_STANDARD,
@@ -148,19 +151,6 @@ function buildMixedSpawnCommands(
   return cmds;
 }
 
-function computePausedReservedCredits(
-  blueprints: readonly PendingBlueprint[],
-): number {
-  let total = 0;
-  for (let i = 0; i < blueprints.length; i++) {
-    const bp = blueprints[i];
-    if (bp !== undefined && bp.paused && bp.tool === 'place') {
-      total += BUILDING_DEFS[bp.buildingId].buildCost;
-    }
-  }
-  return total;
-}
-
 function isEditableKeyTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
@@ -219,7 +209,10 @@ interface AppRuntimeHandle {
   dispose(): void;
 }
 
-async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
+async function mountApp(
+  root: HTMLElement,
+  isCancelled?: () => boolean,
+): Promise<AppRuntimeHandle> {
   root.replaceChildren();
 
   const shell = document.createElement('div');
@@ -253,6 +246,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let shakeEnabled = readPersistedShakeEnabled();
   let soloReadyPending = false;
   let pausedByLegend = false;
+  let soloPendingBlueprints: readonly PendingBlueprint[] = [];
   let lastHoveredTileX = -1;
   let lastHoveredTileY = -1;
 
@@ -309,6 +303,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         ) {
           soloReadyPending = false;
           pausedByLegend = false;
+          clearSoloPendingBlueprints();
           host.setPaused(true);
         }
       }
@@ -349,11 +344,30 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         }
         return;
       }
-      if (host.getTelemetry()?.clockMode === 'remote') {
+      const tel = host.getTelemetry();
+      if (tel?.clockMode === 'remote') {
         hudRef?.showError(
           roomClient.getState().lastError ??
             'Co-op disconnected — Rejoin room or Return to Solo.',
         );
+        return;
+      }
+      if (soloReadyPending || tel?.paused === true) {
+        const next = applyLocalPausedBlueprint(soloPendingBlueprints, {
+          tool,
+          tileX,
+          tileY,
+          buildingId,
+          playerId: APP_CONFIG.localPlayerId,
+          plannerName: 'You',
+          currentTick: tel?.tick ?? 0,
+          canQueueRemove: renderer.hasRemovableBuildingAt(tileX, tileY),
+        });
+        if (next.changed) {
+          soloPendingBlueprints = next.blueprints;
+          syncSoloPendingBlueprints();
+          soundEngine.play(tool === 'place' ? 'place' : 'erase');
+        }
         return;
       }
       const cmd =
@@ -412,11 +426,15 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         soundEngine.unlock();
         soloReadyPending = false;
         pausedByLegend = false;
+        flushSoloPendingBlueprints();
         host.setPaused(false);
         return;
       }
       pausedByLegend = false;
       const paused = host.getTelemetry()?.paused ?? false;
+      if (paused) {
+        flushSoloPendingBlueprints();
+      }
       host.setPaused(!paused);
     },
     onPlacementFeedback(feedback) {
@@ -431,8 +449,61 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     onRelaySevered() {
       hudRef?.triggerRelaySeveredAlert();
     },
+    isReadOnly() {
+      return (
+        roomClient.isActiveOrConnecting() &&
+        roomClient.getState().role === 'spectator'
+      );
+    },
+    isInputBlocked() {
+      return hudRef?.isMatchDialogOpen() === true;
+    },
   });
   renderer.setShakeEnabled(shakeEnabled);
+
+  const syncSoloPendingBlueprints = (): void => {
+    if (roomClientRef?.isActiveOrConnecting() !== true) {
+      renderer.setPendingBlueprints(soloPendingBlueprints);
+    }
+  };
+
+  const clearSoloPendingBlueprints = (): void => {
+    if (soloPendingBlueprints.length === 0) return;
+    soloPendingBlueprints = [];
+    syncSoloPendingBlueprints();
+  };
+
+  const flushSoloPendingBlueprints = (): void => {
+    if (soloPendingBlueprints.length === 0) return;
+    const cmds: SwarmCommand[] = [];
+    for (let i = 0; i < soloPendingBlueprints.length; i++) {
+      const bp = soloPendingBlueprints[i];
+      if (bp === undefined) continue;
+      cmds.push(
+        bp.tool === 'place'
+          ? createPlaceBuildingCmd(
+              0,
+              0,
+              APP_CONFIG.localPlayerId,
+              bp.tileX,
+              bp.tileY,
+              bp.buildingId,
+            )
+          : createRemoveBuildingCmd(
+              0,
+              0,
+              APP_CONFIG.localPlayerId,
+              bp.tileX,
+              bp.tileY,
+            ),
+      );
+    }
+    soloPendingBlueprints = [];
+    syncSoloPendingBlueprints();
+    if (cmds.length > 0 && host.getTelemetry()?.clockMode === 'local') {
+      host.enqueueBatch(cmds);
+    }
+  };
 
   const roomClient = new RoomClient(host, {
     readStoredToken: readStoredRoomToken,
@@ -450,6 +521,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     onSessionConfig(seed, config) {
       soloReadyPending = false;
       pausedByLegend = false;
+      soloPendingBlueprints = [];
       currentSeed = seed >>> 0;
       currentPresetId = config.presetId;
       currentMapLayoutId = config.mapLayoutId;
@@ -505,6 +577,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     pendingWorldDelta = null;
     soloReadyPending = readyGate;
     pausedByLegend = false;
+    soloPendingBlueprints = [];
 
     soundEngine.resetSession();
     hud.showError(null);
@@ -518,6 +591,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   const joinCoopRoom = async (intent: CoopJoinIntent): Promise<void> => {
     soloReadyPending = false;
     pausedByLegend = false;
+    clearSoloPendingBlueprints();
     hud.showError(null);
     try {
       await roomClient.connect(intent.roomId, {
@@ -548,6 +622,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (soloReadyPending) {
         soloReadyPending = false;
         pausedByLegend = false;
+        flushSoloPendingBlueprints();
         host.setPaused(false);
       }
     },
@@ -564,11 +639,15 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         soundEngine.unlock();
         soloReadyPending = false;
         pausedByLegend = false;
+        flushSoloPendingBlueprints();
         host.setPaused(false);
         return;
       }
       pausedByLegend = false;
       const paused = host.getTelemetry()?.paused ?? false;
+      if (paused) {
+        flushSoloPendingBlueprints();
+      }
       host.setPaused(!paused);
     },
     onLegendOpenChange(open) {
@@ -595,6 +674,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
           !soloReadyPending &&
           latestHud.matchStatus === MATCH_STATUS_ACTIVE
         ) {
+          flushSoloPendingBlueprints();
           host.setPaused(false);
         }
       }
@@ -619,6 +699,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         soloReadyPending = false;
         pausedByLegend = false;
       }
+      flushSoloPendingBlueprints();
       host.stepOnce();
     },
     onSelectPreset(presetId) {
@@ -752,6 +833,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       pendingSeekTick = null;
       soloReadyPending = false;
       pausedByLegend = false;
+      clearSoloPendingBlueprints();
       if (roomClient.isConnected()) {
         roomClient.requestRewind(targetTick, true, 'manual');
         return;
@@ -781,6 +863,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (soloReadyPending) {
         soloReadyPending = false;
         pausedByLegend = false;
+        flushSoloPendingBlueprints();
         host.setPaused(false);
       }
       host.enqueueBatch(cmds);
@@ -843,12 +926,14 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         pendingSeekTick = null;
         return;
       }
+      clearSoloPendingBlueprints();
       pendingSeekTick = targetTick;
     },
     onBranchAtTick(targetTick, reason) {
       pendingSeekTick = null;
       soloReadyPending = false;
       pausedByLegend = false;
+      clearSoloPendingBlueprints();
       if (roomClient.isConnected()) {
         const effectiveReason =
           roomClient.getState().desyncAlert !== null
@@ -866,6 +951,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       pendingSeekTick = null;
       soloReadyPending = false;
       pausedByLegend = false;
+      clearSoloPendingBlueprints();
       if (host.getTelemetry()?.clockMode === 'remote') {
         return;
       }
@@ -963,6 +1049,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         pendingWorldDelta = null;
         soloReadyPending = false;
         pausedByLegend = false;
+        soloPendingBlueprints = [];
 
         soundEngine.resetSession();
         hud.setPlacementFeedback(null);
@@ -1033,36 +1120,43 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     }
     if (event.code === 'Escape' && !hud.isMatchDialogOpen()) {
       if (hud.isAnyPopoverOpen()) {
+        event.stopImmediatePropagation();
         return;
       }
       if (hud.isHotbarCardVisible()) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         hud.hideHotbarCard();
         return;
       }
       if (hud.isLegendDrawerOpen()) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         hud.setLegendDrawerOpen(false);
         return;
       }
       if (hud.isTimelineOpen()) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         hud.setTimelineOpen(false);
         return;
       }
       if (hud.isDevDrawerOpen()) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         hud.setDevDrawerOpen(false);
         return;
       }
       const cancelled = renderer.cancelActiveInteraction();
       if (renderer.getTool() !== 'inspect') {
         event.preventDefault();
+        event.stopImmediatePropagation();
         renderer.setTool('inspect');
         return;
       }
       if (cancelled) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         return;
       }
     }
@@ -1071,29 +1165,56 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       hud.toggleDevDrawer();
     }
   };
-  window.addEventListener('keydown', onWindowKeyDown);
-
-  await renderer.init();
-  if (disposed) {
-    window.removeEventListener('keydown', onWindowKeyDown);
-    window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
-    window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
-    delete window.__pfAudioProbe;
-    roomClient.dispose();
-    soundEngine.dispose();
-    renderer.dispose();
-    hud.dispose();
-    host.dispose();
-    return { dispose: () => undefined };
-  }
+  let stopObservingChrome: (() => void) | null = null;
+  let resizeListenerAttached = false;
 
   const syncHudSafeInsets = (): void => {
     if (disposed) return;
     renderer.setHudSafeInsets(hud.getHudSafeInsets());
   };
+
+  const disposeApp = (): void => {
+    if (disposed) return;
+    disposed = true;
+    stopObservingChrome?.();
+    stopObservingChrome = null;
+    if (resizeListenerAttached) {
+      window.removeEventListener('resize', syncHudSafeInsets);
+      resizeListenerAttached = false;
+    }
+    window.removeEventListener('keydown', onWindowKeyDown);
+    window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
+    window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
+    delete window.__pfAudioProbe;
+    if (rafId !== 0) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    roomClient.dispose();
+    soundEngine.dispose();
+    hud.dispose();
+    renderer.dispose();
+    host.dispose();
+    shell.remove();
+  };
+
+  window.addEventListener('keydown', onWindowKeyDown);
+
+  try {
+    await renderer.init();
+  } catch (err: unknown) {
+    disposeApp();
+    throw err;
+  }
+  if (isCancelled?.() === true) {
+    disposeApp();
+    return { dispose: () => undefined };
+  }
+
   syncHudSafeInsets();
-  const stopObservingChrome = hud.observeChromeLayout(syncHudSafeInsets);
+  stopObservingChrome = hud.observeChromeLayout(syncHudSafeInsets);
   window.addEventListener('resize', syncHudSafeInsets);
+  resizeListenerAttached = true;
 
   const initialSearchParams = new URLSearchParams(window.location.search);
   const initialRoomParam = initialSearchParams.get('room');
@@ -1173,8 +1294,11 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       activeTool: renderer.getTool(),
       selectedBuildingId: renderer.getSelectedBuilding(),
       credits: latestHud.credits,
-      reservedCredits: computePausedReservedCredits(
-        roomClient.getPendingBlueprints(),
+      reservedCredits: computeReservedBlueprintCredits(
+        roomClient.isActiveOrConnecting()
+          ? roomClient.getPendingBlueprints()
+          : soloPendingBlueprints,
+        currentConfig,
       ),
       incomePerSec: latestHud.incomePerSec,
       coreHp: latestHud.coreHp,
@@ -1211,28 +1335,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
 
   rafId = window.requestAnimationFrame(tickLoop);
 
-  return {
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      stopObservingChrome();
-      window.removeEventListener('resize', syncHudSafeInsets);
-      window.removeEventListener('keydown', onWindowKeyDown);
-      window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
-      window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
-      delete window.__pfAudioProbe;
-      if (rafId !== 0) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      roomClient.dispose();
-      soundEngine.dispose();
-      hud.dispose();
-      renderer.dispose();
-      host.dispose();
-      shell.remove();
-    },
-  };
+  return { dispose: disposeApp };
 }
 
 const appRoot = document.getElementById('app');
@@ -1240,7 +1343,7 @@ let activeHandle: AppRuntimeHandle | null = null;
 let mountCancelled = false;
 
 if (appRoot !== null) {
-  void mountApp(appRoot)
+  void mountApp(appRoot, () => mountCancelled)
     .then((handle) => {
       if (mountCancelled) {
         handle.dispose();

@@ -56,6 +56,7 @@ import {
   UNIT_KIND_RUNNER,
   UNIT_KIND_SWARMER,
   WAVE_SPAWN_BURSTS,
+  getBuildingBuildCost,
   getBuildingDef,
   getTurretDef,
   isWaveBurstTelegraphed,
@@ -94,6 +95,7 @@ import {
   FX_RENDER_CONFIG,
   JUICE_THEME,
   OFF_SCREEN_COORD,
+  OPENING_PREVIEW_STYLE,
   POWER_OVERLAY_THEME,
   RENDER_TIMING,
   TELEGRAPH_THEME,
@@ -117,23 +119,207 @@ export type PaintToolMode = 'place' | 'remove';
 export type CanvasToolMode = 'inspect' | PaintToolMode;
 export type TileInspectSource = 'pointer' | 'keyboard';
 
-const OPENING_PREVIEW_STYLE = {
-  ringColor: 0xf5b731,
-  ringHighlightColor: 0xfde047,
-  ringMinRadiusPx: 25,
-  ringMaxRadiusPx: 33,
-  pulseSpeedRadPerMs: 0.0024,
-  pathGuideColor: 0xf5b731,
-  pathGuideAlpha: 0.24,
-  pathGuideWidth: 1.4,
-  chevronColor: 0xf5b731,
-  chevronHighlightColor: 0xfef08a,
-  chevronAlpha: 0.62,
-  chevronSizePx: 5.5,
-  chevronStrokeWidth: 1.8,
-  chevronSpeedCyclesPerSec: 0.85,
-  chevronCountPerPortal: 4,
-} as const;
+export type CanvasKeyAction =
+  | 'ignore'
+  | 'cancel'
+  | 'reticle_step'
+  | 'reticle_place_or_remove'
+  | 'reticle_remove'
+  | 'toggle_pause'
+  | 'center_camera'
+  | 'select_building'
+  | 'select_remove'
+  | 'pan_key';
+
+export interface CanvasKeyInputState {
+  readonly code: string;
+  readonly repeat: boolean;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly altKey: boolean;
+  readonly canvasFocused: boolean;
+  readonly isEditable: boolean;
+  readonly isInputBlocked: boolean;
+  readonly isReadOnly: boolean;
+  readonly hasBuildingHotkey: boolean;
+}
+
+export function classifyCanvasKeyDown(input: CanvasKeyInputState): CanvasKeyAction {
+  if (input.isInputBlocked) {
+    return 'ignore';
+  }
+  if (input.code === 'Escape' && !input.repeat) {
+    return 'cancel';
+  }
+  if (input.isEditable) {
+    return 'ignore';
+  }
+
+  const noMods = !input.ctrlKey && !input.metaKey && !input.altKey;
+  if (input.canvasFocused && noMods) {
+    if (
+      input.code === 'ArrowUp' ||
+      input.code === 'ArrowDown' ||
+      input.code === 'ArrowLeft' ||
+      input.code === 'ArrowRight'
+    ) {
+      return 'reticle_step';
+    }
+    if (input.code === 'Enter') {
+      return input.isReadOnly ? 'ignore' : 'reticle_place_or_remove';
+    }
+    if (input.code === 'Delete' || input.code === 'Backspace') {
+      return input.isReadOnly ? 'ignore' : 'reticle_remove';
+    }
+  }
+
+  if (input.code === 'Space') {
+    return input.isReadOnly ? 'ignore' : 'toggle_pause';
+  }
+  if (input.code === 'KeyC' && !input.repeat && noMods) {
+    return 'center_camera';
+  }
+  if (!input.repeat && noMods) {
+    if (input.hasBuildingHotkey) {
+      return input.isReadOnly ? 'ignore' : 'select_building';
+    }
+    if (input.code === 'KeyX') {
+      return input.isReadOnly ? 'ignore' : 'select_remove';
+    }
+  }
+  if (
+    input.code === 'KeyW' ||
+    input.code === 'KeyA' ||
+    input.code === 'KeyS' ||
+    input.code === 'KeyD' ||
+    input.code === 'ArrowUp' ||
+    input.code === 'ArrowDown' ||
+    input.code === 'ArrowLeft' ||
+    input.code === 'ArrowRight'
+  ) {
+    return 'pan_key';
+  }
+  return 'ignore';
+}
+
+export function computeReservedBlueprintCredits(
+  blueprints: readonly PendingBlueprint[],
+  config: SwarmSimConfig,
+): number {
+  let total = 0;
+  for (let i = 0; i < blueprints.length; i++) {
+    const bp = blueprints[i];
+    if (bp !== undefined && bp.paused && bp.tool === 'place') {
+      total += getBuildingBuildCost(config, bp.buildingId);
+    }
+  }
+  return total;
+}
+
+export interface LocalPausedBlueprintAction {
+  readonly tool: PaintToolMode;
+  readonly tileX: number;
+  readonly tileY: number;
+  readonly buildingId: PlaceableBuildingId;
+  readonly playerId: number;
+  readonly plannerName: string;
+  readonly currentTick: number;
+  readonly canQueueRemove: boolean;
+}
+
+export function applyLocalPausedBlueprint(
+  blueprints: readonly PendingBlueprint[],
+  action: LocalPausedBlueprintAction,
+): { readonly blueprints: readonly PendingBlueprint[]; readonly changed: boolean } {
+  if (action.tool === 'remove') {
+    const existingPlaceIdx = blueprints.findIndex(
+      (bp) =>
+        bp.tool === 'place' &&
+        bp.tileX === action.tileX &&
+        bp.tileY === action.tileY,
+    );
+    if (existingPlaceIdx !== -1) {
+      // Same-tile cancel-on-undo while paused: remove the staged build with 0% credit burn
+      const next = blueprints.slice();
+      next.splice(existingPlaceIdx, 1);
+      return { blueprints: next, changed: true };
+    }
+    if (!action.canQueueRemove) {
+      return { blueprints, changed: false };
+    }
+    const existingRemoveIdx = blueprints.findIndex(
+      (bp) =>
+        bp.tool === 'remove' &&
+        bp.tileX === action.tileX &&
+        bp.tileY === action.tileY,
+    );
+    if (existingRemoveIdx !== -1) {
+      return { blueprints, changed: false };
+    }
+    return {
+      blueprints: [
+        ...blueprints,
+        {
+          tileX: action.tileX,
+          tileY: action.tileY,
+          tool: 'remove',
+          buildingId: BUILDING_WALL,
+          playerId: action.playerId,
+          plannerName: action.plannerName,
+          paused: true,
+          createdTick: action.currentTick,
+          expiresAtTick: action.currentTick + 1,
+        },
+      ],
+      changed: true,
+    };
+  }
+
+  const existingPlaceIdx = blueprints.findIndex(
+    (bp) =>
+      bp.tool === 'place' &&
+      bp.tileX === action.tileX &&
+      bp.tileY === action.tileY,
+  );
+  if (existingPlaceIdx !== -1) {
+    const existing = blueprints[existingPlaceIdx];
+    if (existing !== undefined && existing.buildingId === action.buildingId) {
+      return { blueprints, changed: false };
+    }
+    const next = blueprints.slice();
+    next.splice(existingPlaceIdx, 1);
+    next.push({
+      tileX: action.tileX,
+      tileY: action.tileY,
+      tool: 'place',
+      buildingId: action.buildingId,
+      playerId: action.playerId,
+      plannerName: action.plannerName,
+      paused: true,
+      createdTick: action.currentTick,
+      expiresAtTick: action.currentTick + 1,
+    });
+    return { blueprints: next, changed: true };
+  }
+
+  return {
+    blueprints: [
+      ...blueprints,
+      {
+        tileX: action.tileX,
+        tileY: action.tileY,
+        tool: 'place',
+        buildingId: action.buildingId,
+        playerId: action.playerId,
+        plannerName: action.plannerName,
+        paused: true,
+        createdTick: action.currentTick,
+        expiresAtTick: action.currentTick + 1,
+      },
+    ],
+    changed: true,
+  };
+}
 
 export interface PlacementFeedbackState {
   readonly tone: 'warn' | 'error';
@@ -185,6 +371,8 @@ export interface PixiRendererCallbacks {
   readonly onPlacementFeedback?: (feedback: PlacementFeedbackState | null) => void;
   readonly onPlacementRejected?: () => void;
   readonly onRelaySevered?: () => void;
+  readonly isReadOnly?: () => boolean;
+  readonly isInputBlocked?: () => boolean;
 }
 
 export interface PixiRendererOptions extends PixiRendererCallbacks {
@@ -1151,6 +1339,7 @@ export class PixiSwarmRenderer
   private latestCoreMaxHp: number = STANDARD_CONFIG.coreMaxHp;
   private coreBarDirty = true;
   private latestCredits: number = STANDARD_CONFIG.startingCredits;
+  private reservedCredits = 0;
   private latestWave = 1;
   private starterOreCoords: Int32Array = new Int32Array(0);
   private latestPortalCoords: Int32Array = new Int32Array(0);
@@ -1425,10 +1614,28 @@ export class PixiSwarmRenderer
 
   public setPendingBlueprints(blueprints: readonly PendingBlueprint[]): void {
     this.pendingBlueprints = blueprints;
+    this.reservedCredits = computeReservedBlueprintCredits(
+      blueprints,
+      this.simConfig,
+    );
     this.redrawPendingBlueprints();
     if (this.hoverTileX >= 0 && this.hoverTileY >= 0) {
       this.redrawHoverCursor();
     }
+  }
+
+  public hasRemovableBuildingAt(tx: number, ty: number): boolean {
+    if (
+      this.latestBuildings === null ||
+      tx < 0 ||
+      ty < 0 ||
+      tx >= this.mapWidth ||
+      ty >= this.mapHeight
+    ) {
+      return false;
+    }
+    const bld = this.latestBuildings[ty * this.mapWidth + tx] ?? BUILDING_NONE;
+    return getBuildingDef(bld).removable;
   }
 
   public setTeammateCursors(cursors: readonly TeammateCursorState[]): void {
@@ -1554,6 +1761,7 @@ export class PixiSwarmRenderer
       this.vignetteHasGeometry = false;
     }
     this.pendingBlueprints = [];
+    this.reservedCredits = 0;
     if (this.pendingBlueprintsHasGeometry) {
       this.pendingBlueprintsGraphics.clear();
       this.pendingBlueprintsHasGeometry = false;
@@ -1661,6 +1869,10 @@ export class PixiSwarmRenderer
 
   public updateCamera(dtSec: number): void {
     if (!this.initialized || this.disposed) return;
+    if (this.callbacks.isInputBlocked?.() === true) {
+      this.heldKeys.clear();
+      return;
+    }
 
     let moveX = 0;
     let moveY = 0;
@@ -3201,6 +3413,7 @@ export class PixiSwarmRenderer
     ) {
       return null;
     }
+    const effectiveCredits = Math.max(0, this.latestCredits - this.reservedCredits);
     return evaluateBuildingPlacement(
       this.latestTiles,
       this.latestBuildings,
@@ -3210,7 +3423,7 @@ export class PixiSwarmRenderer
       this.mapWidth >> 1,
       this.mapHeight >> 1,
       this.latestCoreHp,
-      this.latestCredits,
+      effectiveCredits,
       this.simConfig,
       tx,
       ty,
@@ -4031,6 +4244,12 @@ export class PixiSwarmRenderer
     ty: number,
     isInitialClick: boolean,
   ): void {
+    if (
+      this.callbacks.isInputBlocked?.() === true ||
+      this.callbacks.isReadOnly?.() === true
+    ) {
+      return;
+    }
     if (tx < 0 || ty < 0 || tx >= this.mapWidth || ty >= this.mapHeight) {
       return;
     }
@@ -4093,157 +4312,131 @@ export class PixiSwarmRenderer
   };
 
   private readonly onKeyDown = (event: KeyboardEvent): void => {
-    if (event.code === 'Escape' && !event.repeat) {
-      this.cancelActiveInteraction();
+    const isInputBlocked = this.callbacks.isInputBlocked?.() === true;
+    if (isInputBlocked) {
+      this.heldKeys.clear();
       return;
     }
-    if (isEditableElement(event.target)) {
-      return;
-    }
+    const isReadOnly = this.callbacks.isReadOnly?.() === true;
     const canvasFocused =
       this.initialized && document.activeElement === this.app.canvas;
+    const hotkeyBuilding = this.hotkeyToBuilding.get(event.code);
 
-    if (
-      canvasFocused &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      (event.code === 'ArrowUp' ||
-        event.code === 'ArrowDown' ||
-        event.code === 'ArrowLeft' ||
-        event.code === 'ArrowRight')
-    ) {
-      event.preventDefault();
-      this.heldKeys.delete('ArrowUp');
-      this.heldKeys.delete('ArrowDown');
-      this.heldKeys.delete('ArrowLeft');
-      this.heldKeys.delete('ArrowRight');
-      this.keyboardReticleActive = true;
-      this.suppressPointerHover = true;
-      const next = stepKeyboardReticleTile(
-        this.hoverTileX,
-        this.hoverTileY,
-        event.code,
-        this.mapWidth,
-        this.mapHeight,
-      );
-      if (next !== null) {
-        if (next.tx !== this.hoverTileX || next.ty !== this.hoverTileY) {
-          this.updateHoverTile(next.tx, next.ty);
-        } else {
-          this.redrawHoverCursor();
-        }
-      }
-      return;
-    }
+    const action = classifyCanvasKeyDown({
+      code: event.code,
+      repeat: event.repeat,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      canvasFocused,
+      isEditable: isEditableElement(event.target),
+      isInputBlocked,
+      isReadOnly,
+      hasBuildingHotkey: hotkeyBuilding !== undefined,
+    });
 
-    if (
-      canvasFocused &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      event.code === 'Enter'
-    ) {
-      event.preventDefault();
-      this.keyboardReticleActive = true;
-      this.suppressPointerHover = true;
-      if (
-        this.hoverTileX < 0 ||
-        this.hoverTileY < 0 ||
-        this.hoverTileX >= this.mapWidth ||
-        this.hoverTileY >= this.mapHeight
-      ) {
-        this.hoverTileX = this.mapWidth >> 1;
-        this.hoverTileY = this.mapHeight >> 1;
-        this.redrawHoverCursor();
-      }
-      if (this.activeTool === 'place') {
-        this.emitSingleTile(
-          'place',
+    switch (action) {
+      case 'ignore':
+        return;
+      case 'cancel':
+        this.cancelActiveInteraction();
+        return;
+      case 'reticle_step': {
+        event.preventDefault();
+        this.heldKeys.delete('ArrowUp');
+        this.heldKeys.delete('ArrowDown');
+        this.heldKeys.delete('ArrowLeft');
+        this.heldKeys.delete('ArrowRight');
+        this.keyboardReticleActive = true;
+        this.suppressPointerHover = true;
+        const next = stepKeyboardReticleTile(
           this.hoverTileX,
           this.hoverTileY,
-          !event.repeat,
+          event.code,
+          this.mapWidth,
+          this.mapHeight,
         );
-      } else if (this.activeTool === 'remove') {
+        if (next !== null) {
+          if (next.tx !== this.hoverTileX || next.ty !== this.hoverTileY) {
+            this.updateHoverTile(next.tx, next.ty);
+          } else {
+            this.redrawHoverCursor();
+          }
+        }
+        return;
+      }
+      case 'reticle_place_or_remove':
+        event.preventDefault();
+        this.keyboardReticleActive = true;
+        this.suppressPointerHover = true;
+        if (
+          this.hoverTileX < 0 ||
+          this.hoverTileY < 0 ||
+          this.hoverTileX >= this.mapWidth ||
+          this.hoverTileY >= this.mapHeight
+        ) {
+          this.hoverTileX = this.mapWidth >> 1;
+          this.hoverTileY = this.mapHeight >> 1;
+          this.redrawHoverCursor();
+        }
+        if (this.activeTool === 'place') {
+          this.emitSingleTile(
+            'place',
+            this.hoverTileX,
+            this.hoverTileY,
+            !event.repeat,
+          );
+        } else if (this.activeTool === 'remove') {
+          this.emitSingleTile(
+            'remove',
+            this.hoverTileX,
+            this.hoverTileY,
+            !event.repeat,
+          );
+        }
+        return;
+      case 'reticle_remove':
+        event.preventDefault();
+        this.keyboardReticleActive = true;
+        this.suppressPointerHover = true;
+        if (
+          this.hoverTileX < 0 ||
+          this.hoverTileY < 0 ||
+          this.hoverTileX >= this.mapWidth ||
+          this.hoverTileY >= this.mapHeight
+        ) {
+          this.hoverTileX = this.mapWidth >> 1;
+          this.hoverTileY = this.mapHeight >> 1;
+          this.redrawHoverCursor();
+        }
         this.emitSingleTile(
           'remove',
           this.hoverTileX,
           this.hoverTileY,
           !event.repeat,
         );
-      }
-      return;
-    }
-
-    if (
-      canvasFocused &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      (event.code === 'Delete' || event.code === 'Backspace')
-    ) {
-      event.preventDefault();
-      this.keyboardReticleActive = true;
-      this.suppressPointerHover = true;
-      if (
-        this.hoverTileX < 0 ||
-        this.hoverTileY < 0 ||
-        this.hoverTileX >= this.mapWidth ||
-        this.hoverTileY >= this.mapHeight
-      ) {
-        this.hoverTileX = this.mapWidth >> 1;
-        this.hoverTileY = this.mapHeight >> 1;
-        this.redrawHoverCursor();
-      }
-      this.emitSingleTile(
-        'remove',
-        this.hoverTileX,
-        this.hoverTileY,
-        !event.repeat,
-      );
-      return;
-    }
-
-    if (event.code === 'Space') {
-      event.preventDefault();
-      if (!event.repeat) {
-        this.callbacks.onTogglePause?.();
-      }
-      return;
-    }
-    if (
-      event.code === 'KeyC' &&
-      !event.repeat &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey
-    ) {
-      this.centerOnCore();
-      return;
-    }
-    if (!event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
-      const hotkeyBuilding = this.hotkeyToBuilding.get(event.code);
-      if (hotkeyBuilding !== undefined) {
-        this.selectBuildingHotkey(hotkeyBuilding);
         return;
-      }
-      if (event.code === 'KeyX') {
+      case 'toggle_pause':
+        event.preventDefault();
+        if (!event.repeat) {
+          this.callbacks.onTogglePause?.();
+        }
+        return;
+      case 'center_camera':
+        this.centerOnCore();
+        return;
+      case 'select_building':
+        if (hotkeyBuilding !== undefined) {
+          this.selectBuildingHotkey(hotkeyBuilding);
+        }
+        return;
+      case 'select_remove':
         this.setTool('remove');
         this.callbacks.onSelectionChange?.(this.activeTool, this.selectedBuildingId);
         return;
-      }
-    }
-    if (
-      event.code === 'KeyW' ||
-      event.code === 'KeyA' ||
-      event.code === 'KeyS' ||
-      event.code === 'KeyD' ||
-      event.code === 'ArrowUp' ||
-      event.code === 'ArrowDown' ||
-      event.code === 'ArrowLeft' ||
-      event.code === 'ArrowRight'
-    ) {
-      this.heldKeys.add(event.code);
+      case 'pan_key':
+        this.heldKeys.add(event.code);
+        return;
     }
   };
 
@@ -4284,7 +4477,14 @@ export class PixiSwarmRenderer
   };
 
   private readonly onPointerDown = (event: PointerEvent): void => {
-    this.app.canvas.setPointerCapture(event.pointerId);
+    try {
+      this.app.canvas.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic or already-ended pointer captures cleanly
+    }
+    if (this.callbacks.isInputBlocked?.() === true) {
+      return;
+    }
     this.lastPointerDownMs = performance.now();
     const wasKeyboardReticle = this.keyboardReticleActive;
     this.keyboardReticleActive = false;
@@ -4317,13 +4517,18 @@ export class PixiSwarmRenderer
       return;
     }
 
+    const readOnly = this.callbacks.isReadOnly?.() === true;
+
     if (event.button === 2) {
+      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
+      this.updateHoverTile(tx, ty);
+      if (readOnly) {
+        return;
+      }
       this.dragMode = 'remove';
       this.activeDragPointerId = event.pointerId;
       this.lastPaintTileX = -1;
       this.lastPaintTileY = -1;
-      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-      this.updateHoverTile(tx, ty);
       this.emitTileStroke('remove', tx, ty, true);
       return;
     }
@@ -4331,6 +4536,13 @@ export class PixiSwarmRenderer
     if (event.button === 0) {
       const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
       this.updateHoverTile(tx, ty);
+      if (readOnly) {
+        this.dragMode = 'none';
+        this.activeDragPointerId = -1;
+        this.lastPaintTileX = -1;
+        this.lastPaintTileY = -1;
+        return;
+      }
       let tool: PaintToolMode;
       if (event.altKey) {
         tool = 'remove';
@@ -4436,7 +4648,11 @@ export class PixiSwarmRenderer
       this.lastPaintTileY = -1;
     }
     if (this.app.canvas.hasPointerCapture(event.pointerId)) {
-      this.app.canvas.releasePointerCapture(event.pointerId);
+      try {
+        this.app.canvas.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore already-released pointer captures cleanly
+      }
     }
   };
 

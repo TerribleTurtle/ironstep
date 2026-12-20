@@ -55,7 +55,7 @@ import type {
   PlaceableBuildingId,
   PresetId,
 } from '../game/sim/config.ts';
-import { PLACEABLE_ROLE_META } from '../game/sim/inspect.ts';
+import { PLACEABLE_ROLE_META, formatShotsPerSec } from '../game/sim/inspect.ts';
 import type { TileInspection } from '../game/sim/inspect.ts';
 import {
   createBuildingIconSvg,
@@ -72,7 +72,6 @@ const HUD_CONFIG = {
   imminentUrgencyTicks: 10 * SIM_TICK_HZ,
   progressScalePct: 100,
   coreCriticalPct: 35,
-  tenthsScale: 10,
 } as const;
 
 export interface CoopJoinIntent {
@@ -251,17 +250,6 @@ function createStatPair(label: string): {
   return { row, value: dd };
 }
 
-function formatShotsPerSec(fireIntervalTicks: number): string {
-  if (fireIntervalTicks <= 0) return '0.0/s';
-  const tenths = Math.trunc(
-    (SIM_TICK_HZ * HUD_CONFIG.tenthsScale + Math.trunc(fireIntervalTicks / 2)) /
-      fireIntervalTicks,
-  );
-  const whole = Math.trunc(tenths / HUD_CONFIG.tenthsScale);
-  const frac = Math.abs(tenths % HUD_CONFIG.tenthsScale);
-  return `${whole}.${frac}/s`;
-}
-
 type HotbarHoverTarget =
   | { readonly kind: 'building'; readonly buildingId: PlaceableBuildingId }
   | { readonly kind: 'tool'; readonly tool: 'erase' | 'center' | 'controls' };
@@ -437,17 +425,6 @@ function hidePopoverSafe(el: HTMLElement): void {
       el.hidePopover();
     } catch {
       // Ignore if already closed in top layer
-    }
-  }
-}
-
-function showPopoverSafe(el: HTMLElement): void {
-  if (isPopoverCurrentlyOpen(el)) return;
-  if (typeof el.showPopover === 'function') {
-    try {
-      el.showPopover();
-    } catch {
-      // Ignore if detached or unsupported
     }
   }
 }
@@ -2038,14 +2015,6 @@ export class DevHud {
     };
   }
 
-  public setMenuPopoverOpen(open: boolean): void {
-    if (open) {
-      showPopoverSafe(this.menuPopover);
-    } else {
-      hidePopoverSafe(this.menuPopover);
-    }
-  }
-
   public isAnyPopoverOpen(): boolean {
     return (
       this.isMenuPopoverOpen() || isPopoverCurrentlyOpen(this.controlsPopover)
@@ -3472,7 +3441,10 @@ export class DevHud {
       this.hotbarCardShowTimer = null;
       if (this.disposed || this.matchDialog.open) return;
       this.hotbarCardTarget = target;
-      this.renderHotbarCardContent(target, this.lastSnapshot?.credits ?? 500);
+      const snap = this.lastSnapshot;
+      const reservedCredits = Math.max(0, Math.trunc(snap?.reservedCredits ?? 0));
+      const effectiveCredits = Math.max(0, (snap?.credits ?? 500) - reservedCredits);
+      this.renderHotbarCardContent(target, effectiveCredits);
       this.positionHotbarCard(anchor);
       this.hotbarCardVisible = true;
       setDataIfChanged(this.hotbarCard, 'visible', 'true');
@@ -4058,12 +4030,21 @@ export class DevHud {
       picker.addEventListener(
         'change',
         () => {
+          if (this.disposed) return;
           const file = picker.files?.[0];
           if (file === undefined) return;
-          void file.arrayBuffer().then((buf) => {
-            this.callbacks.onImportReplayBytes?.(new Uint8Array(buf));
-            hidePopoverSafe(this.menuPopover);
-          });
+          void file
+            .arrayBuffer()
+            .then((buf) => {
+              if (this.disposed) return;
+              this.callbacks.onImportReplayBytes?.(new Uint8Array(buf));
+              hidePopoverSafe(this.menuPopover);
+            })
+            .catch((err: unknown) => {
+              if (this.disposed) return;
+              const msg = err instanceof Error ? err.message : String(err);
+              this.showError(`Failed to read replay file: ${msg}`);
+            });
         },
         { once: true },
       );

@@ -121,7 +121,7 @@ function formatTenths(tenths: number): string {
   return `${whole}.${frac}`;
 }
 
-function formatShotsPerSec(fireIntervalTicks: number): string {
+export function formatShotsPerSec(fireIntervalTicks: number): string {
   if (fireIntervalTicks <= 0) return '0.0/s';
   const tenths = Math.trunc(
     (SIM_TICK_HZ * INSPECT_CONSTANTS.tenthsScale + Math.trunc(fireIntervalTicks / 2)) /

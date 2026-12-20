@@ -619,9 +619,12 @@ async function readHud(cdp) {
       const inspectorEl = document.querySelector('.pf-inspector');
       const inspectorVisible = inspectorEl?.getAttribute('data-visible') === 'true';
       const inspectorRect = inspectorVisible ? toBox(inspectorEl) : null;
-      const pressedHotbarCount = document.querySelectorAll(
-        '.pf-hotbar-toolbar button[aria-pressed="true"]',
-      ).length;
+      const pressedHotbarBtns = Array.from(
+        document.querySelectorAll('.pf-hotbar-toolbar button[aria-pressed="true"]'),
+      );
+      const pressedHotbarCount = pressedHotbarBtns.length;
+      const pressedHotbarLabel =
+        pressedHotbarBtns[0]?.textContent?.trim() ?? '';
       const placementBadgeEl = document.querySelector('.pf-placement-badge');
       const placementBadgeVisible = placementBadgeEl?.getAttribute('data-visible') === 'true';
       const placementBadgeTone = placementBadgeEl?.getAttribute('data-tone') ?? '';
@@ -746,6 +749,7 @@ async function readHud(cdp) {
         branch: map['BRANCH'] ?? '',
         units: map['UNITS'] ?? '',
         coreText: map['CORE'] ?? '',
+        creditsFull: map['CREDITS'] ?? '',
         credits: parseFmtInt((map['CREDITS'] ?? '0').split(' ')[0]),
         grid: map['GRID'] ?? '',
         walls: parseFmtInt((map['WALLS'] ?? '0').split(' ')[0]),
@@ -776,6 +780,7 @@ async function readHud(cdp) {
         inspectorRect,
         inspectorTitleText,
         pressedHotbarCount,
+        pressedHotbarLabel,
         placementBadgeVisible,
         placementBadgeTone,
         placementBadgeText,
@@ -1257,9 +1262,13 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     initialHud.minVisibleFontPx >= 11.99,
     `Expected live-DOM text floor >=12px, found ${initialHud.minVisibleFontPx}px (${initialHud.minVisibleFontSample})`,
   );
+  const expectedCoreText = await evalJs(
+    cdp,
+    `(() => { const fmt = new Intl.NumberFormat(); return fmt.format(5000) + '/' + fmt.format(5000); })()`,
+  );
   check(
-    initialHud.coreText.includes(',') || initialHud.coreText === '5000/5000',
-    `Expected Intl.NumberFormat formatted CORE counter, got "${initialHud.coreText}"`,
+    initialHud.coreText === expectedCoreText,
+    `Expected Intl.NumberFormat formatted CORE counter ("${expectedCoreText}"), got "${initialHud.coreText}"`,
   );
 
   // 1c. Verify live Player Menu popover (decoupled from Dev Drawer), Shake toggle & Web Audio digital signal probe
@@ -1696,23 +1705,25 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     farCandidates,
     isBuildableFloor,
   );
-  if (farBuildable !== null) {
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: farBuildable.x,
-      y: farBuildable.y,
-      button: 'none',
-      buttons: 0,
-    });
-    await waitFrames(cdp, 3);
-    const unpoweredHoverHud = await readHud(cdp);
-    check(
-      unpoweredHoverHud.placementBadgeVisible &&
-        unpoweredHoverHud.placementBadgeTone === 'warn' &&
-        unpoweredHoverHud.placementBadgeText.includes('Out of Power Range'),
-      `Expected amber unpowered warning badge when hovering Pulse outside Core range [dpr=${dpr}], got visible=${unpoweredHoverHud.placementBadgeVisible} tone="${unpoweredHoverHud.placementBadgeTone}" text="${unpoweredHoverHud.placementBadgeText}"`,
-    );
-  }
+  assert(
+    farBuildable !== null,
+    `Expected buildable terrain outside Core power range [dpr=${dpr}]`,
+  );
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: farBuildable.x,
+    y: farBuildable.y,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 3);
+  const unpoweredHoverHud = await readHud(cdp);
+  check(
+    unpoweredHoverHud.placementBadgeVisible &&
+      unpoweredHoverHud.placementBadgeTone === 'warn' &&
+      unpoweredHoverHud.placementBadgeText.includes('Out of Power Range'),
+    `Expected amber unpowered warning badge when hovering Pulse outside Core range [dpr=${dpr}], got visible=${unpoweredHoverHud.placementBadgeVisible} tone="${unpoweredHoverHud.placementBadgeTone}" text="${unpoweredHoverHud.placementBadgeText}"`,
+  );
 
   // Clear hover cursor & return to Wall tool cleanly for downstream checks
   await cdp.send('Input.dispatchMouseEvent', {
@@ -2270,6 +2281,18 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
         `Expected modal Tab focus-trap to keep background inert and visit all 4 dialog buttons, escapedToPage=${focusEscapedToPage} visited=${JSON.stringify([...seenFocusedButtons])}`,
       );
 
+      // Canvas keyboard hotkeys must stay blocked while Victory/Defeat <dialog> is open
+      const toolBeforeDialogKey = (await readHud(cdp)).pressedHotbarLabel;
+      await pressKey(cdp, '2', 'Digit2', 50);
+      await pressKey(cdp, 'x', 'KeyX', 88);
+      await waitFrames(cdp, 2);
+      const afterDialogKeyHud = await readHud(cdp);
+      check(
+        afterDialogKeyHud.dialogOpen &&
+          afterDialogKeyHud.pressedHotbarLabel === toolBeforeDialogKey,
+        `Expected open Defeat <dialog> to block canvas hotkeys (before="${toolBeforeDialogKey}", after="${afterDialogKeyHud.pressedHotbarLabel}", open=${afterDialogKeyHud.dialogOpen})`,
+      );
+
       const originalSeed = defeatHud.dialogStats['Map Seed'] ?? '';
 
       // Click Retry Same Seed inside <dialog> -> closes modal, restarts Wave 1 LIVE with the exact same seed
@@ -2487,44 +2510,46 @@ async function runWave52bLargeAnd1440pScenario(cdp, url) {
       return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
     })()`,
   );
-  if (pulseBtnRect && gatlingBtnRect) {
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: pulseBtnRect.x,
-      y: pulseBtnRect.y,
-      button: 'none',
-      buttons: 0,
-    });
-    await new Promise((r) => setTimeout(r, 180));
-    await waitFrames(cdp, 2);
-    const pulseCardHud = await readHud(cdp);
-    check(
-      pulseCardHud.hotbarCardVisible &&
-        pulseCardHud.hotbarCardTitle.includes('Pulse') &&
-        pulseCardHud.hotbarCardCategory === 'turrets',
-      `Expected hotbar hover spec card for Pulse Turret, got vis=${pulseCardHud.hotbarCardVisible} title="${pulseCardHud.hotbarCardTitle}" cat="${pulseCardHud.hotbarCardCategory}"`,
-    );
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: gatlingBtnRect.x,
-      y: gatlingBtnRect.y,
-      button: 'none',
-      buttons: 0,
-    });
-    await waitFrames(cdp, 1);
-    const gatlingCardHud = await readHud(cdp);
-    check(
-      gatlingCardHud.hotbarCardVisible && gatlingCardHud.hotbarCardTitle.includes('Gatling'),
-      `Expected 0ms adjacent hotbar card swap to Gatling, got vis=${gatlingCardHud.hotbarCardVisible} title="${gatlingCardHud.hotbarCardTitle}"`,
-    );
-    await pressKey(cdp, 'Escape', 'Escape', 27);
-    await waitFrames(cdp, 2);
-    const escCardHud = await readHud(cdp);
-    check(
-      !escCardHud.hotbarCardVisible,
-      'Expected Escape to dismiss hotbar hover spec card',
-    );
-  }
+  assert(
+    pulseBtnRect !== null && gatlingBtnRect !== null,
+    'Expected Pulse and Gatling hotbar buttons to have bounding rects',
+  );
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: pulseBtnRect.x,
+    y: pulseBtnRect.y,
+    button: 'none',
+    buttons: 0,
+  });
+  await new Promise((r) => setTimeout(r, 180));
+  await waitFrames(cdp, 2);
+  const pulseCardHud = await readHud(cdp);
+  check(
+    pulseCardHud.hotbarCardVisible &&
+      pulseCardHud.hotbarCardTitle.includes('Pulse') &&
+      pulseCardHud.hotbarCardCategory === 'turrets',
+    `Expected hotbar hover spec card for Pulse Turret, got vis=${pulseCardHud.hotbarCardVisible} title="${pulseCardHud.hotbarCardTitle}" cat="${pulseCardHud.hotbarCardCategory}"`,
+  );
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: gatlingBtnRect.x,
+    y: gatlingBtnRect.y,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 1);
+  const gatlingCardHud = await readHud(cdp);
+  check(
+    gatlingCardHud.hotbarCardVisible && gatlingCardHud.hotbarCardTitle.includes('Gatling'),
+    `Expected 0ms adjacent hotbar card swap to Gatling, got vis=${gatlingCardHud.hotbarCardVisible} title="${gatlingCardHud.hotbarCardTitle}"`,
+  );
+  await pressKey(cdp, 'Escape', 'Escape', 27);
+  await waitFrames(cdp, 2);
+  const escCardHud = await readHud(cdp);
+  check(
+    !escCardHud.hotbarCardVisible,
+    'Expected Escape to dismiss hotbar hover spec card',
+  );
 
   // 4. Ready-Up quick setup: Randomize seed + Open/Canyon layout + 128x128 Large & 192x192 Stress uncropped maps
   const seedBefore = readyHud.readySeedVal;
@@ -2596,46 +2621,61 @@ async function runWave52bLargeAnd1440pScenario(cdp, url) {
     `Expected uncropped 192x192 Stress map (Core cyan=${core192.matches}, East Portal violet=${eastPortal192})`,
   );
 
-  // Clicking to build while in READY gate must NOT silently start the wave timer
+  // Clicking to build while in READY gate must stage a paused blueprint (with 0%-burn cancel) and NOT silently start the wave timer
   const tile192 = frame192.tileCssPx;
   const readyBuildPt = findOpenTerrainPoint(png192, width, height, [
     { x: Math.round(frame192.coreX + 6 * tile192), y: Math.round(frame192.coreY + 4 * tile192) },
     { x: Math.round(frame192.coreX + 5 * tile192), y: Math.round(frame192.coreY + 5 * tile192) },
     { x: Math.round(frame192.coreX - 6 * tile192), y: Math.round(frame192.coreY + 4 * tile192) },
   ]);
-  if (readyBuildPt !== null) {
-    await clickButtonByPrefix(cdp, '1: Wall');
-    await mouseClick(cdp, readyBuildPt.x, readyBuildPt.y, 'left');
-    await waitFrames(cdp, 4);
-    const stillReadyHud = await readHud(cdp);
-    check(
-      stillReadyHud.matchState === 'ready' && stillReadyHud.readyCardVisible,
-      `Expected placing a build during READY gate NOT to silently auto-start timer (matchState="${stillReadyHud.matchState}", card=${stillReadyHud.readyCardVisible})`,
-    );
-    // Start explicitly and confirm the lower-right Wall renders cleanly on 192x192 (uncropped buildingsTexture!)
-    await clickSelectorTrusted(cdp, 'button.pf-ready-start-btn');
-    const wallExecDeadline = Date.now() + 4000;
-    while (Date.now() < wallExecDeadline) {
-      const poll = await readHud(cdp);
-      if (poll.matchState === 'live' && poll.credits < 500) break;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    await waitFrames(cdp, 4);
-    const live192Png = await capturePng(cdp);
-    const wall192 = countPixelsNearCss(
-      live192Png,
-      readyBuildPt.x,
-      readyBuildPt.y,
-      width,
-      height,
-      6,
-      isWallBlue,
-    );
-    check(
-      wall192.matches >= 4,
-      `Expected Wall placed in lower-right quadrant of 192x192 Stress map to render uncropped (matched ${wall192.matches} wall-blue px)`,
-    );
+  assert(
+    readyBuildPt !== null,
+    'Could not find open terrain point for READY gate blueprint check on 192x192 map',
+  );
+  await clickButtonByPrefix(cdp, '1: Wall');
+  await mouseClick(cdp, readyBuildPt.x, readyBuildPt.y, 'left');
+  await waitFrames(cdp, 4);
+  const stillReadyHud = await readHud(cdp);
+  check(
+    stillReadyHud.matchState === 'ready' &&
+      stillReadyHud.readyCardVisible &&
+      stillReadyHud.creditsFull.includes('plan'),
+    `Expected READY gate build click to stage paused blueprint & soft-reserve credits without auto-starting (matchState="${stillReadyHud.matchState}", card=${stillReadyHud.readyCardVisible}, credits="${stillReadyHud.creditsFull}")`,
+  );
+  // Right-click cancels solo paused blueprint with 0% credit burn
+  await mouseClick(cdp, readyBuildPt.x, readyBuildPt.y, 'right');
+  await waitFrames(cdp, 4);
+  const afterCancelReadyHud = await readHud(cdp);
+  check(
+    afterCancelReadyHud.matchState === 'ready' &&
+      !afterCancelReadyHud.creditsFull.includes('plan'),
+    `Expected right-click during READY gate to cancel staged blueprint with 0% credit burn (credits="${afterCancelReadyHud.creditsFull}")`,
+  );
+  // Re-stage Wall blueprint, start explicitly, and confirm the lower-right Wall renders cleanly on 192x192 (uncropped buildingsTexture!)
+  await mouseClick(cdp, readyBuildPt.x, readyBuildPt.y, 'left');
+  await waitFrames(cdp, 3);
+  await clickSelectorTrusted(cdp, 'button.pf-ready-start-btn');
+  const wallExecDeadline = Date.now() + 4000;
+  while (Date.now() < wallExecDeadline) {
+    const poll = await readHud(cdp);
+    if (poll.matchState === 'live' && poll.credits < 500) break;
+    await new Promise((r) => setTimeout(r, 50));
   }
+  await waitFrames(cdp, 4);
+  const live192Png = await capturePng(cdp);
+  const wall192 = countPixelsNearCss(
+    live192Png,
+    readyBuildPt.x,
+    readyBuildPt.y,
+    width,
+    height,
+    6,
+    isWallBlue,
+  );
+  check(
+    wall192.matches >= 4,
+    `Expected Wall placed in lower-right quadrant of 192x192 Stress map to render uncropped (matched ${wall192.matches} wall-blue px)`,
+  );
 
   // Toggle Open layout on fresh Ready-Up session via Menu New Seed -> Ready-Up Open button
   await clickSelectorTrusted(cdp, 'button.pf-menu-toggle');
@@ -3078,6 +3118,19 @@ async function runWave52cCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     );
     await setMenuPopover(guestTab.cdp, false);
     await setMenuPopover(specTab.cdp, false);
+
+    // Spectator canvas keyboard hotkeys (1-8 / X / Space) must remain blocked (no build ghost or rejection badge)
+    await pressKey(specTab.cdp, '3', 'Digit3', 51);
+    await pressKey(specTab.cdp, 'x', 'KeyX', 88);
+    const specFrame = await readHudSafeFrame(specTab.cdp, width, height, 80);
+    await mouseClick(specTab.cdp, specFrame.coreX, specFrame.coreY, 'left');
+    await waitFrames(specTab.cdp, 3);
+    const specAfterKeyHud = await readHud(specTab.cdp);
+    check(
+      specAfterKeyHud.pressedHotbarCount === 0 &&
+        !specAfterKeyHud.placementBadgeVisible,
+      `Expected Spectator canvas hotkeys to stay read-only without arming tools or pulsing badges (pressed=${specAfterKeyHud.pressedHotbarCount}, badgeVis=${specAfterKeyHud.placementBadgeVisible}, text="${specAfterKeyHud.placementBadgeText}")`,
+    );
 
     // 3. Live paused blueprint sync, soft-reserved credits, Guest hover inspection ("Planned by Atlas"),
     //    teammate hover cursor relay, and 0%-burn right-click cancel-on-undo
