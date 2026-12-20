@@ -26,7 +26,10 @@ import {
   FX_KIND_IDS,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
+  PORTAL_FRONT_MASK_EAST,
   PORTAL_FRONT_MASK_NORTH,
+  PORTAL_FRONT_MASK_SOUTH,
+  PORTAL_FRONT_MASK_WEST,
   STANDARD_CONFIG,
   TILE_IDS,
   UNIT_KIND_COUNT,
@@ -61,6 +64,8 @@ import {
   stepKeyboardReticleTile,
   syncResizedDynamicTexture,
 } from './pixiRenderer.ts';
+import { BUILDING_SHAPE_RECTS } from './proceduralBakers.ts';
+import { resolvePortalFrontMask } from './telegraphOverlay.ts';
 import {
   BUILDING_THEMES,
   CAMERA_THEME,
@@ -1247,5 +1252,55 @@ describe('Theme registry & throttled building canvas upload guard', () => {
       expect(pt.clientY).toBeGreaterThan(52);
       expect(pt.clientY).toBeLessThan(390 - 84);
     }
+  });
+
+  it('unifies building tile and ghost geometry via BUILDING_SHAPE_RECTS, uses named portal masks, and themes keyboard reticle color', () => {
+    // Every building shape has rects with outer border skipped on ghosts; turret_mortar preserves inner (4,4,8,8) pit & (6,6,4,4) core
+    const mortarRects = BUILDING_SHAPE_RECTS.turret_mortar;
+    expect(mortarRects[0]).toEqual({
+      x: 0,
+      y: 0,
+      w: TILE_PX,
+      h: TILE_PX,
+      role: 'border',
+      ghost: false,
+    });
+    expect(mortarRects).toContainEqual({
+      x: 4,
+      y: 4,
+      w: 8,
+      h: 8,
+      role: 'border',
+      ghost: true,
+    });
+    expect(mortarRects).toContainEqual({
+      x: 6,
+      y: 6,
+      w: 4,
+      h: 4,
+      role: 'core',
+      ghost: true,
+    });
+
+    // Every non-empty shape keeps its first outer border excluded from ghosts
+    for (const [shape, rects] of Object.entries(BUILDING_SHAPE_RECTS)) {
+      if (shape === 'none') {
+        expect(rects).toHaveLength(0);
+      } else {
+        expect(rects[0]?.role).toBe('border');
+        expect(rects[0]?.ghost).toBe(false);
+        expect(rects.some((r) => r.ghost)).toBe(true);
+      }
+    }
+
+    // Fallback portal front mask maps cardinal positions to PORTAL_FRONT_MASK_* constants
+    const emptyMask = new Uint8Array(0);
+    expect(resolvePortalFrontMask(emptyMask, 0, 40, 4, 80, 80)).toBe(PORTAL_FRONT_MASK_NORTH);
+    expect(resolvePortalFrontMask(emptyMask, 1, 75, 40, 80, 80)).toBe(PORTAL_FRONT_MASK_EAST);
+    expect(resolvePortalFrontMask(emptyMask, 2, 40, 75, 80, 80)).toBe(PORTAL_FRONT_MASK_SOUTH);
+    expect(resolvePortalFrontMask(emptyMask, 3, 4, 40, 80, 80)).toBe(PORTAL_FRONT_MASK_WEST);
+
+    // Keyboard reticle color is centralized in CURSOR_THEME
+    expect(CURSOR_THEME.keyboardReticleColor).toBe(0xf8fafc);
   });
 });

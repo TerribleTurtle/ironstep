@@ -97,17 +97,19 @@ src/
 │   │               # varint command streams & SWMR binary replays), replay.ts (headless runner,
 │   │               # Daily/Weekly challenges & verifier), archiveEntry.ts, plus acyclic TS
 │   │               # presentation helpers hudFormat.ts & table-driven inspect.ts
-│   ├── render/     # PixiJS v8 renderer (HUD-safe computeSafeFitCamera & zoom-preserving
-│   │               # computeSafeCenterCamera, dynamic symmetric 80/128/192 texture resize,
-│   │               # visualViewport/orientationchange refit, static basalt backdrop, edge-only
-│   │               # cliff bevels, vector Core HP rim bar, 3 pre-allocated ParticleContainers
-│   │               # sharing 1 atlas, exhaustive TILE/BUILDING/FX themes, pulsing portals,
-│   │               # opening North-lane preview, starter-ore rings, threat chevrons, neutral
-│   │               # inspect cursor, 10 px touch tap-slop & 0-build pinch-grace reducer,
-│   │               # 1-finger Inspect pan & touch-pinned tile inspection, focusable keyboard
-│   │               # canvas reticle with spectator & modal dialog hotkey guards, effectiveCredits
-│   │               # hover previews, slot-outlined paused blueprint ghosts, teammate cursors,
-│   │               # placement flashes, FX ring pool, trauma^2 shake)
+│   ├── render/     # PixiJS v8 renderer facade (pixiRenderer.ts) delegating to camera.ts (HUD-safe
+│   │               # computeSafeFitCamera & zoom-preserving computeSafeCenterCamera), theme.ts
+│   │               # (exhaustive TILE/BUILDING/FX/CURSOR themes), zero-Pixi canvasInput.ts (keyboard
+│   │               # reticle & spectator/modal hotkey guards, 10 px touch tap-slop & 0-build
+│   │               # pinch-grace reducer, 1-finger Inspect pan), proceduralBakers.ts (unified
+│   │               # BUILDING_SHAPE_RECTS tile/ghost table, Canvas2D terrain/building/atlas & vector
+│   │               # backdrop/Core-bar/power-link bakers, shared drawDashedLine), fxOverlay.ts
+│   │               # (ring-cursor FX pool, trauma^2 shake, Core-hit vignette), telegraphOverlay.ts
+│   │               # (pulsing portals, opening North-lane preview, starter-ore rings, threat chevrons,
+│   │               # off-screen arrows), and tacticalOverlay.ts (effectiveCredits hover previews,
+│   │               # neutral inspect cursor, slot-outlined paused blueprint ghosts, teammate cursors,
+│   │               # placement flashes), with inline 60fps SoA loop, 3 pre-allocated shared-atlas
+│   │               # ParticleContainers, dynamic symmetric 80/128/192 texture resize, and ordered GPU teardown
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools

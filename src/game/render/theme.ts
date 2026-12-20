@@ -875,6 +875,7 @@ export const CURSOR_THEME = {
   teammateGhostAlpha: 0.34,
   placementFlashDurationMs: 1000,
   placementFlashMaxExpandPx: 4.0,
+  keyboardReticleColor: 0xf8fafc,
 } as const;
 
 export const OPENING_PREVIEW_STYLE = {

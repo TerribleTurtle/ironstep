@@ -325,7 +325,6 @@ async function mountApp(
   const renderer = new PixiSwarmRenderer({
     container: stageHost,
     initialMaxUnits: currentConfig.maxUnits,
-    initialWallMaxHp: currentConfig.wallMaxHp,
     onTileAction(
       tool: PaintToolMode,
       tileX: number,
