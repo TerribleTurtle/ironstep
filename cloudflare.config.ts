@@ -27,11 +27,11 @@ export default defineConfig({
       redactQueryString: true,
       logs: {
         enabled: true,
-        headSamplingRate: 1,
+        headSamplingRate: 0.25,
       },
       traces: {
         enabled: true,
-        headSamplingRate: 1,
+        headSamplingRate: 0.05,
       },
     },
     exports: workerExports,

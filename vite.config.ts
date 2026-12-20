@@ -61,15 +61,35 @@ export default defineConfig({
     headlessSimArchivePlugin(),
   ],
   environments: {
+    client: {
+      build: {
+        sourcemap: 'hidden',
+        rolldownOptions: {
+          output: {
+            codeSplitting: {
+              groups: [
+                {
+                  name: 'pixi',
+                  test: /[\\/]node_modules[\\/](pixi\.js|@pixi)[\\/]/,
+                  entriesAware: true,
+                  entriesAwareMergeThreshold: 40_000,
+                  priority: 10,
+                },
+              ],
+            },
+          },
+        },
+      },
+    },
     worker: {
       build: {
-        sourcemap: true,
+        sourcemap: 'hidden',
       },
     },
   },
   build: {
     target: 'es2022',
-    sourcemap: true,
+    sourcemap: 'hidden',
   },
   worker: {
     format: 'es',
