@@ -578,6 +578,27 @@ async function readHud(cdp) {
       const waveCountdownEl = document.querySelector('.pf-wave-countdown');
       const waveForecast = waveCountdownEl?.textContent?.trim() ?? '';
       const waveForecastUrgent = waveCountdownEl?.getAttribute('data-urgent') === 'true';
+      const waveForecastUrgency = waveCountdownEl?.getAttribute('data-urgency') ?? '';
+      const readyCardEl = document.querySelector('.pf-ready-card');
+      const readyCardVisible = readyCardEl?.getAttribute('data-visible') === 'true';
+      const legendEl = document.getElementById('pf-legend-drawer');
+      const legendOpen = legendEl?.getAttribute('data-open') === 'true';
+      const legendPausePill = document.querySelector('.pf-legend-pause-pill');
+      const legendPausePillVisible =
+        legendPausePill instanceof HTMLElement ? !legendPausePill.hidden : false;
+      const toBox = (el) => {
+        if (!(el instanceof HTMLElement)) return null;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+      };
+      const legendRect = legendOpen ? toBox(legendEl) : null;
+      const inspectorEl = document.querySelector('.pf-inspector');
+      const inspectorVisible = inspectorEl?.getAttribute('data-visible') === 'true';
+      const inspectorRect = inspectorVisible ? toBox(inspectorEl) : null;
+      const pressedHotbarCount = document.querySelectorAll(
+        '.pf-hotbar-toolbar button[aria-pressed="true"]',
+      ).length;
       const placementBadgeEl = document.querySelector('.pf-placement-badge');
       const placementBadgeVisible = placementBadgeEl?.getAttribute('data-visible') === 'true';
       const placementBadgeTone = placementBadgeEl?.getAttribute('data-tone') ?? '';
@@ -612,6 +633,8 @@ async function readHud(cdp) {
         activeEl !== document.documentElement &&
         !activeInDialog;
       const activeText = activeEl instanceof HTMLElement ? (activeEl.textContent ?? '').trim() : '';
+      const activeIsLegendToggle =
+        activeEl instanceof HTMLElement && activeEl.classList.contains('pf-legend-toggle');
       const muteBtn = document.querySelector('button.pf-btn-mute');
       const shakeBtn = document.querySelector('button.pf-btn-shake');
       const mutePressed = muteBtn?.getAttribute('aria-pressed') === 'true';
@@ -622,7 +645,7 @@ async function readHud(cdp) {
       const hasMainLandmark = document.querySelectorAll('main').length === 1;
       const pauseBtn = Array.from(document.querySelectorAll('button')).find(b => {
         const txt = (b.textContent ?? '').trim();
-        return txt.startsWith('Pause') || txt.startsWith('Play (');
+        return txt.startsWith('Pause') || txt.startsWith('Play (') || txt.startsWith('Start (');
       });
       const pauseHasAriaPressed = pauseBtn ? pauseBtn.hasAttribute('aria-pressed') : false;
       return {
@@ -651,6 +674,14 @@ async function readHud(cdp) {
         waveTimer,
         waveForecast,
         waveForecastUrgent,
+        waveForecastUrgency,
+        readyCardVisible,
+        legendOpen,
+        legendPausePillVisible,
+        legendRect,
+        inspectorVisible,
+        inspectorRect,
+        pressedHotbarCount,
         placementBadgeVisible,
         placementBadgeTone,
         placementBadgeText,
@@ -665,6 +696,7 @@ async function readHud(cdp) {
         activeInDialog,
         activeEscapedToPage,
         activeText,
+        activeIsLegendToggle,
         mutePressed,
         shakePressed,
         devSeed,
@@ -800,10 +832,20 @@ async function clickButtonByPrefix(cdp, prefix, scopeSelector = '') {
 
 async function ensurePaused(cdp) {
   const hud = await readHud(cdp);
-  if (hud.matchState === 'live' || hud.state === 'LIVE') {
+  if (
+    hud.matchState === 'live' ||
+    hud.matchState === 'combat' ||
+    hud.state === 'LIVE' ||
+    hud.state === 'COMBAT'
+  ) {
     await clickButtonByPrefix(cdp, 'Pause');
     await waitFrames(cdp, 3);
   }
+}
+
+function rectsOverlap(a, b) {
+  if (!a || !b) return false;
+  return !(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top);
 }
 
 async function stepTicks(cdp, count = 2) {
@@ -895,10 +937,18 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   });
 
   await cdp.send('Page.navigate', { url });
-  const initialHud = await waitForSimReady(cdp, 6);
+  const readyHud = await waitForSimReady(cdp, 0);
   check(
-    initialHud.errorBanner === '',
-    `Unexpected HUD error banner: ${initialHud.errorBanner}`,
+    readyHud.errorBanner === '',
+    `Unexpected HUD error banner: ${readyHud.errorBanner}`,
+  );
+  check(
+    readyHud.matchState === 'ready' &&
+      readyHud.state === 'READY' &&
+      readyHud.statePillVisible &&
+      readyHud.readyCardVisible &&
+      readyHud.waveTimer.startsWith('0:00'),
+    `Expected solo boot in READY gate at 0:00 (matchState="${readyHud.matchState}", state="${readyHud.state}", pillVis=${readyHud.statePillVisible}, cardVis=${readyHud.readyCardVisible}, timer="${readyHud.waveTimer}")`,
   );
 
   // 1. Verify Core is visibly centered at HUD-safe playable midpoint & HTML .pf-core-plate is removed
@@ -998,6 +1048,17 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     starterOrePx >= 8,
     `Expected visible starter Ore Vein amber pixels near Core [dpr=${dpr}], found ${starterOrePx}`,
   );
+
+  // Click Start Wave Timer (Space) -> transitions READY -> LIVE & unlocks Web Audio
+  await clickSelectorTrusted(cdp, 'button.pf-ready-start-btn');
+  const startLiveDeadline = Date.now() + 5000;
+  while (Date.now() < startLiveDeadline) {
+    const livePoll = await readHud(cdp);
+    if (livePoll.matchState === 'live' && !livePoll.readyCardVisible) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  await waitFrames(cdp, 3);
+  const initialHud = await readHud(cdp);
   check(
     initialHud.waveBadge.includes('WAVE 1/5') && initialHud.waveBadge.includes('CALM'),
     `Expected Wave 1/5 Calm badge on startup, got "${initialHud.waveBadge}"`,
@@ -1183,7 +1244,54 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected Dev telemetry drawer collapsed after second Dev toggle (open=${devClosedHud.devDrawerOpen}, h=${devClosedHud.devDrawerHeight})`,
   );
 
-  // 2. Spawn a mixed 1k sandbox wave (polling UNITS in Dev Drawer) and verify all 3 distinct enemy archetypes render
+  // 1d. Verify non-colliding Field Guide (zero Legend/Inspector overlap, solo auto-pause, focus restore) & Esc brush disarm
+  await clickSelectorTrusted(cdp, 'button.pf-legend-toggle');
+  await waitFrames(cdp, 2);
+  // Hover Core while Field Guide is open so both Legend & Hover Inspector are visibly rendered simultaneously
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: safeFrame.coreX,
+    y: safeFrame.coreY,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 3);
+  const legendOpenHud = await readHud(cdp);
+  check(
+    legendOpenHud.legendOpen &&
+      legendOpenHud.matchState === 'paused' &&
+      legendOpenHud.legendPausePillVisible,
+    `Expected Field Guide to open and auto-pause solo LIVE match (open=${legendOpenHud.legendOpen}, matchState="${legendOpenHud.matchState}", pausePill=${legendOpenHud.legendPausePillVisible})`,
+  );
+  check(
+    legendOpenHud.inspectorVisible &&
+      legendOpenHud.legendRect !== null &&
+      legendOpenHud.inspectorRect !== null &&
+      !rectsOverlap(legendOpenHud.legendRect, legendOpenHud.inspectorRect),
+    `Expected zero Field Guide / Hover Inspector overlap (legend=${JSON.stringify(legendOpenHud.legendRect)}, inspector=${JSON.stringify(legendOpenHud.inspectorRect)})`,
+  );
+  await pressKey(cdp, 'Escape', 'Escape', 27);
+  await waitFrames(cdp, 3);
+  const legendClosedHud = await readHud(cdp);
+  check(
+    !legendClosedHud.legendOpen &&
+      legendClosedHud.matchState === 'live' &&
+      legendClosedHud.activeIsLegendToggle,
+    `Expected Esc to close Field Guide, auto-resume LIVE, and restore focus to Legend trigger (open=${legendClosedHud.legendOpen}, matchState="${legendClosedHud.matchState}", restoredFocus=${legendClosedHud.activeIsLegendToggle})`,
+  );
+
+  // Esc with no overlays open disarms active build brush to neutral 'inspect'
+  await pressKey(cdp, 'Escape', 'Escape', 27);
+  await waitFrames(cdp, 2);
+  const disarmedHud = await readHud(cdp);
+  check(
+    disarmedHud.pressedHotbarCount === 0 && disarmedHud.blueprintSpecName === 'Inspect Mode',
+    `Expected Esc with no overlays open to disarm brush to Inspect Mode (pressed=${disarmedHud.pressedHotbarCount}, spec="${disarmedHud.blueprintSpecName}")`,
+  );
+  await clickButtonByPrefix(cdp, '1: Wall');
+  await waitFrames(cdp, 2);
+
+  // 2. Spawn a mixed 1k sandbox wave (polling UNITS in Dev Drawer) and verify COMBAT pill + all 3 enemy archetypes
   await setDevDrawer(cdp, true);
   await clickButtonByPrefix(cdp, '+1k', '#pf-dev-drawer');
   const spawnWaitDeadline = Date.now() + 5000;
@@ -1195,6 +1303,13 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   }
   await setDevDrawer(cdp, false);
   await waitFrames(cdp, 4);
+  const combatSpawnHud = await readHud(cdp);
+  check(
+    combatSpawnHud.matchState === 'combat' &&
+      combatSpawnHud.state === 'COMBAT' &&
+      combatSpawnHud.statePillVisible,
+    `Expected live COMBAT status pill while enemies are active (matchState="${combatSpawnHud.matchState}", state="${combatSpawnHud.state}", pillVis=${combatSpawnHud.statePillVisible})`,
+  );
   const swarmPng = await capturePng(cdp);
   const unitPx = countPixelsInBoxCss(
     swarmPng,
@@ -1844,22 +1959,30 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
       await setDevDrawer(cdp, false);
       check(
         !restartedHud.dialogOpen &&
+          !restartedHud.readyCardVisible &&
           restartedHud.matchState === 'live' &&
           restartedHud.waveBadge.includes('WAVE 1/5'),
-        `Expected Retry Same Seed to close Defeat dialog and restart Wave 1 LIVE (open=${restartedHud.dialogOpen}, matchState="${restartedHud.matchState}", wave="${restartedHud.waveBadge}")`,
+        `Expected Retry Same Seed to close Defeat dialog and restart Wave 1 LIVE without Ready Gate (open=${restartedHud.dialogOpen}, readyCard=${restartedHud.readyCardVisible}, matchState="${restartedHud.matchState}", wave="${restartedHud.waveBadge}")`,
       );
       check(
         originalSeed.length > 0 && restartedHud.devSeed === originalSeed,
         `Expected Retry Same Seed to preserve seed "${originalSeed}", got "${restartedHud.devSeed}"`,
       );
 
-      // Verify New Seed action in Player Menu changes seed cleanly
+      // Verify New Seed action in Player Menu enters READY gate at tick 0 with a fresh seed
       await setMenuPopover(cdp, true);
       await clickButtonByPrefix(cdp, 'New Seed', '#pf-player-menu');
-      await waitForSimReady(cdp, 2);
+      await waitForSimReady(cdp, 0);
       await setDevDrawer(cdp, true);
       const newSeedHud = await readHud(cdp);
       await setDevDrawer(cdp, false);
+      check(
+        newSeedHud.matchState === 'ready' &&
+          newSeedHud.state === 'READY' &&
+          newSeedHud.readyCardVisible &&
+          newSeedHud.tick === 0,
+        `Expected Menu New Seed to enter READY gate at tick 0 (matchState="${newSeedHud.matchState}", state="${newSeedHud.state}", card=${newSeedHud.readyCardVisible}, tick=${newSeedHud.tick})`,
+      );
       check(
         newSeedHud.devSeed.length > 0 && newSeedHud.devSeed !== originalSeed,
         `Expected Menu New Seed to generate a fresh seed differing from "${originalSeed}", got "${newSeedHud.devSeed}"`,

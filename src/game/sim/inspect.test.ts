@@ -167,7 +167,7 @@ describe('inspectMapTile', () => {
       tileY: 1,
     });
     expect(extInfo?.title).toBe('Extractor');
-    expect(extInfo?.statusLabel).toBe('DRAINING · 2.4s CAP');
+    expect(extInfo?.statusLabel).toBe('BACKUP · 2.4s');
     expect(extInfo?.statusTone).toBe('warn');
     expect(
       extInfo?.stats.some(
@@ -273,6 +273,10 @@ describe('inspectMapTile', () => {
       expect(info?.subjectKind).toBe('tile');
       expect(info?.title).toBe(c.expectedTitle);
       expect(info?.statusLabel).toBe(c.expectedStatus);
+      if (c.tileId === TILE_PORTAL) {
+        expect(info?.stats.some((s) => s.label === 'Wave Alert')).toBe(true);
+        expect(info?.description).toContain('North lane');
+      }
     }
   });
 });

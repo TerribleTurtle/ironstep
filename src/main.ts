@@ -4,7 +4,7 @@ import { SoundEngine } from './game/audio/soundEngine.ts';
 import { isValidRoomId } from './game/net/protocol.ts';
 import { RoomClient } from './game/net/roomClient.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
-import type { PaintToolMode } from './game/render/pixiRenderer.ts';
+import type { CanvasToolMode, PaintToolMode } from './game/render/pixiRenderer.ts';
 import {
   decodeSwmrReplay,
   inspectSwmrHeader,
@@ -208,6 +208,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   let hudRef: DevHud | null = null;
   let roomClientRef: RoomClient | null = null;
   let shakeEnabled = readPersistedShakeEnabled();
+  let soloReadyPending = false;
+  let pausedByLegend = false;
 
   const soundEngine = new SoundEngine();
   window.__pfAudioProbe = {
@@ -260,6 +262,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
           prevStatus === MATCH_STATUS_ACTIVE &&
           hudData.matchStatus !== MATCH_STATUS_ACTIVE
         ) {
+          soloReadyPending = false;
+          pausedByLegend = false;
           host.setPaused(true);
         }
       }
@@ -308,6 +312,11 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
               buildingId,
             )
           : createRemoveBuildingCmd(0, 0, APP_CONFIG.localPlayerId, tileX, tileY);
+      if (tool === 'place' && soloReadyPending) {
+        soloReadyPending = false;
+        pausedByLegend = false;
+        host.setPaused(false);
+      }
       host.enqueue(cmd);
       soundEngine.play(tool === 'place' ? 'place' : 'erase');
     },
@@ -315,11 +324,20 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (hudRef?.isMatchDialogOpen() === true) {
         return;
       }
-      const paused = host.getTelemetry()?.paused ?? false;
       if (roomClient.isConnected()) {
+        const paused = host.getTelemetry()?.paused ?? false;
         roomClient.sendPause(!paused);
         return;
       }
+      if (soloReadyPending) {
+        soundEngine.unlock();
+        soloReadyPending = false;
+        pausedByLegend = false;
+        host.setPaused(false);
+        return;
+      }
+      pausedByLegend = false;
+      const paused = host.getTelemetry()?.paused ?? false;
       host.setPaused(!paused);
     },
     onPlacementFeedback(feedback) {
@@ -344,6 +362,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       renderer.setPendingBlueprints(blueprints);
     },
     onSessionConfig(seed, config) {
+      soloReadyPending = false;
+      pausedByLegend = false;
       currentSeed = seed >>> 0;
       currentPresetId = config.presetId;
       currentConfig = config;
@@ -374,7 +394,11 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     return nextSeed || 1;
   };
 
-  const startSession = (presetId: number, seed: number): void => {
+  const startSession = (
+    presetId: number,
+    seed: number,
+    readyGate: boolean,
+  ): void => {
     if (roomClient.isActiveOrConnecting()) {
       roomClient.disconnect();
     }
@@ -386,16 +410,20 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     latestRootHash = 0;
     pendingSeekTick = null;
     pendingWorldDelta = null;
+    soloReadyPending = readyGate;
+    pausedByLegend = false;
 
     soundEngine.resetSession();
     hud.showError(null);
     hud.setPlacementFeedback(null);
     hud.resetMatchOverlay();
     renderer.setSessionConfig(currentConfig);
-    host.init(currentSeed, currentConfig, { clockMode: 'local', paused: false });
+    host.init(currentSeed, currentConfig, { clockMode: 'local', paused: readyGate });
   };
 
   const joinCoopRoom = async (roomId: string): Promise<void> => {
+    soloReadyPending = false;
+    pausedByLegend = false;
     hud.showError(null);
     try {
       await roomClient.connect(roomId, {
@@ -409,13 +437,61 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   };
 
   const hud = new DevHud(shell, {
+    onStartMatch() {
+      if (roomClient.isActiveOrConnecting()) {
+        return;
+      }
+      soundEngine.unlock();
+      if (soloReadyPending) {
+        soloReadyPending = false;
+        pausedByLegend = false;
+        host.setPaused(false);
+      }
+    },
     onTogglePause() {
-      const paused = host.getTelemetry()?.paused ?? false;
       if (roomClient.isConnected()) {
+        const paused = host.getTelemetry()?.paused ?? false;
         roomClient.sendPause(!paused);
         return;
       }
+      if (soloReadyPending) {
+        soundEngine.unlock();
+        soloReadyPending = false;
+        pausedByLegend = false;
+        host.setPaused(false);
+        return;
+      }
+      pausedByLegend = false;
+      const paused = host.getTelemetry()?.paused ?? false;
       host.setPaused(!paused);
+    },
+    onLegendOpenChange(open) {
+      if (open) {
+        const tel = host.getTelemetry();
+        const wasPaused = tel?.paused ?? false;
+        if (
+          !roomClient.isActiveOrConnecting() &&
+          tel?.clockMode === 'local' &&
+          !wasPaused &&
+          latestHud.matchStatus === MATCH_STATUS_ACTIVE
+        ) {
+          pausedByLegend = true;
+          host.setPaused(true);
+        }
+        return;
+      }
+      if (pausedByLegend) {
+        pausedByLegend = false;
+        const tel = host.getTelemetry();
+        if (
+          !roomClient.isActiveOrConnecting() &&
+          tel?.clockMode === 'local' &&
+          !soloReadyPending &&
+          latestHud.matchStatus === MATCH_STATUS_ACTIVE
+        ) {
+          host.setPaused(false);
+        }
+      }
     },
     onToggleMute() {
       soundEngine.unlock();
@@ -430,28 +506,34 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       if (roomClient.isActiveOrConnecting()) {
         return;
       }
+      if (soloReadyPending) {
+        soloReadyPending = false;
+        pausedByLegend = false;
+      }
       host.stepOnce();
     },
     onSelectPreset(presetId) {
       if (presetId !== currentPresetId) {
-        startSession(presetId, currentSeed);
+        startSession(presetId, currentSeed, true);
       }
     },
     onResetMap() {
-      startSession(currentPresetId, computeNextSeed());
+      startSession(currentPresetId, computeNextSeed(), true);
     },
     onRestartMatch() {
       if (roomClient.isConnected()) {
         roomClient.requestRewind(0, false);
         return;
       }
-      startSession(currentPresetId, currentSeed);
+      startSession(currentPresetId, currentSeed, false);
     },
     onNewSeedMatch() {
-      startSession(currentPresetId, computeNextSeed());
+      startSession(currentPresetId, computeNextSeed(), true);
     },
     onRewindRetry(targetTick) {
       pendingSeekTick = null;
+      soloReadyPending = false;
+      pausedByLegend = false;
       if (roomClient.isConnected()) {
         roomClient.requestRewind(targetTick, false);
         return;
@@ -472,6 +554,11 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         roomClient.sendCommands(cmds);
         return;
       }
+      if (soloReadyPending) {
+        soloReadyPending = false;
+        pausedByLegend = false;
+        host.setPaused(false);
+      }
       host.enqueueBatch(cmds);
     },
     onClearUnits() {
@@ -482,7 +569,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       }
       host.enqueue(createClearUnitsCmd(0, 0, APP_CONFIG.localPlayerId));
     },
-    onSelectTool(tool) {
+    onSelectTool(tool: CanvasToolMode) {
       renderer.setTool(tool);
     },
     onSelectBuilding(buildingId) {
@@ -500,6 +587,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     },
     onBranchAtTick(targetTick) {
       pendingSeekTick = null;
+      soloReadyPending = false;
+      pausedByLegend = false;
       if (roomClient.isConnected()) {
         roomClient.requestRewind(targetTick, false);
         return;
@@ -508,6 +597,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     },
     onJumpLive() {
       pendingSeekTick = null;
+      soloReadyPending = false;
+      pausedByLegend = false;
       const maxTick = host.getTelemetry()?.maxRecordedTick ?? 0;
       host.seek(maxTick, false);
     },
@@ -516,7 +607,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     },
     onLeaveCoopRoom() {
       roomClient.disconnect();
-      startSession(currentPresetId, currentSeed);
+      startSession(currentPresetId, currentSeed, true);
     },
     onApproveCoopRewind() {
       roomClient.approvePendingRewind();
@@ -574,6 +665,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         latestRootHash = 0;
         pendingSeekTick = null;
         pendingWorldDelta = null;
+        soloReadyPending = false;
+        pausedByLegend = false;
 
         soundEngine.resetSession();
         hud.setPlacementFeedback(null);
@@ -654,6 +747,11 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
         hud.setDevDrawerOpen(false);
         return;
       }
+      if (renderer.getTool() !== 'inspect') {
+        event.preventDefault();
+        renderer.setTool('inspect');
+        return;
+      }
     }
     if (event.code === 'Backquote' && !hud.isMatchDialogOpen()) {
       event.preventDefault();
@@ -688,7 +786,7 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
   if (initialRoomParam !== null && isValidRoomId(initialRoomParam.trim())) {
     void joinCoopRoom(initialRoomParam.trim());
   } else {
-    startSession(currentPresetId, currentSeed);
+    startSession(currentPresetId, currentSeed, true);
   }
 
   const tickLoop = (nowMs: number): void => {
@@ -775,6 +873,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       nextBurstIndex: latestHud.nextBurstIndex,
       muted: soundEngine.isMuted(),
       shakeEnabled,
+      soloReadyPending,
+      pausedByLegend,
       rootHash: latestRootHash,
       telemetry: host.getTelemetry(),
       coopState: roomClient.getState(),

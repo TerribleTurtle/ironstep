@@ -110,6 +110,25 @@ import type { BuildingPalette } from './theme.ts';
 export { TILE_PX };
 
 export type PaintToolMode = 'place' | 'remove';
+export type CanvasToolMode = 'inspect' | PaintToolMode;
+
+const OPENING_PREVIEW_STYLE = {
+  ringColor: 0xf5b731,
+  ringHighlightColor: 0xfde047,
+  ringMinRadiusPx: 25,
+  ringMaxRadiusPx: 33,
+  pulseSpeedRadPerMs: 0.0024,
+  pathGuideColor: 0xf5b731,
+  pathGuideAlpha: 0.24,
+  pathGuideWidth: 1.4,
+  chevronColor: 0xf5b731,
+  chevronHighlightColor: 0xfef08a,
+  chevronAlpha: 0.62,
+  chevronSizePx: 5.5,
+  chevronStrokeWidth: 1.8,
+  chevronSpeedCyclesPerSec: 0.85,
+  chevronCountPerPortal: 4,
+} as const;
 
 export interface PlacementFeedbackState {
   readonly tone: 'warn' | 'error';
@@ -155,7 +174,7 @@ export interface PixiRendererCallbacks {
   readonly onCenterCamera?: () => void;
   readonly onHoverTileChange?: (tileX: number, tileY: number) => void;
   readonly onTileInspect?: (inspection: TileInspection | null) => void;
-  readonly onSelectionChange?: (tool: PaintToolMode, buildingId: PlaceableBuildingId) => void;
+  readonly onSelectionChange?: (tool: CanvasToolMode, buildingId: PlaceableBuildingId) => void;
   readonly onPlacementFeedback?: (feedback: PlacementFeedbackState | null) => void;
   readonly onPlacementRejected?: () => void;
   readonly onRelaySevered?: () => void;
@@ -257,6 +276,31 @@ export function resolveTelegraphedPortalMask(
   }
   const burst = WAVE_SPAWN_BURSTS[nextBurstIndex];
   if (burst === undefined || !isWaveBurstTelegraphed(burst, currentTick)) {
+    return 0;
+  }
+  return SPAWN_FRONT_PORTAL_MASKS[burst.front];
+}
+
+/**
+ * Render-only opening-lane preview mask for Burst 0 (North Portal) from 0:00 until
+ * the full 15-second crimson telegraph + audio horn window takes over at tick 300.
+ * Never alters `isWaveBurstTelegraphed()` or `resolveTelegraphedPortalMask()`.
+ */
+export function resolveOpeningPreviewPortalMask(
+  nextBurstIndex: number,
+  currentTick: number,
+  matchStatus: MatchStatus,
+): number {
+  if (matchStatus !== MATCH_STATUS_ACTIVE || nextBurstIndex !== 0) {
+    return 0;
+  }
+  const burst = WAVE_SPAWN_BURSTS[0];
+  if (
+    burst === undefined ||
+    currentTick < 0 ||
+    currentTick >= burst.triggerTick ||
+    isWaveBurstTelegraphed(burst, currentTick)
+  ) {
     return 0;
   }
   return SPAWN_FRONT_PORTAL_MASKS[burst.front];
@@ -1015,7 +1059,7 @@ export class PixiSwarmRenderer
   private userAdjustedCamera = false;
   private pendingResizeRecenter = false;
 
-  private activeTool: PaintToolMode = 'place';
+  private activeTool: CanvasToolMode = 'place';
   private selectedBuildingId: PlaceableBuildingId = BUILDING_WALL;
   private hoverTileX = -1;
   private hoverTileY = -1;
@@ -1196,12 +1240,12 @@ export class PixiSwarmRenderer
     };
   }
 
-  public setTool(tool: PaintToolMode): void {
+  public setTool(tool: CanvasToolMode): void {
     this.activeTool = tool;
     this.redrawHoverCursor();
   }
 
-  public getTool(): PaintToolMode {
+  public getTool(): CanvasToolMode {
     return this.activeTool;
   }
 
@@ -2527,6 +2571,11 @@ export class PixiSwarmRenderer
       this.latestTick,
       this.latestMatchStatus,
     );
+    const openingPreviewMask = resolveOpeningPreviewPortalMask(
+      this.latestNextBurstIndex,
+      this.latestTick,
+      this.latestMatchStatus,
+    );
     const animMs = this.prefersReducedMotion ? 0 : nowMs;
     const waypointsPerPortal = TELEGRAPH_CONFIG.portalPathWaypoints;
     const paths = this.latestPortalPaths;
@@ -2580,6 +2629,10 @@ export class PixiSwarmRenderer
       const portalMask = this.getPortalMask(p, px, py);
       const isTelegraphed =
         activeFrontMask !== 0 && (portalMask & activeFrontMask) !== 0;
+      const isOpeningPreview =
+        !isTelegraphed &&
+        openingPreviewMask !== 0 &&
+        (portalMask & openingPreviewMask) !== 0;
 
       if (isTelegraphed) {
         // Active pre-burst crimson/ember expanding shockwave + rotating rift spokes
@@ -2627,7 +2680,14 @@ export class PixiSwarmRenderer
 
         // Animated flow-path threat chevrons marching from portal into the canyon lane
         if (paths !== null && paths.length >= (p + 1) * waypointsPerPortal * 2) {
-          this.drawPortalThreatPath(g, paths, p * waypointsPerPortal * 2, waypointsPerPortal, animMs);
+          this.drawPortalThreatPath(
+            g,
+            paths,
+            p * waypointsPerPortal * 2,
+            waypointsPerPortal,
+            animMs,
+            false,
+          );
         }
       } else {
         // Persistent idle violet rift beacon
@@ -2661,6 +2721,34 @@ export class PixiSwarmRenderer
 
         g.circle(wx, wy, 4.5);
         g.fill({ color: TELEGRAPH_THEME.idleCoreColor, alpha: 0.65 + pulse * 0.2 });
+
+        // Render-only North Portal opening-lane preview from 0:00 (amber outer halo + lane guide)
+        if (isOpeningPreview) {
+          const previewPulse = this.prefersReducedMotion
+            ? 0.5
+            : 0.5 + 0.5 * Math.sin(animMs * OPENING_PREVIEW_STYLE.pulseSpeedRadPerMs);
+          const previewR =
+            OPENING_PREVIEW_STYLE.ringMinRadiusPx +
+            (OPENING_PREVIEW_STYLE.ringMaxRadiusPx -
+              OPENING_PREVIEW_STYLE.ringMinRadiusPx) *
+              previewPulse;
+          g.circle(wx, wy, previewR);
+          g.stroke({
+            width: 1.8,
+            color: OPENING_PREVIEW_STYLE.ringColor,
+            alpha: 0.36 + previewPulse * 0.32,
+          });
+          if (paths !== null && paths.length >= (p + 1) * waypointsPerPortal * 2) {
+            this.drawPortalThreatPath(
+              g,
+              paths,
+              p * waypointsPerPortal * 2,
+              waypointsPerPortal,
+              animMs,
+              true,
+            );
+          }
+        }
       }
     }
 
@@ -2673,6 +2761,7 @@ export class PixiSwarmRenderer
     baseOff: number,
     maxWaypoints: number,
     animMs: number,
+    isPreview: boolean,
   ): void {
     // Gather valid waypoint count for this portal
     let count = 0;
@@ -2684,6 +2773,8 @@ export class PixiSwarmRenderer
     }
     if (count < 2) return;
 
+    const style = isPreview ? OPENING_PREVIEW_STYLE : TELEGRAPH_THEME;
+
     // Subtle dashed threat guide along the canyon lane
     for (let w = 0; w + 1 < count; w++) {
       const x0 = ((paths[baseOff + w * 2] ?? 0) + 0.5) * TILE_PX;
@@ -2693,17 +2784,17 @@ export class PixiSwarmRenderer
       drawDashedLine(g, x0, y0, x1, y1, 6, 5);
     }
     g.stroke({
-      width: TELEGRAPH_THEME.pathGuideWidth,
-      color: TELEGRAPH_THEME.pathGuideColor,
-      alpha: TELEGRAPH_THEME.pathGuideAlpha,
+      width: style.pathGuideWidth,
+      color: style.pathGuideColor,
+      alpha: style.pathGuideAlpha,
     });
 
     // Marching directional chevrons along path segments
     const segCount = count - 1;
     const phase =
-      ((animMs * 0.001 * TELEGRAPH_THEME.chevronSpeedCyclesPerSec) % 1 + 1) % 1;
-    const chevrons = TELEGRAPH_THEME.chevronCountPerPortal;
-    const chevSize = TELEGRAPH_THEME.chevronSizePx;
+      ((animMs * 0.001 * style.chevronSpeedCyclesPerSec) % 1 + 1) % 1;
+    const chevrons = style.chevronCountPerPortal;
+    const chevSize = style.chevronSizePx;
 
     for (let c = 0; c < chevrons; c++) {
       const u = ((c + phase) / chevrons) * segCount;
@@ -2734,14 +2825,14 @@ export class PixiSwarmRenderer
       const wingRY = cy - fy * (chevSize * 0.55) - ny * (chevSize * 0.82);
 
       const fadeEdge = Math.sin(((c + phase) / chevrons) * Math.PI);
-      const alpha = (0.35 + 0.65 * fadeEdge) * TELEGRAPH_THEME.chevronAlpha;
+      const alpha = (0.35 + 0.65 * fadeEdge) * style.chevronAlpha;
 
       g.moveTo(wingLX, wingLY);
       g.lineTo(tipX, tipY);
       g.lineTo(wingRX, wingRY);
       g.stroke({
-        width: TELEGRAPH_THEME.chevronStrokeWidth,
-        color: TELEGRAPH_THEME.chevronColor,
+        width: style.chevronStrokeWidth,
+        color: style.chevronColor,
         alpha,
       });
 
@@ -2750,7 +2841,7 @@ export class PixiSwarmRenderer
       g.lineTo(wingRX + fx * 1.4, wingRY + fy * 1.4);
       g.stroke({
         width: 1.0,
-        color: TELEGRAPH_THEME.chevronHighlightColor,
+        color: style.chevronHighlightColor,
         alpha: alpha * 0.9,
       });
     }
@@ -2918,6 +3009,41 @@ export class PixiSwarmRenderer
     this.callbacks.onPlacementFeedback?.(feedback);
   }
 
+  private drawHoveredBuildingRanges(
+    g: Graphics,
+    bld: number,
+    cx: number,
+    cy: number,
+  ): void {
+    if (bld === BUILDING_NONE) {
+      return;
+    }
+    const hoveredDef = getBuildingDef(bld);
+    const hoveredCenterX = hoveredDef.isPowerSource
+      ? ((this.mapWidth >> 1) + 0.5) * TILE_PX
+      : cx;
+    const hoveredCenterY = hoveredDef.isPowerSource
+      ? ((this.mapHeight >> 1) + 0.5) * TILE_PX
+      : cy;
+    if (hoveredDef.relayRangeTiles > 0) {
+      g.circle(hoveredCenterX, hoveredCenterY, hoveredDef.relayRangeTiles * TILE_PX);
+      g.stroke({
+        width: POWER_OVERLAY_THEME.rangeRingWidth,
+        color: POWER_OVERLAY_THEME.rangeRingColor,
+        alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
+      });
+    }
+    const hoveredTurret = getTurretDef(hoveredDef.id);
+    if (hoveredTurret !== null) {
+      g.circle(cx, cy, hoveredTurret.rangeTiles * TILE_PX);
+      g.stroke({
+        width: POWER_OVERLAY_THEME.turretRangeRingWidth,
+        color: POWER_OVERLAY_THEME.turretRangeRingColor,
+        alpha: POWER_OVERLAY_THEME.turretRangeRingAlpha,
+      });
+    }
+  }
+
   private redrawHoverCursor(nowMs: number = performance.now()): void {
     const g = this.cursorGraphics;
     g.clear();
@@ -2952,37 +3078,16 @@ export class PixiSwarmRenderer
     const cy = (this.hoverTileY + 0.5) * TILE_PX;
 
     let strokeColor: number;
-    if (this.activeTool === 'remove') {
+    if (this.activeTool === 'inspect') {
+      strokeColor = CURSOR_THEME.placeInspectOccupiedColor;
+      this.emitPlacementFeedback(null);
+      this.drawHoveredBuildingRanges(g, bld, cx, cy);
+    } else if (this.activeTool === 'remove') {
       strokeColor = getBuildingDef(bld).removable
         ? CURSOR_THEME.removeValidColor
         : CURSOR_THEME.removeInvalidColor;
       this.emitPlacementFeedback(null);
-      if (bld !== BUILDING_NONE) {
-        const hoveredDef = getBuildingDef(bld);
-        const hoveredCenterX = hoveredDef.isPowerSource
-          ? ((this.mapWidth >> 1) + 0.5) * TILE_PX
-          : cx;
-        const hoveredCenterY = hoveredDef.isPowerSource
-          ? ((this.mapHeight >> 1) + 0.5) * TILE_PX
-          : cy;
-        if (hoveredDef.relayRangeTiles > 0) {
-          g.circle(hoveredCenterX, hoveredCenterY, hoveredDef.relayRangeTiles * TILE_PX);
-          g.stroke({
-            width: POWER_OVERLAY_THEME.rangeRingWidth,
-            color: POWER_OVERLAY_THEME.rangeRingColor,
-            alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
-          });
-        }
-        const hoveredTurret = getTurretDef(hoveredDef.id);
-        if (hoveredTurret !== null) {
-          g.circle(cx, cy, hoveredTurret.rangeTiles * TILE_PX);
-          g.stroke({
-            width: POWER_OVERLAY_THEME.turretRangeRingWidth,
-            color: POWER_OVERLAY_THEME.turretRangeRingColor,
-            alpha: POWER_OVERLAY_THEME.turretRangeRingAlpha,
-          });
-        }
-      }
+      this.drawHoveredBuildingRanges(g, bld, cx, cy);
     } else {
       const placeDef = getBuildingDef(this.selectedBuildingId);
       const evaluation = this.evaluateHoverPlacement(
@@ -3131,30 +3236,7 @@ export class PixiSwarmRenderer
 
       // 3. Semi-transparent hovered building ghost (never paint over an already-occupied building)
       if (isOccupied && bld !== BUILDING_NONE) {
-        const hoveredDef = getBuildingDef(bld);
-        const hoveredCenterX = hoveredDef.isPowerSource
-          ? ((this.mapWidth >> 1) + 0.5) * TILE_PX
-          : cx;
-        const hoveredCenterY = hoveredDef.isPowerSource
-          ? ((this.mapHeight >> 1) + 0.5) * TILE_PX
-          : cy;
-        if (hoveredDef.relayRangeTiles > 0) {
-          g.circle(hoveredCenterX, hoveredCenterY, hoveredDef.relayRangeTiles * TILE_PX);
-          g.stroke({
-            width: POWER_OVERLAY_THEME.rangeRingWidth,
-            color: POWER_OVERLAY_THEME.rangeRingColor,
-            alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
-          });
-        }
-        const hoveredTurret = getTurretDef(hoveredDef.id);
-        if (hoveredTurret !== null) {
-          g.circle(cx, cy, hoveredTurret.rangeTiles * TILE_PX);
-          g.stroke({
-            width: POWER_OVERLAY_THEME.turretRangeRingWidth,
-            color: POWER_OVERLAY_THEME.turretRangeRingColor,
-            alpha: POWER_OVERLAY_THEME.turretRangeRingAlpha,
-          });
-        }
+        this.drawHoveredBuildingRanges(g, bld, cx, cy);
       }
       if (!isOccupied) {
         const ghostTint = !isValid
@@ -3625,13 +3707,24 @@ export class PixiSwarmRenderer
     }
 
     if (event.button === 0) {
-      const tool: PaintToolMode = event.altKey ? 'remove' : this.activeTool;
+      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
+      this.updateHoverTile(tx, ty);
+      let tool: PaintToolMode;
+      if (event.altKey) {
+        tool = 'remove';
+      } else if (this.activeTool === 'inspect') {
+        this.dragMode = 'none';
+        this.activeDragPointerId = -1;
+        this.lastPaintTileX = -1;
+        this.lastPaintTileY = -1;
+        return;
+      } else {
+        tool = this.activeTool;
+      }
       this.dragMode = tool;
       this.activeDragPointerId = event.pointerId;
       this.lastPaintTileX = -1;
       this.lastPaintTileY = -1;
-      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-      this.updateHoverTile(tx, ty);
       this.emitTileStroke(tool, tx, ty, true);
     }
   };

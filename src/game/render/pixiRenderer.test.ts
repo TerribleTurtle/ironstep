@@ -39,6 +39,7 @@ import {
   createArchetypeAtlasTextures,
   createMultiArchetypeParticleContainers,
   createPreallocatedParticleContainer,
+  resolveOpeningPreviewPortalMask,
   resolveTelegraphedPortalMask,
   shouldShowPlacementFeedback,
   shouldUploadBuildingsNow,
@@ -366,6 +367,17 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     );
     expect(resolveTelegraphedPortalMask(0, 500, MATCH_STATUS_DEFEAT)).toBe(0);
     expect(resolveTelegraphedPortalMask(-1, 500, MATCH_STATUS_ACTIVE)).toBe(0);
+
+    // Render-only opening North Portal preview covers ticks 0..299 without altering the 15s telegraph window
+    expect(resolveOpeningPreviewPortalMask(0, 0, MATCH_STATUS_ACTIVE)).toBe(
+      PORTAL_FRONT_MASK_NORTH,
+    );
+    expect(resolveOpeningPreviewPortalMask(0, 299, MATCH_STATUS_ACTIVE)).toBe(
+      PORTAL_FRONT_MASK_NORTH,
+    );
+    expect(resolveOpeningPreviewPortalMask(0, 300, MATCH_STATUS_ACTIVE)).toBe(0);
+    expect(resolveOpeningPreviewPortalMask(1, 700, MATCH_STATUS_ACTIVE)).toBe(0);
+    expect(resolveOpeningPreviewPortalMask(0, 100, MATCH_STATUS_DEFEAT)).toBe(0);
 
     // Camera zoomed in at map center (640, 640) on 1280x720 viewport
     const cam: CameraState = { camX: 640, camY: 640, zoom: 2.0 };

@@ -41,10 +41,11 @@
         --text-md: clamp(13px, 0.88vw, 15px);
         --text-lg: clamp(14px, 1.02vw, 17px);
         --text-hero: clamp(15px, 1.15vw, 19px);
-        --text-brand: clamp(14px, 1.02vw, 18px);
+        --text-brand: clamp(16px, 1.25vw, 19px);
         --hud-pad-x: clamp(8px, 0.85vw, 14px);
         --hud-pad-y: clamp(5px, 0.48vw, 8px);
         --hud-gap: clamp(5px, 0.55vw, 10px);
+        --pf-top-clearance: 72px;
         --pf-dock-clearance: 132px;
 
         font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
@@ -211,10 +212,22 @@
         white-space: nowrap;
       }
 
+      .pf-pill[data-state='ready'] {
+        background: rgba(52, 210, 247, 0.18);
+        border-color: rgba(52, 210, 247, 0.65);
+        color: #e0f7fe;
+      }
+
       .pf-pill[data-state='paused'] {
         background: rgba(245, 183, 49, 0.16);
         border-color: rgba(245, 183, 49, 0.52);
         color: #fef3c7;
+      }
+
+      .pf-pill[data-state='combat'] {
+        background: rgba(244, 63, 94, 0.24);
+        border-color: rgba(244, 63, 94, 0.72);
+        color: #ffe4e6;
       }
 
       .pf-pill[data-state='rewind'],
@@ -315,6 +328,34 @@
         color: #ffe4e6;
       }
 
+      .pf-wave-countdown[data-urgency='imminent'] {
+        border-color: #fb7185;
+        background: rgba(244, 63, 94, 0.34);
+        color: #fff1f2;
+      }
+
+      .pf-top-bar[data-urgency='imminent'] {
+        border-color: rgba(244, 63, 94, 0.65);
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .pf-wave-countdown[data-urgency='imminent'] {
+          animation: pf-urgency-pulse 950ms var(--ease-out) infinite;
+        }
+      }
+
+      @keyframes pf-urgency-pulse {
+        0%,
+        100% {
+          border-color: #fb7185;
+          background: rgba(244, 63, 94, 0.34);
+        }
+        50% {
+          border-color: #fda4af;
+          background: rgba(244, 63, 94, 0.48);
+        }
+      }
+
       .pf-wave-progress {
         block-size: 4px;
         inline-size: 100%;
@@ -330,6 +371,10 @@
         transform: scaleX(0);
         border-radius: 999px;
         background: linear-gradient(90deg, var(--accent), var(--amber), var(--danger));
+      }
+
+      .pf-wave-progress-fill[data-urgency='imminent'] {
+        background: linear-gradient(90deg, var(--amber), var(--danger));
       }
 
       /* --- Primary & Dev Metrics --- */
@@ -1176,21 +1221,66 @@
         color: var(--text-secondary);
       }
 
-      /* --- Toggleable Field Guide / Legend Drawer --- */
+      /* --- Solo Pre-Match Ready Gate Card (left basalt flank, clears all 4 portals & Core) --- */
+      .pf-ready-card {
+        position: absolute;
+        inset-block-start: calc(var(--pf-top-clearance) + 8px);
+        inset-inline-start: calc(12px + env(safe-area-inset-left, 0px));
+        z-index: 4;
+        inline-size: min(292px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+        padding: 12px 14px;
+        display: none;
+        flex-direction: column;
+        gap: 9px;
+        border-color: rgba(52, 210, 247, 0.48);
+      }
+
+      .pf-ready-card[data-visible='true'] {
+        display: flex;
+      }
+
+      .pf-ready-title {
+        margin: 0;
+        font-size: clamp(15.5px, 1.12vw, 18px);
+        font-weight: 700;
+        color: var(--accent);
+        line-height: 1.2;
+      }
+
+      .pf-ready-desc {
+        margin: 0;
+        font-size: var(--text-xs);
+        line-height: 1.45;
+        color: var(--text-secondary);
+      }
+
+      .pf-ready-start-btn {
+        inline-size: 100%;
+        min-block-size: 38px;
+        font-weight: 700;
+      }
+
+      /* --- Toggleable Non-Colliding 2-Column Field Guide / Legend Drawer --- */
       .pf-legend-drawer {
         position: absolute;
-        inset-block-start: calc(78px + env(safe-area-inset-top, 0px));
-        inset-inline-end: calc(12px + env(safe-area-inset-right, 0px));
+        inset-block-start: calc(var(--pf-top-clearance) + 8px);
+        inset-inline-start: calc(12px + env(safe-area-inset-left, 0px));
         z-index: 5;
-        inline-size: min(372px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
-        max-block-size: calc(100dvh - 196px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+        inline-size: min(
+          560px,
+          calc(100vw - 364px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))
+        );
+        max-block-size: calc(
+          100dvh - var(--pf-top-clearance) - var(--pf-dock-clearance) - 16px -
+            env(safe-area-inset-bottom, 0px)
+        );
         overflow-y: auto;
         scrollbar-gutter: stable;
         overscroll-behavior: contain;
         padding: 12px 14px;
         display: none;
         flex-direction: column;
-        gap: 12px;
+        gap: 10px;
       }
 
       .pf-legend-drawer[data-open='true'] {
@@ -1206,6 +1296,13 @@
         border-bottom: 1px solid var(--panel-border);
       }
 
+      .pf-legend-heading-wrap {
+        display: inline-flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
       .pf-legend-title {
         margin: 0;
         font-size: var(--text-md);
@@ -1213,10 +1310,24 @@
         color: var(--text-primary);
       }
 
+      .pf-legend-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        align-items: start;
+      }
+
+      .pf-legend-col {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        min-inline-size: 0;
+      }
+
       .pf-legend-section {
         display: flex;
         flex-direction: column;
-        gap: 6px;
+        gap: 5px;
       }
 
       .pf-legend-section-title {
@@ -1259,9 +1370,10 @@
 
       .pf-legend-row-head {
         display: flex;
+        flex-wrap: wrap;
         align-items: baseline;
         justify-content: space-between;
-        gap: 6px;
+        gap: 2px 6px;
       }
 
       .pf-legend-name {
@@ -1623,8 +1735,8 @@
         }
 
         .pf-brand {
-          font-size: 13px;
-          letter-spacing: 0.04em;
+          font-size: 15.5px;
+          letter-spacing: 0.03em;
         }
 
         .pf-wave-header {
@@ -1689,11 +1801,29 @@
           inline-size: 15px;
           block-size: 15px;
         }
+
+        .pf-ready-card {
+          inline-size: 256px;
+          padding: 10px 12px;
+          gap: 7px;
+        }
+
+        .pf-legend-drawer {
+          inline-size: min(
+            476px,
+            calc(100vw - 360px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))
+          );
+          padding: 10px 12px;
+        }
       }
 
       @media (max-width: 960px) {
         .pf-match-row {
           flex-wrap: wrap;
+        }
+
+        .pf-legend-grid {
+          grid-template-columns: minmax(0, 1fr);
         }
       }
 
@@ -1904,6 +2034,7 @@
         .pf-hotbar-btn,
         .pf-hotbar-tool,
         .pf-menu-popover .pf-btn,
+        .pf-ready-start-btn,
         .pf-match-btn {
           min-inline-size: 44px;
           min-block-size: 44px;
@@ -1969,6 +2100,9 @@
         }
 
         .pf-wave-countdown[data-urgent='true'],
+        .pf-wave-countdown[data-urgency='imminent'],
+        .pf-pill[data-state='ready'],
+        .pf-pill[data-state='combat'],
         .pf-placement-badge,
         .pf-relay-alert,
         .pf-coop-alert-bar {

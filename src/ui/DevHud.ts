@@ -3,7 +3,7 @@ import { SIM_TICK_HZ } from '../engine/sim/types.ts';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
-  PaintToolMode,
+  CanvasToolMode,
   PlacementFeedbackState,
 } from '../game/render/pixiRenderer.ts';
 import { JUICE_THEME } from '../game/render/theme.ts';
@@ -54,13 +54,16 @@ const HUD_CONFIG = {
   spawnBatchMedium: 5000,
   spawnBatchLarge: 10000,
   rewindRetryOffsetTicks: MATCH_CONFIG.rewindRetryOffsetTicks,
+  imminentUrgencyTicks: 10 * SIM_TICK_HZ,
   progressScalePct: 100,
   coreCriticalPct: 35,
   tenthsScale: 10,
 } as const;
 
 export interface DevHudCallbacks {
+  readonly onStartMatch: () => void;
   readonly onTogglePause: () => void;
+  readonly onLegendOpenChange?: (open: boolean) => void;
   readonly onToggleMute: () => void;
   readonly onToggleShake: () => void;
   readonly onStepOnce: () => void;
@@ -71,7 +74,7 @@ export interface DevHudCallbacks {
   readonly onRewindRetry: (targetTick: number) => void;
   readonly onSpawnUnits: (count: number) => void;
   readonly onClearUnits: () => void;
-  readonly onSelectTool: (tool: PaintToolMode) => void;
+  readonly onSelectTool: (tool: CanvasToolMode) => void;
   readonly onSelectBuilding: (buildingId: PlaceableBuildingId) => void;
   readonly onCenterCamera: () => void;
   readonly onSeekTick: (targetTick: number) => void;
@@ -92,7 +95,7 @@ export interface DevHudSnapshot {
   readonly presetId: number;
   readonly maxUnits: number;
   readonly seed: number;
-  readonly activeTool: PaintToolMode;
+  readonly activeTool: CanvasToolMode;
   readonly selectedBuildingId: PlaceableBuildingId;
   readonly credits: number;
   readonly incomePerSec: number;
@@ -118,6 +121,8 @@ export interface DevHudSnapshot {
   readonly nextBurstIndex: number;
   readonly muted: boolean;
   readonly shakeEnabled: boolean;
+  readonly soloReadyPending: boolean;
+  readonly pausedByLegend: boolean;
   readonly rootHash: number;
   readonly telemetry: WorkerTelemetry | null;
   readonly coopState?: RoomClientState;
@@ -370,7 +375,10 @@ export class DevHud {
   private readonly devToggleBtn: HTMLButtonElement;
   private readonly topApproveRewindBtn: HTMLButtonElement;
   private readonly devDrawer: HTMLElement;
+  private readonly readyCard: HTMLElement;
+  private readonly readyStartBtn: HTMLButtonElement;
   private readonly legendDrawer: HTMLElement;
+  private readonly legendPausePill: HTMLSpanElement;
   private readonly legendCloseBtn: HTMLButtonElement;
   private readonly controlsPopover: HTMLDivElement;
 
@@ -458,6 +466,7 @@ export class DevHud {
   private pendingRemoteScrubTick: number | null = null;
   private devDrawerOpen = false;
   private legendDrawerOpen = false;
+  private legendReturnFocusEl: HTMLElement | null = null;
   private menuPopoverOpen = false;
   private lastKnownTick = 0;
   private lastKnownMinTick = 0;
@@ -468,10 +477,10 @@ export class DevHud {
   private prevSliderMin = '';
   private prevSliderMax = '';
   private prevSliderVal = '';
-  private prevHotbarTool: PaintToolMode | null = null;
+  private prevHotbarTool: CanvasToolMode | null = null;
   private prevHotbarBuildingId: PlaceableBuildingId | null = null;
   private prevHotbarCredits = -1;
-  private prevPaused: boolean | null = null;
+  private prevPauseBtnMode: 'ready' | 'paused' | 'live' | null = null;
   private prevMuted: boolean | null = null;
   private prevShakeEnabled: boolean | null = null;
   private lastPlacementPulseSeq = 0;
@@ -520,11 +529,13 @@ export class DevHud {
         : `Hold ${formatMatchClock(MATCH_CONFIG.durationTicks)}`,
     );
     this.waveCountdownVal.dataset['urgent'] = 'false';
+    this.waveCountdownVal.dataset['urgency'] = 'normal';
     waveHeader.append(this.waveBadge, this.waveTimerVal, this.waveCountdownVal);
 
     const waveProgress = createEl('div', 'pf-wave-progress');
     waveProgress.setAttribute('aria-hidden', 'true');
     this.waveProgressFill = createEl('div', 'pf-wave-progress-fill');
+    this.waveProgressFill.dataset['urgency'] = 'normal';
     waveProgress.appendChild(this.waveProgressFill);
     waveCluster.append(waveHeader, waveProgress);
 
@@ -879,16 +890,38 @@ export class DevHud {
     this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap);
     topStack.append(topBar, this.devDrawer, this.relayAlertBanner);
 
-    // --- Toggleable Field Guide / Map Legend Drawer ---
-    this.legendDrawer = createEl('aside', 'pf-panel pf-legend-drawer');
+    // --- Solo Pre-Match Ready Gate Briefing Card (left basalt flank, unobstructed map) ---
+    this.readyCard = createEl('section', 'pf-panel pf-tactical-rail pf-ready-card');
+    this.readyCard.dataset['visible'] = 'false';
+    this.readyCard.setAttribute('aria-label', 'Sector pre-match briefing');
+    const readyHeading = createEl('h2', 'pf-ready-title', 'Sector Ready');
+    const readyDesc = createEl(
+      'p',
+      'pf-ready-desc',
+      'Wave 1 strikes the North lane in 0:30 (32 Swarmers). Place Extractors on amber ore or fortify the North choke—your first build starts the timer.',
+    );
+    this.readyStartBtn = createButton(
+      'Start Wave Timer (Space)',
+      'pf-btn-accent pf-ready-start-btn',
+      'Unlock audio and start the 5:00 wave clock (Space)',
+    );
+    this.readyCard.append(readyHeading, readyDesc, this.readyStartBtn);
+
+    // --- Toggleable Non-Colliding 2-Column Field Guide / Map Legend Drawer ---
+    this.legendDrawer = createEl('aside', 'pf-panel pf-tactical-rail pf-legend-drawer');
     this.legendDrawer.id = 'pf-legend-drawer';
     this.legendDrawer.dataset['open'] = 'false';
     this.legendDrawer.setAttribute('aria-label', 'Field guide and map legend');
 
     const legendHeader = createEl('div', 'pf-legend-header');
+    const legendHeadingWrap = createEl('div', 'pf-legend-heading-wrap');
     const legendHeading = createEl('h2', 'pf-legend-title', 'Field Guide & Legend');
+    this.legendPausePill = createEl('span', 'pf-pill pf-legend-pause-pill', 'Paused while reading');
+    this.legendPausePill.dataset['state'] = 'paused';
+    this.legendPausePill.hidden = true;
+    legendHeadingWrap.append(legendHeading, this.legendPausePill);
     this.legendCloseBtn = createButton('Close', 'pf-btn-sm', 'Close field guide (L or Esc)');
-    legendHeader.append(legendHeading, this.legendCloseBtn);
+    legendHeader.append(legendHeadingWrap, this.legendCloseBtn);
 
     const buildLegendRow = (
       icon: SVGSVGElement,
@@ -940,8 +973,8 @@ export class DevHud {
       buildLegendRow(
         createTileIconSvg(TILE_PORTAL, 20),
         'Spawn Portal',
-        '15s Telegraph',
-        'Wave rift. Pulses crimson with lane chevrons 15s before each burst.',
+        '15s Warning',
+        'Wave rift. Previews the opening North lane early and pulses crimson 15s before each burst.',
       ),
       buildLegendRow(
         createBuildingIconSvg(BUILDING_CORE, 20),
@@ -990,14 +1023,21 @@ export class DevHud {
       powerList.appendChild(chip);
     };
     addPowerChip('ok', 'Powered', 'Cyan link active');
-    addPowerChip('warn', 'Draining', 'Short backup cap');
+    addPowerChip('warn', 'Draining', '3–6s backup battery');
     addPowerChip('danger', 'Unpowered', 'Link a Pylon (2)');
     powerSec.append(
       createEl('h3', 'pf-legend-section-title', 'Power Grid States'),
       powerList,
     );
 
-    this.legendDrawer.append(legendHeader, terrainSec, enemiesSec, powerSec);
+    const legendGrid = createEl('div', 'pf-legend-grid');
+    const legendLeftCol = createEl('div', 'pf-legend-col');
+    legendLeftCol.appendChild(terrainSec);
+    const legendRightCol = createEl('div', 'pf-legend-col');
+    legendRightCol.append(enemiesSec, powerSec);
+    legendGrid.append(legendLeftCol, legendRightCol);
+
+    this.legendDrawer.append(legendHeader, legendGrid);
 
     // --- Contextual Bottom-Right Hover Inspector Card ---
     this.inspectorCard = createEl('aside', 'pf-panel pf-inspector');
@@ -1214,6 +1254,7 @@ export class DevHud {
       ['Space', 'Pause / resume'],
       ['L', 'Field Guide'],
       ['M', 'Mute audio'],
+      ['Esc', 'Close panel / disarm brush'],
       ['`', 'Developer tools'],
     ];
     for (let i = 0; i < controlRows.length; i++) {
@@ -1330,6 +1371,7 @@ export class DevHud {
 
     this.layer.append(
       topStack,
+      this.readyCard,
       this.legendDrawer,
       this.inspectorCard,
       bottomStack,
@@ -1355,6 +1397,9 @@ export class DevHud {
       bottomRect.height > 0
         ? Math.max(0, Math.ceil(hostRect.top + stageHeight - bottomRect.top) + 4)
         : 0;
+    if (top > 0) {
+      this.layer.style.setProperty('--pf-top-clearance', `${top}px`);
+    }
     if (bottom > 0) {
       this.layer.style.setProperty('--pf-dock-clearance', `${bottom + 14}px`);
     }
@@ -1399,9 +1444,39 @@ export class DevHud {
   }
 
   public setLegendDrawerOpen(open: boolean): void {
-    this.legendDrawerOpen = open;
-    this.legendDrawer.dataset['open'] = open ? 'true' : 'false';
-    this.legendToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (this.legendDrawerOpen === open) {
+      return;
+    }
+    if (open) {
+      this.legendReturnFocusEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      this.legendDrawerOpen = true;
+      this.legendDrawer.dataset['open'] = 'true';
+      this.legendToggleBtn.setAttribute('aria-expanded', 'true');
+      setDataIfChanged(this.readyCard, 'visible', 'false');
+      this.callbacks.onLegendOpenChange?.(true);
+      this.legendCloseBtn.focus({ preventScroll: true });
+      return;
+    }
+
+    this.legendDrawerOpen = false;
+    this.legendDrawer.dataset['open'] = 'false';
+    this.legendToggleBtn.setAttribute('aria-expanded', 'false');
+    this.callbacks.onLegendOpenChange?.(false);
+
+    const returnTarget = this.legendReturnFocusEl;
+    this.legendReturnFocusEl = null;
+    if (
+      returnTarget !== null &&
+      returnTarget !== document.body &&
+      returnTarget !== document.documentElement &&
+      returnTarget.isConnected &&
+      !returnTarget.hasAttribute('disabled')
+    ) {
+      returnTarget.focus({ preventScroll: true });
+    } else if (this.legendDrawer.contains(document.activeElement)) {
+      this.legendCloseBtn.blur();
+    }
   }
 
   public toggleLegendDrawer(): void {
@@ -1571,7 +1646,7 @@ export class DevHud {
     const tick = tel?.tick ?? 0;
     const minTick = tel?.minReplayableTick ?? 0;
     const maxTick = tel?.maxRecordedTick ?? 0;
-    const paused = tel?.paused ?? false;
+    const paused = tel?.paused ?? snapshot.soloReadyPending;
     const isRewound = tick < maxTick;
 
     this.lastKnownTick = tick;
@@ -1579,6 +1654,14 @@ export class DevHud {
     this.lastKnownMaxTick = maxTick;
 
     setTextIfChanged(this.backendPill, snapshot.backendName);
+
+    const isReadyGate =
+      snapshot.soloReadyPending &&
+      paused &&
+      tick === 0 &&
+      !isRewound &&
+      snapshot.matchStatus === MATCH_STATUS_ACTIVE;
+    const activeUnits = tel?.activeUnits ?? 0;
 
     let stateText: string;
     let stateKey: string;
@@ -1591,9 +1674,15 @@ export class DevHud {
     } else if (isRewound) {
       stateText = paused ? 'REWIND · PAUSED' : 'REPLAY';
       stateKey = 'rewind';
+    } else if (isReadyGate) {
+      stateText = 'READY';
+      stateKey = 'ready';
     } else if (paused) {
       stateText = 'PAUSED';
       stateKey = 'paused';
+    } else if (activeUnits > 0) {
+      stateText = 'COMBAT';
+      stateKey = 'combat';
     } else {
       stateText = 'LIVE';
       stateKey = 'live';
@@ -1604,6 +1693,18 @@ export class DevHud {
     const hideLivePill = stateKey === 'live';
     if (this.statePill.hidden !== hideLivePill) {
       this.statePill.hidden = hideLivePill;
+    }
+
+    const showReadyCard =
+      isReadyGate && !this.legendDrawerOpen && !this.matchDialog.open;
+    if (!showReadyCard && this.readyCard.contains(document.activeElement)) {
+      this.readyStartBtn.blur();
+    }
+    setDataIfChanged(this.readyCard, 'visible', showReadyCard ? 'true' : 'false');
+
+    const showLegendPausePill = this.legendDrawerOpen && snapshot.pausedByLegend;
+    if (this.legendPausePill.hidden !== !showLegendPausePill) {
+      this.legendPausePill.hidden = !showLegendPausePill;
     }
 
     // Wave badge, match clock, countdown & compositor-only scaleX progress bar
@@ -1633,6 +1734,7 @@ export class DevHud {
 
     let countdownText: string;
     let countdownUrgent = false;
+    let countdownUrgency: 'normal' | 'warn' | 'imminent' = 'normal';
     if (snapshot.matchStatus === MATCH_STATUS_VICTORY) {
       countdownText = 'Core Held!';
     } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
@@ -1643,6 +1745,10 @@ export class DevHud {
         const ticksRemaining = Math.max(0, nextBurst.triggerTick - tick);
         countdownText = formatWaveBurstForecast(nextBurst, ticksRemaining);
         countdownUrgent = isWaveBurstTelegraphed(nextBurst, tick);
+        if (countdownUrgent) {
+          countdownUrgency =
+            ticksRemaining <= HUD_CONFIG.imminentUrgencyTicks ? 'imminent' : 'warn';
+        }
       } else {
         const remaining = Math.max(0, durationTicks - tick);
         countdownText = `Hold ${formatMatchClock(remaining)}`;
@@ -1657,6 +1763,9 @@ export class DevHud {
       'urgent',
       countdownUrgent ? 'true' : 'false',
     );
+    setDataIfChanged(this.waveCountdownVal, 'urgency', countdownUrgency);
+    setDataIfChanged(this.waveProgressFill, 'urgency', countdownUrgency);
+    setDataIfChanged(this.topBar, 'urgency', countdownUrgency);
 
     const totalPowerNodes =
       snapshot.poweredBuildings +
@@ -1693,14 +1802,31 @@ export class DevHud {
     setDataIfChanged(this.coreVal, 'critical', coreCritical ? 'true' : 'false');
     setTextIfChanged(this.killsVal, `${snapshot.totalKilled}`);
 
-    // Dynamic action button label ("Pause" <-> "Play") without contradictory aria-pressed
-    if (paused !== this.prevPaused) {
-      this.prevPaused = paused;
-      this.pauseBtn.textContent = paused ? 'Play (Space)' : 'Pause';
-      this.pauseBtn.title = paused
-        ? 'Resume simulation (Space)'
-        : 'Pause simulation (Space)';
-      setDataIfChanged(this.pauseBtn, 'paused', paused ? 'true' : 'false');
+    // Dynamic action button label ("Start (Space)" <-> "Pause" <-> "Play (Space)") without contradictory aria-pressed
+    const nextPauseBtnMode: 'ready' | 'paused' | 'live' = isReadyGate
+      ? 'ready'
+      : paused
+        ? 'paused'
+        : 'live';
+    if (nextPauseBtnMode !== this.prevPauseBtnMode) {
+      this.prevPauseBtnMode = nextPauseBtnMode;
+      this.pauseBtn.textContent =
+        nextPauseBtnMode === 'ready'
+          ? 'Start (Space)'
+          : nextPauseBtnMode === 'paused'
+            ? 'Play (Space)'
+            : 'Pause';
+      this.pauseBtn.title =
+        nextPauseBtnMode === 'ready'
+          ? 'Start wave timer (Space)'
+          : nextPauseBtnMode === 'paused'
+            ? 'Resume simulation (Space)'
+            : 'Pause simulation (Space)';
+      setDataIfChanged(
+        this.pauseBtn,
+        'paused',
+        nextPauseBtnMode !== 'live' ? 'true' : 'false',
+      );
     }
 
     if (snapshot.muted !== this.prevMuted) {
@@ -1850,10 +1976,24 @@ export class DevHud {
   }
 
   private updateBlueprintStrip(
-    activeTool: PaintToolMode,
+    activeTool: CanvasToolMode,
     selectedBuildingId: PlaceableBuildingId,
     credits: number,
   ): void {
+    if (activeTool === 'inspect') {
+      this.blueprintIconSlot.replaceChildren(createToolIconSvg('center', 16));
+      setTextIfChanged(this.blueprintNameEl, 'Inspect Mode');
+      setTextIfChanged(this.blueprintCostEl, 'Brush Disarmed');
+      setDataIfChanged(this.blueprintCostEl, 'mode', 'tool');
+      setDataIfChanged(this.blueprintCostEl, 'affordable', 'true');
+      setTextIfChanged(this.blueprintSpecsEl, 'Keys 1–8 Build · X Erase');
+      setTextIfChanged(
+        this.blueprintSummaryEl,
+        'Hover any tile or structure to inspect live stats. Pick a blueprint to build.',
+      );
+      return;
+    }
+
     if (activeTool === 'remove') {
       this.blueprintIconSlot.replaceChildren(createToolIconSvg('erase', 16));
       setTextIfChanged(this.blueprintNameEl, 'Erase Tool (X)');
@@ -2112,6 +2252,7 @@ export class DevHud {
       window.clearTimeout(this.relayAlertTimerId);
       this.relayAlertTimerId = null;
     }
+    this.legendReturnFocusEl = null;
     hidePopoverSafe(this.menuPopover);
     hidePopoverSafe(this.controlsPopover);
     if (this.matchDialog.open) {
@@ -2164,6 +2305,9 @@ export class DevHud {
     this.newSeedDialogBtn.autofocus = isVictory;
 
     if (!this.matchDialog.open && this.dismissedOutcome !== status) {
+      if (this.legendDrawerOpen) {
+        this.setLegendDrawerOpen(false);
+      }
       hidePopoverSafe(this.menuPopover);
       hidePopoverSafe(this.controlsPopover);
       this.matchDialog.returnValue = '';
@@ -2196,6 +2340,7 @@ export class DevHud {
   }
 
   private bindEvents(): void {
+    this.readyStartBtn.addEventListener('click', () => this.callbacks.onStartMatch());
     this.pauseBtn.addEventListener('click', () => this.callbacks.onTogglePause());
     this.legendToggleBtn.addEventListener('click', () => this.toggleLegendDrawer());
     this.legendCloseBtn.addEventListener('click', () => this.setLegendDrawerOpen(false));

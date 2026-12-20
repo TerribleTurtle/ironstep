@@ -9,7 +9,7 @@ npm install
 npm run dev
 ```
 
-Open the local Vite URL in your browser to start a 5-minute solo defense match, or join a live lockstep co-op room via `?room=<room-code>` (or **Menu** -> **Join Co-op**).
+Open the local Vite URL in your browser to inspect your canyon in the **Sector Ready** pre-match gate before starting a 5-minute solo defense match (click **Start Wave Timer**, press `Space`, or place your first structure), or join a live lockstep co-op room via `?room=<room-code>` (or **Menu** -> **Join Co-op**).
 
 ### Verification & Build Gates
 
@@ -28,10 +28,10 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim 
   - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+5/s` basic ore, `+8/s` rich ore)
   - `4` Pulse · `5` Gatling · `6` Mortar (AoE splash) · `7` Laser (armor-piercing) · `8` Arc (chain slow)
 - **Erase buildings:** Right-click / Right-drag, `Alt` + Left-drag, or `X`
-- **Inspect tiles & structures:** Hover any tile, ore vein, portal, or building to view live integrity, power state, yield/stats, and existing range rings
-- **Field Guide & Map Legend:** `L` or click **Legend** (`Esc` closes drawers)
+- **Inspect tiles & structures:** Hover any tile, ore vein, portal, or building to view live integrity, power state (`3–6s` backup battery countdown when draining), yield/stats, and existing range rings; press `Esc` with all panels closed to disarm the active build brush into neutral **Inspect Mode**
+- **Field Guide & Map Legend:** `L` or click **Legend** for the non-overlapping 2-column guide (auto-pauses solo live matches while reading and restores focus on close; `Esc` closes overlays in order `<dialog> -> Menu -> Legend -> Dev -> disarm brush`)
 - **Shortcut reference:** Click **? Controls** on the build dock
-- **Pause / Play:** `Space`
+- **Start / Pause / Play:** `Space` (starts the solo Ready Gate timer on a fresh map, or pauses/resumes live matches; **Retry Same Seed** restarts live immediately while **New Seed** and preset switches open in **READY**)
 - **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
 - **Game Menu:** Click **Menu** in the top rail for map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), **Retry Seed** / **New Seed**, **Join Co-op** / **Leave Co-op** room controls, **Export Replay** / **Import Replay** (`.swmr`), camera **Shake** toggle (auto-disabled under `prefers-reduced-motion`), and **Dev Tools** (urgent co-op **Approve Rewind** votes, disconnect **Safe-Spot** notices, and desync **Export Bug Bundle** alerts stay visible on the top rail even while the Menu is closed)
 - **Center camera on Core:** `C`
@@ -72,15 +72,18 @@ src/
 │   ├── render/     # PixiJS v8 renderer (HUD-safe computeSafeFitCamera, static basalt backdrop,
 │   │               # edge-only cliff bevels, vector Core HP rim bar, 3 pre-allocated
 │   │               # ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX themes,
-│   │               # pulsing portals, starter-ore rings, threat chevrons, hover + pending
-│   │               # blueprint ghosts, FX ring pool, trauma^2 shake)
+│   │               # pulsing portals, opening North-lane preview, starter-ore rings, threat
+│   │               # chevrons, neutral inspect cursor, hover + pending blueprint ghosts,
+│   │               # FX ring pool, trauma^2 shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
-│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, GRID Ready), live Player Menu
-│                   # popover, grouped INFRA/TURRETS/TOOLS Build Deck + Selected Blueprint Spec Strip,
-│                   # ? Controls popover, hover inspector, Field Guide drawer, placement/relay/co-op
-│                   # alerts, collapsible Dev telemetry drawer, and 7-metric scorecard
+│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, GRID Ready, T-10s urgency
+│                   # ramp, live COMBAT pill), solo Sector Ready card, live Player Menu
+│                   # popover, grouped INFRA/TURRETS/TOOLS Build Deck + Selected Blueprint Spec
+│                   # Strip, ? Controls popover, hover inspector, non-colliding 2-column Field
+│                   # Guide with focus restore, placement/relay/co-op alerts, collapsible Dev
+│                   # telemetry drawer, and 7-metric scorecard
 └── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
@@ -114,4 +117,5 @@ src/
 - [ ] **Milestone 5:** Tactical presentation, playtest polish & co-op ergonomics
   - [x] HUD-safe arena framing (`computeSafeFitCamera` + live chrome insets), static basalt backdrop, edge-only cliff bevels, world-scaled canvas Core HP rim bar, Wave 1 starter-ore rings, hover tile/building inspector, Field Guide, `? Controls` popover, and click-gated `"Tile Occupied"` feedback
   - [x] Tactical top rail (promoted `CREDITS`/`WAVE`/`CORE`, `GRID Ready`), fluid `clamp()` scale (`>=12px`), live Player `Menu` popover with always-visible co-op alerts, grouped `INFRA`/`TURRETS`/`TOOLS` Build Deck with Selected Blueprint Spec Strip, and `44px` coarse touch targets
-  - [ ] Solo pre-match Ready gate & non-colliding Field Guide, keyboard canvas reticle & accessibility polish, and co-op room sizing/challenge UI
+  - [x] Solo Pre-Match Ready Gate (`Sector Ready` at tick `0`, `Start Wave Timer`, `Retry Same Seed` live vs. `New Seed` ready), render-only North Portal opening-lane preview, `T-10s` urgency ramp & live `COMBAT` status pill, non-colliding 2-column Field Guide with solo auto-pause & focus restore, and neutral `'inspect'` brush disarm (`Esc`)
+  - [ ] Keyboard canvas reticle & Web Interface Guidelines polish, plus co-op room sizing and challenge UI

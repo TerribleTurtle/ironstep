@@ -99,7 +99,7 @@ const BUILDING_DESCRIPTIONS = {
   [BUILDING_WALL]:
     'Channels enemies into choke points. Armored Breakers deal 2.5x damage to walls.',
   [BUILDING_PYLON]:
-    'Relays power 10 tiles from Core or another powered pylon. Fast Runners actively target powered pylons.',
+    'Relays power 10 tiles from Core or another powered pylon. Fast Runners target powered pylons; if severed, linked structures run on a 3–6s backup battery.',
   [BUILDING_EXTRACTOR]:
     'Generates steady credits from unlimited ore veins while connected to Core power.',
   [BUILDING_TURRET_PULSE]: PLACEABLE_ROLE_META[BUILDING_TURRET_PULSE].summary,
@@ -148,7 +148,7 @@ function resolvePowerStatus(
   }
   if (powerState === POWER_STATE_DRAINING) {
     return {
-      label: `DRAINING · ${formatTicksAsSec(capacitorTicks)} CAP`,
+      label: `BACKUP · ${formatTicksAsSec(capacitorTicks)}`,
       tone: 'warn',
     };
   }
@@ -498,11 +498,11 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
       maxHp: null,
       stats: [
         { label: 'Buildable', value: 'No', tone: 'danger' },
-        { label: 'Telegraph', value: '15s warning' },
+        { label: 'Wave Alert', value: '15s crimson warning' },
       ],
       resourceNote: null,
       description:
-        'Hostile spawn rift. Glows crimson with animated lane arrows 15 seconds before a wave arrives.',
+        'Hostile spawn rift. Previews the opening North lane from 0:00 and pulses crimson with marching arrows 15 seconds before each burst.',
     };
   }
 
