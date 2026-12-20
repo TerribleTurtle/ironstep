@@ -1,11 +1,13 @@
 import type { WorkerTelemetry } from '../engine/runtime/workerRuntime.ts';
 import type { RoomClientState } from '../game/net/roomClient.ts';
+import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
   PaintToolMode,
   PlacementFeedbackState,
 } from '../game/render/pixiRenderer.ts';
-import { BUILDING_THEMES, JUICE_THEME } from '../game/render/theme.ts';
+import { JUICE_THEME } from '../game/render/theme.ts';
 import {
+  BUILDING_CORE,
   BUILDING_DEFS,
   MATCH_CONFIG,
   MATCH_STATUS_ACTIVE,
@@ -15,9 +17,16 @@ import {
   PRESET_DEFS,
   PRESET_DISPLAY_ORDER,
   RULE_FLAG_ALLOW_DEBUG_COMMANDS,
+  TILE_CLIFF,
   TILE_DEFS,
   TILE_ORE,
   TILE_ORE_RICH,
+  TILE_PORTAL,
+  TILE_ROUGH,
+  UNIT_DEFS,
+  UNIT_KIND_BREAKER,
+  UNIT_KIND_RUNNER,
+  UNIT_KIND_SWARMER,
   WAVE_PHASE_COUNT,
   WAVE_SPAWN_BURSTS,
   formatMatchClock,
@@ -27,6 +36,14 @@ import {
   isWaveBurstTelegraphed,
 } from '../game/sim/config.ts';
 import type { MatchStatus, PlaceableBuildingId, PresetId } from '../game/sim/config.ts';
+import { PLACEABLE_ROLE_META } from '../game/sim/inspect.ts';
+import type { TileInspection } from '../game/sim/inspect.ts';
+import {
+  createBuildingIconSvg,
+  createEnemyIconSvg,
+  createTileIconSvg,
+  createToolIconSvg,
+} from './icons.ts';
 
 const HUD_CONFIG = {
   spawnBatchSmall: 1000,
@@ -239,6 +256,8 @@ export class DevHud {
   private readonly hostElement: HTMLElement;
   private readonly callbacks: DevHudCallbacks;
   private readonly layer: HTMLDivElement;
+  private readonly topBar: HTMLElement;
+  private readonly hotbarDock: HTMLElement;
 
   private readonly backendPill: HTMLSpanElement;
   private readonly statePill: HTMLSpanElement;
@@ -252,9 +271,25 @@ export class DevHud {
 
   private readonly muteBtn: HTMLButtonElement;
   private readonly shakeBtn: HTMLButtonElement;
+  private readonly legendToggleBtn: HTMLButtonElement;
   private readonly devToggleBtn: HTMLButtonElement;
   private readonly topApproveRewindBtn: HTMLButtonElement;
   private readonly devDrawer: HTMLElement;
+  private readonly legendDrawer: HTMLElement;
+  private readonly legendCloseBtn: HTMLButtonElement;
+
+  private readonly inspectorCard: HTMLElement;
+  private readonly inspectorIconSlot: HTMLSpanElement;
+  private readonly inspectorTitle: HTMLHeadingElement;
+  private readonly inspectorCoords: HTMLSpanElement;
+  private readonly inspectorStatus: HTMLSpanElement;
+  private readonly inspectorSubtitle: HTMLParagraphElement;
+  private readonly inspectorHpWrap: HTMLDivElement;
+  private readonly inspectorHpText: HTMLSpanElement;
+  private readonly inspectorHpFill: HTMLDivElement;
+  private readonly inspectorResourceNote: HTMLDivElement;
+  private readonly inspectorStats: HTMLDListElement;
+  private readonly inspectorDesc: HTMLParagraphElement;
 
   private readonly fpsVal: HTMLSpanElement;
   private readonly simMsVal: HTMLSpanElement;
@@ -320,6 +355,7 @@ export class DevHud {
   private isScrubbing = false;
   private pendingRemoteScrubTick: number | null = null;
   private devDrawerOpen = false;
+  private legendDrawerOpen = false;
   private lastKnownTick = 0;
   private lastKnownMinTick = 0;
   private lastKnownMaxTick = 0;
@@ -351,6 +387,7 @@ export class DevHud {
 
     const topBar = createEl('section', 'pf-panel pf-top-bar');
     topBar.setAttribute('aria-label', 'Match status and resources');
+    this.topBar = topBar;
 
     const primaryRow = createEl('div', 'pf-row pf-match-row');
 
@@ -409,7 +446,15 @@ export class DevHud {
     );
 
     const topActions = createEl('div', 'pf-btn-group pf-top-actions');
-    this.pauseBtn = createButton('Pause (Space)', 'pf-btn-accent', 'Pause / Resume (Space)');
+    this.pauseBtn = createButton('Pause', 'pf-btn-accent pf-pause-btn', 'Pause / Resume (Space)');
+    this.legendToggleBtn = createButton(
+      'Legend',
+      'pf-legend-toggle',
+      'Toggle field guide for ore nodes, terrain, enemies & power states (L)',
+    );
+    this.legendToggleBtn.prepend(createToolIconSvg('legend', 14));
+    this.legendToggleBtn.setAttribute('aria-expanded', 'false');
+    this.legendToggleBtn.setAttribute('aria-controls', 'pf-legend-drawer');
     this.muteBtn = createButton('Mute', 'pf-btn-mute', 'Toggle procedural audio mute (M)');
     this.muteBtn.setAttribute('aria-pressed', 'false');
     this.shakeBtn = createButton(
@@ -434,6 +479,7 @@ export class DevHud {
     topActions.append(
       this.topApproveRewindBtn,
       this.pauseBtn,
+      this.legendToggleBtn,
       this.muteBtn,
       this.shakeBtn,
       this.devToggleBtn,
@@ -658,6 +704,168 @@ export class DevHud {
     this.devDrawer.append(devMetricsRow, devControlsRow, timelineWrap, coopWrap);
     topStack.append(topBar, this.devDrawer, this.relayAlertBanner);
 
+    // --- Toggleable Field Guide / Map Legend Drawer ---
+    this.legendDrawer = createEl('aside', 'pf-panel pf-legend-drawer');
+    this.legendDrawer.id = 'pf-legend-drawer';
+    this.legendDrawer.dataset['open'] = 'false';
+    this.legendDrawer.setAttribute('aria-label', 'Field guide and map legend');
+
+    const legendHeader = createEl('div', 'pf-legend-header');
+    const legendHeading = createEl('h2', 'pf-legend-title', 'Field Guide & Legend');
+    this.legendCloseBtn = createButton('Close', 'pf-btn-sm', 'Close field guide (L or Esc)');
+    legendHeader.append(legendHeading, this.legendCloseBtn);
+
+    const buildLegendRow = (
+      icon: SVGSVGElement,
+      name: string,
+      badge: string,
+      detail: string,
+    ): HTMLDivElement => {
+      const row = createEl('div', 'pf-legend-row');
+      const iconWrap = createEl('span', 'pf-legend-icon');
+      iconWrap.appendChild(icon);
+      const body = createEl('div', 'pf-legend-body');
+      const top = createEl('div', 'pf-legend-row-head');
+      top.append(
+        createEl('span', 'pf-legend-name', name),
+        createEl('span', 'pf-legend-badge', badge),
+      );
+      body.append(top, createEl('p', 'pf-legend-detail', detail));
+      row.append(iconWrap, body);
+      return row;
+    };
+
+    const terrainSec = createEl('div', 'pf-legend-section');
+    terrainSec.append(
+      createEl('h3', 'pf-legend-section-title', 'Resource Nodes & Terrain'),
+      buildLegendRow(
+        createTileIconSvg(TILE_ORE, 20),
+        'Ore Vein',
+        `Unlimited · +${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/s`,
+        'Starter veins near Core. Never deplete; place a powered Extractor (3).',
+      ),
+      buildLegendRow(
+        createTileIconSvg(TILE_ORE_RICH, 20),
+        'Rich Ore Vein',
+        `Unlimited · +${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec}/s`,
+        'Outer crystal veins (+60% yield). Chain Relay Pylons (2) to harvest.',
+      ),
+      buildLegendRow(
+        createTileIconSvg(TILE_ROUGH, 20),
+        'Rough Ground',
+        '70% Enemy Speed',
+        'Slows enemies naturally across chokes. Stacks with Arc turrets.',
+      ),
+      buildLegendRow(
+        createTileIconSvg(TILE_CLIFF, 20),
+        'Canyon Cliff',
+        'Impassable',
+        'Solid canyon walls that funnel enemy waves into choke lanes.',
+      ),
+      buildLegendRow(
+        createTileIconSvg(TILE_PORTAL, 20),
+        'Spawn Portal',
+        '15s Telegraph',
+        'Wave rift. Pulses crimson with lane chevrons 15s before each burst.',
+      ),
+      buildLegendRow(
+        createBuildingIconSvg(BUILDING_CORE, 20),
+        'Core HQ',
+        `${BUILDING_DEFS[BUILDING_CORE].relayRangeTiles}-Tile Power`,
+        'Central power origin (5,000 HP). Hold for 5:00 to win.',
+      ),
+    );
+
+    const enemiesSec = createEl('div', 'pf-legend-section');
+    const swarmerDef = UNIT_DEFS[UNIT_KIND_SWARMER];
+    const breakerDef = UNIT_DEFS[UNIT_KIND_BREAKER];
+    const runnerDef = UNIT_DEFS[UNIT_KIND_RUNNER];
+    enemiesSec.append(
+      createEl('h3', 'pf-legend-section-title', 'Enemies & Best Counters'),
+      buildLegendRow(
+        createEnemyIconSvg(UNIT_KIND_SWARMER, 20),
+        swarmerDef.label,
+        `${swarmerDef.maxHp} HP · 0 Armor`,
+        'Mass swarm floods. Counter with Gatling (5) or Mortar (6).',
+      ),
+      buildLegendRow(
+        createEnemyIconSvg(UNIT_KIND_BREAKER, 20),
+        breakerDef.label,
+        `${breakerDef.maxHp} HP · ${breakerDef.armor} Armor`,
+        'Deals 2.5x wall damage; shrugs off Mortar/Gatling. Counter with Laser (7).',
+      ),
+      buildLegendRow(
+        createEnemyIconSvg(UNIT_KIND_RUNNER, 20),
+        runnerDef.label,
+        `${runnerDef.maxHp} HP · Fast Flanker`,
+        'Prioritizes powered Relay Pylons to cut your grid. Guard pylons with Gatling/Pulse.',
+      ),
+    );
+
+    const powerSec = createEl('div', 'pf-legend-section');
+    const powerList = createEl('div', 'pf-legend-power-grid');
+    const addPowerChip = (tone: string, title: string, desc: string): void => {
+      const chip = createEl('div', 'pf-legend-power-item');
+      chip.dataset['tone'] = tone;
+      chip.append(
+        createEl('span', 'pf-legend-power-dot'),
+        createEl('strong', undefined, title),
+        createEl('span', 'pf-legend-power-desc', desc),
+      );
+      powerList.appendChild(chip);
+    };
+    addPowerChip('ok', 'Powered', 'Cyan link active');
+    addPowerChip('warn', 'Draining', 'Short backup cap');
+    addPowerChip('danger', 'Unpowered', 'Link a Pylon (2)');
+    powerSec.append(
+      createEl('h3', 'pf-legend-section-title', 'Power Grid States'),
+      powerList,
+    );
+
+    this.legendDrawer.append(legendHeader, terrainSec, enemiesSec, powerSec);
+
+    // --- Contextual Bottom-Right Hover Inspector Card ---
+    this.inspectorCard = createEl('aside', 'pf-panel pf-inspector');
+    this.inspectorCard.dataset['visible'] = 'false';
+    this.inspectorCard.setAttribute('aria-label', 'Hovered tile inspector');
+    const inspHeader = createEl('div', 'pf-inspector-header');
+    this.inspectorIconSlot = createEl('span', 'pf-inspector-icon');
+    const inspTitles = createEl('div', 'pf-inspector-titles');
+    const inspTitleRow = createEl('div', 'pf-inspector-title-row');
+    this.inspectorTitle = createEl('h2', 'pf-inspector-title', '');
+    this.inspectorCoords = createEl('span', 'pf-inspector-coords', '');
+    inspTitleRow.append(this.inspectorTitle, this.inspectorCoords);
+    this.inspectorSubtitle = createEl('p', 'pf-inspector-subtitle', '');
+    inspTitles.append(inspTitleRow, this.inspectorSubtitle);
+    this.inspectorStatus = createEl('span', 'pf-inspector-status', '');
+    this.inspectorStatus.dataset['tone'] = 'neutral';
+    inspHeader.append(this.inspectorIconSlot, inspTitles, this.inspectorStatus);
+
+    this.inspectorHpWrap = createEl('div', 'pf-inspector-hp');
+    this.inspectorHpWrap.hidden = true;
+    const inspHpRow = createEl('div', 'pf-inspector-hp-row');
+    inspHpRow.append(createEl('span', 'pf-inspector-hp-label', 'Integrity'));
+    this.inspectorHpText = createEl('span', 'pf-inspector-hp-val', '');
+    inspHpRow.appendChild(this.inspectorHpText);
+    const inspHpTrack = createEl('div', 'pf-inspector-hp-track');
+    this.inspectorHpFill = createEl('div', 'pf-inspector-hp-fill');
+    inspHpTrack.appendChild(this.inspectorHpFill);
+    this.inspectorHpWrap.append(inspHpRow, inspHpTrack);
+
+    this.inspectorResourceNote = createEl('div', 'pf-inspector-resource');
+    this.inspectorResourceNote.hidden = true;
+
+    this.inspectorStats = createEl('dl', 'pf-inspector-stats');
+    this.inspectorDesc = createEl('p', 'pf-inspector-desc', '');
+
+    this.inspectorCard.append(
+      inspHeader,
+      this.inspectorHpWrap,
+      this.inspectorResourceNote,
+      this.inspectorStats,
+      this.inspectorDesc,
+    );
+
     // --- Bottom stack: non-blocking placement reason badge + accessible Build Hotbar ---
     const bottomStack = createEl('div', 'pf-bottom-stack');
 
@@ -671,6 +879,7 @@ export class DevHud {
 
     const hotbarDock = createEl('section', 'pf-panel pf-hotbar-dock');
     hotbarDock.setAttribute('aria-label', 'Build hotbar');
+    this.hotbarDock = hotbarDock;
 
     const toolbar = createEl('div', 'pf-hotbar-toolbar');
     toolbar.setAttribute('role', 'toolbar');
@@ -696,7 +905,7 @@ export class DevHud {
       const id = PLACEABLE_BUILDING_IDS[i];
       if (id === undefined) continue;
       const def = BUILDING_DEFS[id];
-      const theme = BUILDING_THEMES[id];
+      const roleMeta = PLACEABLE_ROLE_META[id];
       const oreHint = def.requiresOreTile ? ' (place on ore or rich ore veins)' : '';
       const incomeHint = def.requiresOreTile
         ? ` · +${TILE_DEFS[TILE_ORE].extractorIncomePerSec}/+${TILE_DEFS[TILE_ORE_RICH].extractorIncomePerSec}/s`
@@ -716,13 +925,19 @@ export class DevHud {
       btn.dataset['affordable'] = 'true';
       btn.title = `Place ${def.label} [Key ${def.hotkey}] — Cost ${def.buildCost}${incomeHint}${rangeHint}${turretHint}${oreHint}`;
 
-      const swatch = createEl('span', 'pf-hotbar-swatch');
-      swatch.setAttribute('aria-hidden', 'true');
-      swatch.style.backgroundColor = theme.healthy.fill;
+      const topRow = createEl('span', 'pf-hotbar-top');
+      topRow.append(
+        createBuildingIconSvg(id, 18),
+        createEl('span', 'pf-hotbar-label', `${def.hotkey}: ${def.label}`),
+      );
 
-      const labelSpan = createEl('span', 'pf-hotbar-label', `${def.hotkey}: ${def.label} `);
-      const costSpan = createEl('span', 'pf-hotbar-cost', `(${def.buildCost})`);
-      btn.append(swatch, labelSpan, costSpan);
+      const metaRow = createEl('span', 'pf-hotbar-meta');
+      metaRow.append(
+        createEl('span', 'pf-hotbar-role', roleMeta.shortRole),
+        createEl('span', 'pf-hotbar-cost', `${def.buildCost} cr`),
+      );
+
+      btn.append(topRow, metaRow);
 
       if (def.isTurret) {
         turretGroup.appendChild(btn);
@@ -738,14 +953,73 @@ export class DevHud {
     toolGroup.setAttribute('role', 'group');
     toolGroup.setAttribute('aria-label', 'Tools');
 
-    this.eraseToolBtn = createButton(
-      'Erase (X)',
-      'pf-hotbar-tool',
-      'Left-drag or right-drag to remove buildings',
+    this.eraseToolBtn = createEl('button', 'pf-btn pf-hotbar-tool');
+    this.eraseToolBtn.type = 'button';
+    this.eraseToolBtn.title = 'Left-drag or right-drag to remove buildings (50% refund)';
+    const eraseTop = createEl('span', 'pf-hotbar-top');
+    eraseTop.append(
+      createToolIconSvg('erase', 15),
+      createEl('span', 'pf-hotbar-label', 'Erase (X)'),
     );
-    this.centerBtn = createButton('Center (C)', 'pf-hotbar-tool', 'Center camera on Core');
-    toolGroup.append(this.eraseToolBtn, this.centerBtn);
-    toolbarItems.push(this.eraseToolBtn, this.centerBtn);
+    const eraseMeta = createEl('span', 'pf-hotbar-meta');
+    eraseMeta.append(createEl('span', 'pf-hotbar-role', '50% refund'));
+    this.eraseToolBtn.append(eraseTop, eraseMeta);
+
+    this.centerBtn = createEl('button', 'pf-btn pf-hotbar-tool');
+    this.centerBtn.type = 'button';
+    this.centerBtn.title = 'Center camera on Core (C)';
+    const centerTop = createEl('span', 'pf-hotbar-top');
+    centerTop.append(
+      createToolIconSvg('center', 15),
+      createEl('span', 'pf-hotbar-label', 'Center (C)'),
+    );
+    const centerMeta = createEl('span', 'pf-hotbar-meta');
+    centerMeta.append(createEl('span', 'pf-hotbar-role', 'Focus Core'));
+    this.centerBtn.append(centerTop, centerMeta);
+
+    const controlsBtn = createEl('button', 'pf-btn pf-hotbar-tool pf-controls-trigger');
+    controlsBtn.type = 'button';
+    controlsBtn.setAttribute('popovertarget', 'pf-controls-popover');
+    controlsBtn.title = 'Keyboard & mouse controls';
+    const controlsTop = createEl('span', 'pf-hotbar-top');
+    controlsTop.append(createEl('span', 'pf-hotbar-label', '? Controls'));
+    const controlsMeta = createEl('span', 'pf-hotbar-meta');
+    controlsMeta.append(createEl('span', 'pf-hotbar-role', 'Shortcuts'));
+    controlsBtn.append(controlsTop, controlsMeta);
+
+    const controlsPopover = createEl('div', 'pf-panel pf-controls-popover');
+    controlsPopover.id = 'pf-controls-popover';
+    controlsPopover.setAttribute('popover', 'auto');
+    controlsPopover.setAttribute('aria-label', 'Keyboard and mouse controls');
+    const controlsTitle = createEl('h2', 'pf-controls-title', 'Controls');
+    const controlsList = createEl('dl', 'pf-controls-list');
+    const controlRows: ReadonlyArray<readonly [string, string]> = [
+      ['WASD / Arrows', 'Pan camera'],
+      ['Scroll / Pinch', 'Zoom at cursor'],
+      ['1–8', 'Select structure'],
+      ['LMB / Drag', 'Place / paint'],
+      ['RMB / X', 'Erase (50% refund)'],
+      ['Hover', 'Inspect tile or unit'],
+      ['C', 'Center on Core'],
+      ['Space', 'Pause / resume'],
+      ['L', 'Field Guide'],
+      ['M', 'Mute audio'],
+      ['`', 'Developer tools'],
+    ];
+    for (let i = 0; i < controlRows.length; i++) {
+      const pair = controlRows[i];
+      if (pair === undefined) continue;
+      const row = createEl('div', 'pf-controls-row');
+      const dt = createEl('dt', 'pf-controls-key');
+      dt.appendChild(createEl('kbd', 'pf-kbd', pair[0]));
+      const dd = createEl('dd', 'pf-controls-desc', pair[1]);
+      row.append(dt, dd);
+      controlsList.appendChild(row);
+    }
+    controlsPopover.append(controlsTitle, controlsList);
+
+    toolGroup.append(this.eraseToolBtn, this.centerBtn, controlsBtn);
+    toolbarItems.push(this.eraseToolBtn, this.centerBtn, controlsBtn);
 
     const sep1 = createEl('span', 'pf-divider');
     sep1.setAttribute('role', 'separator');
@@ -757,20 +1031,7 @@ export class DevHud {
     toolbar.append(infraGroup, sep1, turretGroup, sep2, toolGroup);
     installToolbarFocusFallback(toolbar, toolbarItems);
 
-    const hint = createEl('div', 'pf-hint');
-    const appendHintSegment = (keyText: string, labelText: string, isLast = false): void => {
-      const kbd = createEl('kbd', 'pf-kbd', keyText);
-      hint.append(kbd, document.createTextNode(isLast ? ` ${labelText}` : ` ${labelText} · `));
-    };
-    appendHintSegment('WASD / Arrows', 'Pan');
-    appendHintSegment('Wheel / Pinch', 'Zoom');
-    appendHintSegment('1–8', 'Build');
-    appendHintSegment('X / RMB', 'Erase');
-    appendHintSegment('Space', 'Pause');
-    appendHintSegment('M', 'Mute');
-    appendHintSegment('`', 'Dev', true);
-
-    hotbarDock.append(toolbar, hint);
+    hotbarDock.append(toolbar);
     bottomStack.append(this.placementBadge, hotbarDock);
 
     // --- Native Modal <dialog> for Victory / Defeat Flow ---
@@ -857,10 +1118,62 @@ export class DevHud {
       actionsForm,
     );
 
-    this.layer.append(topStack, bottomStack, this.matchDialog);
+    this.layer.append(
+      topStack,
+      this.legendDrawer,
+      this.inspectorCard,
+      bottomStack,
+      controlsPopover,
+      this.matchDialog,
+    );
     this.hostElement.appendChild(this.layer);
     this.syncSliderCssVars();
     this.bindEvents();
+  }
+
+  public getHudSafeInsets(): HudSafeInsets {
+    const hostRect = this.hostElement.getBoundingClientRect();
+    const stageHeight = hostRect.height || window.innerHeight;
+    const topRect = this.topBar.getBoundingClientRect();
+    const bottomRect = this.hotbarDock.getBoundingClientRect();
+    const top =
+      topRect.height > 0
+        ? Math.max(0, Math.ceil(topRect.bottom - hostRect.top) + 4)
+        : 0;
+    const bottom =
+      bottomRect.height > 0
+        ? Math.max(0, Math.ceil(hostRect.top + stageHeight - bottomRect.top) + 4)
+        : 0;
+    return { top, right: 0, bottom, left: 0 };
+  }
+
+  public observeChromeLayout(onChange: () => void): () => void {
+    if (typeof ResizeObserver === 'undefined') {
+      return () => undefined;
+    }
+    const observer = new ResizeObserver(() => {
+      onChange();
+    });
+    observer.observe(this.hostElement);
+    observer.observe(this.topBar);
+    observer.observe(this.hotbarDock);
+    return () => {
+      observer.disconnect();
+    };
+  }
+
+  public isLegendDrawerOpen(): boolean {
+    return this.legendDrawerOpen;
+  }
+
+  public setLegendDrawerOpen(open: boolean): void {
+    this.legendDrawerOpen = open;
+    this.legendDrawer.dataset['open'] = open ? 'true' : 'false';
+    this.legendToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  public toggleLegendDrawer(): void {
+    this.setLegendDrawerOpen(!this.legendDrawerOpen);
   }
 
   public isDevDrawerOpen(): boolean {
@@ -923,6 +1236,68 @@ export class DevHud {
     }
     this.errorBanner.textContent = `Worker error: ${message}`;
     this.errorBanner.dataset['visible'] = 'true';
+  }
+
+  public setTileInspection(inspection: TileInspection | null): void {
+    if (this.disposed) return;
+    if (inspection === null || this.matchDialog.open) {
+      setDataIfChanged(this.inspectorCard, 'visible', 'false');
+      return;
+    }
+
+    this.inspectorIconSlot.replaceChildren(
+      inspection.subjectKind === 'building'
+        ? createBuildingIconSvg(inspection.buildingId, 24)
+        : createTileIconSvg(inspection.tileId, 24),
+    );
+    setTextIfChanged(this.inspectorTitle, inspection.title);
+    setTextIfChanged(
+      this.inspectorCoords,
+      `(${inspection.tileX}, ${inspection.tileY})`,
+    );
+    setTextIfChanged(this.inspectorSubtitle, inspection.subtitle);
+    setTextIfChanged(this.inspectorStatus, inspection.statusLabel);
+    setDataIfChanged(this.inspectorStatus, 'tone', inspection.statusTone);
+
+    if (inspection.hp !== null && inspection.maxHp !== null && inspection.maxHp > 0) {
+      this.inspectorHpWrap.hidden = false;
+      const ratio = Math.max(0, Math.min(1, inspection.hp / inspection.maxHp));
+      setTextIfChanged(
+        this.inspectorHpText,
+        `${inspection.hp.toLocaleString()} / ${inspection.maxHp.toLocaleString()}`,
+      );
+      this.inspectorHpFill.style.transform = `scaleX(${ratio.toFixed(3)})`;
+      const hpTone =
+        ratio <= 0.35 ? 'danger' : ratio <= 0.65 ? 'warn' : 'ok';
+      setDataIfChanged(this.inspectorHpFill, 'tone', hpTone);
+    } else {
+      this.inspectorHpWrap.hidden = true;
+    }
+
+    if (inspection.resourceNote !== null) {
+      this.inspectorResourceNote.hidden = false;
+      setTextIfChanged(this.inspectorResourceNote, inspection.resourceNote);
+    } else {
+      this.inspectorResourceNote.hidden = true;
+    }
+
+    this.inspectorStats.replaceChildren();
+    for (let i = 0; i < inspection.stats.length; i++) {
+      const stat = inspection.stats[i];
+      if (stat === undefined) continue;
+      const cell = createEl('div', 'pf-inspector-stat');
+      cell.append(
+        createEl('dt', 'pf-inspector-stat-label', stat.label),
+        createEl('dd', 'pf-inspector-stat-val', stat.value),
+      );
+      if (stat.tone !== undefined) {
+        cell.dataset['tone'] = stat.tone;
+      }
+      this.inspectorStats.appendChild(cell);
+    }
+
+    setTextIfChanged(this.inspectorDesc, inspection.description);
+    setDataIfChanged(this.inspectorCard, 'visible', 'true');
   }
 
   public setPlacementFeedback(feedback: PlacementFeedbackState | null): void {
@@ -1077,7 +1452,7 @@ export class DevHud {
     // Dynamic action button label ("Pause" <-> "Play") without contradictory aria-pressed
     if (paused !== this.prevPaused) {
       this.prevPaused = paused;
-      this.pauseBtn.textContent = paused ? 'Play (Space)' : 'Pause (Space)';
+      this.pauseBtn.textContent = paused ? 'Play (Space)' : 'Pause';
       this.pauseBtn.title = paused
         ? 'Resume simulation (Space)'
         : 'Pause simulation (Space)';
@@ -1453,6 +1828,8 @@ export class DevHud {
 
   private bindEvents(): void {
     this.pauseBtn.addEventListener('click', () => this.callbacks.onTogglePause());
+    this.legendToggleBtn.addEventListener('click', () => this.toggleLegendDrawer());
+    this.legendCloseBtn.addEventListener('click', () => this.setLegendDrawerOpen(false));
     this.muteBtn.addEventListener('click', () => this.callbacks.onToggleMute());
     this.shakeBtn.addEventListener('click', () => this.callbacks.onToggleShake());
     this.devToggleBtn.addEventListener('click', () => this.toggleDevDrawer());

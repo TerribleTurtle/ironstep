@@ -325,6 +325,9 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     onPlacementFeedback(feedback) {
       hudRef?.setPlacementFeedback(feedback);
     },
+    onTileInspect(inspection) {
+      hudRef?.setTileInspection(inspection);
+    },
     onPlacementRejected() {
       soundEngine.play('invalid');
     },
@@ -632,6 +635,23 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
       soundEngine.toggleMute();
       return;
     }
+    if (event.code === 'KeyL' && !hud.isMatchDialogOpen()) {
+      event.preventDefault();
+      hud.toggleLegendDrawer();
+      return;
+    }
+    if (event.code === 'Escape' && !hud.isMatchDialogOpen()) {
+      if (hud.isLegendDrawerOpen()) {
+        event.preventDefault();
+        hud.setLegendDrawerOpen(false);
+        return;
+      }
+      if (hud.isDevDrawerOpen()) {
+        event.preventDefault();
+        hud.setDevDrawerOpen(false);
+        return;
+      }
+    }
     if (event.code === 'Backquote' && !hud.isMatchDialogOpen()) {
       event.preventDefault();
       hud.toggleDevDrawer();
@@ -652,6 +672,14 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     host.dispose();
     return { dispose: () => undefined };
   }
+
+  const syncHudSafeInsets = (): void => {
+    if (disposed) return;
+    renderer.setHudSafeInsets(hud.getHudSafeInsets());
+  };
+  syncHudSafeInsets();
+  const stopObservingChrome = hud.observeChromeLayout(syncHudSafeInsets);
+  window.addEventListener('resize', syncHudSafeInsets);
 
   const initialRoomParam = new URLSearchParams(window.location.search).get('room');
   if (initialRoomParam !== null && isValidRoomId(initialRoomParam.trim())) {
@@ -758,6 +786,8 @@ async function mountApp(root: HTMLElement): Promise<AppRuntimeHandle> {
     dispose() {
       if (disposed) return;
       disposed = true;
+      stopObservingChrome();
+      window.removeEventListener('resize', syncHudSafeInsets);
       window.removeEventListener('keydown', onWindowKeyDown);
       window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
       window.removeEventListener('keydown', onFirstUserGesture, { capture: true });

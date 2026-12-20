@@ -3,12 +3,13 @@ import { describe, expect, it } from 'vitest';
 import {
   clientToTile,
   clientToWorld,
+  computeSafeFitCamera,
   computeWorldContainerTransform,
   panCameraByClientDelta,
   worldToClient,
   zoomCameraAtClientPoint,
 } from './camera.ts';
-import type { CameraState, ViewportMetrics } from './camera.ts';
+import type { CameraState, HudSafeInsets, ViewportMetrics } from './camera.ts';
 import {
   BUILDING_CORE,
   BUILDING_EXTRACTOR,
@@ -32,16 +33,20 @@ import {
 import {
   TILE_PX,
   allocateFxRingSlot,
+  computeCoreHpBarLayout,
   computeOffscreenEdgeArrow,
   computeTraumaShakeOffset,
   createArchetypeAtlasTextures,
   createMultiArchetypeParticleContainers,
   createPreallocatedParticleContainer,
   resolveTelegraphedPortalMask,
+  shouldShowPlacementFeedback,
   shouldUploadBuildingsNow,
 } from './pixiRenderer.ts';
 import {
   BUILDING_THEMES,
+  CAMERA_THEME,
+  CORE_BAR_THEME,
   CURSOR_THEME,
   FX_THEMES,
   JUICE_THEME,
@@ -417,5 +422,130 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(full.dy).toBeCloseTo(half.dy * 4, 5);
     expect(Math.abs(full.dx)).toBeLessThanOrEqual(JUICE_THEME.maxShakeOffsetPx);
     expect(Math.abs(full.dy)).toBeLessThanOrEqual(JUICE_THEME.maxShakeOffsetPx);
+  });
+
+  it('frames all 4 portals cleanly inside HUD-safe rects via computeSafeFitCamera and preserves pointer round-trip', () => {
+    const worldW = 80 * TILE_PX;
+    const worldH = 80 * TILE_PX;
+    const viewports: ReadonlyArray<{
+      readonly width: number;
+      readonly height: number;
+      readonly insets: HudSafeInsets;
+    }> = [
+      { width: 1920, height: 1080, insets: { top: 56, right: 0, bottom: 72, left: 0 } },
+      { width: 1280, height: 720, insets: { top: 56, right: 0, bottom: 72, left: 0 } },
+      { width: 1024, height: 640, insets: { top: 96, right: 0, bottom: 60, left: 0 } },
+    ];
+
+    const portalPoints: readonly (readonly [number, number])[] = [
+      [40.5 * TILE_PX, 4.5 * TILE_PX], // North portal
+      [75.5 * TILE_PX, 40.5 * TILE_PX], // East portal
+      [40.5 * TILE_PX, 75.5 * TILE_PX], // South portal
+      [4.5 * TILE_PX, 40.5 * TILE_PX], // West portal
+    ];
+
+    for (const vp of viewports) {
+      const cam = computeSafeFitCamera(
+        worldW,
+        worldH,
+        vp.width,
+        vp.height,
+        vp.insets,
+        CAMERA_THEME.fitZoomMargin,
+        CAMERA_THEME.minZoom,
+        CAMERA_THEME.fitZoomMax,
+      );
+      const transform = computeWorldContainerTransform(cam, vp.width, vp.height);
+      const safeCenterY =
+        vp.insets.top + (vp.height - vp.insets.top - vp.insets.bottom) * 0.5;
+      expect(worldW * 0.5 * transform.scale + transform.x).toBeCloseTo(vp.width * 0.5, 5);
+      expect(worldH * 0.5 * transform.scale + transform.y).toBeCloseTo(safeCenterY, 5);
+
+      const metrics: ViewportMetrics = {
+        screenWidth: vp.width,
+        screenHeight: vp.height,
+        rectLeft: 0,
+        rectTop: 0,
+        rectWidth: vp.width,
+        rectHeight: vp.height,
+      };
+      for (const [wx, wy] of portalPoints) {
+        const pt = worldToClient(wx, wy, cam, metrics);
+        expect(pt.clientX).toBeGreaterThan(vp.insets.left);
+        expect(pt.clientX).toBeLessThan(vp.width - vp.insets.right);
+        expect(pt.clientY).toBeGreaterThan(vp.insets.top);
+        expect(pt.clientY).toBeLessThan(vp.height - vp.insets.bottom);
+
+        const back = clientToWorld(pt.clientX, pt.clientY, cam, metrics);
+        expect(back.worldX).toBeCloseTo(wx, 5);
+        expect(back.worldY).toBeCloseTo(wy, 5);
+      }
+    }
+
+    // 4K viewport uses raised fitZoomMax (2.2) instead of capping at 1.1
+    const cam4k = computeSafeFitCamera(
+      worldW,
+      worldH,
+      3840,
+      2160,
+      { top: 64, right: 0, bottom: 72, left: 0 },
+      CAMERA_THEME.fitZoomMargin,
+      CAMERA_THEME.minZoom,
+      CAMERA_THEME.fitZoomMax,
+    );
+    expect(cam4k.zoom).toBeGreaterThan(1.4);
+    expect(cam4k.zoom).toBeLessThanOrEqual(CAMERA_THEME.fitZoomMax);
+
+    // Off-screen edge arrow treats a portal tucked behind the top HUD inset as off-screen
+    const zoomedCam: CameraState = { camX: 640, camY: 640, zoom: 1.0 };
+    const insets: HudSafeInsets = { top: 96, right: 0, bottom: 64, left: 0 };
+    // At zoom=1.0 on 1280x720, worldY=320 lands at sy=40 (< top inset 96)
+    const behindHudArrow = computeOffscreenEdgeArrow(
+      640,
+      320,
+      zoomedCam,
+      1280,
+      720,
+      TELEGRAPH_THEME.edgeArrowMarginX,
+      TELEGRAPH_THEME.edgeArrowMarginTop,
+      TELEGRAPH_THEME.edgeArrowMarginBottom,
+      insets,
+    );
+    expect(behindHudArrow).not.toBeNull();
+    expect(behindHudArrow?.y).toBeCloseTo(
+      insets.top + TELEGRAPH_THEME.edgeArrowHudPadding,
+      3,
+    );
+  });
+
+  it('positions the vector Core HP rim bar cleanly above the 3x3 Core and click-gates Tile Occupied', () => {
+    const fullBar = computeCoreHpBarLayout(80, 80, 1, 5000, 5000);
+    // Core spans tiles 39..41 (px 624..672); center tile is 640..656
+    expect(fullBar.coreLeft).toBe(39 * TILE_PX);
+    expect(fullBar.coreTop).toBe(39 * TILE_PX);
+    expect(fullBar.y + fullBar.height).toBeLessThan(fullBar.coreTop);
+    expect(fullBar.tone).toBe('healthy');
+    expect(fullBar.ratio).toBe(1);
+    expect(fullBar.fillWidth).toBeCloseTo(fullBar.width - 2, 5);
+
+    const warnBar = computeCoreHpBarLayout(80, 80, 1, 2500, 5000);
+    expect(warnBar.tone).toBe('warn');
+    expect(warnBar.fillWidth).toBeLessThan(fullBar.fillWidth);
+
+    const critBar = computeCoreHpBarLayout(80, 80, 1, 1000, 5000);
+    expect(critBar.tone).toBe('critical');
+    expect(critBar.ratio).toBeCloseTo(0.2, 5);
+
+    const zeroBar = computeCoreHpBarLayout(80, 80, 1, 0, 5000);
+    expect(zeroBar.tone).toBe('critical');
+    expect(zeroBar.fillWidth).toBe(0);
+    expect(CORE_BAR_THEME.heightPx).toBeGreaterThan(0);
+
+    // Passive hover suppresses "Tile Occupied" while keeping Needs Ore Vein & Out of Power Range active
+    expect(shouldShowPlacementFeedback('occupied', 'error', false)).toBe(false);
+    expect(shouldShowPlacementFeedback('occupied', 'error', true)).toBe(true);
+    expect(shouldShowPlacementFeedback('needs_ore', 'error', false)).toBe(true);
+    expect(shouldShowPlacementFeedback('none', 'warn', false)).toBe(true);
+    expect(shouldShowPlacementFeedback('none', 'none', false)).toBe(false);
   });
 });

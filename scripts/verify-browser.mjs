@@ -152,10 +152,13 @@ const isOpenTerrain = ({ r, g, b }) => r <= 36 && g <= 46 && b <= 58;
 const isRoughTerrain = ({ r, g, b }) =>
   r >= 20 && r <= 82 && g >= 35 && g <= 112 && b >= 25 && b <= 92 && g > b && g > r;
 const isBuildableFloor = (px) => isOpenTerrain(px) || isRoughTerrain(px);
-// Spawn Portal pad & idle pulsing violet beacon (#4c1d95 / #a855f7 / #c084fc / #e879f9)
+// Spawn Portal pad & idle pulsing ultraviolet/indigo beacon (#4c1d95 / #7c3aed / #8b5cf6 / #a78bfa)
 const isPortalViolet = ({ r, g, b }) =>
   b >= 130 && r >= 70 && b - g >= 45 && r - g >= 18;
-// Live cyan dashed power-link preview (#38bdf8) between Core/Pylon and hovered building
+// Starter Ore Vein amber crystals (#d98a16 / #f5b731)
+const isStarterOreAmber = ({ r, g, b }) =>
+  r >= 170 && g >= 110 && g <= 220 && b <= 95 && r - b >= 95;
+// Live cyan dashed power-link preview (#34d2f7 / #38bdf8) between Core/Pylon and hovered building
 const isPowerPreviewCyan = ({ r, g, b }) =>
   b >= 150 && g >= 115 && r <= 135 && b - r >= 45;
 
@@ -499,6 +502,26 @@ async function waitFrames(cdp, count = 4) {
   );
 }
 
+async function readHudSafeFrame(cdp, width, height) {
+  return await evalJs(
+    cdp,
+    `(() => {
+      const topBar = document.querySelector('.pf-top-bar');
+      const hotbarDock = document.querySelector('.pf-hotbar-dock');
+      const topInset = topBar ? Math.max(0, Math.ceil(topBar.getBoundingClientRect().bottom) + 4) : 0;
+      const bottomInset = hotbarDock ? Math.max(0, Math.ceil(${height} - hotbarDock.getBoundingClientRect().top) + 4) : 0;
+      const safeH = Math.max(1, ${height} - topInset - bottomInset);
+      const fitZoom = Math.max(0.25, Math.min(2.2, Math.min(${width} / 1280, safeH / 1280) * 0.96));
+      const tileCssPx = 16 * fitZoom;
+      const mapHalfPx = 640 * fitZoom;
+      const coreX = Math.round(${width} * 0.5);
+      const coreY = Math.round(topInset + safeH * 0.5);
+      const hasCorePlateDom = document.querySelector('.pf-core-plate') !== null;
+      return { topInset, bottomInset, safeH, fitZoom, tileCssPx, mapHalfPx, coreX, coreY, hasCorePlateDom };
+    })()`,
+  );
+}
+
 async function readHud(cdp) {
   return await evalJs(
     cdp,
@@ -812,12 +835,17 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Unexpected HUD error banner: ${initialHud.errorBanner}`,
   );
 
-  // 1. Verify Core is visibly centered at viewport center (width/2, height/2)
+  // 1. Verify Core is visibly centered at HUD-safe playable midpoint & HTML .pf-core-plate is removed
+  const safeFrame = await readHudSafeFrame(cdp, width, height);
+  check(
+    !safeFrame.hasCorePlateDom,
+    'Expected legacy HTML .pf-core-plate removed in favor of canvas vector Core HP rim bar',
+  );
   const startPng = await capturePng(cdp);
   const coreCenter = countPixelsNearCss(
     startPng,
-    width * 0.5,
-    height * 0.5,
+    safeFrame.coreX,
+    safeFrame.coreY,
     width,
     height,
     6,
@@ -825,16 +853,16 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   );
   check(
     coreCenter.matches >= 4,
-    `Core not centered at (${width * 0.5}, ${height * 0.5}) [dpr=${dpr}]: matched ${coreCenter.matches} cyan px (center rgb=${JSON.stringify(coreCenter.centerRgb)})`,
+    `Core not centered at HUD-safe (${safeFrame.coreX}, ${safeFrame.coreY}) [dpr=${dpr}]: matched ${coreCenter.matches} cyan px (center rgb=${JSON.stringify(coreCenter.centerRgb)})`,
   );
 
-  // 1b. Verify visible Spawn Portal rift beacons & directional Wave 1 forecast HUD
+  // 1b. Verify all 4 Spawn Portal rift beacons & starter ore are unobstructed inside the HUD-safe rect
   const portalBeaconPx = countPixelsInBoxCss(
     startPng,
     24,
-    92,
+    safeFrame.topInset,
     width - 24,
-    height - 104,
+    height - safeFrame.bottomInset,
     width,
     height,
     isPortalViolet,
@@ -842,6 +870,67 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   check(
     portalBeaconPx >= 24,
     `Expected >=24 visible Spawn Portal violet beacon pixels on startup [dpr=${dpr}], found ${portalBeaconPx}`,
+  );
+  const mapLeft = Math.max(0, Math.floor(safeFrame.coreX - safeFrame.mapHalfPx));
+  const mapRight = Math.min(width, Math.ceil(safeFrame.coreX + safeFrame.mapHalfPx));
+  const northPortalPx = countPixelsInBoxCss(
+    startPng,
+    mapLeft,
+    safeFrame.topInset,
+    mapRight,
+    Math.round(safeFrame.coreY - safeFrame.mapHalfPx * 0.55),
+    width,
+    height,
+    isPortalViolet,
+  );
+  const southPortalPx = countPixelsInBoxCss(
+    startPng,
+    mapLeft,
+    Math.round(safeFrame.coreY + safeFrame.mapHalfPx * 0.55),
+    mapRight,
+    height - safeFrame.bottomInset,
+    width,
+    height,
+    isPortalViolet,
+  );
+  const westPortalPx = countPixelsInBoxCss(
+    startPng,
+    mapLeft,
+    safeFrame.topInset,
+    Math.round(safeFrame.coreX - safeFrame.mapHalfPx * 0.55),
+    height - safeFrame.bottomInset,
+    width,
+    height,
+    isPortalViolet,
+  );
+  const eastPortalPx = countPixelsInBoxCss(
+    startPng,
+    Math.round(safeFrame.coreX + safeFrame.mapHalfPx * 0.55),
+    safeFrame.topInset,
+    mapRight,
+    height - safeFrame.bottomInset,
+    width,
+    height,
+    isPortalViolet,
+  );
+  check(
+    northPortalPx >= 6 && southPortalPx >= 6 && westPortalPx >= 6 && eastPortalPx >= 6,
+    `Expected all 4 Spawn Portals unobstructed in HUD-safe rect (${width}x${height}, top=${safeFrame.topInset}, bottom=${safeFrame.bottomInset}), got N=${northPortalPx} E=${eastPortalPx} S=${southPortalPx} W=${westPortalPx}`,
+  );
+  const starterOreRadiusPx = Math.round(12 * safeFrame.tileCssPx);
+  const starterOrePx = countPixelsInBoxCss(
+    startPng,
+    safeFrame.coreX - starterOreRadiusPx,
+    Math.max(safeFrame.topInset, safeFrame.coreY - starterOreRadiusPx),
+    safeFrame.coreX + starterOreRadiusPx,
+    Math.min(height - safeFrame.bottomInset, safeFrame.coreY + starterOreRadiusPx),
+    width,
+    height,
+    isStarterOreAmber,
+  );
+  check(
+    starterOrePx >= 8,
+    `Expected visible starter Ore Vein amber pixels near Core [dpr=${dpr}], found ${starterOrePx}`,
   );
   check(
     initialHud.waveBadge.includes('WAVE 1/5') && initialHud.waveBadge.includes('CALM'),
@@ -1063,15 +1152,16 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   await ensurePaused(cdp);
   const pausedPng = await capturePng(cdp);
 
-  // 3. Pick a clean open terrain coordinate and verify click-to-wall pixel alignment
+  // 3. Pick a clean open terrain coordinate near HUD-safe Core Plaza and verify click-to-wall pixel alignment
+  const tilePx = safeFrame.tileCssPx;
   const openCandidates = [
-    { x: Math.round(width * 0.58), y: Math.round(height * 0.50) },
-    { x: Math.round(width * 0.54), y: Math.round(height * 0.50) },
-    { x: Math.round(width * 0.46), y: Math.round(height * 0.50) },
-    { x: Math.round(width * 0.42), y: Math.round(height * 0.55) },
-    { x: Math.round(width * 0.56), y: Math.round(height * 0.58) },
-    { x: Math.round(width * 0.45), y: Math.round(height * 0.44) },
-    { x: Math.round(width * 0.62), y: Math.round(height * 0.48) },
+    { x: Math.round(safeFrame.coreX + 5.5 * tilePx), y: safeFrame.coreY },
+    { x: Math.round(safeFrame.coreX - 5.5 * tilePx), y: safeFrame.coreY },
+    { x: Math.round(safeFrame.coreX + 4 * tilePx), y: safeFrame.coreY },
+    { x: Math.round(safeFrame.coreX - 4 * tilePx), y: safeFrame.coreY },
+    { x: Math.round(safeFrame.coreX + 4.5 * tilePx), y: Math.round(safeFrame.coreY + 3.5 * tilePx) },
+    { x: Math.round(safeFrame.coreX - 4.5 * tilePx), y: Math.round(safeFrame.coreY - 3.5 * tilePx) },
+    { x: Math.round(safeFrame.coreX), y: Math.round(safeFrame.coreY + 5 * tilePx) },
   ];
   const target = findOpenTerrainPoint(pausedPng, width, height, openCandidates);
   assert(target !== null, `Could not find open dark terrain point in scenario "${name}"`);
@@ -1130,7 +1220,31 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected wall erased at (${target.x}, ${target.y}) [dpr=${dpr}], still found ${erasedHere.matches} wall-blue px`,
   );
 
-  // 4b. Pre-click placement clarity: invalid-placement reason badge + live cyan power-link preview + amber unpowered warning
+  // 4b. Pre-click placement clarity: click-gated "Tile Occupied", passive "Needs Ore Vein",
+  //     live cyan power-link preview + amber unpowered warning
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: safeFrame.coreX,
+    y: safeFrame.coreY,
+    button: 'none',
+    buttons: 0,
+  });
+  await waitFrames(cdp, 3);
+  const occupiedHoverHud = await readHud(cdp);
+  check(
+    !occupiedHoverHud.placementBadgeVisible,
+    `Expected passive hover over Core to suppress "Tile Occupied" badge [dpr=${dpr}], got visible=${occupiedHoverHud.placementBadgeVisible} text="${occupiedHoverHud.placementBadgeText}"`,
+  );
+  await mouseClick(cdp, safeFrame.coreX, safeFrame.coreY, 'left');
+  await waitFrames(cdp, 3);
+  const occupiedClickHud = await readHud(cdp);
+  check(
+    occupiedClickHud.placementBadgeVisible &&
+      occupiedClickHud.placementBadgeTone === 'error' &&
+      occupiedClickHud.placementBadgeText === 'Tile Occupied',
+    `Expected clicking occupied Core to pulse "Tile Occupied" badge [dpr=${dpr}], got visible=${occupiedClickHud.placementBadgeVisible} tone="${occupiedClickHud.placementBadgeTone}" text="${occupiedClickHud.placementBadgeText}"`,
+  );
+
   await clickButtonByPrefix(cdp, '3: Extractor');
   await cdp.send('Input.dispatchMouseEvent', {
     type: 'mouseMoved',
@@ -1148,14 +1262,14 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     `Expected invalid-placement badge "Needs Ore Vein" when hovering Extractor on open ground [dpr=${dpr}], got visible=${invalidHoverHud.placementBadgeVisible} tone="${invalidHoverHud.placementBadgeTone}" text="${invalidHoverHud.placementBadgeText}"`,
   );
 
-  // Hover a Pulse Turret inside Core 12-tile relay range (~5-6 tiles from Core) -> live cyan dashed power-link preview
+  // Hover a Pulse Turret inside Core 12-tile relay range (~5.5 tiles from Core) -> live cyan dashed power-link preview
   const poweredTarget = findOpenTerrainPoint(afterErasePng, width, height, [
-    { x: Math.round(width * 0.5 + 48), y: Math.round(height * 0.5) },
-    { x: Math.round(width * 0.5 - 48), y: Math.round(height * 0.5) },
-    { x: Math.round(width * 0.5), y: Math.round(height * 0.5 + 48) },
-    { x: Math.round(width * 0.5), y: Math.round(height * 0.5 - 48) },
-    { x: Math.round(width * 0.5 + 40), y: Math.round(height * 0.5 + 32) },
-    { x: Math.round(width * 0.5 - 40), y: Math.round(height * 0.5 - 32) },
+    { x: Math.round(safeFrame.coreX + 5.5 * tilePx), y: safeFrame.coreY },
+    { x: Math.round(safeFrame.coreX - 5.5 * tilePx), y: safeFrame.coreY },
+    { x: safeFrame.coreX, y: Math.round(safeFrame.coreY + 5.5 * tilePx) },
+    { x: safeFrame.coreX, y: Math.round(safeFrame.coreY - 5.5 * tilePx) },
+    { x: Math.round(safeFrame.coreX + 4.5 * tilePx), y: Math.round(safeFrame.coreY + 3.5 * tilePx) },
+    { x: Math.round(safeFrame.coreX - 4.5 * tilePx), y: Math.round(safeFrame.coreY - 3.5 * tilePx) },
   ]);
   assert(
     poweredTarget !== null,
@@ -1172,8 +1286,8 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
   await waitFrames(cdp, 3);
   const validPowerHoverHud = await readHud(cdp);
   const previewPng = await capturePng(cdp);
-  const midLinkX = Math.round((width * 0.5 + poweredTarget.x) * 0.5);
-  const midLinkY = Math.round((height * 0.5 + poweredTarget.y) * 0.5);
+  const midLinkX = Math.round((safeFrame.coreX + poweredTarget.x) * 0.5);
+  const midLinkY = Math.round((safeFrame.coreY + poweredTarget.y) * 0.5);
   const previewLinkPx = countPixelsNearCss(
     previewPng,
     midLinkX,
@@ -1194,11 +1308,14 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
 
   // Hover Pulse Turret outside Core 12-tile relay range on a buildable canyon tile -> amber unpowered warning badge
   const farCandidates = [];
-  for (const dx of [150, 170, -150, -170]) {
-    for (const dy of [0, -18, 18, -36, 36, -54, 54]) {
+  for (const dxTiles of [19, 22, -19, -22]) {
+    for (const dyTiles of [0, -2.5, 2.5, -5, 5, -7.5, 7.5]) {
       farCandidates.push({
-        x: Math.max(40, Math.min(width - 40, Math.round(width * 0.5 + dx))),
-        y: Math.max(120, Math.min(height - 130, Math.round(height * 0.5 + dy))),
+        x: Math.max(40, Math.min(width - 40, Math.round(safeFrame.coreX + dxTiles * tilePx))),
+        y: Math.max(
+          safeFrame.topInset + 12,
+          Math.min(height - safeFrame.bottomInset - 12, Math.round(safeFrame.coreY + dyTiles * tilePx)),
+        ),
       });
     }
   }
@@ -1240,13 +1357,13 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
 
   // 5. Relay Pylon power-link visual + Zoom-under-cursor anchor + WASD pan + Rewind/Branch visual truth
   if (testZoomPanRewind) {
-    // Select Relay Pylon tool and place one inside Core power range (~32 CSS px from center)
+    // Select Relay Pylon tool and place one inside Core power range (~4 tiles from HUD-safe Core)
     await clickButtonByPrefix(cdp, '2: Relay Pylon');
     const pylonTarget = findOpenTerrainPoint(afterErasePng, width, height, [
-      { x: Math.round(width * 0.5 + 32), y: Math.round(height * 0.5) },
-      { x: Math.round(width * 0.5 - 32), y: Math.round(height * 0.5) },
-      { x: Math.round(width * 0.5), y: Math.round(height * 0.5 + 32) },
-      { x: Math.round(width * 0.5), y: Math.round(height * 0.5 - 32) },
+      { x: Math.round(safeFrame.coreX + 4 * tilePx), y: safeFrame.coreY },
+      { x: Math.round(safeFrame.coreX - 4 * tilePx), y: safeFrame.coreY },
+      { x: safeFrame.coreX, y: Math.round(safeFrame.coreY + 4 * tilePx) },
+      { x: safeFrame.coreX, y: Math.round(safeFrame.coreY - 4 * tilePx) },
     ]);
     assert(pylonTarget !== null, 'Could not find open tile near Core for Relay Pylon check');
     await mouseClick(cdp, pylonTarget.x, pylonTarget.y, 'left');
@@ -1394,24 +1511,30 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     );
 
     // 5b. Live multi-turret combat check: relay chain + Pulse & Laser turrets firing & killing swarmers
+    await ensurePaused(cdp);
     await clickButtonByPrefix(cdp, 'Center');
     await waitFrames(cdp, 4);
-    await ensurePaused(cdp);
+    const combatFrame = await readHudSafeFrame(cdp, width, height);
+    const combatTilePx = combatFrame.tileCssPx;
     const combatBasePng = await capturePng(cdp);
 
-    // Build a 4-hop Relay Pylon chain east from Core into the eastern canyon outer bowl
+    // Build a 4-hop Relay Pylon chain east from HUD-safe Core into the eastern canyon outer bowl
     // (~11 tiles west of the East Spawn Portal so turrets engage approaching waves cleanly)
     await clickButtonByPrefix(cdp, '2: Relay Pylon');
-    const centerX = Math.round(width * 0.5);
-    const centerY = Math.round(height * 0.5);
-    const hopOffsets = [44, 88, 132, 176];
-    const dyScanOffsets = [0, -10, 10, -20, 20, -32, 32, -44, 44, -56, 56, -64, 64];
+    const centerX = combatFrame.coreX;
+    const centerY = combatFrame.coreY;
+    const hopOffsets = [5.3, 10.6, 15.9, 21.2].map((t) => Math.round(t * combatTilePx));
+    const dyScanOffsets = [0, -1.2, 1.2, -2.4, 2.4, -3.8, 3.8, -5.2, 5.2, -6.6, 6.6, -8, 8].map(
+      (t) => Math.round(t * combatTilePx),
+    );
+    const minPlayableY = combatFrame.topInset + 12;
+    const maxPlayableY = height - combatFrame.bottomInset - 12;
     let chainY = centerY;
     let lastHop = { x: centerX, y: centerY };
     for (const dx of hopOffsets) {
       const hopCandidates = dyScanOffsets.map((dy) => ({
         x: centerX + dx,
-        y: Math.max(120, Math.min(height - 130, chainY + dy)),
+        y: Math.max(minPlayableY, Math.min(maxPlayableY, chainY + dy)),
       }));
       const hopPt = findOpenTerrainPoint(
         combatBasePng,
@@ -1428,11 +1551,14 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
 
     // Place a Pulse turret & Mortar turret at the end of the Relay Pylon chain
     const pulseCandidates = [];
-    for (const dxOff of [26, 18, 10, -14]) {
-      for (const dyOff of [-12, -22, 12, 22, -32, 32, 0]) {
+    for (const dxTiles of [2.5, 1.5, 3.2, -1.5]) {
+      for (const dyTiles of [-1.5, -2.5, 1.5, 2.5, -3.5, 3.5, 0]) {
         pulseCandidates.push({
-          x: Math.min(width - 40, lastHop.x + dxOff),
-          y: Math.max(120, Math.min(height - 130, lastHop.y + dyOff)),
+          x: Math.min(width - 40, Math.round(lastHop.x + dxTiles * combatTilePx)),
+          y: Math.max(
+            minPlayableY,
+            Math.min(maxPlayableY, Math.round(lastHop.y + dyTiles * combatTilePx)),
+          ),
         });
       }
     }
@@ -1448,13 +1574,19 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     await mouseClick(cdp, pulsePt.x, pulsePt.y, 'left');
 
     const mortarCandidates = [];
-    for (const dxOff of [26, 18, 10, -14]) {
-      for (const dyOff of [14, 24, -14, -24, 34, -34]) {
+    for (const dxTiles of [1.2, 2.2, -1.2, -2.2]) {
+      for (const dyTiles of [1.5, -1.5, 2.6, -2.6, 3.8, -3.8]) {
         const cand = {
-          x: Math.min(width - 40, lastHop.x + dxOff),
-          y: Math.max(120, Math.min(height - 130, lastHop.y + dyOff)),
+          x: Math.min(width - 40, Math.round(lastHop.x + dxTiles * combatTilePx)),
+          y: Math.max(
+            minPlayableY,
+            Math.min(maxPlayableY, Math.round(lastHop.y + dyTiles * combatTilePx)),
+          ),
         };
-        if (Math.hypot(cand.x - pulsePt.x, cand.y - pulsePt.y) >= 14) {
+        if (
+          Math.hypot(cand.x - pulsePt.x, cand.y - pulsePt.y) >=
+          Math.max(10, Math.round(1.6 * combatTilePx))
+        ) {
           mortarCandidates.push(cand);
         }
       }
@@ -1646,11 +1778,14 @@ async function runScenario(cdp, url, { name, width, height, dpr, testZoomPanRewi
     await evalJs(cdp, `window.dispatchEvent(new Event('resize'));`);
     await waitFrames(cdp, 8);
 
+    const resizedFrame = await readHudSafeFrame(cdp, newW, newH);
     const resizedPng = await capturePng(cdp);
+    const rTile = resizedFrame.tileCssPx;
     const resizeTarget = findOpenTerrainPoint(resizedPng, newW, newH, [
-      { x: Math.round(newW * 0.58), y: Math.round(newH * 0.52) },
-      { x: Math.round(newW * 0.44), y: Math.round(newH * 0.56) },
-      { x: Math.round(newW * 0.62), y: Math.round(newH * 0.46) },
+      { x: Math.round(resizedFrame.coreX + 5.5 * rTile), y: resizedFrame.coreY },
+      { x: Math.round(resizedFrame.coreX - 5.5 * rTile), y: resizedFrame.coreY },
+      { x: Math.round(resizedFrame.coreX + 4.5 * rTile), y: Math.round(resizedFrame.coreY + 3.5 * rTile) },
+      { x: Math.round(resizedFrame.coreX - 4.5 * rTile), y: Math.round(resizedFrame.coreY - 3.5 * rTile) },
     ]);
     assert(resizeTarget !== null, 'Could not find open dark terrain point after dynamic resize');
 

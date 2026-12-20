@@ -42,6 +42,50 @@ export interface TileCoord {
   readonly ty: number;
 }
 
+export interface HudSafeInsets {
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly left: number;
+}
+
+/**
+ * Compute a HUD-safe fit camera that centers the full world inside the playable
+ * viewport rectangle excluding top/bottom/side HUD chrome.
+ *
+ * Offsets `camX`/`camY` in world space so `computeWorldContainerTransform` and
+ * `clientToWorld`/`worldToClient` round-trips remain untouched.
+ */
+export function computeSafeFitCamera(
+  worldWidth: number,
+  worldHeight: number,
+  screenWidth: number,
+  screenHeight: number,
+  insets: HudSafeInsets,
+  fitZoomMargin: number,
+  minZoom: number,
+  fitZoomMax: number,
+): CameraState {
+  const safeWorldW = Math.max(1, worldWidth);
+  const safeWorldH = Math.max(1, worldHeight);
+  const top = Math.max(0, insets.top);
+  const right = Math.max(0, insets.right);
+  const bottom = Math.max(0, insets.bottom);
+  const left = Math.max(0, insets.left);
+
+  const safeW = Math.max(1, screenWidth - left - right);
+  const safeH = Math.max(1, screenHeight - top - bottom);
+
+  const rawZoom = Math.min(safeW / safeWorldW, safeH / safeWorldH) * fitZoomMargin;
+  const zoom = Math.max(minZoom, Math.min(fitZoomMax, rawZoom));
+
+  return {
+    camX: safeWorldW * 0.5 + (right - left) / (2 * zoom),
+    camY: safeWorldH * 0.5 + (bottom - top) / (2 * zoom),
+    zoom,
+  };
+}
+
 /**
  * Compute PixiJS v8 worldContainer scale and position in logical stage space.
  * Note: In PixiJS v8, `app.screen.width/height` (and `app.renderer.width/height`)

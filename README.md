@@ -28,6 +28,9 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim 
   - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+5/s` basic ore, `+8/s` rich ore)
   - `4` Pulse · `5` Gatling · `6` Mortar (AoE splash) · `7` Laser (armor-piercing) · `8` Arc (chain slow)
 - **Erase buildings:** Right-click / Right-drag, `Alt` + Left-drag, or `X`
+- **Inspect tiles & structures:** Hover any tile, ore vein, portal, or building to view live integrity, power state, yield/stats, and existing range rings
+- **Field Guide & Map Legend:** `L` or click **Legend** (`Esc` closes drawers)
+- **Shortcut reference:** Click **? Controls** on the build dock
 - **Pause / Play:** `Space`
 - **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
 - **Toggle camera shake:** Click **Shake** in the top bar (auto-disabled under `prefers-reduced-motion`)
@@ -65,14 +68,18 @@ src/
 │   │               # shared placement.ts oracle, codec.ts (100-byte LE config, LEB128/ZigZag
 │   │               # varint command streams & SWMR binary replays), replay.ts (headless runner,
 │   │               # Daily/Weekly challenges & competitive verifier), archiveEntry.ts, SoA state,
-│   │               # BFS Relay Pylon power, and Snapshot v6
-│   ├── render/     # PixiJS v8 renderer (3 pre-allocated ParticleContainers sharing 1 atlas,
-│   │               # exhaustive TILE_THEMES / BUILDING_THEMES / FX_THEMES, pulsing portals,
-│   │               # threat chevrons, hover + pending blueprint ghosts, FX ring pool, shake)
+│   │               # BFS Relay Pylon power, pure tile/building inspect.ts, and Snapshot v6
+│   ├── render/     # PixiJS v8 renderer (HUD-safe computeSafeFitCamera, static basalt backdrop,
+│   │               # edge-only cliff bevels, vector Core HP rim bar, 3 pre-allocated
+│   │               # ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX themes,
+│   │               # pulsing portals, starter-ore rings, threat chevrons, hover + pending
+│   │               # blueprint ghosts, FX ring pool, trauma^2 shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
-│   └── DevHud.ts   # Accessible build hotbar, directional wave forecast HUD, placement & relay
-│                   # alert badges, co-op & replay controls, Mute/Shake/Dev toggles, 7-metric scorecard
+│   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
+│   └── DevHud.ts   # Accessible build hotbar, ? Controls popover, directional wave forecast HUD,
+│                   # hover inspector, Field Guide drawer, placement & relay alert badges,
+│                   # co-op & replay controls, Mute/Shake/Dev toggles, 7-metric scorecard
 └── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
@@ -103,3 +110,6 @@ src/
   - [x] Hybrid active-metronome `RoomDO`, SQLite command ledger, WebSocket hibernation, peer-corroborated headless rejoin catch-up, pending blueprint ghosts, and `transactionSync` truncate-on-rewind branching (Wave 3.1)
 - [x] **Milestone 4:** Compact binary replays, headless leaderboard verification, and archived versioned sim bundles
   - [x] `SWMR` binary replay export/import (`exportState` + Dev Drawer timeline controls), standalone single-chunk `dist/sim/v<semver>.js` headless ES archive builder (`--freeze` + Workers Static Assets & R2 immutable hosting), and deterministic Daily/Weekly `LeaderboardDO` competitive replay verifier (Wave 4.1)
+- [ ] **Milestone 5:** Tactical presentation, playtest polish & co-op ergonomics
+  - [x] HUD-safe arena framing (`computeSafeFitCamera` + live chrome insets), static basalt backdrop, edge-only cliff bevels, world-scaled canvas Core HP rim bar, Wave 1 starter-ore rings, hover tile/building inspector, Field Guide, `? Controls` popover, and click-gated `"Tile Occupied"` feedback
+  - [ ] Tactical HUD hierarchy & player menu, solo pre-match Ready gate & non-colliding Field Guide, keyboard canvas reticle & accessibility polish, and co-op room sizing/challenge UI

@@ -44,7 +44,9 @@ import {
   SPAWN_FRONT_PORTAL_MASKS,
   STANDARD_CONFIG,
   TELEGRAPH_CONFIG,
+  TILE_CLIFF,
   TILE_OPEN,
+  TILE_ORE,
   UNIT_FLAG_SLOWED,
   UNIT_KIND_BREAKER,
   UNIT_KIND_COUNT,
@@ -63,20 +65,28 @@ import type {
   SwarmSimConfig,
   SwarmWorldDelta,
 } from '../sim/config.ts';
+import { inspectMapTile } from '../sim/inspect.ts';
+import type { TileInspection } from '../sim/inspect.ts';
 import {
   evaluateBuildingPlacement,
   formatPlacementFeedback,
 } from '../sim/placement.ts';
-import type { PlacementEvaluation } from '../sim/placement.ts';
+import type {
+  PlacementEvaluation,
+  PlacementRejectReason,
+} from '../sim/placement.ts';
 import {
   clientToTile as projectClientToTile,
+  computeSafeFitCamera,
   computeWorldContainerTransform,
   panCameraByClientDelta,
   zoomCameraAtClientPoint,
 } from './camera.ts';
-import type { CameraState, ViewportMetrics } from './camera.ts';
+import type { CameraState, HudSafeInsets, ViewportMetrics } from './camera.ts';
 import {
+  BACKDROP_THEME,
   CAMERA_THEME,
+  CORE_BAR_THEME,
   CURSOR_THEME,
   FX_RENDER_CONFIG,
   JUICE_THEME,
@@ -121,6 +131,19 @@ export interface RendererUploadStats {
   readonly activeFxCount: number;
 }
 
+export interface CoreHpBarLayout {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly fillWidth: number;
+  readonly ratio: number;
+  readonly tone: 'healthy' | 'warn' | 'critical';
+  readonly coreLeft: number;
+  readonly coreTop: number;
+  readonly coreWidth: number;
+}
+
 export interface PixiRendererCallbacks {
   readonly onTileAction?: (
     tool: PaintToolMode,
@@ -131,6 +154,7 @@ export interface PixiRendererCallbacks {
   readonly onTogglePause?: () => void;
   readonly onCenterCamera?: () => void;
   readonly onHoverTileChange?: (tileX: number, tileY: number) => void;
+  readonly onTileInspect?: (inspection: TileInspection | null) => void;
   readonly onSelectionChange?: (tool: PaintToolMode, buildingId: PlaceableBuildingId) => void;
   readonly onPlacementFeedback?: (feedback: PlacementFeedbackState | null) => void;
   readonly onPlacementRejected?: () => void;
@@ -239,8 +263,71 @@ export function resolveTelegraphedPortalMask(
 }
 
 /**
+ * Pure layout math for the world-scaled vector Core HP rim bar mounted cleanly
+ * above the 3x3 Core footprint (never covering the center Core tile or starter ore).
+ */
+export function computeCoreHpBarLayout(
+  mapWidth: number,
+  mapHeight: number,
+  coreHalfExtent: number,
+  coreHp: number,
+  coreMaxHp: number,
+): CoreHpBarLayout {
+  const coreTileX = mapWidth >> 1;
+  const coreTileY = mapHeight >> 1;
+  const coreLeft = (coreTileX - coreHalfExtent) * TILE_PX;
+  const coreTop = (coreTileY - coreHalfExtent) * TILE_PX;
+  const coreWidth = (coreHalfExtent * 2 + 1) * TILE_PX;
+  const width = coreWidth + CORE_BAR_THEME.extraWidthPx;
+  const height = CORE_BAR_THEME.heightPx;
+  const x = coreLeft - CORE_BAR_THEME.extraWidthPx * 0.5;
+  const y = coreTop - CORE_BAR_THEME.gapAboveCorePx - height;
+  const ratio =
+    coreMaxHp > 0 ? Math.max(0, Math.min(1, coreHp / coreMaxHp)) : 0;
+  const innerWidth = Math.max(0, width - 2);
+  const fillWidth = ratio > 0 ? Math.max(1, innerWidth * ratio) : 0;
+  const tone: 'healthy' | 'warn' | 'critical' =
+    ratio <= CORE_BAR_THEME.criticalRatio
+      ? 'critical'
+      : ratio <= CORE_BAR_THEME.warnRatio
+        ? 'warn'
+        : 'healthy';
+  return {
+    x,
+    y,
+    width,
+    height,
+    fillWidth,
+    ratio,
+    tone,
+    coreLeft,
+    coreTop,
+    coreWidth,
+  };
+}
+
+/**
+ * Pure hover-vs-click placement feedback gate.
+ * Suppresses passive-hover `"Tile Occupied"` noise when inspecting existing buildings
+ * while keeping `"Needs Ore Vein"`, `"Out of Power Range"`, and click-rejected pulses active.
+ */
+export function shouldShowPlacementFeedback(
+  reason: PlacementRejectReason,
+  displayTone: 'none' | 'warn' | 'error',
+  isClickRejectedOnTile: boolean,
+): boolean {
+  if (displayTone === 'none') {
+    return false;
+  }
+  if (reason === 'occupied') {
+    return isClickRejectedOnTile;
+  }
+  return true;
+}
+
+/**
  * Pure screen-space edge indicator projection for off-screen telegraphed portals.
- * Returns `null` when the portal lies inside the visible stage bounds; otherwise
+ * Returns `null` when the portal lies inside the visible HUD-safe stage bounds; otherwise
  * returns the inset viewport-edge anchor `(x, y)` and outward heading `angleRad`.
  */
 export function computeOffscreenEdgeArrow(
@@ -252,6 +339,7 @@ export function computeOffscreenEdgeArrow(
   marginX: number = TELEGRAPH_THEME.edgeArrowMarginX,
   marginTop: number = TELEGRAPH_THEME.edgeArrowMarginTop,
   marginBottom: number = TELEGRAPH_THEME.edgeArrowMarginBottom,
+  safeInsets?: HudSafeInsets,
 ): OffscreenEdgeArrow | null {
   if (screenWidth <= 0 || screenHeight <= 0) {
     return null;
@@ -260,23 +348,43 @@ export function computeOffscreenEdgeArrow(
   const sx = worldX * transform.scale + transform.x;
   const sy = worldY * transform.scale + transform.y;
 
-  // On-screen portals show their pulsing rift beacon directly; no edge arrow needed
-  if (sx >= 0 && sx <= screenWidth && sy >= 0 && sy <= screenHeight) {
+  const safeLeft = safeInsets !== undefined ? Math.max(0, safeInsets.left) : 0;
+  const safeRight = safeInsets !== undefined ? Math.max(0, safeInsets.right) : 0;
+  const safeTop = safeInsets !== undefined ? Math.max(0, safeInsets.top) : 0;
+  const safeBottom = safeInsets !== undefined ? Math.max(0, safeInsets.bottom) : 0;
+
+  // On-screen portals inside the HUD-safe rect show their pulsing rift beacon directly
+  if (
+    sx >= safeLeft &&
+    sx <= screenWidth - safeRight &&
+    sy >= safeTop &&
+    sy <= screenHeight - safeBottom
+  ) {
     return null;
   }
 
-  const cx = screenWidth * 0.5;
-  const cy = screenHeight * 0.5;
+  const cx = (safeLeft + (screenWidth - safeRight)) * 0.5;
+  const cy = (safeTop + (screenHeight - safeBottom)) * 0.5;
   const dx = sx - cx;
   const dy = sy - cy;
   if (dx === 0 && dy === 0) {
     return null;
   }
 
-  const minX = Math.min(cx - 4, Math.max(8, marginX));
-  const maxX = Math.max(cx + 4, screenWidth - Math.max(8, marginX));
-  const minY = Math.min(cy - 4, Math.max(8, marginTop));
-  const maxY = Math.max(cy + 4, screenHeight - Math.max(8, marginBottom));
+  const hudPad = TELEGRAPH_THEME.edgeArrowHudPadding;
+  const effMarginLeft =
+    safeInsets !== undefined ? Math.max(marginX, safeLeft + hudPad) : marginX;
+  const effMarginRight =
+    safeInsets !== undefined ? Math.max(marginX, safeRight + hudPad) : marginX;
+  const effMarginTop =
+    safeInsets !== undefined ? Math.max(8, safeTop + hudPad) : Math.max(8, marginTop);
+  const effMarginBottom =
+    safeInsets !== undefined ? Math.max(8, safeBottom + hudPad) : Math.max(8, marginBottom);
+
+  const minX = Math.min(cx - 4, Math.max(8, effMarginLeft));
+  const maxX = Math.max(cx + 4, screenWidth - Math.max(8, effMarginRight));
+  const minY = Math.min(cy - 4, effMarginTop);
+  const maxY = Math.max(cy + 4, screenHeight - effMarginBottom);
 
   let t = Number.POSITIVE_INFINITY;
   if (dx > 0) {
@@ -797,6 +905,7 @@ export class PixiSwarmRenderer
   private readonly app: Application;
 
   private readonly worldContainer: Container;
+  private readonly backdropGraphics: Graphics;
   private readonly terrainCanvas: HTMLCanvasElement;
   private readonly terrainSource: CanvasSource;
   private readonly terrainTexture: Texture;
@@ -808,6 +917,7 @@ export class PixiSwarmRenderer
   private readonly buildingsSprite: Sprite;
 
   private readonly powerLinksGraphics: Graphics;
+  private readonly coreHpGraphics: Graphics;
   private readonly telegraphGraphics: Graphics;
   private readonly fxGraphics: Graphics;
   private readonly pendingBlueprintsGraphics: Graphics;
@@ -864,9 +974,16 @@ export class PixiSwarmRenderer
   private lastTerrainVersion = -1;
   private latestTiles: Uint8Array | null = null;
   private latestBuildings: Uint8Array | null = null;
+  private latestBuildingHp: Uint16Array | null = null;
+  private latestBuildingMaxHp: Uint16Array | null = null;
   private latestBuildingPowerState: Uint8Array | null = null;
+  private latestBuildingCapacitor: Uint16Array | null = null;
   private latestCoreHp: number = STANDARD_CONFIG.coreMaxHp;
+  private latestCoreMaxHp: number = STANDARD_CONFIG.coreMaxHp;
+  private coreBarDirty = true;
   private latestCredits: number = STANDARD_CONFIG.startingCredits;
+  private latestWave = 1;
+  private starterOreCoords: Int32Array = new Int32Array(0);
   private latestPortalCoords: Int32Array = new Int32Array(0);
   private latestPortalFrontMask: Uint8Array = new Uint8Array(0);
   private latestPortalPaths: Int32Array | null = null;
@@ -876,10 +993,12 @@ export class PixiSwarmRenderer
   private telegraphHasGeometry = false;
   private edgeArrowsHasGeometry = false;
   private rejectedFlashUntilMs = 0;
+  private rejectedFeedbackUntilMs = 0;
   private rejectedFlashTileX = -1;
   private rejectedFlashTileY = -1;
   private rejectedPulseSeq = 0;
   private lastEmittedFeedbackKey = '';
+  private lastEmittedInspectKey = '';
   private pendingBlueprints: readonly PendingBlueprint[] = [];
   private pendingBlueprintsHasGeometry = false;
   private prefersReducedMotion = false;
@@ -891,7 +1010,10 @@ export class PixiSwarmRenderer
   private camX = STANDARD_CONFIG.width * TILE_PX * 0.5;
   private camY = STANDARD_CONFIG.height * TILE_PX * 0.5;
   private zoom: number = CAMERA_THEME.defaultZoom;
+  private hudSafeInsets: HudSafeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
   private hasAutoCentered = false;
+  private userAdjustedCamera = false;
+  private pendingResizeRecenter = false;
 
   private activeTool: PaintToolMode = 'place';
   private selectedBuildingId: PlaceableBuildingId = BUILDING_WALL;
@@ -959,7 +1081,9 @@ export class PixiSwarmRenderer
     this.buildingsTexture = new Texture({ source: this.buildingsSource });
     this.buildingsSprite = new Sprite(this.buildingsTexture);
 
+    this.backdropGraphics = new Graphics();
     this.powerLinksGraphics = new Graphics();
+    this.coreHpGraphics = new Graphics();
     this.telegraphGraphics = new Graphics();
     this.fxGraphics = new Graphics();
     this.pendingBlueprintsGraphics = new Graphics();
@@ -974,13 +1098,18 @@ export class PixiSwarmRenderer
     });
     this.archetypeTextures = createArchetypeAtlasTextures(this.atlasSource);
 
+    this.worldContainer.addChild(this.backdropGraphics);
     this.worldContainer.addChild(this.terrainSprite);
     this.worldContainer.addChild(this.buildingsSprite);
     this.worldContainer.addChild(this.powerLinksGraphics);
+    this.worldContainer.addChild(this.coreHpGraphics);
     this.worldContainer.addChild(this.telegraphGraphics);
     this.worldContainer.addChild(this.fxGraphics);
     this.worldContainer.addChild(this.pendingBlueprintsGraphics);
     this.worldContainer.addChild(this.cursorGraphics);
+
+    this.redrawBackdrop(this.mapWidth * TILE_PX, this.mapHeight * TILE_PX);
+    this.renderCoreHpBar();
 
     this.rebuildParticlePools(
       options.initialMaxUnits,
@@ -1109,10 +1238,34 @@ export class PixiSwarmRenderer
     this.redrawPendingBlueprints();
   }
 
+  public setHudSafeInsets(insets: HudSafeInsets): void {
+    const next: HudSafeInsets = {
+      top: Number.isFinite(insets.top) ? Math.max(0, insets.top) : 0,
+      right: Number.isFinite(insets.right) ? Math.max(0, insets.right) : 0,
+      bottom: Number.isFinite(insets.bottom) ? Math.max(0, insets.bottom) : 0,
+      left: Number.isFinite(insets.left) ? Math.max(0, insets.left) : 0,
+    };
+    if (
+      Math.abs(next.top - this.hudSafeInsets.top) < 0.5 &&
+      Math.abs(next.right - this.hudSafeInsets.right) < 0.5 &&
+      Math.abs(next.bottom - this.hudSafeInsets.bottom) < 0.5 &&
+      Math.abs(next.left - this.hudSafeInsets.left) < 0.5
+    ) {
+      return;
+    }
+    this.hudSafeInsets = next;
+    if (this.initialized && (!this.hasAutoCentered || this.pendingResizeRecenter)) {
+      this.pendingResizeRecenter = false;
+      this.centerOnCore();
+    }
+  }
+
   public setSessionConfig(config: SwarmSimConfig): void {
     this.simConfig = config;
     this.latestCredits = config.startingCredits;
     this.latestCoreHp = config.coreMaxHp;
+    this.latestCoreMaxHp = config.coreMaxHp;
+    this.coreBarDirty = true;
     this.setSessionLimits(config.maxUnits, config.wallMaxHp);
   }
 
@@ -1129,13 +1282,17 @@ export class PixiSwarmRenderer
     this.lastBuildingsUploadMs = -1;
     this.lastTerrainVersion = -1;
     this.latestBuildingPowerState = null;
+    this.starterOreCoords = new Int32Array(0);
     this.latestPortalCoords = new Int32Array(0);
     this.latestPortalFrontMask = new Uint8Array(0);
     this.latestPortalPaths = null;
     this.latestTick = 0;
+    this.latestWave = 1;
     this.latestNextBurstIndex = -1;
     this.latestMatchStatus = MATCH_STATUS_ACTIVE;
+    this.coreBarDirty = true;
     this.rejectedFlashUntilMs = 0;
+    this.rejectedFeedbackUntilMs = 0;
     this.rejectedFlashTileX = -1;
     this.rejectedFlashTileY = -1;
     this.fxActiveCount = 0;
@@ -1170,13 +1327,12 @@ export class PixiSwarmRenderer
     }
     this.emitPlacementFeedback(null);
     this.hasAutoCentered = false;
+    this.userAdjustedCamera = false;
   }
 
   public centerOnCore(): void {
     const worldW = this.mapWidth * TILE_PX;
     const worldH = this.mapHeight * TILE_PX;
-    this.camX = worldW * 0.5;
-    this.camY = worldH * 0.5;
 
     const viewW = Math.max(
       CAMERA_THEME.minViewportWidth,
@@ -1190,12 +1346,20 @@ export class PixiSwarmRenderer
         ? this.app.screen.height
         : this.hostElement.clientHeight || window.innerHeight,
     );
-    const fitZoom =
-      Math.min(viewW / worldW, viewH / worldH) * CAMERA_THEME.fitZoomMargin;
-    this.zoom = Math.max(
+    const fit = computeSafeFitCamera(
+      worldW,
+      worldH,
+      viewW,
+      viewH,
+      this.hudSafeInsets,
+      CAMERA_THEME.fitZoomMargin,
       CAMERA_THEME.minZoom,
-      Math.min(CAMERA_THEME.fitZoomMax, fitZoom),
+      CAMERA_THEME.fitZoomMax,
     );
+    this.camX = fit.camX;
+    this.camY = fit.camY;
+    this.zoom = fit.zoom;
+    this.userAdjustedCamera = false;
     this.applyCameraTransform();
     this.refreshHoverFromLastPointer();
   }
@@ -1216,6 +1380,7 @@ export class PixiSwarmRenderer
       const step = (CAMERA_THEME.panSpeedPxPerSec / this.zoom) * dtSec * invLen;
       this.camX += moveX * step;
       this.camY += moveY * step;
+      this.userAdjustedCamera = true;
       this.clampCamera();
       this.applyCameraTransform();
       this.refreshHoverFromLastPointer();
@@ -1234,14 +1399,25 @@ export class PixiSwarmRenderer
     const { meta, unitBuf } = frame;
     const nowMs = performance.now();
 
-    // 0. Track live tick, credits, and directional wave telegraph telemetry from HUD payload
+    // 0. Track live tick, credits, Core HP, wave & directional telegraph telemetry from HUD payload
     this.latestTick = meta.tick;
     let cursorNeedsRedraw = false;
+    let coreHpChanged = false;
     if (meta.hud !== undefined) {
       if (meta.hud.credits !== this.latestCredits) {
         this.latestCredits = meta.hud.credits;
         cursorNeedsRedraw = true;
       }
+      if (
+        meta.hud.coreHp !== this.latestCoreHp ||
+        meta.hud.coreMaxHp !== this.latestCoreMaxHp
+      ) {
+        this.latestCoreHp = meta.hud.coreHp;
+        this.latestCoreMaxHp = meta.hud.coreMaxHp;
+        this.coreBarDirty = true;
+        coreHpChanged = true;
+      }
+      this.latestWave = meta.hud.wave;
       this.latestNextBurstIndex = meta.hud.nextBurstIndex;
       this.latestMatchStatus = meta.hud.matchStatus;
     }
@@ -1263,18 +1439,28 @@ export class PixiSwarmRenderer
       this.flushBuildingsUpload(pending, nowMs);
     }
 
+    if (this.coreBarDirty) {
+      this.renderCoreHpBar();
+    }
+
     if (this.rejectedFlashUntilMs > 0) {
       cursorNeedsRedraw = true;
       if (nowMs >= this.rejectedFlashUntilMs) {
         this.rejectedFlashUntilMs = 0;
       }
     }
+    if (this.rejectedFeedbackUntilMs > 0 && nowMs >= this.rejectedFeedbackUntilMs) {
+      this.rejectedFeedbackUntilMs = 0;
+      cursorNeedsRedraw = true;
+    }
     if (cursorNeedsRedraw && (this.hoverTileX >= 0 || this.rejectedFlashTileX >= 0)) {
       this.redrawHoverCursor(nowMs);
-      if (this.rejectedFlashUntilMs === 0) {
+      if (this.rejectedFlashUntilMs === 0 && this.rejectedFeedbackUntilMs === 0) {
         this.rejectedFlashTileX = -1;
         this.rejectedFlashTileY = -1;
       }
+    } else if (coreHpChanged && this.hoverTileX >= 0) {
+      this.emitTileInspection();
     }
 
     // 2. Ingest per-tick compact projectile/FX events (clear on rewind or timeline jump;
@@ -1417,7 +1603,9 @@ export class PixiSwarmRenderer
     this.archetypeContainers = [];
     this.archetypePools = [];
 
+    this.backdropGraphics.destroy();
     this.powerLinksGraphics.destroy();
+    this.coreHpGraphics.destroy();
     this.telegraphGraphics.destroy();
     this.fxGraphics.destroy();
     this.pendingBlueprintsGraphics.destroy();
@@ -1873,6 +2061,9 @@ export class PixiSwarmRenderer
       this.buildingsCanvas.height = pxH;
       this.buildingsSource.resize(pxW, pxH, 1);
 
+      this.redrawBackdrop(pxW, pxH);
+      this.coreBarDirty = true;
+
       for (let i = 0; i < this.archetypeContainers.length; i++) {
         const c = this.archetypeContainers[i];
         if (c !== undefined) {
@@ -1888,13 +2079,24 @@ export class PixiSwarmRenderer
       this.latestTiles = delta.tiles;
       if (dimensionsChanged || delta.terrainVersion !== this.lastTerrainVersion) {
         this.redrawTerrainLayer(delta.width, delta.height, delta.tiles);
+        this.cacheStarterOreCoords(delta.width, delta.height, delta.tiles);
         this.lastTerrainVersion = delta.terrainVersion;
       }
     }
 
     this.latestBuildings = delta.buildings;
+    this.latestBuildingHp = delta.buildingHp;
+    this.latestBuildingMaxHp = delta.buildingMaxHp;
     this.latestBuildingPowerState = delta.buildingPowerState;
-    this.latestCoreHp = delta.coreHp;
+    this.latestBuildingCapacitor = delta.buildingCapacitor;
+    if (
+      delta.coreHp !== this.latestCoreHp ||
+      delta.coreMaxHp !== this.latestCoreMaxHp
+    ) {
+      this.latestCoreHp = delta.coreHp;
+      this.latestCoreMaxHp = delta.coreMaxHp;
+      this.coreBarDirty = true;
+    }
     this.latestPortalCoords = delta.portalCoords;
     if (delta.portalFrontMask !== undefined) {
       this.latestPortalFrontMask = delta.portalFrontMask;
@@ -1941,6 +2143,120 @@ export class PixiSwarmRenderer
     this.lastBuildingsUploadMs = nowMs;
   }
 
+  private redrawBackdrop(worldPxW: number, worldPxH: number): void {
+    const g = this.backdropGraphics;
+    g.clear();
+    const bleed = BACKDROP_THEME.bleedPx;
+    const mid = BACKDROP_THEME.midBandMarginPx;
+    const near = BACKDROP_THEME.nearBandMarginPx;
+    const rim = BACKDROP_THEME.rimBandMarginPx;
+
+    // Stepped basalt plateau bleed outside 0..worldPxW, 0..worldPxH (zero per-frame cost,
+    // keeps terrainCanvas <= 3072px even on 192x192 Stress preset)
+    g.rect(-bleed, -bleed, worldPxW + bleed * 2, worldPxH + bleed * 2).fill(
+      BACKDROP_THEME.farFill,
+    );
+    g.rect(-mid, -mid, worldPxW + mid * 2, worldPxH + mid * 2)
+      .fill(BACKDROP_THEME.midFill)
+      .stroke({
+        width: 1,
+        color: BACKDROP_THEME.contourStrokeColor,
+        alpha: BACKDROP_THEME.contourStrokeAlpha * 0.7,
+      });
+    g.rect(-near, -near, worldPxW + near * 2, worldPxH + near * 2)
+      .fill(BACKDROP_THEME.nearFill)
+      .stroke({
+        width: 1,
+        color: BACKDROP_THEME.contourStrokeColor,
+        alpha: BACKDROP_THEME.contourStrokeAlpha,
+      });
+    g.rect(-rim, -rim, worldPxW + rim * 2, worldPxH + rim * 2).fill(
+      BACKDROP_THEME.rimFill,
+    );
+  }
+
+  private cacheStarterOreCoords(
+    width: number,
+    height: number,
+    tiles: Uint8Array,
+  ): void {
+    let count = 0;
+    const len = width * height;
+    for (let i = 0; i < len; i++) {
+      if (tiles[i] === TILE_ORE) {
+        count++;
+      }
+    }
+    const coords = new Int32Array(count * 2);
+    let write = 0;
+    for (let ty = 0; ty < height; ty++) {
+      const rowOff = ty * width;
+      for (let tx = 0; tx < width; tx++) {
+        if (tiles[rowOff + tx] === TILE_ORE) {
+          coords[write++] = tx;
+          coords[write++] = ty;
+        }
+      }
+    }
+    this.starterOreCoords = coords;
+  }
+
+  private renderCoreHpBar(): void {
+    this.coreBarDirty = false;
+    const g = this.coreHpGraphics;
+    g.clear();
+
+    const layout = computeCoreHpBarLayout(
+      this.mapWidth,
+      this.mapHeight,
+      this.simConfig.coreHalfExtent,
+      this.latestCoreHp,
+      this.latestCoreMaxHp,
+    );
+    const fillColor =
+      layout.tone === 'critical'
+        ? CORE_BAR_THEME.criticalFill
+        : layout.tone === 'warn'
+          ? CORE_BAR_THEME.warnFill
+          : CORE_BAR_THEME.healthyFill;
+    const borderColor =
+      layout.tone === 'critical'
+        ? CORE_BAR_THEME.criticalFill
+        : layout.tone === 'warn'
+          ? CORE_BAR_THEME.warnFill
+          : CORE_BAR_THEME.trackBorder;
+
+    // Subtle corner anchor ticks tying the rim bar to the top corners of the 3x3 Core
+    const tickLen = CORE_BAR_THEME.anchorTickLengthPx;
+    g.moveTo(layout.coreLeft + 1, layout.coreTop);
+    g.lineTo(layout.coreLeft + 1, layout.coreTop - tickLen);
+    g.moveTo(layout.coreLeft + layout.coreWidth - 1, layout.coreTop);
+    g.lineTo(layout.coreLeft + layout.coreWidth - 1, layout.coreTop - tickLen);
+    g.stroke({ width: 1, color: fillColor, alpha: 0.65 });
+
+    // Basalt bezel & track
+    g.rect(layout.x, layout.y, layout.width, layout.height)
+      .fill({ color: CORE_BAR_THEME.trackFill, alpha: CORE_BAR_THEME.trackAlpha })
+      .stroke({ width: CORE_BAR_THEME.borderWidthPx, color: borderColor, alpha: 0.92 });
+
+    // Live vector HP fill
+    if (layout.fillWidth > 0) {
+      g.rect(layout.x + 1, layout.y + 1, layout.fillWidth, layout.height - 2).fill({
+        color: fillColor,
+        alpha: 0.96,
+      });
+    }
+
+    // Quarter-integrity divider ticks (25% / 50% / 75%) for instant visual readability
+    const innerW = Math.max(0, layout.width - 2);
+    for (let q = 1; q <= 3; q++) {
+      const tx = layout.x + 1 + (innerW * q) / 4;
+      g.moveTo(tx, layout.y + 1);
+      g.lineTo(tx, layout.y + layout.height - 1);
+    }
+    g.stroke({ width: 1, color: CORE_BAR_THEME.tickColor, alpha: CORE_BAR_THEME.tickAlpha });
+  }
+
   private redrawTerrainLayer(
     width: number,
     height: number,
@@ -1966,17 +2282,46 @@ export class PixiSwarmRenderer
 
         switch (theme.renderKind) {
           case 'cliff': {
+            // Quiet interior basalt (no per-tile horizontal stripes -> zero scanline moire)
             ctx.fillStyle = theme.baseFill;
             ctx.fillRect(px, py, TILE_PX, TILE_PX);
-            ctx.fillStyle = theme.accentFill;
-            ctx.fillRect(px + 1, py + 1, TILE_PX - 2, TERRAIN_FRAME_THEME.cliffTopHeightPx);
-            ctx.fillStyle = theme.highlightFill;
-            ctx.fillRect(
-              px,
-              py + TILE_PX - TERRAIN_FRAME_THEME.cliffBottomHeightPx,
-              TILE_PX,
-              TERRAIN_FRAME_THEME.cliffBottomHeightPx,
-            );
+            if (((tx * 7 + ty * 13) & 7) === 0) {
+              ctx.fillStyle = theme.altFill;
+              ctx.fillRect(px + 2, py + 2, TILE_PX - 4, TILE_PX - 4);
+            }
+
+            // Lit ridge bevels & drop shadows strictly on cliff-to-floor edges
+            // (treat out-of-bounds as cliff so perimeter blends into static basalt backdrop)
+            const northCliff = ty === 0 || (tiles[(ty - 1) * width + tx] ?? TILE_CLIFF) === TILE_CLIFF;
+            const southCliff =
+              ty === height - 1 || (tiles[(ty + 1) * width + tx] ?? TILE_CLIFF) === TILE_CLIFF;
+            const westCliff = tx === 0 || (tiles[rowOff + tx - 1] ?? TILE_CLIFF) === TILE_CLIFF;
+            const eastCliff =
+              tx === width - 1 || (tiles[rowOff + tx + 1] ?? TILE_CLIFF) === TILE_CLIFF;
+
+            const bevel = TERRAIN_FRAME_THEME.cliffEdgeBevelPx;
+            const shadow = TERRAIN_FRAME_THEME.cliffEdgeShadowPx;
+
+            if (!northCliff) {
+              ctx.fillStyle = theme.accentFill;
+              ctx.fillRect(px, py, TILE_PX, bevel);
+              ctx.fillStyle = TERRAIN_FRAME_THEME.cliffEdgeCrestFill;
+              ctx.fillRect(px, py, TILE_PX, TERRAIN_FRAME_THEME.cliffEdgeCrestPx);
+            }
+            if (!westCliff) {
+              ctx.fillStyle = theme.accentFill;
+              ctx.fillRect(px, py, bevel, TILE_PX);
+            }
+            if (!eastCliff) {
+              ctx.fillStyle = theme.highlightFill;
+              ctx.fillRect(px + TILE_PX - bevel, py, bevel, TILE_PX);
+            }
+            if (!southCliff) {
+              ctx.fillStyle = TERRAIN_FRAME_THEME.cliffEdgeOverhangFill;
+              ctx.fillRect(px, py + TILE_PX - shadow - 1, TILE_PX, 1);
+              ctx.fillStyle = theme.highlightFill;
+              ctx.fillRect(px, py + TILE_PX - shadow, TILE_PX, shadow);
+            }
             break;
           }
           case 'ore': {
@@ -2161,7 +2506,12 @@ export class PixiSwarmRenderer
   private renderTelegraphLayer(nowMs: number): void {
     const coords = this.latestPortalCoords;
     const portalCount = coords.length >> 1;
-    if (portalCount <= 0) {
+    const oreCoords = this.starterOreCoords;
+    const showStarterOreRings =
+      this.latestWave <= 1 &&
+      this.latestMatchStatus === MATCH_STATUS_ACTIVE &&
+      oreCoords.length >= 2;
+    if (portalCount <= 0 && !showStarterOreRings) {
       if (this.telegraphHasGeometry) {
         this.telegraphGraphics.clear();
         this.telegraphHasGeometry = false;
@@ -2180,6 +2530,44 @@ export class PixiSwarmRenderer
     const animMs = this.prefersReducedMotion ? 0 : nowMs;
     const waypointsPerPortal = TELEGRAPH_CONFIG.portalPathWaypoints;
     const paths = this.latestPortalPaths;
+
+    // Subtle Wave 1 harvest rings on unharvested starter Ore Veins near Core
+    if (showStarterOreRings) {
+      const oreCount = oreCoords.length >> 1;
+      const pulse = this.prefersReducedMotion
+        ? 0.5
+        : 0.5 + 0.5 * Math.sin(animMs * TELEGRAPH_THEME.starterOrePulseSpeedRadPerMs);
+      const ringR =
+        TELEGRAPH_THEME.starterOreMinRadiusPx +
+        (TELEGRAPH_THEME.starterOreMaxRadiusPx - TELEGRAPH_THEME.starterOreMinRadiusPx) *
+          pulse;
+      const buildings = this.latestBuildings;
+      for (let i = 0; i < oreCount; i++) {
+        const ox = oreCoords[i * 2] ?? -1;
+        const oy = oreCoords[i * 2 + 1] ?? -1;
+        if (ox < 0 || oy < 0 || ox >= this.mapWidth || oy >= this.mapHeight) {
+          continue;
+        }
+        const cell = oy * this.mapWidth + ox;
+        if ((buildings?.[cell] ?? BUILDING_NONE) !== BUILDING_NONE) {
+          continue;
+        }
+        const wx = (ox + 0.5) * TILE_PX;
+        const wy = (oy + 0.5) * TILE_PX;
+        g.circle(wx, wy, ringR);
+        g.stroke({
+          width: 1.4,
+          color: TELEGRAPH_THEME.starterOreRingColor,
+          alpha: 0.34 + pulse * 0.28,
+        });
+        g.circle(wx, wy, TELEGRAPH_THEME.starterOreMinRadiusPx - 1.5);
+        g.stroke({
+          width: 1.0,
+          color: TELEGRAPH_THEME.starterOreHighlightColor,
+          alpha: 0.24 + pulse * 0.22,
+        });
+      }
+    }
 
     for (let p = 0; p < portalCount; p++) {
       const px = coords[p * 2] ?? -1;
@@ -2409,6 +2797,10 @@ export class PixiSwarmRenderer
         cam,
         screenW,
         screenH,
+        TELEGRAPH_THEME.edgeArrowMarginX,
+        TELEGRAPH_THEME.edgeArrowMarginTop,
+        TELEGRAPH_THEME.edgeArrowMarginBottom,
+        this.hudSafeInsets,
       );
       if (arrow === null) continue;
 
@@ -2469,6 +2861,51 @@ export class PixiSwarmRenderer
     );
   }
 
+  private emitTileInspection(): void {
+    if (this.callbacks.onTileInspect === undefined) {
+      return;
+    }
+    if (
+      this.hoverTileX < 0 ||
+      this.hoverTileY < 0 ||
+      this.hoverTileX >= this.mapWidth ||
+      this.hoverTileY >= this.mapHeight
+    ) {
+      if (this.lastEmittedInspectKey !== '') {
+        this.lastEmittedInspectKey = '';
+        this.callbacks.onTileInspect(null);
+      }
+      return;
+    }
+    const cell = this.hoverTileY * this.mapWidth + this.hoverTileX;
+    const tile = this.latestTiles?.[cell] ?? TILE_OPEN;
+    const bld = this.latestBuildings?.[cell] ?? BUILDING_NONE;
+    const hp = this.latestBuildingHp?.[cell] ?? 0;
+    const maxHp = this.latestBuildingMaxHp?.[cell] ?? 0;
+    const pwr = this.latestBuildingPowerState?.[cell] ?? 0;
+    const cap = this.latestBuildingCapacitor?.[cell] ?? 0;
+    const key = `${this.hoverTileX}|${this.hoverTileY}|${tile}|${bld}|${hp}|${maxHp}|${pwr}|${cap}|${this.latestCoreHp}|${this.latestCoreMaxHp}`;
+    if (key === this.lastEmittedInspectKey) {
+      return;
+    }
+    this.lastEmittedInspectKey = key;
+    const inspection = inspectMapTile({
+      tiles: this.latestTiles,
+      buildings: this.latestBuildings,
+      buildingHp: this.latestBuildingHp,
+      buildingMaxHp: this.latestBuildingMaxHp,
+      buildingPowerState: this.latestBuildingPowerState,
+      buildingCapacitor: this.latestBuildingCapacitor,
+      width: this.mapWidth,
+      height: this.mapHeight,
+      coreHp: this.latestCoreHp,
+      coreMaxHp: this.latestCoreMaxHp,
+      tileX: this.hoverTileX,
+      tileY: this.hoverTileY,
+    });
+    this.callbacks.onTileInspect(inspection);
+  }
+
   private emitPlacementFeedback(feedback: PlacementFeedbackState | null): void {
     const key =
       feedback === null
@@ -2501,8 +2938,11 @@ export class PixiSwarmRenderer
       } else {
         this.emitPlacementFeedback(null);
       }
+      this.emitTileInspection();
       return;
     }
+
+    this.emitTileInspection();
 
     const cell = this.hoverTileY * this.mapWidth + this.hoverTileX;
     const bld = this.latestBuildings?.[cell] ?? BUILDING_NONE;
@@ -2517,6 +2957,32 @@ export class PixiSwarmRenderer
         ? CURSOR_THEME.removeValidColor
         : CURSOR_THEME.removeInvalidColor;
       this.emitPlacementFeedback(null);
+      if (bld !== BUILDING_NONE) {
+        const hoveredDef = getBuildingDef(bld);
+        const hoveredCenterX = hoveredDef.isPowerSource
+          ? ((this.mapWidth >> 1) + 0.5) * TILE_PX
+          : cx;
+        const hoveredCenterY = hoveredDef.isPowerSource
+          ? ((this.mapHeight >> 1) + 0.5) * TILE_PX
+          : cy;
+        if (hoveredDef.relayRangeTiles > 0) {
+          g.circle(hoveredCenterX, hoveredCenterY, hoveredDef.relayRangeTiles * TILE_PX);
+          g.stroke({
+            width: POWER_OVERLAY_THEME.rangeRingWidth,
+            color: POWER_OVERLAY_THEME.rangeRingColor,
+            alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
+          });
+        }
+        const hoveredTurret = getTurretDef(hoveredDef.id);
+        if (hoveredTurret !== null) {
+          g.circle(cx, cy, hoveredTurret.rangeTiles * TILE_PX);
+          g.stroke({
+            width: POWER_OVERLAY_THEME.turretRangeRingWidth,
+            color: POWER_OVERLAY_THEME.turretRangeRingColor,
+            alpha: POWER_OVERLAY_THEME.turretRangeRingAlpha,
+          });
+        }
+      }
     } else {
       const placeDef = getBuildingDef(this.selectedBuildingId);
       const evaluation = this.evaluateHoverPlacement(
@@ -2526,17 +2992,25 @@ export class PixiSwarmRenderer
       );
 
       const isValid = evaluation?.valid ?? true;
+      const isOccupied = evaluation?.reason === 'occupied';
+      const isClickRejectedOnTile =
+        this.rejectedFeedbackUntilMs > nowMs &&
+        this.rejectedFlashTileX === this.hoverTileX &&
+        this.rejectedFlashTileY === this.hoverTileY;
       const isUnpoweredWarn =
         isValid &&
         placeDef.requiresPower &&
         evaluation !== null &&
         !evaluation.willBePowered;
 
-      strokeColor = !isValid
-        ? CURSOR_THEME.placeInvalidColor
-        : isUnpoweredWarn
-          ? CURSOR_THEME.placeUnpoweredColor
-          : CURSOR_THEME.placeValidColor;
+      strokeColor =
+        isOccupied && !isClickRejectedOnTile
+          ? CURSOR_THEME.placeInspectOccupiedColor
+          : !isValid
+            ? CURSOR_THEME.placeInvalidColor
+            : isUnpoweredWarn
+              ? CURSOR_THEME.placeUnpoweredColor
+              : CURSOR_THEME.placeValidColor;
 
       // 1. Range circles (relay range + turret weapon range)
       if (placeDef.relayRangeTiles > 0) {
@@ -2656,7 +3130,32 @@ export class PixiSwarmRenderer
       }
 
       // 3. Semi-transparent hovered building ghost (never paint over an already-occupied building)
-      const isOccupied = evaluation?.reason === 'occupied';
+      if (isOccupied && bld !== BUILDING_NONE) {
+        const hoveredDef = getBuildingDef(bld);
+        const hoveredCenterX = hoveredDef.isPowerSource
+          ? ((this.mapWidth >> 1) + 0.5) * TILE_PX
+          : cx;
+        const hoveredCenterY = hoveredDef.isPowerSource
+          ? ((this.mapHeight >> 1) + 0.5) * TILE_PX
+          : cy;
+        if (hoveredDef.relayRangeTiles > 0) {
+          g.circle(hoveredCenterX, hoveredCenterY, hoveredDef.relayRangeTiles * TILE_PX);
+          g.stroke({
+            width: POWER_OVERLAY_THEME.rangeRingWidth,
+            color: POWER_OVERLAY_THEME.rangeRingColor,
+            alpha: POWER_OVERLAY_THEME.rangeRingAlpha,
+          });
+        }
+        const hoveredTurret = getTurretDef(hoveredDef.id);
+        if (hoveredTurret !== null) {
+          g.circle(cx, cy, hoveredTurret.rangeTiles * TILE_PX);
+          g.stroke({
+            width: POWER_OVERLAY_THEME.turretRangeRingWidth,
+            color: POWER_OVERLAY_THEME.turretRangeRingColor,
+            alpha: POWER_OVERLAY_THEME.turretRangeRingAlpha,
+          });
+        }
+      }
       if (!isOccupied) {
         const ghostTint = !isValid
           ? CURSOR_THEME.placeInvalidColor
@@ -2692,10 +3191,17 @@ export class PixiSwarmRenderer
         });
       }
 
-      // 5. Emit live HUD placement feedback pill state
+      // 5. Emit live HUD placement feedback pill state (click-gate "Tile Occupied" so passive hover stays quiet)
       if (evaluation !== null) {
         const display = formatPlacementFeedback(evaluation, this.selectedBuildingId);
-        if (display.tone === 'none') {
+        if (
+          display.tone === 'none' ||
+          !shouldShowPlacementFeedback(
+            evaluation.reason,
+            display.tone,
+            isClickRejectedOnTile,
+          )
+        ) {
           this.emitPlacementFeedback(null);
         } else {
           this.emitPlacementFeedback({
@@ -2832,14 +3338,21 @@ export class PixiSwarmRenderer
       window.devicePixelRatio || 1,
       CAMERA_THEME.maxDevicePixelRatio,
     );
+    let sizeChanged = false;
     if (
       Math.round(this.app.screen.width) !== targetW ||
       Math.round(this.app.screen.height) !== targetH ||
       this.app.renderer.resolution !== targetRes
     ) {
+      sizeChanged = true;
       this.app.renderer.resize(targetW, targetH, targetRes);
       this.app.canvas.style.width = '100%';
       this.app.canvas.style.height = '100%';
+    }
+    if (sizeChanged && !this.userAdjustedCamera) {
+      this.pendingResizeRecenter = true;
+      this.centerOnCore();
+      return;
     }
     this.applyCameraTransform();
     this.refreshHoverFromLastPointer();
@@ -2874,6 +3387,12 @@ export class PixiSwarmRenderer
 
   private updateHoverTile(tx: number, ty: number): void {
     if (tx !== this.hoverTileX || ty !== this.hoverTileY) {
+      if (
+        this.rejectedFeedbackUntilMs > 0 &&
+        (tx !== this.rejectedFlashTileX || ty !== this.rejectedFlashTileY)
+      ) {
+        this.rejectedFeedbackUntilMs = 0;
+      }
       this.hoverTileX = tx;
       this.hoverTileY = ty;
       this.redrawHoverCursor();
@@ -2910,6 +3429,7 @@ export class PixiSwarmRenderer
     this.camX = next.camX;
     this.camY = next.camY;
     this.zoom = next.zoom;
+    this.userAdjustedCamera = true;
     this.clampCamera();
     this.applyCameraTransform();
     this.refreshHoverFromLastPointer();
@@ -2970,6 +3490,7 @@ export class PixiSwarmRenderer
         if (isInitialClick) {
           const nowMs = performance.now();
           this.rejectedFlashUntilMs = nowMs + CURSOR_THEME.rejectFlashDurationMs;
+          this.rejectedFeedbackUntilMs = nowMs + CURSOR_THEME.rejectFeedbackDurationMs;
           this.rejectedFlashTileX = tx;
           this.rejectedFlashTileY = ty;
           this.rejectedPulseSeq++;
@@ -3151,6 +3672,7 @@ export class PixiSwarmRenderer
       );
       this.camX = next.camX;
       this.camY = next.camY;
+      this.userAdjustedCamera = true;
       this.clampCamera();
       this.applyCameraTransform();
       this.refreshHoverFromLastPointer();
@@ -3223,6 +3745,7 @@ export class PixiSwarmRenderer
       );
       this.camX = next.camX;
       this.camY = next.camY;
+      this.userAdjustedCamera = true;
       this.clampCamera();
       const prevZoom = this.zoom;
       this.zoomAtClientPoint(midX, midY, dist / this.prevPinchDistance);
