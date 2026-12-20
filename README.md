@@ -9,14 +9,14 @@ npm install
 npm run dev
 ```
 
-Open the local Vite URL in your browser to tune map setup (`Seed`, **Randomize**, map size, and `Canyon` / `Open` layout) in the centered **Sector Ready** gate before starting a 5-minute solo defense match (click **Start Wave Timer** or press `Space`), or join a live lockstep co-op room via `?room=<room-code>` (or **Menu** -> **Join Co-op**).
+Open the local Vite URL in your browser to tune map setup (`Seed`, **Randomize**, map size, and `Canyon` / `Open` layout) in the centered **Sector Ready** gate before starting a 5-minute solo defense match (click **Start Wave Timer** or press `Space`), or join a live lockstep co-op room via `?room=<room-code>` (add `&spectator=1` to watch read-only, or configure **Callsign**, **Team Size** `2–8`, and **Join Co-op** in **Menu**).
 
 ### Verification & Build Gates
 
 ```bash
 npm run verify        # strict tsc (client + server), eslint boundary/purity rules, Vitest unit + workerd DO suites, Vite build
 npm run build:sim     # standalone pure headless dist/sim/v<semver>.js ES archive bundle (--freeze for write-once release checks)
-npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, and 128x128/192x192 maps
+npm run test:browser  # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, 128x128/192x192 maps, and multi-window co-op
 npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle
 ```
 
@@ -34,7 +34,7 @@ npx cf build          # Cloudflare cf 1.0 Worker + Static Assets + headless sim 
 - **Shortcut reference:** Click **? Controls** on the build dock
 - **Start / Pause / Play:** `Space` (starts the solo Ready Gate timer on a fresh map, or pauses/resumes live matches; **Retry Same Seed** restarts live immediately while **New Seed**, layout, and preset switches open in **READY**)
 - **Mute audio:** `M` or click **Mute** in the top bar (persisted in `localStorage`)
-- **Game Menu:** Click **Menu** in the top rail for map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), **Retry Seed** / **New Seed**, **Join Co-op** / **Leave Co-op** room controls, **Export Replay** / **Import Replay** (`.swmr`, including full tick-0 export for mid-match co-op late joiners), camera **Shake** toggle (auto-disabled under `prefers-reduced-motion`), and **Dev Tools** (urgent co-op **Approve Rewind** votes, disconnect recovery / **Safe-Spot** notices, and desync **Export Bug Bundle** alerts stay visible on the top rail even while the Menu is closed)
+- **Game Menu & Co-op Controls:** Click **Menu** in the top rail for map presets (`80×80` Standard / `128×128` Large / `192×192` Stress), **Retry Seed** / **New Seed** (Host-only atomic room reset while in co-op), co-op room setup (**Callsign**, `2–8` **Team Size**, **Join as Spectator**, **Copy Invite Link**, **Join Co-op** / **Watch Co-op** / **Leave Co-op**), **Export Replay** / **Import Replay** (`.swmr`, including full tick-0 export for mid-match co-op late joiners), camera **Shake** toggle (auto-disabled under `prefers-reduced-motion`), and **Dev Tools**. While connected to co-op, the subrail shows the slot-colored player roster & watcher count, the state pill shows `"Paused by <Name>"`, paused builds sync across all peers as hover-inspectable blueprints (`"Planned by <Name>"`) with soft-reserved credits and `0%`-burn right-click undo, and named rewind-vote (`Approve Rewind` / `Decline` / `Cancel Rewind`), Safe-Spot (`Rewind` / `Dismiss`), disconnect recovery, and desync **Export Bug Bundle** bars stay visible on the top rail even while the Menu is closed
 - **Center camera on Core:** `C` (pans back onto the Core inside the HUD-safe arena while preserving your current zoom level)
 - **Linear Timeline & Replays:** Click the top-right **Timeline · M:SS · Branch #N** pill to expand the player-facing linear rewind scrubber, pin local tick bookmarks (`+ Bookmark`) or click co-op Safe-Spot pins, **Branch Here** (all rewinds land paused so you can react), **Jump Live**, and **Export / Import `.swmr`** (importing auto-expands the Timeline)
 - **Developer telemetry & sandbox spawners:** Press `` ` `` (Backquote) or open **Menu** -> **Dev Tools** to expand renderer backend/FPS/sim/tick/branch/units/walls/hash metrics, **Step +1**, and swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms)
@@ -51,8 +51,9 @@ server/
 ├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/challenges/*,
 │                     # /api/leaderboards/:challengeId/*, /api/rooms/:roomId/*)
 ├── leaderboardDO.ts  # Per-challenge SQLite Durable Object competitive verifier & leaderboard rankings
-├── roomDO.ts         # Stateful SQLite Durable Object command-relay (50 ms active metronome,
-│                     # 0 setAlarm() hibernation, verified Snapshot v6 ledger, atomic rewind)
+├── roomDO.ts         # Stateful SQLite Durable Object command-relay (2–8 player sizing, spectators,
+│                     # 50 ms active metronome, 0 setAlarm() hibernation, verified Snapshot v6 ledger,
+│                     # paused blueprint broadcast, ephemeral cursors, atomic rewind & host reset)
 └── simArchive.ts     # Immutable Workers Static Assets + R2 headless sim archive hosting & UTC challenges
 src/
 ├── engine/
@@ -63,9 +64,10 @@ src/
 ├── game/
 │   ├── audio/      # Zero-asset procedural Web Audio synth (SFX_CONFIG, SoundEngine with
 │   │               # DynamicsCompressorNode headroom, voice priority cap, forward-tick gating)
-│   ├── net/        # Pure binary WebSocket & PFCB catch-up protocol (protocol.ts) + RoomClient
+│   ├── net/        # Pure binary WebSocket & PFCB v2 catch-up protocol (protocol.ts) + RoomClient
 │   │               # coordinator (2-tick jitter buffer, BroadcastChannel duplicate-tab isolation,
-│   │               # snapshot fallback, late-joiner tick-0 SWMR export, pending blueprints)
+│   │               # spectator/host role guards, ~6 Hz hover cursor relay, snapshot fallback,
+│   │               # late-joiner tick-0 SWMR export, shared paused blueprints & placement flashes)
 │   ├── sim/        # Data-driven TILE_DEFS / PRESET_DEFS / BUILDING_DEFS / TURRET_DEFS /
 │   │               # UNIT_DEFS / WAVE_PHASE_DEFS registries, pluggable canyon/open mapGen.ts,
 │   │               # shared placement.ts oracle, codec.ts (100-byte LE config, LEB128/ZigZag
@@ -78,19 +80,22 @@ src/
 │   │               # 3 pre-allocated ParticleContainers sharing 1 atlas, exhaustive TILE/BUILDING/FX
 │   │               # themes, pulsing portals, opening North-lane preview, starter-ore rings, threat
 │   │               # chevrons, neutral inspect cursor, focusable keyboard canvas reticle,
-│   │               # hover + pending blueprint ghosts, FX ring pool, trauma^2 shake)
+│   │               # hover + slot-outlined paused blueprint ghosts, teammate cursors, placement
+│   │               # flashes, FX ring pool, trauma^2 shake)
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
-│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, GRID Ready, T-10s compositor
-│                   # urgency pulse, live COMBAT pill, 1440p fluid scale & 1680px rail alignment),
-│                   # centered Sector Ready setup card (Seed/Randomize/Size/Canyon-Open), slim
-│                   # expandable linear Timeline pill (scrubber, bookmarks, Safe-Spot pins, pause-on-rewind,
-│                   # .swmr export/import), live Player Menu popover, color-accented INFRA/TURRETS/TOOLS
-│                   # Build Deck + anchored hover/focus spec cards + ARIA affordability hints,
-│                   # ? Controls popover, docked hover & aria-live tile inspector, non-colliding
-│                   # 2-column Field Guide, co-op disconnect recovery, collapsible Dev drawer,
-│                   # and 7-metric scorecard
+│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, soft-reserved plan credits,
+│                   # GRID Ready, T-10s urgency pulse, live COMBAT / "Paused by <Name>" pill,
+│                   # 1440p fluid scale & 1680px rail alignment), centered Sector Ready setup card
+│                   # (Seed/Randomize/Size/Canyon-Open), subrail co-op roster + slim expandable
+│                   # linear Timeline pill (scrubber, bookmarks, Safe-Spot pins, pause-on-rewind,
+│                   # .swmr export/import), live Player Menu popover (Callsign/Team Size/Spectator/
+│                   # Copy Invite Link/role-gated resets), named rewind & Safe-Spot dismiss bars,
+│                   # color-accented INFRA/TURRETS/TOOLS Build Deck + anchored hover/focus spec
+│                   # cards + ARIA affordability hints, ? Controls popover, docked hover & aria-live
+│                   # tile/blueprint inspector, non-colliding 2-column Field Guide, collapsible Dev
+│                   # drawer, and 7-metric scorecard
 └── main.ts         # App lifecycle, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
 ```
 
@@ -101,7 +106,7 @@ src/
 - **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring (`24 bytes/unit`, packing `prevX, prevY, currX, currY, kindAndFlags, hp`) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
 - **Data-driven arena, combat juice & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets also available), guaranteed starter ore plus outer Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through Relay Pylons with local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second directional wave forecasts and flow-path threat chevrons, priority-budgeted combat FX (kill pops, breach sparks, Core-hit vignette, `"RELAY SEVERED!"` alerts, `trauma^2` camera shake), zero-asset procedural Web Audio synth SFX gated on live forward ticks, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax), a 7-metric "One More Run" scorecard (`Retry Same Seed` / `New Seed` / `Rewind 15s & Retry` / `Continue Sandbox`), and exact `0->6000` Snapshot v6 round-trip parity.
 - **Fast rewind, late-join floor pinning & compact wire codecs:** Periodic Snapshot v6 checkpoints (hashing `seed` plus all 25 `SwarmSimConfig` fields, zero-allocation header inspection, and atomic ID/HP pre-validation before state mutation) plus pinned `minReplayableTick` floor snapshots and bounded LEB128/ZigZag varint command streams (`< 20 KB` for 2,000 commands, with `rulesFlags` blocking debug commands in competitive configurations) enable 100x+ rewind seeking and single-pack remote catch-up without intermediate render-frame packs.
-- **Hibernation-safe SQLite Durable Object co-op relay:** `RoomDO` authenticates WebSocket upgrades via `Sec-WebSocket-Protocol` and Web Crypto SHA-256 `timingSafeEqual` session tokens, stamps authoritative player slots `1..8` at ingress, drives 20 Hz ticks with an in-memory 50 ms metronome (zero 20 Hz `setAlarm()` calls) that clears immediately on pause, empty room, desync, or Victory/Defeat consensus for zero-idle-cost WebSocket Hibernation, pins disconnect Safe-Spots, corroborates designated-uploader Snapshot v6 `rootHash` values across peers (with automatic tick-0 replay fallback on mismatch), and executes majority-vote rewinds via synchronous `transactionSync` truncation (`0` copied rows) paired with a 2-tick client jitter buffer and instant pending blueprint ghosts.
+- **Hibernation-safe SQLite Durable Object co-op relay:** `RoomDO` authenticates WebSocket upgrades via `Sec-WebSocket-Protocol` and Web Crypto SHA-256 `timingSafeEqual` session tokens (enforcing spectator vs. player role isolation), sizes rooms `2–8` with map layout & display names, supports read-only spectators (`slot: 0`), stamps authoritative player slots `1..8` at ingress, drives 20 Hz ticks with an in-memory 50 ms metronome (zero 20 Hz `setAlarm()` calls) that clears immediately on pause, empty room, desync, or Victory/Defeat consensus for zero-idle-cost WebSocket Hibernation (persisting `paused_by_slot`, `display_name`, and active rewind proposals in SQLite), broadcasts shared paused blueprints with `0%`-burn same-tile cancel-on-undo, relays ephemeral teammate hover cursors with zero SQLite writes, pins & dismisses disconnect Safe-Spots, corroborates designated-uploader Snapshot v6 `rootHash` values across peers (with automatic tick-0 replay fallback on mismatch), and executes majority-vote rewinds and Host-only room resets via synchronous `transactionSync` (`0` copied rows) paired with a 2-tick client jitter buffer.
 - **Compact `SWMR` binary replays, immutable headless sim archives & Daily/Weekly leaderboards:** Replays embed a SemVer-checked simulation version, 32-bit map seed, full 100-byte `SwarmSimConfig` header, `branchId`, `finalTick`, `claimedRootHash`, and flattened `0..finalTick` varint command stream (`~10–25 KB` per match). Pure `src/engine/sim/` + `src/game/sim/` modules bundle into standalone single-chunk `dist/sim/v<semver>.js` ES archives hosted with immutable caching on Workers Static Assets and R2 (strictly isolated from main-thread UI and renderers), while per-challenge SQLite `LeaderboardDO` instances enforce `createCompetitiveConfig()` (`rulesFlags === 0`), reject tampered tuning scalars or debug commands, verify `0..finalTick` `rootHash` and score headlessly, archive winning `.swmr` runs in R2 under content-addressed keys, and rank best scores atomically.
 
 ## Roadmap
@@ -127,4 +132,5 @@ src/
   - [x] Solo Pre-Match Ready Gate (`Sector Ready` at tick `0`, `Start Wave Timer`, `Retry Same Seed` live vs. `New Seed` ready), render-only North Portal opening-lane preview, `T-10s` urgency ramp & live `COMBAT` status pill, non-colliding 2-column Field Guide with solo auto-pause & focus restore, and neutral `'inspect'` brush disarm (`Esc`)
   - [x] Keyboard canvas reticle (`<canvas tabIndex="0">`, `Arrow` stepping, `WASD` pan suppression, `Enter`/`Delete`/`Backspace`, `aria-live="polite"` inspection) and Web Interface Guidelines polish (ARIA affordability on build buttons, `Intl.NumberFormat` counters with raw `Seed`, `<meta name="theme-color">`, `overscroll-behavior`, `translate="no"`, curly quotes, forced-colors power dots, and zero-reflow Web Animations pulse)
   - [x] Duplicate-tab `BroadcastChannel` session isolation, co-op disconnect recovery, uncropped `128×128`/`192×192` map rendering, zoom-preserving `Center (C)`, 1440p HUD & `1680px` rail alignment, centered Ready-Up setup (`Seed`/`Randomize`/Size/`Canyon`–`Open`), promoted linear Timeline pill with bookmarks & pause-on-rewind, anchored hotbar spec cards, and late-joiner tick-0 `.swmr` export
-  - [ ] Co-op room sizing, spectators, host reset, paused blueprint sync & presence, deterministic co-op team wave scaling, and Cloudflare deploy prep
+  - [x] Co-op room sizing (`2–8`), read-only spectators (`?spectator=1`), atomic Host room reset, rewind/Safe-Spot hardening (named vote/cancel/dismiss bars, hibernation persistence, exact-tick cleanup), shared paused blueprints with `0%`-burn undo & `"Planned by <Name>"` hover inspection, ephemeral teammate cursors, placement flashes, and slot-colored player roster (Wave 5.2c)
+  - [ ] Deterministic co-op team wave scaling (`1..8`), engine boundary lint tightening, and Cloudflare production deploy prep (Waves 5.2d–5.2e)
