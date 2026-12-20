@@ -12,8 +12,15 @@ import {
   WS_KEEPALIVE_PONG,
   coerceBinaryPayload,
   encodeClientCommandsFrame,
+  encodeClientContinueSandboxFrame,
+  encodeClientCursorFrame,
+  encodeClientDismissSafeSpotFrame,
   encodeClientHeartbeatFrame,
   encodeClientHostResetFrame,
+  encodeClientPauseFrame,
+  encodeClientRewindCancelFrame,
+  encodeClientRewindVoteFrame,
+  encodeClientSnapshotUploadFrame,
 } from '../src/game/net/protocol.ts';
 import { decodeTickCommands } from '../src/game/sim/codec.ts';
 import { RoomClient } from '../src/game/net/roomClient.ts';
@@ -45,7 +52,11 @@ import {
 } from '../src/game/sim/config.ts';
 import type { SwarmCommand } from '../src/game/sim/config.ts';
 import { createSwarmSim } from '../src/game/sim/swarmSim.ts';
-import { RoomDO } from './roomDO.ts';
+import {
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
+  RoomDO,
+  encodeBoundedPendingCommandsBlob,
+} from './roomDO.ts';
 
 const DO_FIXTURES = {
   baseOrigin: 'http://relay.pylonfall.test',
@@ -1495,5 +1506,458 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
     expect(hostRejoin.slot).toBe(1);
     expect(hostRejoin.role).toBe('host');
     expect(hostRejoin.playerUid).toBe(hostJoin.playerUid);
+  });
+
+  it('enforces cumulative command caps and tile/building bounds atomically at ingress without bricking /catchup', async () => {
+    const roomId = 'coop-wave52c1a-cmd-bounds';
+    const stub = env.ROOM_DO.getByName(roomId);
+    const rig1 = createHeadlessClientRig();
+    const rig2 = createHeadlessClientRig();
+
+    try {
+      await rig1.client.connect(roomId, {
+        seed: DO_FIXTURES.seed + 81,
+        playerCount: 2,
+      });
+      await rig2.client.connect(roomId);
+
+      rig1.client.sendPause(true);
+      await waitUntil(async () => (await stub.getRoomInspection()).paused);
+
+      // Enqueue 1 valid paused blueprint command first
+      expect(rig1.client.sendTileAction('place', 40, 34, BUILDING_PYLON)).toBe(true);
+      await waitUntil(() => rig2.client.getPendingBlueprints().length === 1);
+
+      // 1. Multi-frame 5-byte ZigZag coordinate/arg byte-inflation attack (< 65,536 B per frame, > 65,536 B across 2 frames)
+      const inflatedBatch: SwarmCommand[] = [];
+      for (let i = 0; i < 1600; i++) {
+        inflatedBatch.push({
+          tick: 0,
+          seq: i,
+          playerId: 2,
+          kind: 1,
+          tileX: 0x3fffffff,
+          tileY: 0x3fffffff,
+          arg0: 0x3fffffff,
+          arg1: 0x3fffffff,
+        });
+      }
+      const inflatedFrame = encodeClientCommandsFrame({
+        branchId: 0,
+        tick: 0,
+        commands: inflatedBatch,
+      });
+      rig2.sendRawBinary(inflatedFrame);
+      rig2.sendRawBinary(inflatedFrame);
+
+      await waitUntil(
+        () => rig2.getLastError() !== null,
+        'inflated-cmd-rejected',
+      );
+
+      // /catchup must still return 200 OK and the original valid blueprint must remain untouched!
+      const catchupAfterInflated = await workerFetch(
+        `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/catchup`,
+      );
+      expect(catchupAfterInflated.status).toBe(200);
+      expect(rig2.client.getPendingBlueprints()).toHaveLength(1);
+      expect(rig2.client.getPendingBlueprints()[0]).toMatchObject({
+        tileX: 40,
+        tileY: 34,
+        buildingId: BUILDING_PYLON,
+      });
+
+      // 2. Mixed valid + out-of-bounds / bad-buildingId / non-zero-arg packet must reject atomically (0 partial mutations!)
+      const beforeSummaryLen = rig1.getReceivedSummary().length;
+      const invalidCases: readonly SwarmCommand[][] = [
+        [
+          createPlaceBuildingCmd(0, 0, 1, 41, 34, BUILDING_WALL),
+          createPlaceBuildingCmd(0, 1, 1, 80, 34, BUILDING_WALL),
+        ],
+        [createPlaceBuildingCmd(0, 0, 1, -1, 10, BUILDING_WALL)],
+        [{ tick: 0, seq: 0, playerId: 1, kind: 1, tileX: 12, tileY: 12, arg0: 1, arg1: 0 }],
+        [{ tick: 0, seq: 0, playerId: 1, kind: 1, tileX: 12, tileY: 12, arg0: 99, arg1: 0 }],
+        [
+          {
+            tick: 0,
+            seq: 0,
+            playerId: 1,
+            kind: 1,
+            tileX: 12,
+            tileY: 12,
+            arg0: BUILDING_WALL,
+            arg1: 7,
+          },
+        ],
+        [{ tick: 0, seq: 0, playerId: 1, kind: 2, tileX: 12, tileY: 12, arg0: 3, arg1: 0 }],
+      ];
+
+      for (const badCmds of invalidCases) {
+        const errCountBefore = rig1
+          .getReceivedSummary()
+          .filter((s) => s.startsWith('bin:0x19:')).length;
+        rig1.sendRawBinary(
+          encodeClientCommandsFrame({
+            branchId: 0,
+            tick: 0,
+            commands: badCmds,
+          }),
+        );
+        await waitUntil(
+          () =>
+            rig1
+              .getReceivedSummary()
+              .filter((s) => s.startsWith('bin:0x19:')).length > errCountBefore,
+          'atomic-invalid-cmd-rejected',
+        );
+      }
+      expect(rig1.getReceivedSummary().length).toBeGreaterThan(beforeSummaryLen);
+      expect(rig2.client.getPendingBlueprints()).toHaveLength(1);
+      expect(rig2.client.getPendingBlueprints()[0]?.tileX).toBe(40);
+
+      // 3. Multi-frame valid commands exceeding MAX_COMMANDS_PER_TICK (2500 + 2000 > 4096) on distinct tiles
+      //    must reject the overflow frame atomically without dropping/mutating Frame 1 or breaking /catchup!
+      await stub.stepAuthoritativeTicks(1);
+      const valid2500: SwarmCommand[] = [];
+      for (let i = 0; i < 2500; i++) {
+        valid2500.push(
+          createPlaceBuildingCmd(0, i, 1, i % 80, Math.floor(i / 80), BUILDING_WALL),
+        );
+      }
+      const valid2000: SwarmCommand[] = [];
+      for (let i = 0; i < 2000; i++) {
+        const cell = 2500 + i;
+        valid2000.push(
+          createPlaceBuildingCmd(
+            0,
+            i,
+            2,
+            cell % 80,
+            Math.floor(cell / 80),
+            BUILDING_PYLON,
+          ),
+        );
+      }
+      const rig2ErrsBefore = rig2
+        .getReceivedSummary()
+        .filter((s) => s.startsWith('bin:0x19:')).length;
+      rig1.sendRawBinary(
+        encodeClientCommandsFrame({ branchId: 0, tick: 0, commands: valid2500 }),
+      );
+      rig2.sendRawBinary(
+        encodeClientCommandsFrame({ branchId: 0, tick: 0, commands: valid2000 }),
+      );
+      await waitUntil(
+        () =>
+          rig2
+            .getReceivedSummary()
+            .filter((s) => s.startsWith('bin:0x19:')).length > rig2ErrsBefore,
+        'overflow-tick-commands-rejected',
+      );
+      const catchupAfterOverflow = await workerFetch(
+        `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/catchup`,
+      );
+      expect(catchupAfterOverflow.status).toBe(200);
+
+      // 4. Direct byte-budget boundary verification on encodeBoundedPendingCommandsBlob (<= maxCommandPacketBytes - 16)
+      expect(MAX_PENDING_COMMANDS_BLOB_BYTES).toBe(65536 - 16);
+      const smallCanonical = [
+        createPlaceBuildingCmd(1, 0, 1, 10, 10, BUILDING_WALL),
+        createPlaceBuildingCmd(1, 1, 2, 11, 10, BUILDING_PYLON),
+      ];
+      const exactBlob = encodeBoundedPendingCommandsBlob(
+        smallCanonical,
+        STANDARD_CONFIG,
+      );
+      expect(
+        encodeBoundedPendingCommandsBlob(
+          smallCanonical,
+          STANDARD_CONFIG,
+          exactBlob.byteLength,
+        ),
+      ).toEqual(exactBlob);
+      expect(() =>
+        encodeBoundedPendingCommandsBlob(
+          smallCanonical,
+          STANDARD_CONFIG,
+          exactBlob.byteLength - 1,
+        ),
+      ).toThrow(/exceed max byte budget/);
+    } finally {
+      rig1.dispose();
+      rig2.dispose();
+    }
+  });
+
+  it('clears ws attachments on supersede/error-close, caps and indexes room_spectators, guards post-match pause(false) & premature continueSandbox, throttles cursor-leave spam, and rejects spectators on all 10 WS opcodes', async () => {
+    const roomId = 'coop-wave52c1a-guards';
+    const stub = env.ROOM_DO.getByName(roomId);
+
+    const rigHost = createHeadlessClientRig();
+    const rigGuest = createHeadlessClientRig();
+    const rigSpec = createHeadlessClientRig();
+
+    try {
+      await rigHost.client.connect(roomId, {
+        seed: DO_FIXTURES.seed + 91,
+        playerCount: 3,
+      });
+      await rigGuest.client.connect(roomId);
+      const guestToken = rigGuest.client.getSessionToken() ?? '';
+
+      rigHost.client.sendPause(true);
+      await waitUntil(async () => (await stub.getRoomInspection()).paused);
+
+      // 1. Premature WS_C2S_CONTINUE_SANDBOX while match is still active must NOT set sandbox_continue=1 or unpause!
+      rigHost.sendRawBinary(encodeClientContinueSandboxFrame(0));
+      await waitUntil(
+        () =>
+          rigHost
+            .getReceivedSummary()
+            .some((s) => s.startsWith('bin:0x19:')),
+        'premature-sandbox-rejected',
+      );
+      expect((await stub.getRoomInspection()).paused).toBe(true);
+      await runInDurableObject(stub, async (_inst, state) => {
+        const row = state.storage.sql
+          .exec<{ sandbox_continue: number }>(
+            'SELECT sandbox_continue FROM room_meta WHERE id = 1',
+          )
+          .one();
+        expect(row.sandbox_continue).toBe(0);
+      });
+
+      // 2. Cursor-leave (-1, -1) alternating flood must NOT wipe the 90 ms rate limit!
+      const guestSummaryBeforeCursor = rigGuest.getReceivedSummary().length;
+      for (let i = 0; i < 6; i++) {
+        rigHost.sendRawBinary(
+          encodeClientCursorFrame({
+            tool: 'place',
+            buildingId: BUILDING_WALL,
+            tileX: 15 + i,
+            tileY: 20,
+          }),
+        );
+        rigHost.sendRawBinary(
+          encodeClientCursorFrame({
+            tool: 'inspect',
+            buildingId: 0,
+            tileX: -1,
+            tileY: -1,
+          }),
+        );
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      const relayedCursors = rigGuest
+        .getReceivedSummary()
+        .slice(guestSummaryBeforeCursor)
+        .filter((s) => s.startsWith('bin:0x1d:'));
+      expect(relayedCursors.length).toBeLessThanOrEqual(2);
+
+      // 3. webSocketError followed by webSocketClose on the same player socket must create ONLY 1 Safe-Spot (attachment cleared!)
+      await stub.stepAuthoritativeTicks(2);
+      await waitUntil(() => rigHost.getTick() === 2 && rigGuest.getTick() === 2);
+      await runInDurableObject(stub, async (instance, state) => {
+        const sockets = state.getWebSockets();
+        const guestServerWs = sockets.find((ws) => {
+          const att: unknown = ws.deserializeAttachment();
+          return (
+            typeof att === 'object' &&
+            att !== null &&
+            Reflect.get(att, 'slot') === 2
+          );
+        });
+        expect(guestServerWs).toBeDefined();
+        if (guestServerWs !== undefined) {
+          await instance.webSocketError(guestServerWs, new Error('simulated drop'));
+          await instance.webSocketClose(guestServerWs, 1006, 'abnormal close', false);
+        }
+      });
+      const spotsAfterErrClose = (await stub.getRoomInspection()).safeSpots;
+      expect(spotsAfterErrClose).toHaveLength(1);
+      const safeSpotId = spotsAfterErrClose[0]?.id ?? 0;
+
+      // Rejoin Guest on slot #2 using saved sessionToken, upload a snapshot & propose a rewind so all state surfaces exist
+      const rigGuestRejoined = createHeadlessClientRig();
+      try {
+        const rejoined = await rigGuestRejoined.client.connect(roomId, {
+          sessionToken: guestToken,
+        });
+        expect(rejoined.slot).toBe(2);
+        expect((await stub.getRoomInspection()).safeSpots).toHaveLength(1);
+
+        expect(await rigHost.client.uploadSnapshotNow()).toBe(true);
+        expect(rigHost.client.requestRewind(1, true, 'manual')).toBe(true);
+        await waitUntil(
+          () => rigGuestRejoined.client.getState().rewindProposal !== null,
+        );
+
+        // 4. Spectator rejection across ALL 10 C2S WebSocket opcodes (0x01 .. 0x0a)
+        await rigSpec.client.connect(roomId, { spectator: true });
+        const hostExport = await rigHost.host.exportState();
+        const allTenSpectatorFrames: readonly Uint8Array[] = [
+          encodeClientCommandsFrame({
+            branchId: 0,
+            tick: 0,
+            commands: [createPlaceBuildingCmd(0, 0, 1, 30, 30, BUILDING_WALL)],
+          }),
+          encodeClientHeartbeatFrame({
+            branchId: 0,
+            tick: 2,
+            matchStatus: MATCH_STATUS_VICTORY,
+            hashes: {
+              units: 0xdeadbeef,
+              buildings: 0xdeadbeef,
+              economy: 0xdeadbeef,
+              rng: 0xdeadbeef,
+              flow: 0xdeadbeef,
+              root: 0xdeadbeef,
+            },
+          }),
+          encodeClientSnapshotUploadFrame({
+            branchId: 0,
+            tick: hostExport.tick,
+            rootHash: hostExport.hashes.root,
+            stateBlob: hostExport.snapshot,
+          }),
+          encodeClientPauseFrame(0, false),
+          encodeClientRewindVoteFrame(0, 1, true, 'manual'),
+          encodeClientContinueSandboxFrame(0),
+          encodeClientRewindCancelFrame(0),
+          encodeClientDismissSafeSpotFrame(0, safeSpotId),
+          encodeClientHostResetFrame({
+            presetId: PRESET_LARGE,
+            mapLayoutId: MAP_LAYOUT_OPEN,
+            paused: true,
+            seed: 12345,
+          }),
+          encodeClientCursorFrame({
+            tool: 'place',
+            buildingId: BUILDING_PYLON,
+            tileX: 25,
+            tileY: 25,
+          }),
+        ];
+
+        for (let idx = 0; idx < allTenSpectatorFrames.length; idx++) {
+          const frame = allTenSpectatorFrames[idx];
+          if (frame === undefined) continue;
+          const prevErrCount = rigSpec
+            .getReceivedSummary()
+            .filter((s) => s.startsWith('bin:0x19:')).length;
+          rigSpec.sendRawBinary(frame);
+          await waitUntil(
+            () =>
+              rigSpec
+                .getReceivedSummary()
+                .filter((s) => s.startsWith('bin:0x19:')).length > prevErrCount,
+            `spectator-opcode-${idx + 1}-rejected`,
+          );
+        }
+
+        const postSpecInspect = await stub.getRoomInspection();
+        expect(postSpecInspect.paused).toBe(true);
+        expect(postSpecInspect.branchId).toBe(0);
+        expect(postSpecInspect.desync).toBeNull();
+        expect(postSpecInspect.safeSpots).toHaveLength(1);
+        expect(rigHost.client.getState().rewindProposal?.targetTick).toBe(1);
+        expect(rigHost.client.getTeammateCursors()).toEqual([]);
+
+        // Cancel rewind proposal, then reach Victory consensus and verify post-match pause(false) is blocked!
+        expect(rigHost.client.cancelOrDeclineRewind()).toBe(true);
+        await waitUntil(() => rigHost.client.getState().rewindProposal === null);
+
+        const consensusH = rigHost.getHashes();
+        rigHost.sendRawBinary(
+          encodeClientHeartbeatFrame({
+            branchId: 0,
+            tick: 2,
+            matchStatus: MATCH_STATUS_VICTORY,
+            hashes: consensusH,
+          }),
+        );
+        rigGuestRejoined.sendRawBinary(
+          encodeClientHeartbeatFrame({
+            branchId: 0,
+            tick: 2,
+            matchStatus: MATCH_STATUS_VICTORY,
+            hashes: consensusH,
+          }),
+        );
+        await waitUntil(
+          async () =>
+            (await stub.getRoomInspection()).matchStatus === MATCH_STATUS_VICTORY,
+        );
+
+        const hostErrBeforeUnpause = rigHost
+          .getReceivedSummary()
+          .filter((s) => s.startsWith('bin:0x19:')).length;
+        rigHost.client.sendPause(false);
+        await waitUntil(
+          () =>
+            rigHost
+              .getReceivedSummary()
+              .filter((s) => s.startsWith('bin:0x19:')).length > hostErrBeforeUnpause,
+          'post-match-unpause-rejected',
+        );
+        const postVictoryInspect = await stub.getRoomInspection();
+        expect(postVictoryInspect.paused).toBe(true);
+        expect(postVictoryInspect.activeTimer).toBe(false);
+        expect(rigHost.client.getState().paused).toBe(true);
+
+        // 5. room_spectators table is indexed on token_sha256 and capped at <= 64 rows under spectator join bursts
+        const firstSpecJoin = await stub.createOrJoinRoom(roomId, { spectator: true });
+        let latestSpecToken = firstSpecJoin.sessionToken;
+        for (let i = 0; i < 68; i++) {
+          const joinedSpec = await stub.createOrJoinRoom(roomId, { spectator: true });
+          latestSpecToken = joinedSpec.sessionToken;
+        }
+        await runInDurableObject(stub, async (_inst, state) => {
+          const cntRow = state.storage.sql
+            .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM room_spectators')
+            .one();
+          expect(cntRow.cnt).toBeLessThanOrEqual(64);
+          const idxRows = state.storage.sql
+            .exec<{ name: string }>(
+              "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'room_spectators'",
+            )
+            .toArray();
+          expect(
+            idxRows.some((r) => r.name === 'idx_room_spectators_token'),
+          ).toBe(true);
+        });
+
+        // Evicted oldest spectator token fails WS upgrade with 401, while newest spectator token upgrades with 101
+        const evictedWsRes = await workerFetch(
+          `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/ws`,
+          {
+            headers: {
+              Upgrade: 'websocket',
+              Authorization: `Bearer ${firstSpecJoin.sessionToken}`,
+            },
+          },
+        );
+        expect(evictedWsRes.status).toBe(401);
+
+        const latestWsRes = await workerFetch(
+          `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/ws`,
+          {
+            headers: {
+              Upgrade: 'websocket',
+              Authorization: `Bearer ${latestSpecToken}`,
+            },
+          },
+        );
+        expect(latestWsRes.status).toBe(101);
+        latestWsRes.webSocket?.accept();
+        latestWsRes.webSocket?.close(1000, 'done');
+      } finally {
+        rigGuestRejoined.dispose();
+      }
+    } finally {
+      rigHost.dispose();
+      rigGuest.dispose();
+      rigSpec.dispose();
+    }
   });
 });

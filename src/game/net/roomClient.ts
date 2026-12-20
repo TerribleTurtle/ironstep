@@ -330,6 +330,27 @@ interface PendingHydrationGate {
   readonly reject: (err: Error) => void;
 }
 
+interface VerifiedHashSample {
+  readonly branchId: number;
+  readonly tick: number;
+  readonly hashes: SubsystemHashes;
+}
+
+function deduplicateSafeSpots(
+  spots: readonly RoomSafeSpotRecord[],
+): RoomSafeSpotRecord[] {
+  const seen = new Set<number>();
+  const out: RoomSafeSpotRecord[] = [];
+  for (let i = 0; i < spots.length; i++) {
+    const spot = spots[i];
+    if (spot === undefined || seen.has(spot.id)) continue;
+    seen.add(spot.id);
+    out.push(spot);
+    if (out.length >= NET_TUNING.maxSafeSpots) break;
+  }
+  return out;
+}
+
 function countBits(mask: number): number {
   let m = mask >>> 0;
   let c = 0;
@@ -638,7 +659,7 @@ export class RoomClient {
   private lastReportedMatchStatus: MatchStatus = MATCH_STATUS_ACTIVE;
   private lastUploadedSnapshotTick = -1;
   private uploadInFlight = false;
-  private latestHashes: SubsystemHashes | null = null;
+  private latestHashes: VerifiedHashSample | null = null;
   private connectionEpoch = 0;
   private disposed = false;
 
@@ -772,6 +793,8 @@ export class RoomClient {
 
     this.disconnectInternal(false);
     const epoch = ++this.connectionEpoch;
+    let connectInFlight = true;
+    let closedDuringConnectError: string | null = null;
 
     this.phase = 'connecting';
     this.roomId = roomId;
@@ -869,39 +892,24 @@ export class RoomClient {
         },
         onClose: (code, reason) => {
           if (epoch !== this.connectionEpoch) return;
-          this.clearJitterQueue();
-          this.socket = null;
-          this.clearActiveTokenClaim();
-          const wasHydrating = this.hydrating;
-          this.hydrating = false;
-          this.preHydrationFrames = [];
           const message = formatDisconnectReason(this.roomId, code, reason);
-          if (this.hydrationGate !== null && !this.hydrationGate.settled) {
-            this.hydrationGate.settled = true;
-            const gate = this.hydrationGate;
-            this.hydrationGate = null;
-            gate.reject(new Error(message));
-          }
-          if (wasHydrating) {
+          if (connectInFlight) {
+            closedDuringConnectError = message;
+            this.socket = null;
+            if (this.hydrationGate !== null && !this.hydrationGate.settled) {
+              this.hydrationGate.settled = true;
+              const gate = this.hydrationGate;
+              this.hydrationGate = null;
+              gate.reject(new Error(message));
+            }
             // Let connect()'s catch handler emit the single error transition
             return;
           }
           if (this.phase !== 'disconnected') {
+            this.connectionEpoch++;
+            this.clearActiveSessionState({ gateRejectMessage: message });
             this.phase = 'error';
-            this.slot = 0;
-            this.role = null;
-            this.playerUid = null;
-            this.connectedMask = 0;
-            this.uploaderSlot = 0;
-            this.pausedBySlot = 0;
-            this.spectatorCount = 0;
-            this.players = [];
-            this.rewindProposal = null;
-            this.desyncAlert = null;
             this.lastError = message;
-            this.clearCursorThrottleState();
-            this.clearTeammateCursors();
-            this.clearPendingBlueprints();
             this.emitState();
             this.onError?.(message);
           }
@@ -923,12 +931,19 @@ export class RoomClient {
       if (epoch !== this.connectionEpoch) {
         return this.getState();
       }
+      if (closedDuringConnectError !== null) {
+        throw new Error(closedDuringConnectError);
+      }
 
       await this.hydrateWorkerFromBundle(roomId, catchupBundle, epoch);
       if (epoch !== this.connectionEpoch) {
         return this.getState();
       }
+      if (closedDuringConnectError !== null) {
+        throw new Error(closedDuringConnectError);
+      }
 
+      connectInFlight = false;
       this.hydrating = false;
       this.phase = 'connected';
 
@@ -945,13 +960,12 @@ export class RoomClient {
       this.emitState();
       return this.getState();
     } catch (err: unknown) {
-      this.hydrating = false;
-      this.preHydrationFrames = [];
-      this.clearActiveTokenClaim();
-      const message = err instanceof Error ? err.message : String(err);
+      connectInFlight = false;
       if (epoch === this.connectionEpoch) {
-        this.socket?.close(1000, 'Connect failed');
-        this.socket = null;
+        this.connectionEpoch++;
+        const message = err instanceof Error ? err.message : String(err);
+        this.clearActiveSessionState({ closeSocketReason: 'Connect failed' });
+        this.latestSafeSpots = [];
         this.phase = 'error';
         this.lastError = message;
         this.emitState();
@@ -1000,12 +1014,18 @@ export class RoomClient {
     if (this.phase !== 'connected' && !this.hydrating) {
       return;
     }
-    if ((branchId >>> 0) !== this.branchId) {
+    const verifiedBranchId = branchId >>> 0;
+    if (verifiedBranchId !== this.branchId) {
       return;
     }
 
-    this.appliedTick = tick >>> 0;
-    this.latestHashes = hashes;
+    const verifiedTick = tick >>> 0;
+    this.appliedTick = verifiedTick;
+    this.latestHashes = {
+      branchId: verifiedBranchId,
+      tick: verifiedTick,
+      hashes,
+    };
     this.matchStatus = matchStatus;
     this.pruneExpiredBlueprints(this.appliedTick);
 
@@ -1478,8 +1498,13 @@ export class RoomClient {
     }
     const serverBundle = parseRoomBugBundleChecked(await res.json());
 
-    let localHashes = this.latestHashes;
-    let localTick = this.appliedTick;
+    const sample = this.latestHashes;
+    let localHashes =
+      sample !== null && sample.branchId === this.branchId ? sample.hashes : null;
+    let localTick =
+      sample !== null && sample.branchId === this.branchId
+        ? sample.tick
+        : this.appliedTick;
     let localBranch = this.branchId;
     try {
       const exported = await this.host.exportState();
@@ -1538,7 +1563,7 @@ export class RoomClient {
     this.paused = bundle.paused;
     this.pausedBySlot = bundle.paused ? (bundle.pausedBySlot ?? 0) : 0;
     this.matchStatus = bundle.matchStatus;
-    this.latestSafeSpots = [...bundle.safeSpots];
+    this.latestSafeSpots = deduplicateSafeSpots(bundle.safeSpots);
     if (bundle.players !== undefined && bundle.players.length > 0) {
       this.players = [...bundle.players];
     }
@@ -1569,6 +1594,7 @@ export class RoomClient {
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = bundle.matchStatus;
+    this.latestHashes = null;
     this.clearJitterQueue();
     this.clearPendingBlueprints();
     this.clearTeammateCursors();
@@ -1596,13 +1622,16 @@ export class RoomClient {
           this.applyAuthoritativePausedCommands(bundle.pendingCommands ?? []);
         }
         return;
-      } catch {
+      } catch (snapErr: unknown) {
         // Peer snapshot failed expectedRootHash or deserialize validation ->
         // automatically fall back to trustless tick-0 command stream replay!
         if (epoch !== this.connectionEpoch) return;
+        if (this.socket === null) {
+          throw snapErr;
+        }
         this.usedSnapshotFallback = true;
         const fallbackBundle = await this.fetchCatchupBundle(roomId, true);
-        if (epoch !== this.connectionEpoch) return;
+        if (epoch !== this.connectionEpoch || this.socket === null) return;
         await this.hydrateFromTickZero(fallbackBundle);
         if (
           fallbackBundle.paused &&
@@ -1621,6 +1650,7 @@ export class RoomClient {
   }
 
   private async hydrateFromTickZero(bundle: RoomCatchupBundle): Promise<void> {
+    this.latestHashes = null;
     await this.runGatedHydration(() =>
       this.host.init(bundle.seed, bundle.config, {
         clockMode: 'remote',
@@ -1628,9 +1658,11 @@ export class RoomClient {
       }),
     );
     if (bundle.branchId > 0) {
+      this.latestHashes = null;
       this.host.pushRemoteBranch(bundle.branchId, 0, bundle.paused);
     }
     if (bundle.currentTick > 0) {
+      this.latestHashes = null;
       const entries = expandCatchupTickEntries(bundle, 0);
       this.host.pushRemoteCatchup(bundle.branchId, entries);
     }
@@ -1703,6 +1735,9 @@ export class RoomClient {
 
   private handleRawSocketMessage(data: ArrayBuffer | Uint8Array | string): void {
     if (typeof data === 'string') {
+      return;
+    }
+    if (this.phase !== 'connected' && !this.hydrating) {
       return;
     }
     const bytes = toUint8Array(data);
@@ -1815,7 +1850,10 @@ export class RoomClient {
       }
 
       case 'safeSpot': {
-        if (frame.branchId !== this.branchId) {
+        if (
+          frame.branchId !== this.branchId ||
+          this.latestSafeSpots.some((existing) => existing.id === frame.safeSpotId)
+        ) {
           return;
         }
         const spot: RoomSafeSpotRecord = {
@@ -1853,24 +1891,27 @@ export class RoomClient {
       }
 
       case 'hashCheck': {
+        const sample = this.latestHashes;
         if (
           frame.branchId !== this.branchId ||
           this.socket === null ||
           this.slot < 1 ||
           this.role === 'spectator' ||
-          this.latestHashes === null ||
+          sample === null ||
+          sample.branchId !== frame.branchId ||
+          sample.tick !== frame.tick ||
           this.appliedTick !== frame.tick
         ) {
           return;
         }
-        this.lastHeartbeatTick = this.appliedTick;
+        this.lastHeartbeatTick = sample.tick;
         this.lastReportedMatchStatus = this.matchStatus;
         this.socket.send(
           encodeClientHeartbeatFrame({
-            branchId: this.branchId,
-            tick: this.appliedTick,
+            branchId: sample.branchId,
+            tick: sample.tick,
             matchStatus: this.matchStatus,
-            hashes: this.latestHashes,
+            hashes: sample.hashes,
           }),
         );
         return;
@@ -1888,7 +1929,7 @@ export class RoomClient {
       }
 
       case 'pendingCommands': {
-        if (frame.branchId !== this.branchId) {
+        if (frame.branchId !== this.branchId || frame.tick <= this.appliedTick) {
           return;
         }
         this.applyAuthoritativePausedCommands(frame.commands);
@@ -1970,6 +2011,7 @@ export class RoomClient {
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = MATCH_STATUS_ACTIVE;
+    this.latestHashes = null;
     this.clearJitterQueue();
     this.clearPendingBlueprints();
     this.clearCursorThrottleState();
@@ -2004,6 +2046,7 @@ export class RoomClient {
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = MATCH_STATUS_ACTIVE;
+    this.latestHashes = null;
     this.latestSafeSpots = this.latestSafeSpots
       .filter((spot) => spot.tick < targetTick)
       .map((spot) => ({ ...spot, branchId: nextBranchId }));
@@ -2046,7 +2089,9 @@ export class RoomClient {
           this.emitState();
         })
         .catch((err: unknown) => {
+          if (epoch !== this.connectionEpoch) return;
           this.hydrating = false;
+          this.preHydrationFrames = [];
           const msg = err instanceof Error ? err.message : String(err);
           this.reportError(`Rewind re-hydration failed: ${msg}`);
         });
@@ -2530,26 +2575,37 @@ export class RoomClient {
     });
   }
 
-  private disconnectInternal(emit: boolean): void {
-    this.connectionEpoch++;
+  private clearActiveSessionState(
+    options: {
+      readonly closeSocketReason?: string;
+      readonly gateRejectMessage?: string;
+    } = {},
+  ): void {
     this.cancelPendingTabProbes();
     this.clearActiveTokenClaim();
     this.clearJitterQueue();
     this.hydrating = false;
     this.preHydrationFrames = [];
+    this.latestHashes = null;
+    this.lastHeartbeatTick = -1;
+    this.lastUploadedSnapshotTick = -1;
     if (this.hydrationGate !== null && !this.hydrationGate.settled) {
       this.hydrationGate.settled = true;
       const gate = this.hydrationGate;
       this.hydrationGate = null;
-      gate.reject(new Error('RoomClient disconnected during hydration'));
+      if (options.gateRejectMessage !== undefined) {
+        gate.reject(new Error(options.gateRejectMessage));
+      }
+    } else {
+      this.hydrationGate = null;
     }
     if (this.socket !== null) {
       const sock = this.socket;
       this.socket = null;
-      sock.close(1000, 'Client left room');
+      if (options.closeSocketReason !== undefined) {
+        sock.close(1000, options.closeSocketReason);
+      }
     }
-    this.phase = 'disconnected';
-    this.roomId = null;
     this.slot = 0;
     this.role = null;
     this.playerUid = null;
@@ -2558,12 +2614,26 @@ export class RoomClient {
     this.pausedBySlot = 0;
     this.spectatorCount = 0;
     this.players = [];
+    this.usedSnapshotFallback = false;
+    this.hydratedSnapshotTick = null;
     this.rewindProposal = null;
     this.desyncAlert = null;
-    this.lastError = null;
     this.clearCursorThrottleState();
     this.clearTeammateCursors();
     this.clearPendingBlueprints();
+  }
+
+  private disconnectInternal(emit: boolean): void {
+    this.connectionEpoch++;
+    this.clearActiveSessionState({
+      closeSocketReason: 'Client left room',
+      gateRejectMessage: 'RoomClient disconnected during hydration',
+    });
+    this.phase = 'disconnected';
+    this.roomId = null;
+    this.sessionToken = null;
+    this.latestSafeSpots = [];
+    this.lastError = null;
     if (emit) {
       this.emitState();
     }

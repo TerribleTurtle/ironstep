@@ -30,7 +30,9 @@ import {
   bytesToHex,
   decodeClientWsFrame,
   encodeCatchupBundle,
+  encodeServerHashCheckFrame,
   encodeServerPauseStateFrame,
+  encodeServerPeerCursorFrame,
   encodeServerPendingCommandsFrame,
   encodeServerPlayerDirectoryFrame,
   encodeServerRemoteBranchFrame,
@@ -44,6 +46,8 @@ import type { JoinRoomRequest, JoinRoomResponse } from './protocol.ts';
 import { RoomClient } from './roomClient.ts';
 import type {
   PlacementFlashEvent,
+  RoomSimHost,
+  RoomSimTelemetryView,
   RoomSocketHandlers,
   TabBroadcastChannel,
 } from './roomClient.ts';
@@ -1467,6 +1471,850 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     await client.connect(CLIENT_TEST_FIXTURES.roomId, { spectator: true });
     expect(joinPayloads[2]?.['sessionToken']).toBeUndefined();
     expect(tokenStore.get(CLIENT_TEST_FIXTURES.roomId)).toBe('aa'.repeat(32));
+
+    client.dispose();
+    wired.host.dispose();
+  });
+
+  it('clears and tags latestHashes with (branchId, tick) so WS_S2C_HASH_CHECK never reports stale hashes across async Worker branch, reset, or tick-0 catchup transitions', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 2);
+
+    // Async RoomSimHost mock simulating real Web Worker postMessage latency (telemetry/frame lag behind RoomClient calls)
+    let sessionId = 0;
+    let workerBranchId = 0;
+    let workerTick = 0;
+    let minReplayableTick = 0;
+    let maxRecordedTick = 0;
+    let workerPaused = true;
+    const pendingWorkerTasks: Array<() => void> = [];
+    let clientRef: RoomClient | null = null;
+
+    const makeHashes = (seedTag: number): {
+      readonly units: number;
+      readonly buildings: number;
+      readonly economy: number;
+      readonly rng: number;
+      readonly flow: number;
+      readonly root: number;
+    } => ({
+      units: seedTag >>> 0,
+      buildings: seedTag >>> 0,
+      economy: seedTag >>> 0,
+      rng: seedTag >>> 0,
+      flow: seedTag >>> 0,
+      root: seedTag >>> 0,
+    });
+
+    const asyncHost: RoomSimHost = {
+      init() {
+        sessionId += 1;
+        const sid = sessionId;
+        workerBranchId = 0;
+        workerTick = 0;
+        minReplayableTick = 0;
+        maxRecordedTick = 0;
+        // Resolve initial hydration gate synchronously on init, just like tick-0 init before pushRemoteCatchup
+        clientRef?.notifySimFrame(
+          sid,
+          0,
+          0,
+          makeHashes(0x1000),
+          MATCH_STATUS_ACTIVE,
+        );
+        return sid;
+      },
+      initFromSnapshot(_seed, _cfg, opts) {
+        sessionId += 1;
+        const sid = sessionId;
+        workerBranchId = opts.branchId ?? 0;
+        workerTick = opts.snapshotTick;
+        minReplayableTick = opts.snapshotTick;
+        maxRecordedTick = opts.snapshotTick;
+        clientRef?.notifySimFrame(
+          sid,
+          workerTick,
+          workerBranchId,
+          makeHashes(opts.expectedRootHash),
+          MATCH_STATUS_ACTIVE,
+        );
+        return sid;
+      },
+      setPaused(p) {
+        workerPaused = p;
+      },
+      pushRemoteTick(bId, tick) {
+        const sid = sessionId;
+        pendingWorkerTasks.push(() => {
+          workerBranchId = bId;
+          workerTick = tick;
+          if (tick > maxRecordedTick) maxRecordedTick = tick;
+          clientRef?.notifySimFrame(
+            sid,
+            tick,
+            bId,
+            makeHashes(0x2000 + bId * 100 + tick),
+            MATCH_STATUS_ACTIVE,
+          );
+        });
+      },
+      pushRemoteCatchup(bId, entries) {
+        const sid = sessionId;
+        const lastTick = entries[entries.length - 1]?.tick ?? workerTick;
+        pendingWorkerTasks.push(() => {
+          workerBranchId = bId;
+          workerTick = lastTick;
+          if (lastTick > maxRecordedTick) maxRecordedTick = lastTick;
+          clientRef?.notifySimFrame(
+            sid,
+            lastTick,
+            bId,
+            makeHashes(0x3000 + bId * 100 + lastTick),
+            MATCH_STATUS_ACTIVE,
+          );
+        });
+      },
+      pushRemoteBranch(bId, targetTick, pause) {
+        const sid = sessionId;
+        pendingWorkerTasks.push(() => {
+          workerBranchId = bId;
+          workerTick = targetTick;
+          maxRecordedTick = targetTick;
+          if (pause !== undefined) workerPaused = pause;
+          clientRef?.notifySimFrame(
+            sid,
+            targetTick,
+            bId,
+            makeHashes(0x4000 + bId * 100 + targetTick),
+            MATCH_STATUS_ACTIVE,
+          );
+        });
+      },
+      async exportState() {
+        return {
+          sessionId,
+          requestId: 1,
+          tick: workerTick,
+          branchId: workerBranchId,
+          minReplayableTick,
+          maxRecordedTick,
+          hashes: makeHashes(0x5000 + workerTick),
+          snapshot: new Uint8Array(16),
+        };
+      },
+      getTelemetry(): RoomSimTelemetryView {
+        return {
+          sessionId,
+          tick: workerTick,
+          minReplayableTick,
+          maxRecordedTick,
+          branchId: workerBranchId,
+          paused: workerPaused,
+          clockMode: 'remote',
+        };
+      },
+    };
+
+    const sentFrames: Uint8Array[] = [];
+    const socketBox: { current: RoomSocketHandlers | null } = { current: null };
+    const cmd1 = createPlaceBuildingCmd(1, 0, 1, 35, 40, BUILDING_WALL);
+    const { commandsBlob: blob1 } = encodeServerTickFrame(0, 1, [cmd1], config);
+
+    const client = new RoomClient(asyncHost, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      heartbeatIntervalTicks: 1000,
+      autoUploadSnapshots: false,
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: CLIENT_TEST_FIXTURES.roomId,
+            slot: 2,
+            playerUid: 'uid-2',
+            sessionToken: CLIENT_TEST_FIXTURES.sessionToken,
+            role: 'guest',
+            simVersion: SIM_VERSION,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 15,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        const catchup = encodeCatchupBundle({
+          simVersion: SIM_VERSION,
+          seed: CLIENT_TEST_FIXTURES.seed,
+          config,
+          branchId: 0,
+          currentTick: 15,
+          paused: true,
+          matchStatus: MATCH_STATUS_ACTIVE,
+          snapshot: null,
+          tickCommands: [{ tick: 1, commandsBlob: blob1 }],
+          safeSpots: [],
+        });
+        return new Response(new Uint8Array(catchup), { status: 200 });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        socketBox.current = handlers;
+        handlers.onOpen();
+        return {
+          send(data) {
+            if (data instanceof Uint8Array) {
+              sentFrames.push(data);
+            }
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    clientRef = client;
+
+    // 1. Tick-0 catchup hydration: init() resolved at tick 0 (hash 0x1000), while pushRemoteCatchup(0, 1..15) is still queued in Worker!
+    await client.connect(CLIENT_TEST_FIXTURES.roomId);
+    expect(client.getState().appliedTick).toBe(15);
+    expect(pendingWorkerTasks.length).toBe(1);
+
+    // Server asks for hashCheck(branchId=0, tick=15) BEFORE Worker finished stepping 1..15 -> MUST NOT send tick-0 hash 0x1000!
+    socketBox.current?.onMessage(encodeServerHashCheckFrame(0, 15));
+    expect(sentFrames.filter((f) => f[0] === 0x02)).toHaveLength(0);
+
+    // Flush Worker catchup -> Worker delivers verified (branchId=0, tick=15, hash=0x300f)
+    pendingWorkerTasks.shift()?.();
+    socketBox.current?.onMessage(encodeServerHashCheckFrame(0, 15));
+    const hbAfterCatchup = sentFrames.filter((f) => f[0] === 0x02);
+    expect(hbAfterCatchup).toHaveLength(1);
+    const decodedHb1 = decodeClientWsFrame(hbAfterCatchup[0] ?? new Uint8Array());
+    expect(decodedHb1).toMatchObject({
+      type: 'heartbeat',
+      branchId: 0,
+      tick: 15,
+    });
+    if (decodedHb1.type === 'heartbeat') {
+      expect(decodedHb1.hashes.root).toBe(0x3000 + 15);
+    }
+    sentFrames.length = 0;
+
+    // 2. Rewind via remoteBranch(branchId=1, targetTick=10): before Worker processes pushRemoteBranch, hashCheck(1, 10) MUST NOT send stale branch-0 hash!
+    socketBox.current?.onMessage(
+      encodeServerRemoteBranchFrame({
+        paused: true,
+        actorSlot: 1,
+        branchId: 1,
+        targetTick: 10,
+      }),
+    );
+    expect(pendingWorkerTasks.length).toBe(1);
+    socketBox.current?.onMessage(encodeServerHashCheckFrame(1, 10));
+    expect(sentFrames.filter((f) => f[0] === 0x02)).toHaveLength(0);
+
+    // Flush Worker branch -> now hashCheck(1, 10) answers with exact branch-1 tick-10 hash (0x4000 + 100 + 10)
+    pendingWorkerTasks.shift()?.();
+    socketBox.current?.onMessage(encodeServerHashCheckFrame(1, 10));
+    const hbAfterBranch = sentFrames.filter((f) => f[0] === 0x02);
+    expect(hbAfterBranch).toHaveLength(1);
+    const decodedHb2 = decodeClientWsFrame(hbAfterBranch[0] ?? new Uint8Array());
+    if (decodedHb2.type === 'heartbeat') {
+      expect(decodedHb2.hashes.root).toBe(0x4000 + 100 + 10);
+    }
+    sentFrames.length = 0;
+
+    // 3. Host roomReset(branchId=2, seed=9999): init() emits (branchId=0, tick=0) while pushRemoteBranch(2, 0) is still queued -> hashCheck(2, 0) MUST NOT answer prematurely!
+    socketBox.current?.onMessage(
+      encodeServerRoomResetFrame({
+        actorSlot: 1,
+        paused: true,
+        seed: 9999,
+        branchId: 2,
+        config,
+      }),
+    );
+    expect(pendingWorkerTasks.length).toBe(1);
+    socketBox.current?.onMessage(encodeServerHashCheckFrame(2, 0));
+    expect(sentFrames.filter((f) => f[0] === 0x02)).toHaveLength(0);
+
+    pendingWorkerTasks.shift()?.();
+    socketBox.current?.onMessage(encodeServerHashCheckFrame(2, 0));
+    expect(sentFrames.filter((f) => f[0] === 0x02)).toHaveLength(1);
+
+    client.dispose();
+  });
+
+  it('guards superseded connect() and rewind re-hydration catch paths by connectionEpoch and clears all session/overlay state on hydration failure', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 2);
+    const hub = new FakeBroadcastHub();
+    const tokenRoomA = 'aaaa0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab';
+    const tokenRoomB = 'bbbb0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab';
+    const tokenStore = new Map<string, string>([
+      ['room-alpha', tokenRoomA],
+      ['room-beta', tokenRoomB],
+    ]);
+
+    const roomACatchupBox: { current: ((err: Error) => void) | null } = {
+      current: null,
+    };
+    const roomBCatchupBox: { current: ((res: Response) => void) | null } = {
+      current: null,
+    };
+    const socketsByUrl = new Map<string, RoomSocketHandlers>();
+
+    const wired1 = createWiredClientHost();
+    const errorsSeen: string[] = [];
+    const client = new RoomClient(wired1.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      tabProbeTimeoutMs: 20,
+      createTabChannel: (name) => hub.createChannel(name),
+      readStoredToken: (id) => tokenStore.get(id) ?? null,
+      writeStoredToken: (id, tok) => {
+        tokenStore.set(id, tok);
+      },
+      onError: (msg) => {
+        errorsSeen.push(msg);
+      },
+      fetchFn: async (url) => {
+        if (url.includes('/room-alpha/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: 'room-alpha',
+            slot: 1,
+            playerUid: 'uid-a',
+            sessionToken: tokenRoomA,
+            role: 'host',
+            simVersion: SIM_VERSION,
+            seed: 1001,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        if (url.includes('/room-alpha/catchup')) {
+          return new Promise<Response>((_resolve, reject) => {
+            roomACatchupBox.current = reject;
+          });
+        }
+        if (url.includes('/room-beta/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: 'room-beta',
+            slot: 1,
+            playerUid: 'uid-b',
+            sessionToken: tokenRoomB,
+            role: 'host',
+            simVersion: SIM_VERSION,
+            seed: 2002,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        return new Promise<Response>((resolve) => {
+          roomBCatchupBox.current = resolve;
+        });
+      },
+      openSocketFn: (wsUrl, _protocols, handlers) => {
+        socketsByUrl.set(wsUrl, handlers);
+        handlers.onOpen();
+        return {
+          send() {
+            // no-op
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    wired1.attachClient(client);
+
+    // 1. Start connect('room-alpha') (epoch 1), wait until it stalls in /catchup, then supersede with connect('room-beta') (epoch 2)
+    const connectAlphaPromise = client.connect('room-alpha');
+    await new Promise((r) => setTimeout(r, 35));
+    expect(roomACatchupBox.current).not.toBeNull();
+
+    const connectBetaPromise = client.connect('room-beta');
+    await new Promise((r) => setTimeout(r, 35));
+    expect(roomBCatchupBox.current).not.toBeNull();
+
+    // Buffer a live tick 1 frame on room-beta while room-beta is hydrating
+    const cmdBeta1 = createPlaceBuildingCmd(1, 0, 1, 35, 40, BUILDING_WALL);
+    socketsByUrl
+      .get('ws://relay.local/api/rooms/room-beta/ws')
+      ?.onMessage(encodeServerTickFrame(0, 1, [cmdBeta1], config).frame);
+
+    // Now reject superseded epoch 1 ('room-alpha')! It MUST NOT clobber room-beta's hydrating flag, preHydrationFrames, or token lease!
+    roomACatchupBox.current?.(new Error('alpha catchup aborted'));
+    await expect(connectAlphaPromise).rejects.toThrow(/alpha catchup aborted/);
+    expect(client.getState().phase).toBe('connecting');
+    expect(client.getState().roomId).toBe('room-beta');
+    expect(errorsSeen).toEqual([]);
+
+    // Verify room-beta's tokenRoomB lease is STILL claimed across BroadcastChannel!
+    const dupJoinTokens: Array<string | undefined> = [];
+    const wiredDup = createWiredClientHost();
+    const dupClient = new RoomClient(wiredDup.host, {
+      baseOrigin: 'http://relay.local',
+      tabProbeTimeoutMs: 20,
+      createTabChannel: (name) => hub.createChannel(name),
+      readStoredToken: (id) => tokenStore.get(id) ?? null,
+      fetchFn: async (url, init) => {
+        if (url.endsWith('/join')) {
+          const body: unknown = JSON.parse(String(init?.body ?? '{}'));
+          const tok =
+            typeof body === 'object' &&
+            body !== null &&
+            typeof Reflect.get(body, 'sessionToken') === 'string'
+              ? String(Reflect.get(body, 'sessionToken'))
+              : undefined;
+          dupJoinTokens.push(tok);
+          return new Response('room full', { status: 409 });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    wiredDup.attachClient(dupClient);
+    await expect(dupClient.connect('room-beta')).rejects.toThrow(/409/);
+    expect(dupJoinTokens).toEqual([undefined]);
+    dupClient.dispose();
+    wiredDup.host.dispose();
+
+    // Complete room-beta catchup -> buffered tick 1 must still replay cleanly to tick 1!
+    const betaBundle = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed: 2002,
+      config,
+      branchId: 0,
+      currentTick: 0,
+      paused: false,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+    roomBCatchupBox.current?.(
+      new Response(new Uint8Array(betaBundle), { status: 200 }),
+    );
+    const betaState = await connectBetaPromise;
+    expect(betaState.phase).toBe('connected');
+    expect(wired1.host.getTelemetry()?.tick).toBe(1);
+
+    // 2. Failed hydration on current epoch must increment connectionEpoch so async close/in-flight frames
+    //    never overwrite lastError, double-fire onError, or leak slot/role/cursors into phase='error'!
+    const failErrors: string[] = [];
+    const failWiring = createWiredClientHost();
+    const failClient = new RoomClient(failWiring.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      onError: (msg) => {
+        failErrors.push(msg);
+      },
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: 'room-hydration-fail',
+            slot: 1,
+            playerUid: 'uid-leak-check',
+            sessionToken: tokenRoomA,
+            role: 'host',
+            simVersion: SIM_VERSION,
+            seed: 3003,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 10,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        return new Response('catchup exploded', { status: 500 });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        handlers.onOpen();
+        // Server pushes welcome before /catchup fails
+        handlers.onMessage(
+          encodeServerWelcomeFrame({
+            slot: 1,
+            role: 'host',
+            paused: true,
+            pausedBySlot: 1,
+            matchStatus: MATCH_STATUS_ACTIVE,
+            connectedMask: 0b11,
+            uploaderSlot: 1,
+            seed: 3003,
+            branchId: 0,
+            currentTick: 10,
+            config,
+          }),
+        );
+        return {
+          send() {
+            // no-op
+          },
+          close(code = 1000, reason = '') {
+            // Simulate browser WebSocket delivering an in-flight frame + async CloseEvent during close handshake
+            queueMicrotask(() => {
+              handlers.onMessage(
+                encodeServerPeerCursorFrame({
+                  slot: 2,
+                  tool: 'place',
+                  buildingId: BUILDING_PYLON,
+                  tileX: 18,
+                  tileY: 18,
+                }),
+              );
+              handlers.onClose(code, reason);
+            });
+          },
+        };
+      },
+    });
+    failWiring.attachClient(failClient);
+    await expect(failClient.connect('room-hydration-fail')).rejects.toThrow(/500/);
+    await new Promise((r) => setTimeout(r, 15));
+    const failedState = failClient.getState();
+    expect(failedState.phase).toBe('error');
+    expect(failedState.roomId).toBe('room-hydration-fail');
+    expect(failedState.lastError).toMatch(/500/);
+    expect(failErrors).toHaveLength(1);
+    expect(failErrors[0]).toMatch(/500/);
+    expect(failedState.slot).toBe(0);
+    expect(failedState.role).toBeNull();
+    expect(failedState.playerUid).toBeNull();
+    expect(failedState.connectedMask).toBe(0);
+    expect(failedState.uploaderSlot).toBe(0);
+    expect(failedState.pausedBySlot).toBe(0);
+    expect(failedState.players).toEqual([]);
+    expect(failedState.spectatorCount).toBe(0);
+    expect(failedState.rewindProposal).toBeNull();
+    expect(failClient.getTeammateCursors()).toEqual([]);
+    expect(failClient.getPendingBlueprints()).toEqual([]);
+    failClient.dispose();
+    failWiring.host.dispose();
+
+    // 3. Late-joiner rewind re-hydration catch path must respect connectionEpoch after disconnect()
+    const refSim = createSwarmSim();
+    refSim.init(4004, config);
+    for (let t = 1; t <= 12; t++) {
+      refSim.step(t, []);
+    }
+    const snap12 = refSim.serialize();
+    const root12 = refSim.hash().root;
+
+    let catchupCallCount = 0;
+    const rewindCatchupBox: { current: ((err: Error) => void) | null } = {
+      current: null,
+    };
+    const rewindErrors: string[] = [];
+    const rewindSocketBox: { current: RoomSocketHandlers | null } = { current: null };
+    const rewindWired = createWiredClientHost();
+    const rewindClient = new RoomClient(rewindWired.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      onError: (msg) => {
+        rewindErrors.push(msg);
+      },
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: 'room-rewind-epoch',
+            slot: 2,
+            playerUid: 'uid-r2',
+            sessionToken: tokenRoomB,
+            role: 'guest',
+            simVersion: SIM_VERSION,
+            seed: 4004,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 12,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        catchupCallCount += 1;
+        if (catchupCallCount === 1) {
+          const initialCatchup = encodeCatchupBundle({
+            simVersion: SIM_VERSION,
+            seed: 4004,
+            config,
+            branchId: 0,
+            currentTick: 12,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+            snapshot: {
+              tick: 12,
+              branchId: 0,
+              rootHash: root12,
+              stateBlob: snap12,
+            },
+            tickCommands: [],
+            safeSpots: [],
+          });
+          return new Response(new Uint8Array(initialCatchup), { status: 200 });
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          rewindCatchupBox.current = reject;
+        });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        rewindSocketBox.current = handlers;
+        handlers.onOpen();
+        return {
+          send() {
+            // no-op
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    rewindWired.attachClient(rewindClient);
+    await rewindClient.connect('room-rewind-epoch');
+    expect(rewindClient.getState().hydratedSnapshotTick).toBe(12);
+
+    // Rewind to tick 4 (< minReplayableTick 12) -> starts async catchup #2, then client disconnects before catchup #2 rejects!
+    rewindSocketBox.current?.onMessage(
+      encodeServerRemoteBranchFrame({
+        paused: true,
+        actorSlot: 1,
+        branchId: 1,
+        targetTick: 4,
+      }),
+    );
+    expect(rewindCatchupBox.current).not.toBeNull();
+    rewindClient.disconnect();
+    rewindCatchupBox.current?.(new Error('network gone after disconnect'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(rewindClient.getState().phase).toBe('disconnected');
+    expect(rewindClient.getState().lastError).toBeNull();
+    expect(rewindErrors).toEqual([]);
+
+    rewindClient.dispose();
+    rewindWired.host.dispose();
+    client.dispose();
+    wired1.host.dispose();
+  });
+
+  it('ignores stale pendingCommands (frame.tick <= appliedTick), deduplicates safeSpotId, and clears overlays on failed mid-catchup close', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 2);
+    const socketBox: { current: RoomSocketHandlers | null } = { current: null };
+    const wired = createWiredClientHost();
+
+    const client = new RoomClient(wired.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: CLIENT_TEST_FIXTURES.roomId,
+            slot: 1,
+            playerUid: 'uid-1',
+            sessionToken: CLIENT_TEST_FIXTURES.sessionToken,
+            role: 'host',
+            simVersion: SIM_VERSION,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 10,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        const catchup = encodeCatchupBundle({
+          simVersion: SIM_VERSION,
+          seed: CLIENT_TEST_FIXTURES.seed,
+          config,
+          branchId: 0,
+          currentTick: 10,
+          paused: true,
+          matchStatus: MATCH_STATUS_ACTIVE,
+          snapshot: null,
+          tickCommands: [],
+          safeSpots: [
+            {
+              id: 42,
+              branchId: 0,
+              tick: 8,
+              reason: 'disconnect:slot-2',
+              createdAt: 123456,
+            },
+          ],
+        });
+        return new Response(new Uint8Array(catchup), { status: 200 });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        socketBox.current = handlers;
+        handlers.onOpen();
+        // Also send a peerCursor frame to verify clean overlay state handling
+        handlers.onMessage(
+          encodeServerPeerCursorFrame({
+            slot: 2,
+            tool: 'place',
+            buildingId: BUILDING_PYLON,
+            tileX: 20,
+            tileY: 20,
+          }),
+        );
+        return {
+          send() {
+            // no-op
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    wired.attachClient(client);
+
+    await client.connect(CLIENT_TEST_FIXTURES.roomId);
+    expect(client.getState().appliedTick).toBe(10);
+    expect(client.getState().latestSafeSpots).toHaveLength(1);
+
+    // 1. Stale pendingCommands with frame.tick <= appliedTick (9 and 10) must be ignored!
+    const staleCmd9 = createPlaceBuildingCmd(9, 0, 2, 30, 30, BUILDING_WALL);
+    const staleCmd10 = createPlaceBuildingCmd(10, 0, 2, 31, 30, BUILDING_WALL);
+    socketBox.current?.onMessage(
+      encodeServerPendingCommandsFrame(
+        { branchId: 0, tick: 9, commands: [staleCmd9] },
+        config,
+      ),
+    );
+    socketBox.current?.onMessage(
+      encodeServerPendingCommandsFrame(
+        { branchId: 0, tick: 10, commands: [staleCmd10] },
+        config,
+      ),
+    );
+    expect(client.getPendingBlueprints()).toEqual([]);
+
+    // Current pendingCommands for targetTick = appliedTick + 1 (11) IS applied
+    const freshCmd11 = createPlaceBuildingCmd(11, 0, 2, 32, 30, BUILDING_PYLON);
+    socketBox.current?.onMessage(
+      encodeServerPendingCommandsFrame(
+        { branchId: 0, tick: 11, commands: [freshCmd11] },
+        config,
+      ),
+    );
+    expect(client.getPendingBlueprints()).toHaveLength(1);
+    expect(client.getPendingBlueprints()[0]?.tileX).toBe(32);
+
+    // 2. Duplicate safeSpotId (42, already hydrated from /catchup) is deduplicated; new safeSpotId (43) is prepended
+    socketBox.current?.onMessage(
+      encodeServerSafeSpotFrame({
+        disconnectedSlot: 2,
+        safeSpotId: 42,
+        branchId: 0,
+        tick: 8,
+      }),
+    );
+    socketBox.current?.onMessage(
+      encodeServerSafeSpotFrame({
+        disconnectedSlot: 2,
+        safeSpotId: 42,
+        branchId: 0,
+        tick: 8,
+      }),
+    );
+    expect(client.getState().latestSafeSpots).toHaveLength(1);
+    expect(client.getState().latestSafeSpots[0]?.createdAt).toBe(123456);
+
+    socketBox.current?.onMessage(
+      encodeServerSafeSpotFrame({
+        disconnectedSlot: 2,
+        safeSpotId: 43,
+        branchId: 0,
+        tick: 10,
+      }),
+    );
+    expect(client.getState().latestSafeSpots.map((s) => s.id)).toEqual([43, 42]);
+
+    // 3. Socket closing while HTTP /catchup is still in flight must reject connect() into phase='error' instead of resolving connected with null socket
+    const delayedCatchupBox: { current: ((res: Response) => void) | null } = {
+      current: null,
+    };
+    const midCatchupHandlersBox: { current: RoomSocketHandlers | null } = {
+      current: null,
+    };
+    const midWired = createWiredClientHost();
+    const midClient = new RoomClient(midWired.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: 'room-mid-close',
+            slot: 1,
+            playerUid: 'uid-mid',
+            sessionToken: CLIENT_TEST_FIXTURES.sessionToken,
+            role: 'host',
+            simVersion: SIM_VERSION,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 0,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        return new Promise<Response>((resolve) => {
+          delayedCatchupBox.current = resolve;
+        });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        midCatchupHandlersBox.current = handlers;
+        handlers.onOpen();
+        return {
+          send() {
+            // no-op
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    midWired.attachClient(midClient);
+
+    const midConnectPromise = midClient.connect('room-mid-close');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(delayedCatchupBox.current).not.toBeNull();
+    midCatchupHandlersBox.current?.onClose(1006, '');
+    const okCatchup = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed: CLIENT_TEST_FIXTURES.seed,
+      config,
+      branchId: 0,
+      currentTick: 0,
+      paused: true,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+    delayedCatchupBox.current?.(
+      new Response(new Uint8Array(okCatchup), { status: 200 }),
+    );
+    await expect(midConnectPromise).rejects.toThrow(/1006/);
+    expect(midClient.getState().phase).toBe('error');
+    expect(midClient.isConnected()).toBe(false);
+    expect(midClient.getState().slot).toBe(0);
+    midClient.dispose();
+    midWired.host.dispose();
 
     client.dispose();
     wired.host.dispose();
