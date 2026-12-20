@@ -71,8 +71,8 @@ server/
 │                     # (80,000 billed requests/day, 20 new rooms/IP/day; soft-rejects new rooms with 503
 │                     # while letting active matches and reconnects finish uninterrupted)
 ├── roomDO.ts         # Stateful SQLite Durable Object command-relay (2–8 player sizing, indexed/capped
-│                     # spectators, 65,520 B & map-bounds ingress cap, 50 ms active metronome, 0 setAlarm()
-│                     # hibernation, verified Snapshot v7 ledger, paused blueprints, atomic rewind & reset)
+│                     # spectators, 65,520 B & map-bounds ingress cap, 20–60 Hz drift-corrected multi-tick
+│                     # metronome, 0 setAlarm() hibernation, verified Snapshot v7 ledger, paused blueprints, atomic rewind & reset)
 ├── roomHelpers.ts    # Pure DO ingress command checks, preset config builder, majority/consensus math,
 │                     # Web Crypto session-token helpers, and [ROOM_FULL]/[ROOM_NOT_INITIALIZED] RPC error codecs
 ├── roomSchema.ts     # Read-only sqlite_master wake probe, lazy table creation on first validated room write,
@@ -81,10 +81,14 @@ server/
                       # write-once freeze, shared HEAD+GET If-None-Match 304 responses, stream cleanup) & UTC challenges
 src/
 ├── engine/
-│   ├── sim/        # 100% pure deterministic core (Q10 fixed-point, PRNG, FNV-1a hashes,
-│   │               # parameterized breachable octile flow fields, 0-GC spatial grid, floor-pinned timeline)
-│   └── runtime/    # POD workerProtocol.ts wire contracts, Web Worker runtime (local/remote 20 Hz clocks,
-│                   # initFromSnapshot catch-up, remoteBranch, zero-copy exportState, 3-buffer ring, 100x rewind) & WorkerHost
+│   ├── sim/        # 100% pure deterministic core (Q10 fixed-point, PRNG, 24-byte StateDigest FNV-1a
+│   │               # hashes, map-free BaseSimConfig with 20–60 Hz tickHz, floor-pinned timeline)
+│   ├── spatial/    # Optional pure deterministic FlowField (parameterized breachable octile Dijkstra)
+│   │               # and 0-GC SpatialGrid (depends only on engine/sim)
+│   └── runtime/    # POD workerProtocol.ts wire contracts, Web Worker runtime (20–60 Hz drift-corrected
+│                   # local/remote clocks, SimModule.getRenderBufferByteLength() with 0-byte no-transfer
+│                   # mode, initFromSnapshot catch-up, remoteBranch, zero-copy exportState, 3-buffer ring,
+│                   # 100x rewind) & WorkerHost, verified by a 60 Hz 2P non-TD fixture
 ├── game/
 │   ├── audio/      # Zero-asset procedural Web Audio synth (SFX_CONFIG, SoundEngine with
 │   │               # DynamicsCompressorNode headroom, voice priority cap, forward-tick gating)
@@ -92,19 +96,19 @@ src/
 │   │               # protocolTypes.ts, wsFrames.ts, catchupBundle.ts, httpJson.ts), headless overlay
 │   │               # types & paused blueprint planner (overlayTypes.ts, blueprintPlanner.ts), plus
 │   │               # RoomClient coordinator facade delegating to browserSocket.ts, tabTokenLease.ts
-│   │               # (BroadcastChannel duplicate-tab isolation), jitterBuffer.ts (2-tick cushion),
+│   │               # (BroadcastChannel duplicate-tab isolation), drift-corrected 20–60 Hz jitterBuffer.ts,
 │   │               # and roomOverlays.ts (~6 Hz cursor relay, paused blueprints, placement flashes)
 │   │               # with epoch-safe reconnects, (branchId, tick)-tagged hash checks, snapshot
 │   │               # fallback, and late-joiner tick-0 SWMR export
-│   ├── sim/        # Acyclic sim modules: data-driven config.ts registries (TILE/PRESET/MAP_LAYOUT/
-│   │               # BUILDING/TURRET/UNIT/WAVE_PHASE_DEFS, COOP_WAVE_SCALE_Q10, COOP_ECONOMY_CONFIG),
+│   ├── sim/        # Acyclic sim modules: data-driven config.ts registries (SIM_TICK_HZ = 20, TILE/PRESET/
+│   │               # MAP_LAYOUT/BUILDING/TURRET/UNIT/WAVE_PHASE_DEFS, COOP_WAVE_SCALE_Q10, COOP_ECONOMY_CONFIG),
 │   │               # SoA state.ts (BFS Relay Pylon power, shared FX packing), 0-GC combat.ts, waves.ts,
 │   │               # pluggable 4-archetype canyon/open mapGen.ts, placement.ts oracle, snapshot.ts
 │   │               # (Snapshot v7: embedded 100-byte LE config, payloadFlags, static/mutable
 │   │               # sections), swarmSim.ts facade, codec.ts (100-byte LE config, LEB128/ZigZag
-│   │               # varint command streams & SWMR binary replays), replay.ts (headless runner,
-│   │               # Daily/Weekly challenges & verifier), archiveEntry.ts, plus acyclic TS
-│   │               # presentation helpers hudFormat.ts & table-driven inspect.ts
+│   │               # varint command streams & SWMR binary replays), replay.ts (headless runner with
+│   │               # legacy R2 hash normalization, Daily/Weekly challenges & verifier), archiveEntry.ts,
+│   │               # plus acyclic TS presentation helpers hudFormat.ts & table-driven inspect.ts
 │   ├── render/     # PixiJS v8 renderer facade (pixiRenderer.ts) delegating to camera.ts (HUD-safe
 │   │               # computeSafeFitCamera & zoom-preserving computeSafeCenterCamera), theme.ts
 │   │               # (exhaustive TILE/BUILDING/FX/CURSOR themes), zero-Pixi canvasInput.ts (keyboard
@@ -148,10 +152,10 @@ src/
 
 ### Core Guarantees
 
-- **Strict module boundary:** `src/engine/` never imports `src/game/`, `server/`, `src/ui/`, `src/main.ts`, or `pixi.js`; all production `src/**` files (`src/main.ts`, `src/ui/`, `src/game/`, `src/engine/`) forbid importing `server/`; pure `src/engine/sim/` and `src/game/sim/` also forbid `src/engine/runtime/`, `src/game/net/`, `src/game/worker.ts`, and browser/network globals (`window`, `document`, `localStorage`, `sessionStorage`, `fetch`, `WebSocket`, `XMLHttpRequest`, `BroadcastChannel`); production `server/` stays strictly headless with zero `pixi.js`, UI, renderer, audio, `src/main.ts`, `src/engine/runtime/`, `src/game/worker.ts`, or browser-only net client (`roomClient`, `browserSocket`, `tabTokenLease`) imports; and client main-thread modules never import archived headless sim bundles—enforced depth-independently by ESLint and static/side-effect/dynamic `import()` boundary tests.
+- **Strict module boundary:** `src/engine/` never imports `src/game/`, `server/`, `src/ui/`, `src/main.ts`, or `pixi.js`; all production `src/**` files (`src/main.ts`, `src/ui/`, `src/game/`, `src/engine/`) forbid importing `server/`; pure `src/engine/sim/`, `src/engine/spatial/`, and `src/game/sim/` also forbid `src/engine/runtime/`, `src/game/net/`, `src/game/worker.ts`, and browser/network globals (`window`, `document`, `localStorage`, `sessionStorage`, `fetch`, `WebSocket`, `XMLHttpRequest`, `BroadcastChannel`); production `server/` stays strictly headless with zero `pixi.js`, UI, renderer, audio, `src/main.ts`, `src/engine/runtime/`, `src/game/worker.ts`, or browser-only net client (`roomClient`, `browserSocket`, `tabTokenLease`) imports; and client main-thread modules never import archived headless sim bundles—enforced depth-independently by ESLint and static/side-effect/dynamic `import()` boundary tests.
 - **Static no-index & edge security headers:** `index.html` emits `<meta name="robots" content="noindex, nofollow, noarchive" />`, `public/robots.txt` allows `/` while disallowing `/api/` and `/sim/`, and `public/_headers` applies `X-Robots-Tag`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options: DENY`, `Permissions-Policy`, and a PixiJS-safe `Content-Security-Policy` (`'unsafe-eval'` + `form-action 'self'`) to static assets.
-- **Deterministic fixed-point simulation:** 20 Hz (`50 ms`) integer Q10 (`1,024` sub-units/tile) SoA buffers with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
-- **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring (`24 bytes/unit`, packing `prevX, prevY, currX, currY, kindAndFlags, hp`) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
+- **Deterministic fixed-point simulation:** Configurable `20–60 Hz` engine cadence (`20 Hz` / `50 ms` for Pylon Fall) over integer Q10 (`1,024` sub-units/tile) SoA buffers and fixed-width 24-byte `StateDigest` hashes (`{ root, slots: [u32×5] }`) with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
+- **Zero-copy render bridge:** A 3-buffer Transferable `ArrayBuffer` ring sized dynamically via `SimModule.getRenderBufferByteLength()` (`24 bytes/unit` packing `prevX, prevY, currX, currY, kindAndFlags, hp` for Pylon Fall, or explicit no-transfer mode at `0` bytes) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads.
 - **Data-driven arena, combat juice & 5-minute match loop:** Tight `80×80` sculpted 4-lane canyon arena (`128×128` Large and `192×192` Stress presets with expanded playable space and 100% Climax reachability) across 4 seed-selected Canyon archetypes (`Asymmetric Cross + Cross-Connectors`, `Diagonal X-Canyon`, `Forked Twin-Choke`, and `Outer Ring-Road Atoll`), guaranteed starter ore inside tightened 5-tile Core reach plus 2 defended inner-choke and 1–2 outer high-risk Rich Ore pockets, cliff-to-cliff rough-terrain slow bands, BFS power propagation from Core through 12-tile Relay Pylons with 6–9.6s local capacitor drain buffers, shared pre-click placement/power-link previews and invalid-reason feedback, pulsing portal beacons with 15-second `playerCount`-scaled directional wave forecasts and flow-path threat chevrons, priority-budgeted combat FX (kill pops, breach sparks, Core-hit vignette, `"RELAY SEVERED!"` alerts, `trauma^2` camera shake), zero-asset procedural Web Audio synth SFX gated on live forward ticks, 5 specialized turret roles, 3 enemy archetypes (Swarmer, Armored Breaker, and Pylon-flanking Runner), portal-aware 6,000-tick waves (`0:30` Calm -> Scout -> Armored -> Two-Front Probe -> Climax) with pure Q10 sub-linear co-op wave scaling (`1.0x` solo identity up to `2.25x` at 8 players under the `8,192` unit cap) and linear co-op team economy scaling (`650 + 200*(P-1)` starting credits, `6 + 3*(P-1)` passive/s), a 7-metric "One More Run" scorecard, and exact `0->6000` Snapshot v7 round-trip parity.
 - **Fast rewind, late-join floor pinning & compact wire codecs:** Periodic Snapshot v7 checkpoints (embedding the canonical 100-byte `SwarmSimConfig` block, reserved `payloadFlags`, separated static/mutable sections, `seed` plus 25-field config hashing, zero-allocation header inspection, and atomic ID/HP pre-validation before state mutation) plus pinned `minReplayableTick` floor snapshots and bounded LEB128/ZigZag varint command streams (`< 20 KB` for 2,000 commands, `<= 65,520 B` cumulative per-tick budget, strict map/building argument bounds, and `rulesFlags` blocking debug commands in competitive configurations) enable 100x+ rewind seeking and single-pack remote catch-up without intermediate render-frame packs.
 - **Hibernation-safe SQLite Durable Object co-op relay:** `RoomDO` lazy-initializes its SQLite schema only on the first validated room write (`0` tables created on unopened/invalid probes via a read-only `sqlite_master` wake probe, isolating all `snapshots` and `room_desync` SQL I/O in `roomSchema.ts` and stripping internal `[ROOM_FULL]`/`[ROOM_NOT_INITIALIZED]` RPC tags at the Worker edge). It authenticates WebSocket upgrades via `Sec-WebSocket-Protocol` and Web Crypto SHA-256 `timingSafeEqual` session tokens (short-circuiting uninitialized rooms before hashing and enforcing spectator vs. player role isolation plus an indexed, 64-row FIFO-capped spectator ledger), sizes rooms `2–8` with map layout & display names, rejects read-only spectators across all mutating/telemetry WebSocket opcodes, and stages player commands on a copy-on-write buffer before mutating memory or SQLite. It drives 20 Hz ticks with an in-memory 50 ms metronome (zero 20 Hz `setAlarm()` calls) that clears immediately on pause, empty room, desync, or Victory/Defeat consensus for zero-idle-cost WebSocket Hibernation (persisting `paused_by_slot`, `display_name`, and active rewind proposals in SQLite while clearing socket attachments on supersede/close). `RoomDO` and `RoomClient` broadcast shared paused blueprints with `0%`-burn same-tile cancel-on-undo, throttle ephemeral teammate cursors across hover and pointer-leave, pin & deduplicate disconnect Safe-Spots, corroborate peer Snapshot v7 `rootHash` uploads via `(branchId, tick)`-tagged Worker hash checks (with automatic tick-0 replay fallback on mismatch), and execute `transactionSync` tick closes, majority-vote rewinds, and Host-only room resets paired with epoch-guarded client reconnects and a 2-tick jitter buffer.
@@ -190,3 +194,4 @@ src/
   - [x] Gameplay rebalance, co-op economy scaling, 4 seed-selected Canyon archetypes, expanded `128×128`/`192×192` playable arenas with 100% Climax reachability, anchored defended + outer Rich Ore pockets, and randomized default seeds & co-op room IDs (`?seed=`/`?room=` preserved) (Wave G1)
   - [x] Live `v0.3.0` R2 archive freeze (`pylonfall-sim-archive/sim/v0.3.0.js`, `sha256=07096e84d14d`) & production Cloudflare deploy (`pylonfall.terribleturtles.dev`)
   - [x] Edge security & free-tier quota hardening: static no-index/CSP `_headers` & `robots.txt`, parked `/api/{challenges,leaderboards}/*` gate (`ENABLE_LEADERBOARDS: false`), `/api/*` `404` seal, Worker `Origin`/CSRF/`Content-Type` guards, per-IP rate limits (`12/min` join, `60/min` API), and hibernating SQLite `QuotaDO` daily circuit breaker (`80,000` billed requests/day, `20` new rooms/IP/day)
+  - [x] Genre-agnostic engine core (`E1`): optional `src/engine/spatial/` (`FlowField`, `SpatialGrid`), map-free `BaseSimConfig`, `SimModule.getRenderBufferByteLength()` (`0`-byte no-transfer mode), 24-byte `StateDigest` with legacy R2 bundle hash normalization, drift-corrected `20–60 Hz` `tickHz` across `WorkerRuntime`/`WorkerHost`/`TickJitterBuffer`/`RoomClient`/`RoomDO`, and a `60 Hz` 2P non-TD lockstep test fixture
