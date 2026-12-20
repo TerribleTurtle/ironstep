@@ -813,7 +813,7 @@ describe('Wave 4.1 SWMR binary replay codec, headless verifier & archived sim bu
           'sim',
           `v${SIM_VERSION}.js`,
         );
-        await writeFile(frozenFile, '// frozen release v0.2.0\n', 'utf8');
+        await writeFile(frozenFile, `// frozen release v${SIM_VERSION}\n`, 'utf8');
         await expect(
           builderMod.buildHeadlessSimArchive({
             outDirs: [tempFreezeDir],

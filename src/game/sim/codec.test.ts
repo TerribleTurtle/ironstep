@@ -489,7 +489,7 @@ describe('codec.ts 100-byte SwarmSimConfig block & bounded LEB128/ZigZag varint 
     const snapBytes = sim.serialize();
     const view = new DataView(snapBytes.buffer, snapBytes.byteOffset, snapBytes.byteLength);
 
-    // Fixed 12-byte prefix + 8-byte aligned '0.2.0' + 224-byte scalars = 244-byte header
+    // Fixed 12-byte prefix + 8-byte aligned '0.3.0' + 224-byte scalars = 244-byte header
     expect(view.getUint32(0, true)).toBe(SNAPSHOT_MAGIC);
     expect(view.getUint16(4, true)).toBe(7);
     const versionLen = view.getUint16(6, true);

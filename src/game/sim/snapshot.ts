@@ -455,7 +455,7 @@ export function inspectSnapshotHeader(
 
 /**
  * Serialize authoritative `SwarmState` into a flat little-endian Snapshot v7 binary buffer:
- * - Header (`244` bytes on `'0.2.0'`): 12-byte prefix + aligned `simVersion` + static config/map words + mutable tick/PRNG words.
+ * - Header (`244` bytes on `'0.3.0'`): 12-byte prefix + aligned `simVersion` + static config/map words + mutable tick/PRNG words.
  * - Static body section: `tiles` (`mapSize` bytes) first immediately after header, then `portalCoords` + `portalFrontMask`.
  * - Mutable body section: `buildings`, `buildingHp`, `buildingMaxHp`, `buildingCapacitor`, `turretCooldowns`, and `activeUnits` SoA.
  */

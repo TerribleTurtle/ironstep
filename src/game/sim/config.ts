@@ -9,7 +9,7 @@ import {
 import { Q10_SCALE, SIM_TICK_HZ } from '../../engine/sim/types.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../../engine/sim/types.ts';
 
-export const SIM_VERSION = '0.2.0' as const;
+export const SIM_VERSION = '0.3.0' as const;
 
 export const PRESET_STANDARD = 0 as const;
 /** Preserved stable wire ID for 192x192 stress preset. */
