@@ -112,21 +112,25 @@ src/
 │   │               # ParticleContainers, dynamic symmetric 80/128/192 texture resize, and ordered GPU teardown
 │   └── worker.ts   # Thin Web Worker bootstrap
 ├── ui/
+│   ├── hud.css     # Single external HUD stylesheet linked from index.html (strict desktop /
+│   │               # 1440p / coarse-touch / short-landscape / forced-colors cascade)
 │   ├── icons.ts    # Theme-synced geometric SVGs for buildings, tiles, enemies, and tools
-│   └── DevHud.ts   # Tactical top rail (promoted Credits/Wave/Core, playerCount-scaled wave
+│   ├── domUtils.ts # Shared DOM/metric/button/stat-cell helpers, focus/popover utilities,
+│   │               # protocol.ts-backed rewind-vote/Safe-Spot sync & replay button state
+│   ├── FieldGuideDrawer.ts   # Non-colliding 2-column Field Guide deriving terrain, enemy &
+│   │                         # backup-battery stats live from config.ts
+│   ├── HotbarSpecCard.ts     # Anchored hover/focus build-deck spec card tooltip
+│   ├── MatchOverlayDialog.ts # Native <dialog> 7-metric Victory/Defeat scorecard & rewind retry
+│   ├── PlayerMenuPopover.ts  # Live Player Menu popover (presets, MAP_LAYOUT_DEFS, Co-op room,
+│   │                         # invite link, replays, Shake & Dev drawer toggle)
+│   ├── TimelinePanel.ts      # Expandable linear Timeline pill/panel (scrubber, bookmarks,
+│   │                         # Safe-Spot pins, pause-on-rewind, .swmr export/import)
+│   └── DevHud.ts   # Tactical HUD facade (promoted Credits/Wave/Core, playerCount-scaled wave
 │                   # forecasts, soft-reserved plan credits, GRID Ready, T-10s urgency pulse,
-│                   # live COMBAT / "Paused by <Name>" pill, 1440p fluid scale, 1680px rail
-│                   # alignment & short-landscape compact mobile mode), dismissible portrait
-│                   # rotate nudge, centered Sector Ready setup card (Seed/Randomize/Size/Canyon-Open),
-│                   # subrail co-op roster + slim expandable linear Timeline pill (scrubber,
-│                   # bookmarks, Safe-Spot pins, pause-on-rewind, .swmr export/import), live
-│                   # Player Menu popover (Callsign/Team Size/Spectator/Copy Invite Link/role-gated
-│                   # resets), named rewind & Safe-Spot dismiss bars, color-accented
-│                   # INFRA/TURRETS/TOOLS Build Deck (44 px coarse pan-x scroll, touch role/cost
-│                   # spec cue, Pan / Inspect toggle, anchored hover/focus spec cards & ARIA
-│                   # affordability hints), ? Controls popover, docked hover & aria-live
-│                   # tile/blueprint inspector, non-colliding 2-column Field Guide, collapsible Dev
-│                   # drawer, and scrollable 100dvh 7-metric scorecard
+│                   # live COMBAT / "Paused by <Name>" pill, centered Sector Ready setup card,
+│                   # subrail co-op roster, named rewind & Safe-Spot bars, grouped Build Deck,
+│                   # ? Controls popover, inline hover & aria-live tile/blueprint inspector,
+│                   # collapsible Dev drawer, and portrait rotate nudge)
 └── main.ts         # App lifecycle (init-failure cleanup, Escape isolation, visualViewport /
                     # orientationchange inset sync, solo visibilitychange auto-pause), solo paused
                     # blueprints, RoomClient & SWMR replay wiring, coalesceWorldDelta, RAF & HMR
