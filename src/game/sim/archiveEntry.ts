@@ -13,6 +13,7 @@ export {
   SWARM_CONFIG_BYTE_LENGTH,
   SWMR_FORMAT_VERSION,
   SWMR_MAGIC,
+  SWMR_REPLAY_CODEC,
   decodeReplayCommandStream,
   decodeSwmrReplay,
   decodeTickCommands,
@@ -27,6 +28,7 @@ export {
 } from './codec.ts';
 export type {
   EncodeSwmrReplayInput,
+  ReplayCodec,
   SwmrReplay,
   SwmrReplayHeader,
 } from './codec.ts';

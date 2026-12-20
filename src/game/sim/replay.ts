@@ -1,9 +1,10 @@
 import { FNV1A_OFFSET_BASIS, fnv1aU32 } from '../../engine/sim/hash.ts';
+import { stepReplayTicks } from '../../engine/sim/replayCodec.ts';
 import type { StateDigest } from '../../engine/sim/types.ts';
 import {
   MAX_SWMR_FINAL_TICK,
+  SWMR_REPLAY_CODEC,
   decodeSwmrReplay,
-  encodeSwmrReplay,
   inspectSwmrHeader,
   isValidSemver,
   swarmConfigsEqual,
@@ -322,7 +323,7 @@ export function exportSwmrReplayFromState(
     }
   }
 
-  return encodeSwmrReplay({
+  return SWMR_REPLAY_CODEC.encode({
     simVersion: snapHeader.simVersion,
     seed: snapHeader.seed,
     config: snapHeader.config,
@@ -332,8 +333,6 @@ export function exportSwmrReplayFromState(
     commands: effectiveCommands,
   });
 }
-
-const EMPTY_TICK_COMMANDS: readonly SwarmCommand[] = Object.freeze([]);
 
 /**
  * Execute an `SWMR` replay strictly headlessly from tick `0..finalTick` using the
@@ -345,7 +344,7 @@ export function runHeadlessSwmrReplay(
 ): HeadlessReplaySummary {
   const replay =
     bytesOrReplay instanceof Uint8Array
-      ? decodeSwmrReplay(bytesOrReplay)
+      ? SWMR_REPLAY_CODEC.decode(bytesOrReplay)
       : bytesOrReplay;
   const maxTicks = options.maxTicks ?? MAX_SWMR_FINAL_TICK;
   if (!Number.isInteger(maxTicks) || maxTicks < 0 || replay.finalTick > maxTicks) {
@@ -356,25 +355,7 @@ export function runHeadlessSwmrReplay(
 
   const bundle = options.bundle ?? CURRENT_HEADLESS_SIM_BUNDLE;
   const sim = bundle.createSwarmSim();
-  sim.init(replay.seed, replay.config);
-
-  const commands = replay.commands;
-  const cmdLen = commands.length;
-  let cursor = 0;
-
-  for (let tick = 1; tick <= replay.finalTick; tick++) {
-    const first = commands[cursor];
-    if (first === undefined || (first.tick >>> 0) !== tick) {
-      sim.step(tick, EMPTY_TICK_COMMANDS);
-      continue;
-    }
-    const start = cursor;
-    cursor++;
-    while (cursor < cmdLen && ((commands[cursor]?.tick ?? 0) >>> 0) === tick) {
-      cursor++;
-    }
-    sim.step(tick, commands.slice(start, cursor));
-  }
+  stepReplayTicks(sim, replay, maxTicks);
 
   const actualHashes = normalizeHeadlessStateDigest(sim.hash());
   const st = sim.getState();
@@ -411,7 +392,7 @@ export function runHeadlessSwmrReplay(
     buildingsDestroyed: st.buildingsDestroyed,
     pylonsLost: st.pylonsLost,
     credits: st.credits,
-    commandCount: cmdLen,
+    commandCount: replay.commands.length,
     score,
   };
 }
