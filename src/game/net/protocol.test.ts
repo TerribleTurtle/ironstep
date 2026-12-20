@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   BUILDING_PYLON,
   BUILDING_WALL,
+  MAP_LAYOUT_OPEN,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_VICTORY,
+  PRESET_LARGE,
   SIM_VERSION,
   STANDARD_CONFIG,
   createCompetitiveConfig,
@@ -13,6 +15,8 @@ import {
 } from '../sim/config.ts';
 import { createSwarmSim } from '../sim/swarmSim.ts';
 import {
+  CATCHUP_BUNDLE_MAGIC,
+  CATCHUP_BUNDLE_VERSION_V1,
   WS_SUBPROTOCOL_V1,
   buildClientWsProtocols,
   decodeCatchupBundle,
@@ -21,25 +25,38 @@ import {
   encodeCatchupBundle,
   encodeClientCommandsFrame,
   encodeClientContinueSandboxFrame,
+  encodeClientCursorFrame,
+  encodeClientDismissSafeSpotFrame,
   encodeClientHeartbeatFrame,
+  encodeClientHostResetFrame,
   encodeClientPauseFrame,
+  encodeClientRewindCancelFrame,
   encodeClientRewindVoteFrame,
   encodeClientSnapshotUploadFrame,
   encodeServerDesyncAlertFrame,
   encodeServerErrorFrame,
   encodeServerHashCheckFrame,
   encodeServerPauseStateFrame,
+  encodeServerPeerCursorFrame,
   encodeServerPeerRosterFrame,
+  encodeServerPendingCommandsFrame,
+  encodeServerPlayerDirectoryFrame,
   encodeServerRemoteBranchFrame,
   encodeServerRewindProposalFrame,
+  encodeServerRoomResetFrame,
+  encodeServerSafeSpotDismissedFrame,
   encodeServerSafeSpotFrame,
   encodeServerTickFrame,
   encodeServerWelcomeFrame,
   expandCatchupTickEntries,
   extractWsSessionToken,
   findFirstDivergingSubsystem,
+  formatDefaultPlayerName,
   isValidRoomId,
+  parseJoinRoomRequest,
+  sanitizeDisplayName,
 } from './protocol.ts';
+import { writeSwarmConfigLE } from '../sim/codec.ts';
 
 const TEST_FIXTURES = {
   seed: 4242,
@@ -420,5 +437,343 @@ describe('multiplayer wire protocol & catch-up bundle codecs', () => {
       hashA: 30,
       hashB: 99,
     });
+  });
+
+  it('sanitizes display names and parses Wave 5.2c JoinRoomRequest fields cleanly', () => {
+    expect(sanitizeDisplayName('  Ada Lovelace \t\n')).toBe('Ada Lovelace');
+    expect(sanitizeDisplayName('   \u0000\u007f  ')).toBeNull();
+    expect(sanitizeDisplayName('x'.repeat(33))).toBeNull();
+    expect(formatDefaultPlayerName(1)).toBe('Player 1');
+    expect(formatDefaultPlayerName(0)).toBe('System');
+
+    expect(
+      parseJoinRoomRequest({
+        seed: 9001,
+        presetId: PRESET_LARGE,
+        mapLayoutId: MAP_LAYOUT_OPEN,
+        playerCount: 5,
+        spectator: true,
+        displayName: '  Vanguard_2 ',
+      }),
+    ).toEqual({
+      seed: 9001,
+      presetId: PRESET_LARGE,
+      mapLayoutId: MAP_LAYOUT_OPEN,
+      playerCount: 5,
+      spectator: true,
+      displayName: 'Vanguard_2',
+    });
+
+    expect(
+      parseJoinRoomRequest({
+        displayName: '   ',
+        mapLayoutId: 'bad',
+      }),
+    ).toEqual({});
+  });
+
+  it('round-trips Wave 5.2c C2S/S2C frames and CatchupBundle v1/v2 metadata', () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 4);
+    const cmdPlace = createPlaceBuildingCmd(31, 0, 1, 20, 24, BUILDING_PYLON);
+    const cmdRemove = createRemoveBuildingCmd(31, 1, 2, 21, 24);
+
+    expect(
+      decodeClientWsFrame(encodeClientRewindVoteFrame(4, 90, true, 'safe_spot')),
+    ).toEqual({
+      type: 'rewindVote',
+      branchId: 4,
+      targetTick: 90,
+      pause: true,
+      reason: 'safe_spot',
+    });
+
+    expect(decodeClientWsFrame(encodeClientRewindCancelFrame(4))).toEqual({
+      type: 'rewindCancel',
+      branchId: 4,
+    });
+
+    expect(decodeClientWsFrame(encodeClientDismissSafeSpotFrame(4, 12))).toEqual({
+      type: 'dismissSafeSpot',
+      branchId: 4,
+      safeSpotId: 12,
+    });
+
+    expect(
+      decodeClientWsFrame(
+        encodeClientHostResetFrame({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          paused: true,
+          seed: 1337,
+        }),
+      ),
+    ).toEqual({
+      type: 'hostReset',
+      presetId: PRESET_LARGE,
+      mapLayoutId: MAP_LAYOUT_OPEN,
+      paused: true,
+      seed: 1337,
+    });
+
+    expect(
+      decodeClientWsFrame(
+        encodeClientCursorFrame({
+          tool: 'place',
+          buildingId: BUILDING_WALL,
+          tileX: 42,
+          tileY: 19,
+        }),
+      ),
+    ).toEqual({
+      type: 'cursor',
+      tool: 'place',
+      buildingId: BUILDING_WALL,
+      tileX: 42,
+      tileY: 19,
+    });
+
+    expect(
+      decodeClientWsFrame(
+        encodeClientCursorFrame({
+          tool: 'inspect',
+          buildingId: 0,
+          tileX: -1,
+          tileY: -1,
+        }),
+      ),
+    ).toEqual({
+      type: 'cursor',
+      tool: 'inspect',
+      buildingId: 0,
+      tileX: -1,
+      tileY: -1,
+    });
+
+    expect(
+      decodeServerWsFrame(
+        encodeServerWelcomeFrame({
+          slot: 1,
+          role: 'host',
+          paused: true,
+          pausedBySlot: 2,
+          matchStatus: MATCH_STATUS_ACTIVE,
+          connectedMask: 0b0011,
+          uploaderSlot: 1,
+          seed: TEST_FIXTURES.seed,
+          branchId: 2,
+          currentTick: 30,
+          config,
+        }),
+      ),
+    ).toEqual({
+      type: 'welcome',
+      slot: 1,
+      role: 'host',
+      paused: true,
+      pausedBySlot: 2,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      connectedMask: 0b0011,
+      uploaderSlot: 1,
+      seed: TEST_FIXTURES.seed,
+      branchId: 2,
+      currentTick: 30,
+      config,
+    });
+
+    expect(
+      decodeServerWsFrame(
+        encodeServerRewindProposalFrame({
+          proposerSlot: 2,
+          votesRequired: 2,
+          votedMask: 0b0010,
+          declinedMask: 0b0100,
+          pause: true,
+          reason: 'manual',
+          cancelled: true,
+          branchId: 2,
+          targetTick: 18,
+        }),
+      ),
+    ).toEqual({
+      type: 'rewindProposal',
+      proposerSlot: 2,
+      votesRequired: 2,
+      votedMask: 0b0010,
+      declinedMask: 0b0100,
+      pause: true,
+      reason: 'manual',
+      cancelled: true,
+      branchId: 2,
+      targetTick: 18,
+    });
+
+    expect(
+      decodeServerWsFrame(
+        encodeServerPlayerDirectoryFrame({
+          branchId: 2,
+          playerCount: 4,
+          spectatorCount: 1,
+          players: [
+            { slot: 1, role: 'host', displayName: 'Atlas', connected: true },
+            { slot: 2, role: 'guest', displayName: 'Lyra', connected: false },
+          ],
+        }),
+      ),
+    ).toEqual({
+      type: 'playerDirectory',
+      branchId: 2,
+      playerCount: 4,
+      spectatorCount: 1,
+      players: [
+        { slot: 1, role: 'host', displayName: 'Atlas', connected: true },
+        { slot: 2, role: 'guest', displayName: 'Lyra', connected: false },
+      ],
+    });
+
+    expect(
+      decodeServerWsFrame(
+        encodeServerPendingCommandsFrame(
+          {
+            branchId: 2,
+            tick: 31,
+            commands: [cmdPlace, cmdRemove],
+          },
+          config,
+        ),
+        config,
+      ),
+    ).toEqual({
+      type: 'pendingCommands',
+      branchId: 2,
+      tick: 31,
+      commands: [cmdPlace, cmdRemove],
+    });
+
+    expect(
+      decodeServerWsFrame(
+        encodeServerPeerCursorFrame({
+          slot: 3,
+          tool: 'remove',
+          buildingId: 0,
+          tileX: 15,
+          tileY: 63,
+        }),
+      ),
+    ).toEqual({
+      type: 'peerCursor',
+      slot: 3,
+      tool: 'remove',
+      buildingId: 0,
+      tileX: 15,
+      tileY: 63,
+    });
+
+    expect(
+      decodeServerWsFrame(
+        encodeServerSafeSpotDismissedFrame({
+          branchId: 2,
+          safeSpotId: 9,
+        }),
+      ),
+    ).toEqual({
+      type: 'safeSpotDismissed',
+      branchId: 2,
+      safeSpotId: 9,
+    });
+
+    expect(
+      decodeServerWsFrame(
+        encodeServerRoomResetFrame({
+          actorSlot: 1,
+          paused: true,
+          seed: 8888,
+          branchId: 3,
+          config,
+        }),
+      ),
+    ).toEqual({
+      type: 'roomReset',
+      actorSlot: 1,
+      paused: true,
+      seed: 8888,
+      branchId: 3,
+      config,
+    });
+
+    const catchupV2 = decodeCatchupBundle(
+      encodeCatchupBundle({
+        simVersion: SIM_VERSION,
+        seed: TEST_FIXTURES.seed,
+        config,
+        branchId: 2,
+        currentTick: 30,
+        paused: true,
+        pausedBySlot: 2,
+        matchStatus: MATCH_STATUS_ACTIVE,
+        snapshot: null,
+        tickCommands: [],
+        safeSpots: [],
+        rewindProposal: {
+          proposerSlot: 1,
+          votesRequired: 2,
+          votedMask: 0b0001,
+          declinedMask: 0b0100,
+          pause: true,
+          reason: 'safe_spot',
+          branchId: 2,
+          targetTick: 20,
+        },
+        pendingCommands: [cmdPlace, cmdRemove],
+        players: [
+          { slot: 1, role: 'host', displayName: 'Atlas', connected: true },
+          { slot: 2, role: 'guest', displayName: 'Lyra', connected: true },
+        ],
+        spectatorCount: 2,
+      }),
+    );
+    expect(catchupV2.pausedBySlot).toBe(2);
+    expect(catchupV2.rewindProposal).toEqual({
+      proposerSlot: 1,
+      votesRequired: 2,
+      votedMask: 0b0001,
+      declinedMask: 0b0100,
+      pause: true,
+      reason: 'safe_spot',
+      branchId: 2,
+      targetTick: 20,
+    });
+    expect(catchupV2.pendingCommands).toEqual([cmdPlace, cmdRemove]);
+    expect(catchupV2.spectatorCount).toBe(2);
+    expect(catchupV2.players).toEqual([
+      { slot: 1, role: 'host', displayName: 'Atlas', connected: true },
+      { slot: 2, role: 'guest', displayName: 'Lyra', connected: true },
+    ]);
+
+    // Backwards-compatibility: legacy v1 PFCB payload still decodes cleanly
+    const verBytes = new TextEncoder().encode(SIM_VERSION);
+    const v1Bytes = new Uint8Array(8 + verBytes.byteLength + 16 + 100 + 4 + 2);
+    const v1View = new DataView(v1Bytes.buffer);
+    v1View.setUint32(0, CATCHUP_BUNDLE_MAGIC, true);
+    v1View.setUint16(4, CATCHUP_BUNDLE_VERSION_V1, true);
+    v1View.setUint16(6, verBytes.byteLength, true);
+    v1Bytes.set(verBytes, 8);
+    const hdrOff = 8 + verBytes.byteLength;
+    v1View.setUint32(hdrOff, 1234, true);
+    v1View.setUint32(hdrOff + 4, 1, true);
+    v1View.setUint32(hdrOff + 8, 10, true);
+    v1Bytes[hdrOff + 12] = 1;
+    v1Bytes[hdrOff + 13] = MATCH_STATUS_ACTIVE;
+    v1Bytes[hdrOff + 14] = 0;
+    v1Bytes[hdrOff + 15] = 0;
+    writeSwarmConfigLE(config, v1Bytes, hdrOff + 16);
+    v1View.setUint32(hdrOff + 116, 0, true);
+    v1View.setUint16(hdrOff + 120, 0, true);
+    const decodedV1 = decodeCatchupBundle(v1Bytes);
+    expect(decodedV1.seed).toBe(1234);
+    expect(decodedV1.paused).toBe(true);
+    expect(decodedV1.rewindProposal).toBeNull();
+    expect(decodedV1.pendingCommands).toEqual([]);
+    expect(decodedV1.players).toEqual([]);
+    expect(decodedV1.spectatorCount).toBe(0);
   });
 });

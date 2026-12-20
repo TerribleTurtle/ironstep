@@ -13,6 +13,7 @@ import {
   coerceBinaryPayload,
   encodeClientCommandsFrame,
   encodeClientHeartbeatFrame,
+  encodeClientHostResetFrame,
 } from '../src/game/net/protocol.ts';
 import { decodeTickCommands } from '../src/game/sim/codec.ts';
 import { RoomClient } from '../src/game/net/roomClient.ts';
@@ -31,8 +32,10 @@ import {
   BUILDING_PYLON,
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  MAP_LAYOUT_OPEN,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_VICTORY,
+  PRESET_LARGE,
   STANDARD_CONFIG,
   createClearUnitsCmd,
   createCompetitiveConfig,
@@ -1070,5 +1073,427 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       const info = await stub.getRoomInspection();
       return info.connectedSockets === 0 && !info.activeTimer;
     });
+  });
+
+  it('rejects first-join spectators with 404, sizes rooms 2..8 with mapLayoutId & displayNames, tracks live spectatorCount, and relays ephemeral teammate cursors with 0 setAlarm()', async () => {
+    const roomId = 'coop-wave52c-roster';
+    const stub = env.ROOM_DO.getByName(roomId);
+
+    // 1. First-join spectator on an uninitialized room must fail with 404 before creating room_meta
+    const prematureSpecRes = await workerFetch(
+      `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/join`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spectator: true }),
+      },
+    );
+    expect(prematureSpecRes.status).toBe(404);
+    expect((await stub.getRoomInspection()).initialized).toBe(false);
+
+    const rigHost = createHeadlessClientRig();
+    const rigGuest = createHeadlessClientRig();
+    const rigSpec = createHeadlessClientRig();
+
+    try {
+      const hostState = await rigHost.client.connect(roomId, {
+        seed: DO_FIXTURES.seed + 10,
+        playerCount: 6,
+        mapLayoutId: MAP_LAYOUT_OPEN,
+        displayName: '  Commander Ada  ',
+      });
+      expect(hostState.slot).toBe(1);
+      expect(hostState.role).toBe('host');
+      expect(hostState.config.playerCount).toBe(6);
+      expect(hostState.config.mapLayoutId).toBe(MAP_LAYOUT_OPEN);
+
+      const guestState = await rigGuest.client.connect(roomId, {
+        displayName: 'Orion',
+      });
+      expect(guestState.slot).toBe(2);
+      expect(guestState.role).toBe('guest');
+
+      const specState = await rigSpec.client.connect(roomId, {
+        spectator: true,
+      });
+      expect(specState.role).toBe('spectator');
+      expect(specState.slot).toBe(0);
+
+      await waitUntil(
+        () =>
+          rigHost.client.getState().players.length === 2 &&
+          rigHost.client.getState().spectatorCount === 1 &&
+          rigGuest.client.getState().spectatorCount === 1,
+        'player-directory-sync',
+      );
+      expect(rigHost.client.getState().players).toEqual([
+        { slot: 1, role: 'host', displayName: 'Commander Ada', connected: true },
+        { slot: 2, role: 'guest', displayName: 'Orion', connected: true },
+      ]);
+
+      // Ephemeral teammate cursor relay (0 SQLite tables/alarms)
+      expect(
+        rigHost.client.sendCursorHover(22, 31, 'place', BUILDING_PYLON),
+      ).toBe(true);
+      await waitUntil(
+        () => rigGuest.client.getTeammateCursors().length === 1,
+        'peer-cursor-relay',
+      );
+      expect(rigGuest.client.getTeammateCursors()[0]).toMatchObject({
+        slot: 1,
+        displayName: 'Commander Ada',
+        tool: 'place',
+        buildingId: BUILDING_PYLON,
+        tileX: 22,
+        tileY: 31,
+      });
+      expect(await runDurableObjectAlarm(stub)).toBe(false);
+
+      // Pointer leave (-1, -1) clears teammate cursor immediately
+      expect(rigHost.client.sendCursorHover(-1, -1, 'inspect', 0)).toBe(true);
+      await waitUntil(
+        () => rigGuest.client.getTeammateCursors().length === 0,
+        'peer-cursor-leave',
+      );
+
+      // Spectator disconnect decrements live spectatorCount without pinning a player Safe-Spot
+      rigSpec.dispose();
+      await waitUntil(
+        () => rigHost.client.getState().spectatorCount === 0,
+        'spectator-count-drop',
+      );
+      expect((await stub.getRoomInspection()).safeSpots).toEqual([]);
+    } finally {
+      rigHost.dispose();
+      rigGuest.dispose();
+      rigSpec.dispose();
+    }
+  });
+
+  it('syncs paused blueprints with 0%-burn cancel-on-undo, persists pausedBySlot & rewindProposal across hibernation, orders disconnect auto-commit before Safe-Spot, dismisses Safe-Spots, and executes atomic hostReset', async () => {
+    const roomId = 'coop-wave52c-hardening';
+    const stub = env.ROOM_DO.getByName(roomId);
+
+    const rig1 = createHeadlessClientRig();
+    const rig2 = createHeadlessClientRig();
+    const rig3 = createHeadlessClientRig();
+    const rig4 = createHeadlessClientRig();
+    const rigSpec = createHeadlessClientRig();
+
+    try {
+      await rig1.client.connect(roomId, {
+        seed: DO_FIXTURES.seed + 20,
+        playerCount: 4,
+        displayName: 'HostOne',
+      });
+      await rig2.client.connect(roomId, { displayName: 'GuestTwo' });
+
+      // GuestTwo pauses -> pausedBySlot=2 synced & persisted across DO hibernation
+      expect(rig2.client.sendPause(true)).toBe(true);
+      await waitUntil(
+        () =>
+          rig1.client.getState().paused &&
+          rig1.client.getState().pausedBySlot === 2 &&
+          rig2.client.getState().pausedBySlot === 2,
+        'paused-by-slot-2',
+      );
+
+      await evictDurableObject(stub);
+
+      // Slot #3 joins after eviction -> hydrates pausedBySlot=2 from SQLite catch-up/welcome
+      const s3 = await rig3.client.connect(roomId, { displayName: 'GuestThree' });
+      expect(s3.slot).toBe(3);
+      expect(s3.paused).toBe(true);
+      expect(s3.pausedBySlot).toBe(2);
+
+      const baseTick = (await stub.getRoomInspection()).currentTick;
+      await waitUntil(
+        () =>
+          rig1.getTick() === baseTick &&
+          rig2.getTick() === baseTick &&
+          rig3.getTick() === baseTick,
+      );
+
+      // Compute reference hash for 1 untouched tick after baseTick (0 credits spent)
+      const untouchedSim = createSwarmSim();
+      untouchedSim.init(
+        DO_FIXTURES.seed + 20,
+        createCompetitiveConfig(STANDARD_CONFIG, 4),
+      );
+      for (let t = 1; t <= baseTick + 1; t++) {
+        untouchedSim.step(t, []);
+      }
+      const expectedZeroBurnHash = untouchedSim.hash();
+
+      // Paused blueprint live broadcast + same-tile cancel-on-undo (0% credit burn!)
+      expect(
+        rig1.client.sendTileAction('place', 40, 34, BUILDING_PYLON),
+      ).toBe(true);
+      await waitUntil(
+        () =>
+          rig2.client.getPendingBlueprints().length === 1 &&
+          rig3.client.getPendingBlueprints().length === 1,
+        'paused-blueprint-broadcast',
+      );
+      expect(rig2.client.getPendingBlueprints()[0]).toMatchObject({
+        tileX: 40,
+        tileY: 34,
+        tool: 'place',
+        buildingId: BUILDING_PYLON,
+        playerId: 1,
+        plannerName: 'HostOne',
+        paused: true,
+      });
+
+      // Undo on the same tile while still paused -> cancels queued build cleanly (0 commands executed)
+      expect(
+        rig1.client.sendTileAction('remove', 40, 34, BUILDING_WALL),
+      ).toBe(true);
+      await waitUntil(
+        () =>
+          rig1.client.getPendingBlueprints().length === 0 &&
+          rig2.client.getPendingBlueprints().length === 0 &&
+          rig3.client.getPendingBlueprints().length === 0,
+        'paused-blueprint-undo',
+      );
+
+      await stub.stepAuthoritativeTicks(1);
+      await waitUntil(() => rig1.getTick() === baseTick + 1);
+      expect(rig1.getHashes().economy).toBe(expectedZeroBurnHash.economy);
+      expect(rig1.getHashes().root).toBe(expectedZeroBurnHash.root);
+
+      // Step to checkpointTick with a real building, then step 6 more ticks
+      rig1.client.sendTileAction('place', 40, 34, BUILDING_PYLON);
+      await stub.stepAuthoritativeTicks(4);
+      const checkpointTick = (await stub.getRoomInspection()).currentTick;
+      await waitUntil(() => rig1.getTick() === checkpointTick);
+      const hashAtCheckpoint = rig1.getHashes().root;
+
+      rig2.client.sendTileAction('place', 41, 34, BUILDING_WALL);
+      await stub.stepAuthoritativeTicks(6);
+      const aheadTick = checkpointTick + 6;
+      await waitUntil(
+        () =>
+          rig1.getTick() === aheadTick &&
+          rig2.getTick() === aheadTick &&
+          rig3.getTick() === aheadTick,
+      );
+
+      // Propose rewind in 3-player room (1/3 votes, votesRequired=2), evict DO, and join Slot #4 + Spectator
+      expect(
+        rig1.client.requestRewind(checkpointTick, true, 'manual'),
+      ).toBe(true);
+      await waitUntil(
+        () => rig2.client.getState().rewindProposal?.targetTick === checkpointTick,
+        'rewind-proposal-1',
+      );
+      expect(rig2.client.getState().rewindProposal?.reason).toBe('manual');
+
+      await evictDurableObject(stub);
+
+      const s4 = await rig4.client.connect(roomId, { displayName: 'GuestFour' });
+      await rigSpec.client.connect(roomId, { spectator: true });
+      expect(s4.slot).toBe(4);
+      // Persisted rewindProposal hydrated across hibernation!
+      expect(s4.rewindProposal?.targetTick).toBe(checkpointTick);
+      expect(s4.rewindProposal?.proposerSlot).toBe(1);
+      expect(s4.rewindProposal?.reason).toBe('manual');
+
+      // Proposer cancels rewind -> clears across all 4 players
+      expect(rig1.client.cancelOrDeclineRewind()).toBe(true);
+      await waitUntil(
+        () =>
+          rig1.client.getState().rewindProposal === null &&
+          rig2.client.getState().rewindProposal === null &&
+          rig4.client.getState().rewindProposal === null,
+        'proposer-cancelled',
+      );
+
+      // Re-propose in 4-player room (votesRequired = floor(4/2)+1 = 3); two peers decline -> cancels once majority impossible (4 - 2 < 3)
+      expect(
+        rig1.client.requestRewind(checkpointTick, true, 'manual'),
+      ).toBe(true);
+      await waitUntil(() => rig2.client.getState().rewindProposal !== null);
+      expect(rig2.client.cancelOrDeclineRewind()).toBe(true);
+      await waitUntil(
+        () => (rig1.client.getState().rewindProposal?.declinedMask ?? 0) !== 0,
+        'first-decline-recorded',
+      );
+      expect(rig3.client.cancelOrDeclineRewind()).toBe(true);
+      await waitUntil(
+        () =>
+          rig1.client.getState().rewindProposal === null &&
+          rig4.client.getState().rewindProposal === null,
+        'majority-impossible-cancel',
+      );
+
+      // 4-player room disconnect ordering test:
+      // Slot 1 & Slot 2 vote Yes (2/3 votes needed while 4 connected -> not yet committed).
+      // Non-voter Slot 4 disconnects -> remaining=3, votesRequired=2 -> auto-commits rewind to checkpointTick (branchId=1)
+      // FIRST, and THEN inserts Slot 4's disconnect Safe-Spot on surviving (branchId=1, tick=checkpointTick)!
+      expect(
+        rig1.client.requestRewind(checkpointTick, true, 'safe_spot'),
+      ).toBe(true);
+      await waitUntil(() => rig2.client.getState().rewindProposal !== null);
+      expect(rig2.client.approvePendingRewind()).toBe(true);
+      await waitUntil(
+        () => rig3.client.getState().rewindProposal?.votedMask === 0b0011,
+        'two-of-three-votes',
+      );
+      expect((await stub.getRoomInspection()).branchId).toBe(0);
+
+      rig4.forceCloseSocket(1000, 'slot4 drop');
+      await waitUntil(
+        () =>
+          rig1.getBranchId() === 1 &&
+          rig2.getBranchId() === 1 &&
+          rig3.getBranchId() === 1 &&
+          rig1.getTick() === checkpointTick &&
+          rig1.client.getState().latestSafeSpots.length === 1,
+        'disconnect-autocommit-and-safespot',
+      );
+      expect(rig1.getHashes().root).toBe(hashAtCheckpoint);
+      expect(rig1.client.getState().paused).toBe(true);
+      const survivingSpot = rig1.client.getState().latestSafeSpots[0];
+      expect(survivingSpot?.branchId).toBe(1);
+      expect(survivingSpot?.tick).toBe(checkpointTick);
+      expect(survivingSpot?.reason).toBe('disconnect:slot-4');
+
+      // Safe-Spot Dismiss deletes row in SQLite and broadcasts dismissal to all peers
+      expect(rig2.client.dismissSafeSpot(survivingSpot?.id ?? 0)).toBe(true);
+      await waitUntil(
+        () =>
+          rig1.client.getState().latestSafeSpots.length === 0 &&
+          rig3.client.getState().latestSafeSpots.length === 0,
+        'safespot-dismissed',
+      );
+      expect((await stub.getRoomInspection()).safeSpots).toEqual([]);
+
+      // Exact-tick Safe-Spot cleanup on rewind: step 3 ticks, disconnect Slot 3 at tick K2, rewind to exact tick K2 -> 0 stale Safe-Spots remain!
+      await stub.stepAuthoritativeTicks(3);
+      const k2Tick = checkpointTick + 3;
+      await waitUntil(() => rig1.getTick() === k2Tick && rig3.getTick() === k2Tick);
+      rig3.forceCloseSocket(1000, 'slot3 drop at k2');
+      await waitUntil(
+        () => rig1.client.getState().latestSafeSpots.length === 1,
+        'slot3-safespot-at-k2',
+      );
+      expect(rig1.client.getState().latestSafeSpots[0]?.tick).toBe(k2Tick);
+
+      // Now 2 connected players (Slot 1 & Slot 2) -> both vote to rewind to exact tick k2
+      rig1.client.requestRewind(k2Tick, true, 'safe_spot');
+      await waitUntil(() => rig2.client.getState().rewindProposal !== null);
+      rig2.client.approvePendingRewind();
+      await waitUntil(() => rig1.getBranchId() === 2 && rig2.getBranchId() === 2);
+      expect(rig1.client.getState().latestSafeSpots).toEqual([]);
+      expect((await stub.getRoomInspection()).safeSpots).toEqual([]);
+
+      // Host-only Reset: Guest (Slot 2) spoofed WS_C2S_HOST_RESET is rejected; Host (Slot 1) resets atomically preserving players & spectators!
+      rig2.sendRawBinary(
+        encodeClientHostResetFrame({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          paused: true,
+          seed: 77777,
+        }),
+      );
+      await waitUntil(
+        () => (rig2.getLastError() ?? '').includes('Only the room host'),
+        'guest-reset-rejected',
+      );
+
+      expect(
+        rig1.client.sendHostReset({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          paused: true,
+          seed: 88888,
+        }),
+      ).toBe(true);
+      await waitUntil(
+        () =>
+          rig1.getBranchId() === 3 &&
+          rig2.getBranchId() === 3 &&
+          rigSpec.getBranchId() === 3 &&
+          rig1.getTick() === 0 &&
+          rig2.getTick() === 0 &&
+          rigSpec.getTick() === 0,
+        'host-reset-applied',
+      );
+      expect(rig1.client.getState().seed).toBe(88888);
+      expect(rig2.client.getState().config.width).toBe(128);
+      expect(rig2.client.getState().config.mapLayoutId).toBe(MAP_LAYOUT_OPEN);
+      expect(rig2.client.getState().config.playerCount).toBe(4);
+      expect(rig2.client.getState().paused).toBe(true);
+      expect(rig2.client.getState().pausedBySlot).toBe(1);
+      expect(rig1.getHashes().root).toBe(rig2.getHashes().root);
+      expect(rig1.getHashes().root).toBe(rigSpec.getHashes().root);
+
+      // Verify post-reset ticks step cleanly on branchId=3 and room_players/room_spectators survived intact
+      await stub.stepAuthoritativeTicks(3);
+      await waitUntil(
+        () =>
+          rig1.getTick() === 3 &&
+          rig2.getTick() === 3 &&
+          rigSpec.getTick() === 3,
+        'post-reset-step3',
+      );
+      expect(rig1.getHashes().root).toBe(rig2.getHashes().root);
+      await runInDurableObject(stub, async (_inst, state) => {
+        const pCnt = state.storage.sql
+          .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM room_players')
+          .one();
+        const sCnt = state.storage.sql
+          .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM room_spectators')
+          .one();
+        expect(pCnt.cnt).toBe(4);
+        expect(sCnt.cnt).toBe(1);
+      });
+    } finally {
+      rig1.dispose();
+      rig2.dispose();
+      rig3.dispose();
+      rig4.dispose();
+      rigSpec.dispose();
+    }
+  });
+
+  it('prevents spectator <-> player sessionToken role collision when switching join roles', async () => {
+    const roomId = 'coop-role-switch-guard';
+    const stub = env.ROOM_DO.getByName(roomId);
+
+    const hostJoin = await stub.createOrJoinRoom(roomId, {
+      seed: DO_FIXTURES.seed + 71,
+      playerCount: 3,
+      displayName: 'Atlas',
+    });
+    expect(hostJoin.slot).toBe(1);
+    expect(hostJoin.role).toBe('host');
+
+    // Sending Host's token with spectator: true MUST allocate a read-only spectator instead of bypassing into Host
+    const downgradedSpec = await stub.createOrJoinRoom(roomId, {
+      sessionToken: hostJoin.sessionToken,
+      spectator: true,
+    });
+    expect(downgradedSpec.role).toBe('spectator');
+    expect(downgradedSpec.slot).toBe(0);
+    expect(downgradedSpec.sessionToken).not.toBe(hostJoin.sessionToken);
+
+    // Sending a spectator token without spectator: true MUST allocate an open player slot instead of trapping in spectator
+    const upgradedGuest = await stub.createOrJoinRoom(roomId, {
+      sessionToken: downgradedSpec.sessionToken,
+      displayName: 'Nova',
+    });
+    expect(upgradedGuest.role).toBe('guest');
+    expect(upgradedGuest.slot).toBe(2);
+    expect(upgradedGuest.sessionToken).not.toBe(downgradedSpec.sessionToken);
+
+    // Matching role reconnect still reclaims the exact seat
+    const hostRejoin = await stub.createOrJoinRoom(roomId, {
+      sessionToken: hostJoin.sessionToken,
+    });
+    expect(hostRejoin.slot).toBe(1);
+    expect(hostRejoin.role).toBe('host');
+    expect(hostRejoin.playerUid).toBe(hostJoin.playerUid);
   });
 });

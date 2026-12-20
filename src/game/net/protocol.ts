@@ -26,7 +26,11 @@ export const WS_TOKEN_PROTOCOL_PREFIX = 'token.' as const;
 
 /** Binary catch-up bundle magic "PFCB" (Pylon Fall Catch-up Bundle) in little-endian u32. */
 export const CATCHUP_BUNDLE_MAGIC = 0x42434650 as const;
-export const CATCHUP_BUNDLE_VERSION = 1 as const;
+export const CATCHUP_BUNDLE_VERSION_V1 = 1 as const;
+export const CATCHUP_BUNDLE_VERSION = 2 as const;
+
+export const MAX_DISPLAY_NAME_LEN = 32 as const;
+export const MAX_DISPLAY_NAME_BYTES = 128 as const;
 
 export const NET_TUNING = {
   jitterBufferTicks: 2,
@@ -48,6 +52,10 @@ export const WS_C2S_SNAPSHOT_UPLOAD = 0x03 as const;
 export const WS_C2S_PAUSE = 0x04 as const;
 export const WS_C2S_REWIND_VOTE = 0x05 as const;
 export const WS_C2S_CONTINUE_SANDBOX = 0x06 as const;
+export const WS_C2S_REWIND_CANCEL = 0x07 as const;
+export const WS_C2S_DISMISS_SAFE_SPOT = 0x08 as const;
+export const WS_C2S_HOST_RESET = 0x09 as const;
+export const WS_C2S_CURSOR = 0x0a as const;
 
 export const WS_S2C_TICK = 0x11 as const;
 export const WS_S2C_WELCOME = 0x12 as const;
@@ -59,6 +67,11 @@ export const WS_S2C_SAFE_SPOT = 0x17 as const;
 export const WS_S2C_DESYNC_ALERT = 0x18 as const;
 export const WS_S2C_ERROR = 0x19 as const;
 export const WS_S2C_HASH_CHECK = 0x1a as const;
+export const WS_S2C_PLAYER_DIRECTORY = 0x1b as const;
+export const WS_S2C_PENDING_COMMANDS = 0x1c as const;
+export const WS_S2C_PEER_CURSOR = 0x1d as const;
+export const WS_S2C_SAFE_SPOT_DISMISSED = 0x1e as const;
+export const WS_S2C_ROOM_RESET = 0x1f as const;
 
 export const WS_ERR_BAD_FRAME = 1 as const;
 export const WS_ERR_UNAUTHORIZED = 2 as const;
@@ -67,6 +80,8 @@ export const WS_ERR_INVALID_SNAPSHOT = 4 as const;
 export const WS_ERR_INVALID_REWIND = 5 as const;
 
 export type RoomRole = 'host' | 'guest' | 'spectator';
+export type RewindProposalReason = 'manual' | 'safe_spot' | 'desync';
+export type PeerCursorTool = 'inspect' | 'place' | 'remove';
 
 const ROLE_CODE_HOST = 1 as const;
 const ROLE_CODE_GUEST = 2 as const;
@@ -75,6 +90,20 @@ const ROLE_CODE_SPECTATOR = 3 as const;
 const PAUSE_FLAG_FALSE = 0 as const;
 const PAUSE_FLAG_TRUE = 1 as const;
 const PAUSE_FLAG_OMIT = 2 as const;
+
+const REWIND_REASON_OMIT = 0 as const;
+const REWIND_REASON_MANUAL = 1 as const;
+const REWIND_REASON_SAFE_SPOT = 2 as const;
+const REWIND_REASON_DESYNC = 3 as const;
+const REWIND_PROPOSAL_FLAG_CANCELLED = 0x10 as const;
+const REWIND_PROPOSAL_FLAG_HAS_DECLINED = 0x20 as const;
+const REWIND_PROPOSAL_RESERVED_MASK = 0xc0 as const;
+
+const CURSOR_TOOL_INSPECT = 0 as const;
+const CURSOR_TOOL_PLACE = 1 as const;
+const CURSOR_TOOL_REMOVE = 2 as const;
+const MIN_CURSOR_COORD = -1 as const;
+const MAX_CURSOR_COORD = 4096 as const;
 
 export type DesyncSubsystemName =
   | 'units'
@@ -114,6 +143,20 @@ export interface ClientSnapshotUploadPayload {
   readonly stateBlob: Uint8Array;
 }
 
+export interface ClientHostResetPayload {
+  readonly presetId: number;
+  readonly mapLayoutId: number;
+  readonly paused: boolean;
+  readonly seed: number;
+}
+
+export interface ClientCursorPayload {
+  readonly tool: PeerCursorTool;
+  readonly buildingId: number;
+  readonly tileX: number;
+  readonly tileY: number;
+}
+
 export type ClientWsFrame =
   | {
       readonly type: 'commands';
@@ -135,16 +178,40 @@ export type ClientWsFrame =
       readonly branchId: number;
       readonly targetTick: number;
       readonly pause?: boolean;
+      readonly reason?: RewindProposalReason;
     }
   | {
       readonly type: 'continueSandbox';
       readonly branchId: number;
-    };
+    }
+  | {
+      readonly type: 'rewindCancel';
+      readonly branchId: number;
+    }
+  | {
+      readonly type: 'dismissSafeSpot';
+      readonly branchId: number;
+      readonly safeSpotId: number;
+    }
+  | ({
+      readonly type: 'hostReset';
+    } & ClientHostResetPayload)
+  | ({
+      readonly type: 'cursor';
+    } & ClientCursorPayload);
+
+export interface RoomPlayerProfile {
+  readonly slot: number;
+  readonly role: 'host' | 'guest';
+  readonly displayName: string;
+  readonly connected: boolean;
+}
 
 export interface ServerWelcomePayload {
   readonly slot: number;
   readonly role: RoomRole;
   readonly paused: boolean;
+  readonly pausedBySlot?: number;
   readonly matchStatus: MatchStatus;
   readonly connectedMask: number;
   readonly uploaderSlot: number;
@@ -166,7 +233,10 @@ export interface ServerRewindProposalPayload {
   readonly proposerSlot: number;
   readonly votesRequired: number;
   readonly votedMask: number;
+  readonly declinedMask?: number;
   readonly pause?: boolean;
+  readonly reason?: RewindProposalReason;
+  readonly cancelled?: boolean;
   readonly branchId: number;
   readonly targetTick: number;
 }
@@ -201,6 +271,40 @@ export interface ServerDesyncAlertPayload {
   readonly tick: number;
   readonly hashA: number;
   readonly hashB: number;
+}
+
+export interface ServerPlayerDirectoryPayload {
+  readonly branchId: number;
+  readonly playerCount: number;
+  readonly spectatorCount: number;
+  readonly players: readonly RoomPlayerProfile[];
+}
+
+export interface ServerPendingCommandsPayload {
+  readonly branchId: number;
+  readonly tick: number;
+  readonly commands: readonly SwarmCommand[];
+}
+
+export interface ServerPeerCursorPayload {
+  readonly slot: number;
+  readonly tool: PeerCursorTool;
+  readonly buildingId: number;
+  readonly tileX: number;
+  readonly tileY: number;
+}
+
+export interface ServerSafeSpotDismissedPayload {
+  readonly branchId: number;
+  readonly safeSpotId: number;
+}
+
+export interface ServerRoomResetPayload {
+  readonly actorSlot: number;
+  readonly paused: boolean;
+  readonly seed: number;
+  readonly branchId: number;
+  readonly config: SwarmSimConfig;
 }
 
 export type ServerWsFrame =
@@ -240,7 +344,22 @@ export type ServerWsFrame =
       readonly type: 'hashCheck';
       readonly branchId: number;
       readonly tick: number;
-    };
+    }
+  | ({
+      readonly type: 'playerDirectory';
+    } & ServerPlayerDirectoryPayload)
+  | ({
+      readonly type: 'pendingCommands';
+    } & ServerPendingCommandsPayload)
+  | ({
+      readonly type: 'peerCursor';
+    } & ServerPeerCursorPayload)
+  | ({
+      readonly type: 'safeSpotDismissed';
+    } & ServerSafeSpotDismissedPayload)
+  | ({
+      readonly type: 'roomReset';
+    } & ServerRoomResetPayload);
 
 export interface RoomSafeSpotRecord {
   readonly id: number;
@@ -262,6 +381,17 @@ export interface RoomTickCommandRow {
   readonly commandsBlob: Uint8Array;
 }
 
+export interface RoomCatchupRewindProposal {
+  readonly proposerSlot: number;
+  readonly votesRequired: number;
+  readonly votedMask: number;
+  readonly declinedMask: number;
+  readonly pause?: boolean;
+  readonly reason?: RewindProposalReason;
+  readonly branchId: number;
+  readonly targetTick: number;
+}
+
 export interface RoomCatchupBundle {
   readonly simVersion: string;
   readonly seed: number;
@@ -269,19 +399,26 @@ export interface RoomCatchupBundle {
   readonly branchId: number;
   readonly currentTick: number;
   readonly paused: boolean;
+  readonly pausedBySlot?: number;
   readonly matchStatus: MatchStatus;
   readonly snapshot: RoomSnapshotRecord | null;
   readonly tickCommands: readonly RoomTickCommandRow[];
   readonly safeSpots: readonly RoomSafeSpotRecord[];
+  readonly rewindProposal?: RoomCatchupRewindProposal | null;
+  readonly pendingCommands?: readonly SwarmCommand[];
+  readonly players?: readonly RoomPlayerProfile[];
+  readonly spectatorCount?: number;
 }
 
 export interface JoinRoomRequest {
   readonly sessionToken?: string;
   readonly seed?: number;
   readonly presetId?: number;
+  readonly mapLayoutId?: number;
   readonly playerCount?: number;
   readonly allowDebugCommands?: boolean;
   readonly spectator?: boolean;
+  readonly displayName?: string;
 }
 
 export interface JoinRoomResponse {
@@ -385,6 +522,107 @@ function decodeSubsystemCode(code: number): DesyncSubsystemName {
     throw new RangeError(`Invalid desync subsystem code: ${code}`);
   }
   return name;
+}
+
+export function sanitizeDisplayName(raw: string): string | null {
+  let stripped = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      stripped += raw[i] ?? '';
+    }
+  }
+  const cleaned = stripped.trim();
+  if (cleaned.length === 0 || cleaned.length > MAX_DISPLAY_NAME_LEN) {
+    return null;
+  }
+  return cleaned;
+}
+
+export function formatDefaultPlayerName(slot: number): string {
+  return slot >= 1 ? `Player ${slot}` : 'System';
+}
+
+function encodePauseFlagCode(pause: boolean | undefined): number {
+  if (pause === undefined) return PAUSE_FLAG_OMIT;
+  return pause ? PAUSE_FLAG_TRUE : PAUSE_FLAG_FALSE;
+}
+
+function decodePauseFlagCode(pauseCode: number, label: string): boolean | undefined {
+  if (pauseCode === PAUSE_FLAG_OMIT) return undefined;
+  if (pauseCode === PAUSE_FLAG_TRUE) return true;
+  if (pauseCode === PAUSE_FLAG_FALSE) return false;
+  throw new RangeError(`Invalid ${label} pauseCode: ${pauseCode}`);
+}
+
+export function encodeRewindReasonCode(reason: RewindProposalReason | undefined): number {
+  if (reason === undefined) return REWIND_REASON_OMIT;
+  switch (reason) {
+    case 'manual':
+      return REWIND_REASON_MANUAL;
+    case 'safe_spot':
+      return REWIND_REASON_SAFE_SPOT;
+    case 'desync':
+      return REWIND_REASON_DESYNC;
+  }
+}
+
+export function decodeRewindReasonCode(
+  code: number,
+  label = 'rewindReason',
+): RewindProposalReason | undefined {
+  switch (code) {
+    case REWIND_REASON_OMIT:
+      return undefined;
+    case REWIND_REASON_MANUAL:
+      return 'manual';
+    case REWIND_REASON_SAFE_SPOT:
+      return 'safe_spot';
+    case REWIND_REASON_DESYNC:
+      return 'desync';
+    default:
+      throw new RangeError(`Invalid ${label} code: ${code}`);
+  }
+}
+
+function encodeCursorToolCode(tool: PeerCursorTool): number {
+  switch (tool) {
+    case 'inspect':
+      return CURSOR_TOOL_INSPECT;
+    case 'place':
+      return CURSOR_TOOL_PLACE;
+    case 'remove':
+      return CURSOR_TOOL_REMOVE;
+  }
+}
+
+function decodeCursorToolCode(code: number): PeerCursorTool {
+  switch (code) {
+    case CURSOR_TOOL_INSPECT:
+      return 'inspect';
+    case CURSOR_TOOL_PLACE:
+      return 'place';
+    case CURSOR_TOOL_REMOVE:
+      return 'remove';
+    default:
+      throw new RangeError(`Invalid wire cursor tool code: ${code}`);
+  }
+}
+
+function assertCursorCoord(value: number, label: string): void {
+  if (
+    !Number.isInteger(value) ||
+    value < MIN_CURSOR_COORD ||
+    value > MAX_CURSOR_COORD
+  ) {
+    throw new RangeError(`Invalid ${label}: ${value}`);
+  }
+}
+
+function assertByteRange(value: number, min: number, max: number, label: string): void {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`Invalid ${label}: ${value}`);
+  }
 }
 
 export function isValidRoomId(roomId: string): boolean {
@@ -573,6 +811,7 @@ export function encodeClientRewindVoteFrame(
   branchId: number,
   targetTick: number,
   pause?: boolean,
+  reason?: RewindProposalReason,
 ): Uint8Array {
   assertU32(branchId, 'rewindVote.branchId');
   assertU32(targetTick, 'rewindVote.targetTick');
@@ -580,11 +819,8 @@ export function encodeClientRewindVoteFrame(
   const view = new DataView(out.buffer);
   out[0] = WS_C2S_REWIND_VOTE;
   out[1] =
-    pause === undefined
-      ? PAUSE_FLAG_OMIT
-      : pause
-        ? PAUSE_FLAG_TRUE
-        : PAUSE_FLAG_FALSE;
+    (encodePauseFlagCode(pause) & 0x03) |
+    ((encodeRewindReasonCode(reason) & 0x03) << 2);
   view.setUint32(2, branchId >>> 0, true);
   view.setUint32(6, targetTick >>> 0, true);
   return out;
@@ -596,6 +832,59 @@ export function encodeClientContinueSandboxFrame(branchId: number): Uint8Array {
   const view = new DataView(out.buffer);
   out[0] = WS_C2S_CONTINUE_SANDBOX;
   view.setUint32(1, branchId >>> 0, true);
+  return out;
+}
+
+export function encodeClientRewindCancelFrame(branchId: number): Uint8Array {
+  assertU32(branchId, 'rewindCancel.branchId');
+  const out = new Uint8Array(5);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_REWIND_CANCEL;
+  view.setUint32(1, branchId >>> 0, true);
+  return out;
+}
+
+export function encodeClientDismissSafeSpotFrame(
+  branchId: number,
+  safeSpotId: number,
+): Uint8Array {
+  assertU32(branchId, 'dismissSafeSpot.branchId');
+  assertU32(safeSpotId, 'dismissSafeSpot.safeSpotId');
+  const out = new Uint8Array(9);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_DISMISS_SAFE_SPOT;
+  view.setUint32(1, branchId >>> 0, true);
+  view.setUint32(5, safeSpotId >>> 0, true);
+  return out;
+}
+
+export function encodeClientHostResetFrame(
+  payload: ClientHostResetPayload,
+): Uint8Array {
+  assertByteRange(payload.presetId, 0, 255, 'hostReset.presetId');
+  assertByteRange(payload.mapLayoutId, 0, 255, 'hostReset.mapLayoutId');
+  assertU32(payload.seed, 'hostReset.seed');
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_HOST_RESET;
+  out[1] = payload.presetId & 0xff;
+  out[2] = payload.mapLayoutId & 0xff;
+  out[3] = payload.paused ? 1 : 0;
+  view.setUint32(4, payload.seed >>> 0, true);
+  return out;
+}
+
+export function encodeClientCursorFrame(payload: ClientCursorPayload): Uint8Array {
+  assertByteRange(payload.buildingId, 0, 255, 'cursor.buildingId');
+  assertCursorCoord(payload.tileX, 'cursor.tileX');
+  assertCursorCoord(payload.tileY, 'cursor.tileY');
+  const out = new Uint8Array(7);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_CURSOR;
+  out[1] = encodeCursorToolCode(payload.tool);
+  out[2] = payload.buildingId & 0xff;
+  view.setInt16(3, payload.tileX, true);
+  view.setInt16(5, payload.tileY, true);
   return out;
 }
 
@@ -674,24 +963,21 @@ export function decodeClientWsFrame(
       if (bytes.byteLength !== 10) {
         throw new RangeError(`Invalid rewindVote frame length: ${bytes.byteLength}`);
       }
-      const pauseCode = bytes[1] ?? 0;
-      if (
-        pauseCode !== PAUSE_FLAG_FALSE &&
-        pauseCode !== PAUSE_FLAG_TRUE &&
-        pauseCode !== PAUSE_FLAG_OMIT
-      ) {
-        throw new RangeError(`Invalid rewindVote pauseCode: ${pauseCode}`);
+      const rawFlags = bytes[1] ?? 0;
+      if ((rawFlags & 0xf0) !== 0) {
+        throw new RangeError(`Non-zero reserved bits in rewindVote flags: ${rawFlags}`);
       }
+      const pause = decodePauseFlagCode(rawFlags & 0x03, 'rewindVote');
+      const reason = decodeRewindReasonCode((rawFlags >>> 2) & 0x03, 'rewindVote');
       const branchId = view.getUint32(2, true);
       const targetTick = view.getUint32(6, true);
-      return pauseCode === PAUSE_FLAG_OMIT
-        ? { type: 'rewindVote', branchId, targetTick }
-        : {
-            type: 'rewindVote',
-            branchId,
-            targetTick,
-            pause: pauseCode === PAUSE_FLAG_TRUE,
-          };
+      return {
+        type: 'rewindVote',
+        branchId,
+        targetTick,
+        ...(pause !== undefined ? { pause } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      };
     }
     case WS_C2S_CONTINUE_SANDBOX: {
       if (bytes.byteLength !== 5) {
@@ -702,6 +988,61 @@ export function decodeClientWsFrame(
       return {
         type: 'continueSandbox',
         branchId: view.getUint32(1, true),
+      };
+    }
+    case WS_C2S_REWIND_CANCEL: {
+      if (bytes.byteLength !== 5) {
+        throw new RangeError(`Invalid rewindCancel frame length: ${bytes.byteLength}`);
+      }
+      return {
+        type: 'rewindCancel',
+        branchId: view.getUint32(1, true),
+      };
+    }
+    case WS_C2S_DISMISS_SAFE_SPOT: {
+      if (bytes.byteLength !== 9) {
+        throw new RangeError(
+          `Invalid dismissSafeSpot frame length: ${bytes.byteLength}`,
+        );
+      }
+      return {
+        type: 'dismissSafeSpot',
+        branchId: view.getUint32(1, true),
+        safeSpotId: view.getUint32(5, true),
+      };
+    }
+    case WS_C2S_HOST_RESET: {
+      if (bytes.byteLength !== 8) {
+        throw new RangeError(`Invalid hostReset frame length: ${bytes.byteLength}`);
+      }
+      const rawPaused = bytes[3] ?? 0;
+      if (rawPaused !== 0 && rawPaused !== 1) {
+        throw new RangeError(`Invalid hostReset paused flag: ${rawPaused}`);
+      }
+      return {
+        type: 'hostReset',
+        presetId: bytes[1] ?? 0,
+        mapLayoutId: bytes[2] ?? 0,
+        paused: rawPaused === 1,
+        seed: view.getUint32(4, true),
+      };
+    }
+    case WS_C2S_CURSOR: {
+      if (bytes.byteLength !== 7) {
+        throw new RangeError(`Invalid cursor frame length: ${bytes.byteLength}`);
+      }
+      const tool = decodeCursorToolCode(bytes[1] ?? 0);
+      const buildingId = bytes[2] ?? 0;
+      const tileX = view.getInt16(3, true);
+      const tileY = view.getInt16(5, true);
+      assertCursorCoord(tileX, 'cursor.tileX');
+      assertCursorCoord(tileY, 'cursor.tileY');
+      return {
+        type: 'cursor',
+        tool,
+        buildingId,
+        tileX,
+        tileY,
       };
     }
     default:
@@ -753,6 +1094,8 @@ export function encodeServerWelcomeFrame(welcome: ServerWelcomePayload): Uint8Ar
   assertU32(welcome.branchId, 'welcome.branchId');
   assertU32(welcome.currentTick, 'welcome.currentTick');
   decodeMatchStatusChecked(welcome.matchStatus);
+  const pausedBySlot = welcome.pausedBySlot ?? 0;
+  assertByteRange(pausedBySlot, 0, MAX_PLAYER_COUNT, 'welcome.pausedBySlot');
 
   const out = new Uint8Array(21 + SWARM_CONFIG_BYTE_LENGTH);
   const view = new DataView(out.buffer);
@@ -763,7 +1106,7 @@ export function encodeServerWelcomeFrame(welcome: ServerWelcomePayload): Uint8Ar
   out[4] = welcome.matchStatus & 0xff;
   out[5] = welcome.connectedMask & 0xff;
   out[6] = welcome.uploaderSlot & 0xff;
-  out[7] = 0;
+  out[7] = pausedBySlot & 0xff;
   out[8] = 0;
   view.setUint32(9, welcome.seed >>> 0, true);
   view.setUint32(13, welcome.branchId >>> 0, true);
@@ -795,21 +1138,25 @@ export function encodeServerRewindProposalFrame(
 ): Uint8Array {
   assertU32(payload.branchId, 'rewindProposal.branchId');
   assertU32(payload.targetTick, 'rewindProposal.targetTick');
+  const declinedMask = (payload.declinedMask ?? 0) & 0xff;
+  const hasDeclined = declinedMask !== 0;
 
-  const out = new Uint8Array(13);
+  const out = new Uint8Array(hasDeclined ? 14 : 13);
   const view = new DataView(out.buffer);
   out[0] = WS_S2C_REWIND_PROPOSAL;
   out[1] = payload.proposerSlot & 0xff;
   out[2] = payload.votesRequired & 0xff;
   out[3] = payload.votedMask & 0xff;
   out[4] =
-    payload.pause === undefined
-      ? PAUSE_FLAG_OMIT
-      : payload.pause
-        ? PAUSE_FLAG_TRUE
-        : PAUSE_FLAG_FALSE;
+    (encodePauseFlagCode(payload.pause) & 0x03) |
+    ((encodeRewindReasonCode(payload.reason) & 0x03) << 2) |
+    (payload.cancelled === true ? REWIND_PROPOSAL_FLAG_CANCELLED : 0) |
+    (hasDeclined ? REWIND_PROPOSAL_FLAG_HAS_DECLINED : 0);
   view.setUint32(5, payload.branchId >>> 0, true);
   view.setUint32(9, payload.targetTick >>> 0, true);
+  if (hasDeclined) {
+    out[13] = declinedMask;
+  }
   return out;
 }
 
@@ -911,6 +1258,183 @@ export function encodeServerHashCheckFrame(
   return out;
 }
 
+function encodePlayerDirectoryRecords(
+  players: readonly RoomPlayerProfile[],
+): { readonly encodedNames: readonly Uint8Array[]; readonly byteLength: number } {
+  if (players.length > MAX_PLAYER_COUNT) {
+    throw new RangeError(`Too many player directory entries: ${players.length}`);
+  }
+  const encodedNames: Uint8Array[] = [];
+  let byteLength = 0;
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (p === undefined) {
+      throw new RangeError(`Undefined player profile at index ${i}`);
+    }
+    assertByteRange(p.slot, 1, MAX_PLAYER_COUNT, 'playerProfile.slot');
+    const cleanName = sanitizeDisplayName(p.displayName) ?? formatDefaultPlayerName(p.slot);
+    const nameBytes = UTF8_ENCODER.encode(cleanName).subarray(0, MAX_DISPLAY_NAME_BYTES);
+    encodedNames.push(nameBytes);
+    byteLength += 3 + nameBytes.byteLength;
+  }
+  return { encodedNames, byteLength };
+}
+
+function writePlayerDirectoryRecords(
+  out: Uint8Array,
+  startOffset: number,
+  players: readonly RoomPlayerProfile[],
+  encodedNames: readonly Uint8Array[],
+): number {
+  let off = startOffset;
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (p === undefined) continue;
+    const nameBytes = encodedNames[i] ?? new Uint8Array(0);
+    out[off] = p.slot & 0xff;
+    out[off + 1] = (p.connected ? 1 : 0) | (p.role === 'host' ? 2 : 0);
+    out[off + 2] = nameBytes.byteLength & 0xff;
+    off += 3;
+    out.set(nameBytes, off);
+    off += nameBytes.byteLength;
+  }
+  return off;
+}
+
+function readPlayerDirectoryRecords(
+  bytes: Uint8Array,
+  startOffset: number,
+  count: number,
+): { readonly players: RoomPlayerProfile[]; readonly nextOffset: number } {
+  if (count > MAX_PLAYER_COUNT) {
+    throw new RangeError(`Invalid playerDirectory count: ${count}`);
+  }
+  const players: RoomPlayerProfile[] = [];
+  let off = startOffset;
+  for (let i = 0; i < count; i++) {
+    if (off + 3 > bytes.byteLength) {
+      throw new RangeError('Truncated playerDirectory entry header');
+    }
+    const slot = bytes[off] ?? 0;
+    assertByteRange(slot, 1, MAX_PLAYER_COUNT, 'playerProfile.slot');
+    const flags = bytes[off + 1] ?? 0;
+    if ((flags & 0xfc) !== 0) {
+      throw new RangeError(`Invalid playerDirectory entry flags: ${flags}`);
+    }
+    const nameLen = bytes[off + 2] ?? 0;
+    off += 3;
+    if (nameLen > MAX_DISPLAY_NAME_BYTES || off + nameLen > bytes.byteLength) {
+      throw new RangeError(`Invalid playerDirectory nameLen: ${nameLen}`);
+    }
+    const rawName = UTF8_DECODER.decode(bytes.subarray(off, off + nameLen));
+    off += nameLen;
+    players.push({
+      slot,
+      role: (flags & 2) !== 0 ? 'host' : 'guest',
+      connected: (flags & 1) !== 0,
+      displayName: sanitizeDisplayName(rawName) ?? formatDefaultPlayerName(slot),
+    });
+  }
+  return { players, nextOffset: off };
+}
+
+export function encodeServerPlayerDirectoryFrame(
+  payload: ServerPlayerDirectoryPayload,
+): Uint8Array {
+  assertU32(payload.branchId, 'playerDirectory.branchId');
+  assertByteRange(payload.playerCount, 1, MAX_PLAYER_COUNT, 'playerDirectory.playerCount');
+  assertByteRange(payload.spectatorCount, 0, 255, 'playerDirectory.spectatorCount');
+  const { encodedNames, byteLength } = encodePlayerDirectoryRecords(payload.players);
+
+  const out = new Uint8Array(8 + byteLength);
+  const view = new DataView(out.buffer);
+  out[0] = WS_S2C_PLAYER_DIRECTORY;
+  out[1] = payload.playerCount & 0xff;
+  out[2] = payload.spectatorCount & 0xff;
+  out[3] = payload.players.length & 0xff;
+  view.setUint32(4, payload.branchId >>> 0, true);
+  writePlayerDirectoryRecords(out, 8, payload.players, encodedNames);
+  return out;
+}
+
+export function encodeServerPendingCommandsFrame(
+  payload: ServerPendingCommandsPayload,
+  config?: SwarmSimConfig,
+): Uint8Array {
+  assertU32(payload.branchId, 'pendingCommands.branchId');
+  assertU32(payload.tick, 'pendingCommands.tick');
+  const targetTick = payload.tick >>> 0;
+  const normalized = payload.commands.map((cmd) =>
+    cmd.tick === targetTick ? cmd : { ...cmd, tick: targetTick },
+  );
+  const packetBytes = encodeCommandPacket(
+    {
+      branchId: payload.branchId,
+      tick: targetTick,
+      commands: normalized,
+    },
+    config,
+  );
+  if (packetBytes.byteLength + 1 > NET_TUNING.maxCommandPacketBytes) {
+    throw new RangeError(
+      `Pending commands frame (${packetBytes.byteLength + 1} B) exceeds maxCommandPacketBytes`,
+    );
+  }
+  const out = new Uint8Array(1 + packetBytes.byteLength);
+  out[0] = WS_S2C_PENDING_COMMANDS;
+  out.set(packetBytes, 1);
+  return out;
+}
+
+export function encodeServerPeerCursorFrame(
+  payload: ServerPeerCursorPayload,
+): Uint8Array {
+  assertByteRange(payload.slot, 1, MAX_PLAYER_COUNT, 'peerCursor.slot');
+  assertByteRange(payload.buildingId, 0, 255, 'peerCursor.buildingId');
+  assertCursorCoord(payload.tileX, 'peerCursor.tileX');
+  assertCursorCoord(payload.tileY, 'peerCursor.tileY');
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  out[0] = WS_S2C_PEER_CURSOR;
+  out[1] = payload.slot & 0xff;
+  out[2] = encodeCursorToolCode(payload.tool);
+  out[3] = payload.buildingId & 0xff;
+  view.setInt16(4, payload.tileX, true);
+  view.setInt16(6, payload.tileY, true);
+  return out;
+}
+
+export function encodeServerSafeSpotDismissedFrame(
+  payload: ServerSafeSpotDismissedPayload,
+): Uint8Array {
+  assertU32(payload.branchId, 'safeSpotDismissed.branchId');
+  assertU32(payload.safeSpotId, 'safeSpotDismissed.safeSpotId');
+  const out = new Uint8Array(9);
+  const view = new DataView(out.buffer);
+  out[0] = WS_S2C_SAFE_SPOT_DISMISSED;
+  view.setUint32(1, payload.branchId >>> 0, true);
+  view.setUint32(5, payload.safeSpotId >>> 0, true);
+  return out;
+}
+
+export function encodeServerRoomResetFrame(
+  payload: ServerRoomResetPayload,
+): Uint8Array {
+  assertByteRange(payload.actorSlot, 0, MAX_PLAYER_COUNT, 'roomReset.actorSlot');
+  assertU32(payload.seed, 'roomReset.seed');
+  assertU32(payload.branchId, 'roomReset.branchId');
+  const out = new Uint8Array(12 + SWARM_CONFIG_BYTE_LENGTH);
+  const view = new DataView(out.buffer);
+  out[0] = WS_S2C_ROOM_RESET;
+  out[1] = payload.actorSlot & 0xff;
+  out[2] = payload.paused ? 1 : 0;
+  out[3] = 0;
+  view.setUint32(4, payload.seed >>> 0, true);
+  view.setUint32(8, payload.branchId >>> 0, true);
+  writeSwarmConfigLE(payload.config, out, 12);
+  return out;
+}
+
 export function decodeServerWsFrame(
   bytes: Uint8Array,
   config?: SwarmSimConfig,
@@ -954,12 +1478,17 @@ export function decodeServerWsFrame(
         throw new RangeError(`Invalid welcome paused flag: ${rawPaused}`);
       }
       const matchStatus = decodeMatchStatusChecked(bytes[4] ?? 0);
+      const pausedBySlot = bytes[7] ?? 0;
+      if (pausedBySlot > MAX_PLAYER_COUNT) {
+        throw new RangeError(`Invalid welcome pausedBySlot: ${pausedBySlot}`);
+      }
       const decodedConfig = readSwarmConfigLE(bytes, 21);
       return {
         type: 'welcome',
         slot,
         role,
         paused: rawPaused === 1,
+        ...(pausedBySlot > 0 ? { pausedBySlot } : {}),
         matchStatus,
         connectedMask: bytes[5] ?? 0,
         uploaderSlot: bytes[6] ?? 0,
@@ -987,30 +1516,40 @@ export function decodeServerWsFrame(
       };
     }
     case WS_S2C_REWIND_PROPOSAL: {
-      if (bytes.byteLength !== 13) {
+      if (bytes.byteLength < 13 || bytes.byteLength > 14) {
         throw new RangeError(
           `Invalid rewindProposal frame length: ${bytes.byteLength}`,
         );
       }
-      const pauseCode = bytes[4] ?? 0;
-      if (
-        pauseCode !== PAUSE_FLAG_FALSE &&
-        pauseCode !== PAUSE_FLAG_TRUE &&
-        pauseCode !== PAUSE_FLAG_OMIT
-      ) {
-        throw new RangeError(`Invalid rewindProposal pauseCode: ${pauseCode}`);
+      const rawFlags = bytes[4] ?? 0;
+      if ((rawFlags & REWIND_PROPOSAL_RESERVED_MASK) !== 0) {
+        throw new RangeError(
+          `Non-zero reserved bits in rewindProposal flags: ${rawFlags}`,
+        );
       }
-      const base = {
-        type: 'rewindProposal' as const,
+      const hasDeclined = (rawFlags & REWIND_PROPOSAL_FLAG_HAS_DECLINED) !== 0;
+      const expectedLen = hasDeclined ? 14 : 13;
+      if (bytes.byteLength !== expectedLen) {
+        throw new RangeError(
+          `Invalid rewindProposal frame length: ${bytes.byteLength} (expected ${expectedLen})`,
+        );
+      }
+      const pause = decodePauseFlagCode(rawFlags & 0x03, 'rewindProposal');
+      const reason = decodeRewindReasonCode((rawFlags >>> 2) & 0x03, 'rewindProposal');
+      const cancelled = (rawFlags & REWIND_PROPOSAL_FLAG_CANCELLED) !== 0;
+      const declinedMask = hasDeclined ? (bytes[13] ?? 0) : 0;
+      return {
+        type: 'rewindProposal',
         proposerSlot: bytes[1] ?? 0,
         votesRequired: bytes[2] ?? 0,
         votedMask: bytes[3] ?? 0,
+        ...(declinedMask !== 0 ? { declinedMask } : {}),
+        ...(pause !== undefined ? { pause } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(cancelled ? { cancelled: true } : {}),
         branchId: view.getUint32(5, true),
         targetTick: view.getUint32(9, true),
       };
-      return pauseCode === PAUSE_FLAG_OMIT
-        ? base
-        : { ...base, pause: pauseCode === PAUSE_FLAG_TRUE };
     }
     case WS_S2C_REMOTE_BRANCH: {
       if (bytes.byteLength !== 12) {
@@ -1088,6 +1627,104 @@ export function decodeServerWsFrame(
         tick: view.getUint32(5, true),
       };
     }
+    case WS_S2C_PLAYER_DIRECTORY: {
+      if (bytes.byteLength < 8) {
+        throw new RangeError(
+          `Invalid playerDirectory frame length: ${bytes.byteLength}`,
+        );
+      }
+      const playerCount = bytes[1] ?? 0;
+      assertByteRange(playerCount, 1, MAX_PLAYER_COUNT, 'playerDirectory.playerCount');
+      const spectatorCount = bytes[2] ?? 0;
+      const entryCount = bytes[3] ?? 0;
+      const branchId = view.getUint32(4, true);
+      const { players, nextOffset } = readPlayerDirectoryRecords(bytes, 8, entryCount);
+      if (nextOffset !== bytes.byteLength) {
+        throw new RangeError(
+          `playerDirectory frame has ${bytes.byteLength - nextOffset} trailing byte(s)`,
+        );
+      }
+      return {
+        type: 'playerDirectory',
+        branchId,
+        playerCount,
+        spectatorCount,
+        players,
+      };
+    }
+    case WS_S2C_PENDING_COMMANDS: {
+      if (bytes.byteLength > NET_TUNING.maxCommandPacketBytes) {
+        throw new RangeError(
+          `Server pendingCommands frame (${bytes.byteLength} B) exceeds maxCommandPacketBytes`,
+        );
+      }
+      const packet = decodeCommandPacket(bytes.subarray(1), config);
+      return {
+        type: 'pendingCommands',
+        branchId: packet.branchId,
+        tick: packet.tick,
+        commands: packet.commands,
+      };
+    }
+    case WS_S2C_PEER_CURSOR: {
+      if (bytes.byteLength !== 8) {
+        throw new RangeError(`Invalid peerCursor frame length: ${bytes.byteLength}`);
+      }
+      const slot = bytes[1] ?? 0;
+      assertByteRange(slot, 1, MAX_PLAYER_COUNT, 'peerCursor.slot');
+      const tool = decodeCursorToolCode(bytes[2] ?? 0);
+      const buildingId = bytes[3] ?? 0;
+      const tileX = view.getInt16(4, true);
+      const tileY = view.getInt16(6, true);
+      assertCursorCoord(tileX, 'peerCursor.tileX');
+      assertCursorCoord(tileY, 'peerCursor.tileY');
+      return {
+        type: 'peerCursor',
+        slot,
+        tool,
+        buildingId,
+        tileX,
+        tileY,
+      };
+    }
+    case WS_S2C_SAFE_SPOT_DISMISSED: {
+      if (bytes.byteLength !== 9) {
+        throw new RangeError(
+          `Invalid safeSpotDismissed frame length: ${bytes.byteLength}`,
+        );
+      }
+      return {
+        type: 'safeSpotDismissed',
+        branchId: view.getUint32(1, true),
+        safeSpotId: view.getUint32(5, true),
+      };
+    }
+    case WS_S2C_ROOM_RESET: {
+      const expectedLen = 12 + SWARM_CONFIG_BYTE_LENGTH;
+      if (bytes.byteLength !== expectedLen) {
+        throw new RangeError(
+          `Invalid roomReset frame length: ${bytes.byteLength} (expected ${expectedLen})`,
+        );
+      }
+      const actorSlot = bytes[1] ?? 0;
+      assertByteRange(actorSlot, 0, MAX_PLAYER_COUNT, 'roomReset.actorSlot');
+      const rawPaused = bytes[2] ?? 0;
+      if (rawPaused !== 0 && rawPaused !== 1) {
+        throw new RangeError(`Invalid roomReset paused flag: ${rawPaused}`);
+      }
+      const reserved = bytes[3] ?? 0;
+      if (reserved !== 0) {
+        throw new RangeError(`Non-zero roomReset reserved byte: ${reserved}`);
+      }
+      return {
+        type: 'roomReset',
+        actorSlot,
+        paused: rawPaused === 1,
+        seed: view.getUint32(4, true),
+        branchId: view.getUint32(8, true),
+        config: readSwarmConfigLE(bytes, 12),
+      };
+    }
     default:
       throw new RangeError(`Unknown server WebSocket frame opcode: 0x${tag.toString(16)}`);
   }
@@ -1126,8 +1763,57 @@ export function encodeCatchupBundle(bundle: RoomCatchupBundle): Uint8Array {
     tickCommandsBytes += 8 + row.commandsBlob.byteLength;
   }
 
+  const pausedBySlot = bundle.pausedBySlot ?? 0;
+  assertByteRange(pausedBySlot, 0, MAX_PLAYER_COUNT, 'catchup.pausedBySlot');
+
   const snap = bundle.snapshot;
   const snapBytesLen = snap !== null ? 16 + snap.stateBlob.byteLength : 0;
+
+  const rewindProp = bundle.rewindProposal ?? null;
+  if (rewindProp !== null) {
+    assertByteRange(
+      rewindProp.proposerSlot,
+      1,
+      MAX_PLAYER_COUNT,
+      'catchup.rewindProposal.proposerSlot',
+    );
+    assertByteRange(
+      rewindProp.votesRequired,
+      1,
+      MAX_PLAYER_COUNT,
+      'catchup.rewindProposal.votesRequired',
+    );
+    assertU32(rewindProp.branchId, 'catchup.rewindProposal.branchId');
+    assertU32(rewindProp.targetTick, 'catchup.rewindProposal.targetTick');
+  }
+  const rewindPropBytesLen = 1 + (rewindProp !== null ? 14 : 0);
+
+  const rawPending = bundle.pendingCommands ?? [];
+  const pendingTargetTick = (bundle.currentTick + 1) >>> 0;
+  const pendingBlob =
+    rawPending.length === 0
+      ? null
+      : encodeTickCommands(
+          rawPending.map((cmd) =>
+            cmd.tick === pendingTargetTick ? cmd : { ...cmd, tick: pendingTargetTick },
+          ),
+          bundle.config,
+        );
+  if (
+    pendingBlob !== null &&
+    pendingBlob.byteLength > NET_TUNING.maxCommandPacketBytes
+  ) {
+    throw new RangeError(
+      `Catch-up pendingCommands (${pendingBlob.byteLength} B) exceeds maxCommandPacketBytes`,
+    );
+  }
+  const pendingBytesLen = 4 + (pendingBlob !== null ? pendingBlob.byteLength : 0);
+
+  const spectatorCount = bundle.spectatorCount ?? 0;
+  assertByteRange(spectatorCount, 0, 255, 'catchup.spectatorCount');
+  const players = bundle.players ?? [];
+  const { encodedNames: encodedPlayerNames, byteLength: playerDirBytesLen } =
+    encodePlayerDirectoryRecords(players);
 
   const totalBytes =
     4 + // magic
@@ -1135,13 +1821,17 @@ export function encodeCatchupBundle(bundle: RoomCatchupBundle): Uint8Array {
     2 + // simVersionLen
     versionBytes.byteLength +
     12 + // seed, branchId, currentTick
-    4 + // paused, matchStatus, hasSnapshot, reserved
+    4 + // paused, matchStatus, hasSnapshot, pausedBySlot
     SWARM_CONFIG_BYTE_LENGTH +
     snapBytesLen +
     4 + // tickCommands.length
     tickCommandsBytes +
     2 + // safeSpots.length
-    safeSpotsBytes;
+    safeSpotsBytes +
+    rewindPropBytesLen +
+    pendingBytesLen +
+    2 + // spectatorCount, players.length
+    playerDirBytesLen;
 
   const out = new Uint8Array(totalBytes);
   const view = new DataView(out.buffer);
@@ -1166,7 +1856,7 @@ export function encodeCatchupBundle(bundle: RoomCatchupBundle): Uint8Array {
   out[off] = bundle.paused ? 1 : 0;
   out[off + 1] = bundle.matchStatus & 0xff;
   out[off + 2] = snap !== null ? 1 : 0;
-  out[off + 3] = 0;
+  out[off + 3] = pausedBySlot & 0xff;
   off += 4;
 
   writeSwarmConfigLE(bundle.config, out, off);
@@ -1219,6 +1909,39 @@ export function encodeCatchupBundle(bundle: RoomCatchupBundle): Uint8Array {
     off += reasonUtf8.byteLength;
   }
 
+  if (rewindProp === null) {
+    out[off] = 0;
+    off += 1;
+  } else {
+    out[off] = 1;
+    out[off + 1] = rewindProp.proposerSlot & 0xff;
+    out[off + 2] = rewindProp.votesRequired & 0xff;
+    out[off + 3] = rewindProp.votedMask & 0xff;
+    out[off + 4] = rewindProp.declinedMask & 0xff;
+    out[off + 5] =
+      (encodePauseFlagCode(rewindProp.pause) & 0x03) |
+      ((encodeRewindReasonCode(rewindProp.reason) & 0x03) << 2);
+    out[off + 6] = 0;
+    view.setUint32(off + 7, rewindProp.branchId >>> 0, true);
+    view.setUint32(off + 11, rewindProp.targetTick >>> 0, true);
+    off += 15;
+  }
+
+  if (pendingBlob === null) {
+    view.setUint32(off, 0, true);
+    off += 4;
+  } else {
+    view.setUint32(off, pendingBlob.byteLength >>> 0, true);
+    off += 4;
+    out.set(pendingBlob, off);
+    off += pendingBlob.byteLength;
+  }
+
+  out[off] = spectatorCount & 0xff;
+  out[off + 1] = players.length & 0xff;
+  off += 2;
+  writePlayerDirectoryRecords(out, off, players, encodedPlayerNames);
+
   return out;
 }
 
@@ -1237,7 +1960,10 @@ export function decodeCatchupBundle(bytes: Uint8Array): RoomCatchupBundle {
 
   const version = view.getUint16(off, true);
   off += 2;
-  if (version !== CATCHUP_BUNDLE_VERSION) {
+  if (
+    version !== CATCHUP_BUNDLE_VERSION_V1 &&
+    version !== CATCHUP_BUNDLE_VERSION
+  ) {
     throw new RangeError(`Unsupported catch-up bundle version: ${version}`);
   }
 
@@ -1267,6 +1993,10 @@ export function decodeCatchupBundle(bytes: Uint8Array): RoomCatchupBundle {
   const hasSnapshot = bytes[off + 2] ?? 0;
   if (hasSnapshot !== 0 && hasSnapshot !== 1) {
     throw new RangeError(`Invalid catch-up hasSnapshot flag: ${hasSnapshot}`);
+  }
+  const pausedBySlot = bytes[off + 3] ?? 0;
+  if (pausedBySlot > MAX_PLAYER_COUNT) {
+    throw new RangeError(`Invalid catch-up pausedBySlot: ${pausedBySlot}`);
   }
   off += 4;
 
@@ -1366,6 +2096,99 @@ export function decodeCatchupBundle(bytes: Uint8Array): RoomCatchupBundle {
     });
   }
 
+  let rewindProposal: RoomCatchupRewindProposal | null = null;
+  let pendingCommands: SwarmCommand[] = [];
+  let spectatorCount = 0;
+  let players: RoomPlayerProfile[] = [];
+
+  if (version >= CATCHUP_BUNDLE_VERSION) {
+    if (off + 1 > bytes.byteLength) {
+      throw new RangeError('Truncated catch-up rewindProposal flag');
+    }
+    const hasRewindProp = bytes[off] ?? 0;
+    off += 1;
+    if (hasRewindProp !== 0 && hasRewindProp !== 1) {
+      throw new RangeError(`Invalid catch-up hasRewindProposal flag: ${hasRewindProp}`);
+    }
+    if (hasRewindProp === 1) {
+      if (off + 14 > bytes.byteLength) {
+        throw new RangeError('Truncated catch-up rewindProposal block');
+      }
+      const proposerSlot = bytes[off] ?? 0;
+      assertByteRange(
+        proposerSlot,
+        1,
+        MAX_PLAYER_COUNT,
+        'catchup.rewindProposal.proposerSlot',
+      );
+      const votesRequired = bytes[off + 1] ?? 0;
+      assertByteRange(
+        votesRequired,
+        1,
+        MAX_PLAYER_COUNT,
+        'catchup.rewindProposal.votesRequired',
+      );
+      const votedMask = bytes[off + 2] ?? 0;
+      const declinedMask = bytes[off + 3] ?? 0;
+      const rawPropFlags = bytes[off + 4] ?? 0;
+      if ((rawPropFlags & 0xf0) !== 0 || (bytes[off + 5] ?? 0) !== 0) {
+        throw new RangeError(
+          `Invalid catch-up rewindProposal flags/reserved byte: ${rawPropFlags}`,
+        );
+      }
+      const pause = decodePauseFlagCode(rawPropFlags & 0x03, 'catchup.rewindProposal');
+      const reason = decodeRewindReasonCode(
+        (rawPropFlags >>> 2) & 0x03,
+        'catchup.rewindProposal',
+      );
+      const propBranchId = view.getUint32(off + 6, true);
+      const targetTick = view.getUint32(off + 10, true);
+      off += 14;
+      rewindProposal = {
+        proposerSlot,
+        votesRequired,
+        votedMask,
+        declinedMask,
+        ...(pause !== undefined ? { pause } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        branchId: propBranchId,
+        targetTick,
+      };
+    }
+
+    if (off + 4 > bytes.byteLength) {
+      throw new RangeError('Truncated catch-up pendingCommands length');
+    }
+    const pendingBlobLen = view.getUint32(off, true);
+    off += 4;
+    if (
+      pendingBlobLen > NET_TUNING.maxCommandPacketBytes ||
+      off + pendingBlobLen > bytes.byteLength
+    ) {
+      throw new RangeError(
+        `Invalid catch-up pendingCommands blobLen: ${pendingBlobLen}`,
+      );
+    }
+    if (pendingBlobLen > 0) {
+      pendingCommands = decodeTickCommands(
+        bytes.subarray(off, off + pendingBlobLen),
+        (currentTick + 1) >>> 0,
+        config,
+      );
+      off += pendingBlobLen;
+    }
+
+    if (off + 2 > bytes.byteLength) {
+      throw new RangeError('Truncated catch-up playerDirectory header');
+    }
+    spectatorCount = bytes[off] ?? 0;
+    const playerEntryCount = bytes[off + 1] ?? 0;
+    off += 2;
+    const parsedDir = readPlayerDirectoryRecords(bytes, off, playerEntryCount);
+    players = parsedDir.players;
+    off = parsedDir.nextOffset;
+  }
+
   if (off !== bytes.byteLength) {
     throw new RangeError(
       `Catch-up bundle has ${bytes.byteLength - off} trailing byte(s)`,
@@ -1379,10 +2202,15 @@ export function decodeCatchupBundle(bytes: Uint8Array): RoomCatchupBundle {
     branchId,
     currentTick,
     paused: rawPaused === 1,
+    ...(pausedBySlot > 0 ? { pausedBySlot } : {}),
     matchStatus,
     snapshot,
     tickCommands,
     safeSpots,
+    rewindProposal,
+    pendingCommands,
+    players,
+    spectatorCount,
   };
 }
 
@@ -1440,6 +2268,10 @@ export function parseJoinRoomRequest(raw: unknown): JoinRoomRequest {
     typeof raw['presetId'] === 'number' && Number.isInteger(raw['presetId'])
       ? raw['presetId']
       : undefined;
+  const mapLayoutId =
+    typeof raw['mapLayoutId'] === 'number' && Number.isInteger(raw['mapLayoutId'])
+      ? raw['mapLayoutId']
+      : undefined;
   const playerCount =
     typeof raw['playerCount'] === 'number' && Number.isInteger(raw['playerCount'])
       ? raw['playerCount']
@@ -1450,14 +2282,20 @@ export function parseJoinRoomRequest(raw: unknown): JoinRoomRequest {
       : undefined;
   const spectator =
     typeof raw['spectator'] === 'boolean' ? raw['spectator'] : undefined;
+  const displayName =
+    typeof raw['displayName'] === 'string'
+      ? (sanitizeDisplayName(raw['displayName']) ?? undefined)
+      : undefined;
 
   return {
     ...(sessionToken !== undefined ? { sessionToken } : {}),
     ...(seed !== undefined ? { seed } : {}),
     ...(presetId !== undefined ? { presetId } : {}),
+    ...(mapLayoutId !== undefined ? { mapLayoutId } : {}),
     ...(playerCount !== undefined ? { playerCount } : {}),
     ...(allowDebugCommands !== undefined ? { allowDebugCommands } : {}),
     ...(spectator !== undefined ? { spectator } : {}),
+    ...(displayName !== undefined ? { displayName } : {}),
   };
 }
 

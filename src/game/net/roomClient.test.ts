@@ -11,7 +11,9 @@ import { runHeadlessSwmrReplay } from '../sim/replay.ts';
 import {
   BUILDING_PYLON,
   BUILDING_WALL,
+  MAP_LAYOUT_OPEN,
   MATCH_STATUS_ACTIVE,
+  PRESET_LARGE,
   SIM_VERSION,
   STANDARD_CONFIG,
   createCompetitiveConfig,
@@ -29,13 +31,22 @@ import {
   decodeClientWsFrame,
   encodeCatchupBundle,
   encodeServerPauseStateFrame,
+  encodeServerPendingCommandsFrame,
+  encodeServerPlayerDirectoryFrame,
   encodeServerRemoteBranchFrame,
+  encodeServerRewindProposalFrame,
+  encodeServerRoomResetFrame,
+  encodeServerSafeSpotFrame,
   encodeServerTickFrame,
   encodeServerWelcomeFrame,
 } from './protocol.ts';
 import type { JoinRoomRequest, JoinRoomResponse } from './protocol.ts';
 import { RoomClient } from './roomClient.ts';
-import type { RoomSocketHandlers, TabBroadcastChannel } from './roomClient.ts';
+import type {
+  PlacementFlashEvent,
+  RoomSocketHandlers,
+  TabBroadcastChannel,
+} from './roomClient.ts';
 
 const CLIENT_TEST_FIXTURES = {
   roomId: 'unit-relay-01',
@@ -1071,6 +1082,391 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     // Branch mismatch during late-joiner export must fail loudly instead of emitting a mismatched replay
     serverBranchForExport = 1;
     await expect(client.exportFullSwmrReplay()).rejects.toThrow(/branched during replay export/i);
+
+    client.dispose();
+    wired.host.dispose();
+  });
+
+  it('enforces explicit spectator/guest client guards, throttles cursor hover frames, promotes paused blueprints across jitter with placement flashes, and syncs branchId on WS_S2C_ROOM_RESET', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 3);
+    const sentSpectatorFrames: Uint8Array[] = [];
+    const specWired = createWiredClientHost();
+
+    const specCatchup = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed: CLIENT_TEST_FIXTURES.seed,
+      config,
+      branchId: 0,
+      currentTick: 5,
+      paused: false,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+
+    const specSocketBox: { current: RoomSocketHandlers | null } = { current: null };
+    const specClient = new RoomClient(specWired.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: CLIENT_TEST_FIXTURES.roomId,
+            slot: 0,
+            playerUid: 'uid-spec',
+            sessionToken: CLIENT_TEST_FIXTURES.sessionToken,
+            role: 'spectator',
+            simVersion: SIM_VERSION,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 5,
+            paused: false,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        return new Response(new Uint8Array(specCatchup), { status: 200 });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        specSocketBox.current = handlers;
+        handlers.onOpen();
+        return {
+          send(data) {
+            if (data instanceof Uint8Array) {
+              sentSpectatorFrames.push(data);
+            }
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    specWired.attachClient(specClient);
+
+    await specClient.connect(CLIENT_TEST_FIXTURES.roomId, { spectator: true });
+    specSocketBox.current?.onMessage(
+      encodeServerRewindProposalFrame({
+        proposerSlot: 1,
+        votesRequired: 2,
+        votedMask: 0b01,
+        pause: true,
+        branchId: 0,
+        targetTick: 2,
+      }),
+    );
+    specSocketBox.current?.onMessage(
+      encodeServerSafeSpotFrame({
+        disconnectedSlot: 2,
+        safeSpotId: 3,
+        branchId: 0,
+        tick: 4,
+      }),
+    );
+
+    expect(specClient.sendTileAction('place', 10, 10, BUILDING_WALL)).toBe(false);
+    expect(
+      specClient.sendCommands([createPlaceBuildingCmd(0, 0, 1, 10, 10, BUILDING_WALL)]),
+    ).toBe(false);
+    expect(specClient.sendPause(true)).toBe(false);
+    expect(specClient.sendContinueSandbox()).toBe(false);
+    expect(specClient.requestRewind(2, true, 'manual')).toBe(false);
+    expect(specClient.approvePendingRewind()).toBe(false);
+    expect(specClient.cancelOrDeclineRewind()).toBe(false);
+    expect(specClient.dismissSafeSpot(3)).toBe(false);
+    expect(
+      specClient.sendHostReset({
+        presetId: PRESET_LARGE,
+        mapLayoutId: MAP_LAYOUT_OPEN,
+        paused: true,
+        seed: 123,
+      }),
+    ).toBe(false);
+    expect(specClient.sendCursorHover(12, 14, 'inspect', 0)).toBe(false);
+    expect(sentSpectatorFrames.length).toBe(0);
+
+    specClient.dispose();
+    specWired.host.dispose();
+
+    // Guest client: cursor throttling, paused blueprint promotion + placement flash, and roomReset branch sync on real WorkerHost
+    const guestSent: Uint8Array[] = [];
+    const flashesSeen: PlacementFlashEvent[] = [];
+    const guestSocketBox: { current: RoomSocketHandlers | null } = { current: null };
+    const guestWired = createWiredClientHost();
+
+    const guestClient = new RoomClient(guestWired.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 2,
+      cursorThrottleMs: 60,
+      autoUploadSnapshots: false,
+      onPlacementFlashes: (flashes) => {
+        flashesSeen.push(...flashes);
+      },
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          const resp: JoinRoomResponse = {
+            roomId: CLIENT_TEST_FIXTURES.roomId,
+            slot: 2,
+            playerUid: 'uid-guest',
+            sessionToken: CLIENT_TEST_FIXTURES.sessionToken,
+            role: 'guest',
+            simVersion: SIM_VERSION,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 0,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        const pausedCatchup = encodeCatchupBundle({
+          simVersion: SIM_VERSION,
+          seed: CLIENT_TEST_FIXTURES.seed,
+          config,
+          branchId: 0,
+          currentTick: 0,
+          paused: true,
+          pausedBySlot: 1,
+          matchStatus: MATCH_STATUS_ACTIVE,
+          snapshot: null,
+          tickCommands: [],
+          safeSpots: [],
+        });
+        return new Response(new Uint8Array(pausedCatchup), { status: 200 });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        guestSocketBox.current = handlers;
+        handlers.onOpen();
+        return {
+          send(data) {
+            if (data instanceof Uint8Array) {
+              guestSent.push(data);
+            }
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    guestWired.attachClient(guestClient);
+    await guestClient.connect(CLIENT_TEST_FIXTURES.roomId);
+
+    // Guest cannot sendHostReset
+    expect(
+      guestClient.sendHostReset({
+        presetId: PRESET_LARGE,
+        mapLayoutId: MAP_LAYOUT_OPEN,
+        paused: true,
+        seed: 555,
+      }),
+    ).toBe(false);
+
+    // Cursor throttle: leading frame sent immediately, duplicate tile skipped, burst coalesced to trailing tile
+    expect(guestClient.sendCursorHover(10, 10, 'place', BUILDING_WALL)).toBe(true);
+    expect(guestClient.sendCursorHover(10, 10, 'place', BUILDING_WALL)).toBe(false);
+    expect(guestClient.sendCursorHover(11, 10, 'place', BUILDING_WALL)).toBe(true);
+    expect(guestClient.sendCursorHover(12, 10, 'place', BUILDING_WALL)).toBe(true);
+    expect(guestSent.filter((f) => f[0] === 0x0a).length).toBe(1);
+    await new Promise((r) => setTimeout(r, 85));
+    const cursorFrames = guestSent
+      .filter((f) => f[0] === 0x0a)
+      .map((f) => decodeClientWsFrame(f));
+    expect(cursorFrames.length).toBe(2);
+    expect(cursorFrames[1]).toMatchObject({ type: 'cursor', tileX: 12, tileY: 10 });
+
+    // Player directory + paused pendingCommands -> unpause -> 2-tick jitter drain -> flash emitted & blueprint cleared
+    guestSocketBox.current?.onMessage(
+      encodeServerPlayerDirectoryFrame({
+        branchId: 0,
+        playerCount: 3,
+        spectatorCount: 0,
+        players: [
+          { slot: 1, role: 'host', displayName: 'Atlas', connected: true },
+          { slot: 2, role: 'guest', displayName: 'Nova', connected: true },
+        ],
+      }),
+    );
+    const cmd1 = createPlaceBuildingCmd(1, 0, 1, 40, 34, BUILDING_PYLON);
+    guestSocketBox.current?.onMessage(
+      encodeServerPendingCommandsFrame(
+        { branchId: 0, tick: 1, commands: [cmd1] },
+        config,
+      ),
+    );
+    expect(guestClient.getPendingBlueprints()).toHaveLength(1);
+    expect(guestClient.getPendingBlueprints()[0]).toMatchObject({
+      playerId: 1,
+      plannerName: 'Atlas',
+      paused: true,
+    });
+
+    guestSocketBox.current?.onMessage(
+      encodeServerPauseStateFrame({
+        paused: false,
+        matchStatus: MATCH_STATUS_ACTIVE,
+        actorSlot: 1,
+        branchId: 0,
+        currentTick: 0,
+      }),
+    );
+    // Blueprint stays visible (promoted to paused=false) until tick 1 actually drains through the 2-tick jitter buffer
+    expect(guestClient.getPendingBlueprints()).toHaveLength(1);
+    expect(guestClient.getPendingBlueprints()[0]?.paused).toBe(false);
+
+    guestSocketBox.current?.onMessage(encodeServerTickFrame(0, 1, [cmd1], config).frame);
+    guestSocketBox.current?.onMessage(encodeServerTickFrame(0, 2, [], config).frame);
+    await new Promise((r) => setTimeout(r, 140));
+    expect(guestWired.host.getTelemetry()?.tick).toBe(2);
+    expect(guestClient.getPendingBlueprints()).toHaveLength(0);
+    expect(flashesSeen).toEqual([
+      {
+        tileX: 40,
+        tileY: 34,
+        playerId: 1,
+        buildingId: BUILDING_PYLON,
+      },
+    ]);
+
+    // WS_S2C_ROOM_RESET with branchId=4 on real WorkerHost must sync Timeline to branchId=4 so post-reset tick 1 steps cleanly!
+    const resetConfig = createCompetitiveConfig(
+      { ...STANDARD_CONFIG, mapLayoutId: MAP_LAYOUT_OPEN },
+      3,
+    );
+    guestSocketBox.current?.onMessage(
+      encodeServerRoomResetFrame({
+        actorSlot: 1,
+        paused: false,
+        seed: 54321,
+        branchId: 4,
+        config: resetConfig,
+      }),
+    );
+    expect(guestWired.host.getTelemetry()?.branchId).toBe(4);
+    expect(guestWired.host.getTelemetry()?.tick).toBe(0);
+
+    guestSocketBox.current?.onMessage(encodeServerTickFrame(4, 1, [], resetConfig).frame);
+    guestSocketBox.current?.onMessage(encodeServerTickFrame(4, 2, [], resetConfig).frame);
+    await new Promise((r) => setTimeout(r, 140));
+    expect(guestWired.host.getTelemetry()?.branchId).toBe(4);
+    expect(guestWired.host.getTelemetry()?.tick).toBe(2);
+
+    guestClient.dispose();
+    guestWired.host.dispose();
+  });
+
+  it('isolates spectator token storage from player seats and ignores stale buffered WS_S2C_WELCOME frames after /catchup branch advances', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 3);
+    const tokenStore = new Map<string, string>();
+    const joinPayloads: Array<{ spectator?: unknown; sessionToken?: unknown }> = [];
+
+    const wired = createWiredClientHost();
+    const catchupBranch1 = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed: CLIENT_TEST_FIXTURES.seed,
+      config,
+      branchId: 1,
+      currentTick: 0,
+      paused: true,
+      pausedBySlot: 1,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+
+    let joinSeq = 0;
+    const client = new RoomClient(wired.host, {
+      baseOrigin: 'http://relay.local',
+      readStoredToken: (id) => tokenStore.get(id) ?? null,
+      writeStoredToken: (id, tok) => {
+        tokenStore.set(id, tok);
+      },
+      createTabChannel: () => null,
+      fetchFn: async (url, init) => {
+        if (url.endsWith('/join')) {
+          const parsed: unknown = JSON.parse(String(init?.body ?? '{}'));
+          const bodyObj =
+            typeof parsed === 'object' && parsed !== null
+              ? {
+                  spectator: 'spectator' in parsed ? parsed.spectator : undefined,
+                  sessionToken: 'sessionToken' in parsed ? parsed.sessionToken : undefined,
+                }
+              : {};
+          joinPayloads.push(bodyObj);
+          joinSeq++;
+          const isSpec = bodyObj.spectator === true;
+          const resp: JoinRoomResponse = {
+            roomId: CLIENT_TEST_FIXTURES.roomId,
+            slot: isSpec ? 0 : 1,
+            playerUid: isSpec ? 'uid-spec-isolated' : 'uid-host-isolated',
+            sessionToken: isSpec ? 'bb'.repeat(32) : 'aa'.repeat(32),
+            role: isSpec ? 'spectator' : 'host',
+            simVersion: SIM_VERSION,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 50,
+            paused: false,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          };
+          return Response.json(resp);
+        }
+        return new Response(new Uint8Array(catchupBranch1), { status: 200 });
+      },
+      openSocketFn: (_wsUrl, _protocols, handlers) => {
+        handlers.onOpen();
+        // Server accepts WS on branch 0 tick 50 unpaused BEFORE /catchup observes branch 1 tick 0 paused
+        handlers.onMessage(
+          encodeServerWelcomeFrame({
+            slot: joinSeq === 1 ? 0 : 1,
+            role: joinSeq === 1 ? 'spectator' : 'host',
+            paused: false,
+            matchStatus: MATCH_STATUS_ACTIVE,
+            connectedMask: 0b01,
+            uploaderSlot: 1,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            branchId: 0,
+            currentTick: 50,
+            config,
+          }),
+        );
+        return {
+          send() {
+            // no-op
+          },
+          close() {
+            // no-op
+          },
+        };
+      },
+    });
+    wired.attachClient(client);
+
+    // 1. Spectating must not write spectator token into player storage AND must not let stale WELCOME(b=0,t=50,paused=false) overwrite /catchup(b=1,t=0,paused=true)
+    const specState = await client.connect(CLIENT_TEST_FIXTURES.roomId, { spectator: true });
+    expect(specState.role).toBe('spectator');
+    expect(tokenStore.has(CLIENT_TEST_FIXTURES.roomId)).toBe(false);
+    expect(specState.branchId).toBe(1);
+    expect(specState.serverTick).toBe(0);
+    expect(specState.paused).toBe(true);
+    expect(specState.pausedBySlot).toBe(1);
+    expect(wired.host.getTelemetry()?.paused).toBe(true);
+
+    // 2. Player join stores player token; subsequent spectator join must NOT send player token or overwrite it
+    client.disconnect();
+    const hostState = await client.connect(CLIENT_TEST_FIXTURES.roomId);
+    expect(hostState.role).toBe('host');
+    expect(tokenStore.get(CLIENT_TEST_FIXTURES.roomId)).toBe('aa'.repeat(32));
+
+    client.disconnect();
+    await client.connect(CLIENT_TEST_FIXTURES.roomId, { spectator: true });
+    expect(joinPayloads[2]?.['sessionToken']).toBeUndefined();
+    expect(tokenStore.get(CLIENT_TEST_FIXTURES.roomId)).toBe('aa'.repeat(32));
 
     client.dispose();
     wired.host.dispose();
