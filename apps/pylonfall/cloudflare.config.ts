@@ -69,7 +69,7 @@ export default defineConfig({
         name: 'pylonfall-sim-archive',
       }),
       ENABLE_LEADERBOARDS: bindings.json<boolean>(false),
-      DAILY_BILLED_REQUEST_CAP: bindings.json<number>(80000),
+      DAILY_BILLED_REQUEST_CAP: bindings.json<number>(40000),
       DAILY_ROOMS_PER_IP_CAP: bindings.json<number>(20),
     },
   },

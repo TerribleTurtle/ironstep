@@ -134,13 +134,14 @@ describe('Cloudflare edge rate limits & QuotaDO circuit breaker', () => {
   });
 
   it('enforces per-IP daily new-room cap (20/day) with 0 RoomDO tables on reject, blocks fake sessionToken bypass, and allows existing room joins/reconnects & other IPs', async () => {
+    const ipDailyCap = env.DAILY_ROOMS_PER_IP_CAP ?? DEFAULT_DAILY_ROOMS_PER_IP_CAP;
     const cappedIp = '203.0.113.20';
     const otherIp = '203.0.113.21';
     const cappedIpHash = await hashClientIp(cappedIp);
     const quotaStub = env.QUOTA_DO.getByName('global');
 
-    // Seed 19 prior room creations for cappedIp today
-    for (let i = 0; i < DEFAULT_DAILY_ROOMS_PER_IP_CAP - 1; i++) {
+    // Seed ipDailyCap - 1 prior room creations for cappedIp today
+    for (let i = 0; i < ipDailyCap - 1; i++) {
       await quotaStub.recordRoomCreated(cappedIpHash);
     }
 
@@ -198,7 +199,10 @@ describe('Cloudflare edge rate limits & QuotaDO circuit breaker', () => {
     expect(await runDurableObjectAlarm(quotaStub)).toBe(false);
   });
 
-  it('trips global daily circuit breaker (503) at 80k billed requests while keeping active rooms & reconnects alive, and resets cleanly on UTC day rollover', async () => {
+  it('trips global daily circuit breaker (503) at configured daily billed cap (40k) while keeping active rooms & reconnects alive, and resets cleanly on UTC day rollover', async () => {
+    const dailyBilledCap =
+      env.DAILY_BILLED_REQUEST_CAP ?? DEFAULT_DAILY_BILLED_REQUEST_CAP;
+    expect(dailyBilledCap).toBe(40_000);
     const hostIp = '203.0.113.30';
     const newPlayerIp = '203.0.113.31';
     const quotaStub = env.QUOTA_DO.getByName('global');
@@ -210,16 +214,14 @@ describe('Cloudflare edge rate limits & QuotaDO circuit breaker', () => {
     expect(existingRes.status).toBe(200);
     const existingJson = parseJoinRoomResponse(await existingRes.json());
 
-    // Simulate WS traffic pushing billed requests to the daily cap (20:1 WS ratio)
-    const wsNeeded =
-      DEFAULT_DAILY_BILLED_REQUEST_CAP * WS_MESSAGES_PER_BILLED_REQUEST;
+    // Simulate WS traffic pushing billed requests to the configured daily cap (20:1 WS ratio)
+    const wsNeeded = dailyBilledCap * WS_MESSAGES_PER_BILLED_REQUEST;
     await quotaStub.recordRoomUsage(wsNeeded);
 
     const summary = await quotaStub.getQuotaSummary();
     expect(summary.globalBudgetExhausted).toBe(true);
-    expect(summary.billedRequests).toBeGreaterThanOrEqual(
-      DEFAULT_DAILY_BILLED_REQUEST_CAP,
-    );
+    expect(summary.dailyBilledCap).toBe(dailyBilledCap);
+    expect(summary.billedRequests).toBeGreaterThanOrEqual(dailyBilledCap);
     expect(summary.billedRequests).toBe(
       computeDailyBilledRequests(summary.directRequests, summary.wsMessages),
     );
@@ -301,11 +303,12 @@ describe('Cloudflare edge rate limits & QuotaDO circuit breaker', () => {
       await hashClientIp('2001:db8:85a3:1::9999'),
     );
 
+    const ipDailyCap = env.DAILY_ROOMS_PER_IP_CAP ?? DEFAULT_DAILY_ROOMS_PER_IP_CAP;
     const quotaStub = env.QUOTA_DO.getByName('global');
     const burstIpHash = await hashClientIp('2001:db8:85a3:42::1');
 
     // Leave strictly 2 slots remaining in today's per-IP cap
-    for (let i = 0; i < DEFAULT_DAILY_ROOMS_PER_IP_CAP - 2; i++) {
+    for (let i = 0; i < ipDailyCap - 2; i++) {
       await quotaStub.recordRoomCreated(burstIpHash);
     }
 

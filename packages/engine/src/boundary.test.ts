@@ -20,6 +20,7 @@ import {
 import { SIM_TICK_HZ, SIM_TICK_MS } from '../../../apps/pylonfall/src/game/sim/config.ts';
 import { UNIT_TEST_INCLUDE_GLOBS } from '../../../vitest.unit.config.ts';
 import { WORKERS_TEST_INCLUDE_GLOBS } from '../../../vitest.workers.config.ts';
+import { NULLSWARM_WORKERS_TEST_INCLUDE_GLOBS } from '../../../apps/nullswarm/vitest.workers.config.ts';
 
 const ENGINE_PKG = '@terribleturtles/ironstep';
 const SOURCE_CONDITION = '@terribleturtles/source';
@@ -547,7 +548,11 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
       '**/.*/**',
     ];
 
-    for (const pattern of [...UNIT_TEST_INCLUDE_GLOBS, ...WORKERS_TEST_INCLUDE_GLOBS]) {
+    for (const pattern of [
+      ...UNIT_TEST_INCLUDE_GLOBS,
+      ...WORKERS_TEST_INCLUDE_GLOBS,
+      ...NULLSWARM_WORKERS_TEST_INCLUDE_GLOBS,
+    ]) {
       const matches = globSync(pattern, { cwd: REPO_ROOT, exclude: globExclude });
       expect(
         matches.length,

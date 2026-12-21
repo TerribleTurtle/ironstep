@@ -19,13 +19,13 @@
     "preview": "npm run preview -w apps/pylonfall",
     "deploy": "npm run deploy -w apps/pylonfall",
     "deploy:dry-run": "npm run deploy:dry-run -w apps/pylonfall",
-    "typecheck:only": "npm run typecheck -w packages/engine && npm run typecheck:only -w apps/pylonfall",
+    "typecheck:only": "npm run typecheck -w packages/engine && npm run typecheck:only -w apps/pylonfall && npm run typecheck:only -w apps/nullswarm",
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "lint": "eslint .",
     "test:only": "vitest run",
     "test": "npm run build:engine && npm run test:only",
     "test:browser": "npm run test:browser -w apps/pylonfall",
-    "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run test:only && npm run build:vite -w apps/pylonfall"
+    "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run test:only && npm run build:vite -w apps/pylonfall && npm run build:vite -w apps/nullswarm"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.2.0",

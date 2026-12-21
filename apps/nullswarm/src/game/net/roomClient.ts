@@ -1,0 +1,238 @@
+import { LockstepClient } from '@terribleturtles/ironstep/net';
+import type {
+  ClientDiagnosticBugBundle as EngineClientDiagnosticBugBundle,
+  CreateTabChannelFn,
+  ExportedLockstepReplay,
+  LockstepClientAdapter,
+  LockstepClientState,
+  LockstepSimExportView,
+  LockstepSimHost,
+  LockstepSimTelemetryView,
+  OpenRoomSocketFn,
+  RoomConnectionPhase,
+  RoomFetchFn,
+  RoomSocketConnection,
+  RoomSocketHandlers,
+  TabBroadcastChannel,
+} from '@terribleturtles/ironstep/net';
+import type { StateDigest } from '@terribleturtles/ironstep/sim';
+import { NSWM_REPLAY_CODEC } from '../sim/codec.ts';
+import {
+  MATCH_STATUS_ACTIVE,
+  SIM_TICK_HZ,
+  SIM_VERSION,
+  createDefaultNullSwarmConfig,
+  createInputDeltaCmd,
+} from '../sim/config.ts';
+import type {
+  MatchStatus,
+  NullSwarmCommand,
+  NullSwarmConfig,
+  NullSwarmDigestSlotLabel,
+} from '../sim/config.ts';
+import { exportNswmReplayFromState } from '../sim/replay.ts';
+import { NULLSWARM_PROTOCOL_CODEC } from './protocol.ts';
+import type { JoinRoomRequest, RewindProposalReason } from './protocol.ts';
+
+export const TAB_SESSION_CHANNEL_NAME = 'nullswarm.room.session.v1' as const;
+export const TAB_SESSION_MESSAGE_PREFIX = 'ns_tab_' as const;
+
+export type {
+  CreateTabChannelFn,
+  OpenRoomSocketFn,
+  RoomConnectionPhase,
+  RoomFetchFn,
+  RoomSocketConnection,
+  RoomSocketHandlers,
+  TabBroadcastChannel,
+};
+
+export type NullSwarmSimTelemetryView = LockstepSimTelemetryView;
+export type NullSwarmSimExportView = LockstepSimExportView<NullSwarmCommand>;
+export type NullSwarmSimHost = LockstepSimHost<NullSwarmConfig, NullSwarmCommand>;
+export type NullSwarmRoomState = LockstepClientState<
+  NullSwarmConfig,
+  NullSwarmDigestSlotLabel,
+  MatchStatus
+>;
+export type ClientDiagnosticBugBundle =
+  EngineClientDiagnosticBugBundle<NullSwarmDigestSlotLabel>;
+export type ExportedRoomNswmReplay = ExportedLockstepReplay;
+
+export interface NullSwarmRoomClientOptions {
+  readonly baseOrigin?: string;
+  readonly fetchFn?: RoomFetchFn;
+  readonly openSocketFn?: OpenRoomSocketFn;
+  readonly jitterBufferTicks?: number;
+  readonly tickHz?: number;
+  readonly heartbeatIntervalTicks?: number;
+  readonly snapshotUploadIntervalTicks?: number;
+  readonly autoUploadSnapshots?: boolean;
+  readonly readStoredToken?: (roomId: string) => string | null;
+  readonly writeStoredToken?: (roomId: string, token: string) => void;
+  readonly createTabChannel?: CreateTabChannelFn;
+  readonly tabProbeTimeoutMs?: number;
+  readonly onStateChange?: (state: NullSwarmRoomState) => void;
+  readonly onSessionConfig?: (seed: number, config: NullSwarmConfig) => void;
+  readonly onError?: (message: string) => void;
+}
+
+const NULLSWARM_CLIENT_ADAPTER: LockstepClientAdapter<
+  NullSwarmConfig,
+  NullSwarmCommand,
+  NullSwarmDigestSlotLabel,
+  MatchStatus
+> = {
+  protocol: NULLSWARM_PROTOCOL_CODEC,
+  activeMatchStatus: MATCH_STATUS_ACTIVE,
+  clientName: 'NullSwarmRoomClient',
+  simVersion: SIM_VERSION,
+  defaultTickHz: SIM_TICK_HZ,
+  tabChannelName: TAB_SESSION_CHANNEL_NAME,
+  tabMessagePrefix: TAB_SESSION_MESSAGE_PREFIX,
+  replayCodec: NSWM_REPLAY_CODEC,
+  createDefaultConfig: () => createDefaultNullSwarmConfig({ playerCount: 2 }),
+  exportReplayFromLocalState: (exported) => exportNswmReplayFromState(exported),
+};
+
+/**
+ * Null Swarm multiplayer room facade binding `@terribleturtles/ironstep/net` `LockstepClient`
+ * to Null Swarm's `30 Hz` `1 B` input-delta codec, Safe-Spots, and `.nswm` replay exports.
+ */
+export class NullSwarmRoomClient {
+  private readonly client: LockstepClient<
+    NullSwarmConfig,
+    NullSwarmCommand,
+    JoinRoomRequest,
+    NullSwarmDigestSlotLabel,
+    MatchStatus
+  >;
+
+  public constructor(
+    host: NullSwarmSimHost,
+    options: NullSwarmRoomClientOptions = {},
+  ) {
+    this.client = new LockstepClient(host, NULLSWARM_CLIENT_ADAPTER, {
+      ...(options.baseOrigin !== undefined ? { baseOrigin: options.baseOrigin } : {}),
+      ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+      ...(options.openSocketFn !== undefined
+        ? { openSocketFn: options.openSocketFn }
+        : {}),
+      ...(options.jitterBufferTicks !== undefined
+        ? { jitterBufferTicks: options.jitterBufferTicks }
+        : {}),
+      ...(options.tickHz !== undefined ? { tickHz: options.tickHz } : {}),
+      ...(options.heartbeatIntervalTicks !== undefined
+        ? { heartbeatIntervalTicks: options.heartbeatIntervalTicks }
+        : {}),
+      ...(options.snapshotUploadIntervalTicks !== undefined
+        ? { snapshotUploadIntervalTicks: options.snapshotUploadIntervalTicks }
+        : {}),
+      ...(options.autoUploadSnapshots !== undefined
+        ? { autoUploadSnapshots: options.autoUploadSnapshots }
+        : {}),
+      ...(options.readStoredToken !== undefined
+        ? { readStoredToken: options.readStoredToken }
+        : {}),
+      ...(options.writeStoredToken !== undefined
+        ? { writeStoredToken: options.writeStoredToken }
+        : {}),
+      ...(options.createTabChannel !== undefined
+        ? { createTabChannel: options.createTabChannel }
+        : {}),
+      ...(options.tabProbeTimeoutMs !== undefined
+        ? { tabProbeTimeoutMs: options.tabProbeTimeoutMs }
+        : {}),
+      ...(options.onStateChange !== undefined
+        ? { onStateChange: options.onStateChange }
+        : {}),
+      ...(options.onSessionConfig !== undefined
+        ? { onSessionConfig: options.onSessionConfig }
+        : {}),
+      ...(options.onError !== undefined ? { onError: options.onError } : {}),
+    });
+  }
+
+  public isConnected(): boolean {
+    return this.client.isConnected();
+  }
+
+  public isActiveOrConnecting(): boolean {
+    return this.client.isActiveOrConnecting();
+  }
+
+  public getState(): NullSwarmRoomState {
+    return this.client.getState();
+  }
+
+  public async connect(
+    roomId: string,
+    request: JoinRoomRequest = {},
+  ): Promise<NullSwarmRoomState> {
+    return this.client.connect(roomId, request);
+  }
+
+  public disconnect(): void {
+    this.client.disconnect();
+  }
+
+  public dispose(): void {
+    this.client.dispose();
+  }
+
+  public notifySimFrame(
+    sessionId: number,
+    tick: number,
+    branchId: number,
+    hashes: StateDigest,
+    matchStatus: MatchStatus,
+  ): void {
+    this.client.notifySimFrame(sessionId, tick, branchId, hashes, matchStatus);
+  }
+
+  public sendInputByte(inputByte: number): boolean {
+    if (!this.client.hasActivePlayerSocket()) {
+      return false;
+    }
+    const slot = this.client.getSlot();
+    return this.client.sendCommands([
+      createInputDeltaCmd(0, 0, slot, inputByte & 0xff),
+    ]);
+  }
+
+  public sendPause(paused: boolean): boolean {
+    return this.client.sendPause(paused);
+  }
+
+  public requestRewind(
+    targetTick: number,
+    pause?: boolean,
+    reason?: RewindProposalReason,
+  ): boolean {
+    return this.client.requestRewind(targetTick, pause, reason);
+  }
+
+  public approvePendingRewind(): boolean {
+    return this.client.approvePendingRewind();
+  }
+
+  public cancelOrDeclineRewind(): boolean {
+    return this.client.cancelOrDeclineRewind();
+  }
+
+  public dismissSafeSpot(safeSpotId: number): boolean {
+    return this.client.dismissSafeSpot(safeSpotId);
+  }
+
+  public async uploadSnapshotNow(): Promise<boolean> {
+    return this.client.uploadSnapshotNow();
+  }
+
+  public async exportFullReplay(): Promise<ExportedRoomNswmReplay> {
+    return this.client.exportFullReplay();
+  }
+
+  public async exportDesyncBugBundle(): Promise<ClientDiagnosticBugBundle> {
+    return this.client.exportDesyncBugBundle();
+  }
+}
