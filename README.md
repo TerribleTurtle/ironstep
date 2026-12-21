@@ -8,19 +8,22 @@ Engine-first TypeScript workspace monorepo housing **[`@terribleturtles/ironstep
 packages/
 └── engine/           # @terribleturtles/ironstep (MIT, "files": ["dist"], zero root barrel)
     └── src/
-        ├── sim/        # Pure deterministic Q10 math, PRNG, 24 B StateDigest, 20–60 Hz BaseSimConfig,
-        │               # floor-pinned Timeline, and headless ReplayCodec
+        ├── sim/        # Pure deterministic Q10 math, PRNG + deriveSeed, 24 B StateDigest, 20–60 Hz BaseSimConfig,
+        │               # generational u32 entityHandle, 1 B InputDeltaTracker, floor-pinned Timeline & ReplayCodec
         ├── spatial/    # Optional deterministic octile FlowField & 0-GC SpatialGrid (/sim only)
         ├── protocol/   # Headless binary WS & Catchup v3 framing (u16 configByteLength, custom opcodes)
         ├── runtime/    # Web Worker host/runtime & 3-buffer Transferable render bridge (/sim only)
         ├── net/        # Browser LockstepClient, browserSocket, TabTokenLease, TickJitterBuffer
-        └── cloudflare/ # Hibernating SQLite LockstepRoomDO (GameLockstepAdapter) & QuotaDO (0 setAlarm())
+        └── cloudflare/ # Hibernating SQLite LockstepRoomDO (GameLockstepAdapter), QuotaDO (0 setAlarm())
+                        # & reusable /api/rooms/* edge router + security guards (roomEdgeRouter, 0 ambient Env)
+scripts/
+└── browser/          # Shared zero-dep Chrome CDP & PNG pixel-sampling harness (parameterized per app)
 apps/
 └── pylonfall/        # Co-op Swarm Defense game consuming @terribleturtles/ironstep/* by package name
     ├── cloudflare.config.ts # cf 1.0 Worker + SQLite RoomDO, LeaderboardDO, QuotaDO & R2 sim archive
     ├── vite.config.ts       # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
-    ├── scripts/             # Headless sim/v<semver>.js archive builder & real-Chrome CDP verification gate
-    ├── server/              # Pylon Fall Worker router, GameLockstepAdapter, LeaderboardDO & R2 archive host
+    ├── scripts/             # Headless sim/v<semver>.js archive builder & app CDP browser verification wrapper
+    ├── server/              # Pylon Fall Worker router (delegating /api/rooms/*), GameLockstepAdapter, LeaderboardDO & R2 host
     └── src/                 # Pure SwarmSim, PixiJS v8 WebGPU/WebGL2 renderer, procedural Web Audio & HUD
 ```
 

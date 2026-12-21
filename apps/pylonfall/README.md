@@ -60,10 +60,10 @@ scripts/
 ├── build-sim-archive.mjs # Standalone single-chunk headless sim/v<semver>.js ES bundle builder + write-once
 │                         # cf r2 objects freeze & SHA-256 verification bridge (createRequire cf resolution)
 ├── verify-browser.mjs    # Thin CLI entrypoint for zero-dep CDP real-Chrome pixel-truth, audio, a11y & heap checks
-└── browser/              # Shared CDP harness (createRequire vite resolution) & 4 scenario modules
+└── browser/              # App wrapper over root scripts/browser/{cdpHarness,pngPixels}.mjs + theme predicates & 4 scenarios
 server/
-├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/rooms/:roomId/*, parked
-│                     # /api/{challenges,leaderboards}/* behind ENABLE_LEADERBOARDS, /api/* 404 seal)
+├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/{challenges,leaderboards}/* behind
+│                     # ENABLE_LEADERBOARDS, delegating /api/rooms/* + edge headers/404 seal to /cloudflare roomEdgeRouter)
 ├── leaderboardDO.ts  # Per-challenge SQLite Durable Object competitive verifier & leaderboard rankings
 ├── quotaDO.ts        # Pylon Fall QuotaDO<Env> binding over @terribleturtles/ironstep/cloudflare
 ├── roomDO.ts         # Pylon Fall RoomDO + createPylonLockstepAdapter() over @terribleturtles/ironstep/cloudflare
