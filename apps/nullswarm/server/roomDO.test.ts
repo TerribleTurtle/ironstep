@@ -8,6 +8,7 @@ import {
   hasRoomMetaTable,
   hashClientIp,
 } from '@terribleturtles/ironstep/cloudflare';
+import { hexToBytes } from '@terribleturtles/ironstep/protocol';
 import {
   NULLSWARM_PROTOCOL_CODEC,
   WS_KEEPALIVE_PING,
@@ -21,6 +22,10 @@ import {
   MATCH_STATUS_ACTIVE,
   SIM_TICK_HZ,
   SIM_VERSION,
+  STAGE_LAYOUT_CORRIDOR_H,
+  STAGE_LAYOUT_CORRIDOR_V,
+  STAGE_LAYOUT_OPEN_FIELD,
+  STAGE_LAYOUT_RANDOM,
   createInputDeltaCmd,
 } from '../src/game/sim/config.ts';
 import { createNullSwarmSim } from '../src/game/sim/nullSwarmSim.ts';
@@ -227,6 +232,118 @@ describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () 
     expect(bundle.safeSpots.length).toBeGreaterThanOrEqual(1);
 
     ws1.close(1000, 'done');
+  });
+
+  it('creates rooms with host-chosen stageLayout (Vertical Shaft, Open Field, Random) and syncs guests', async () => {
+    const cases = [
+      {
+        roomId: 'ns-stage-shaft',
+        hostStage: STAGE_LAYOUT_CORRIDOR_V,
+        guestRequestedStage: STAGE_LAYOUT_CORRIDOR_H,
+      },
+      {
+        roomId: 'ns-stage-field',
+        hostStage: STAGE_LAYOUT_OPEN_FIELD,
+        guestRequestedStage: STAGE_LAYOUT_CORRIDOR_V,
+      },
+      {
+        roomId: 'ns-stage-random',
+        hostStage: STAGE_LAYOUT_RANDOM,
+        guestRequestedStage: STAGE_LAYOUT_OPEN_FIELD,
+      },
+    ] as const;
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i];
+      if (c === undefined) continue;
+      const hostIp = `203.0.113.${60 + i * 2}`;
+      const guestIp = `203.0.113.${61 + i * 2}`;
+
+      const hostJoin = await postJoin(c.roomId, hostIp, {
+        playerCount: 2,
+        stageLayout: c.hostStage,
+      });
+      expect(hostJoin.status).toBe(200);
+      const hostRes = parseJoinRoomResponse(await hostJoin.json());
+      const hostConfig = NULLSWARM_PROTOCOL_CODEC.decodeConfig(
+        hexToBytes(hostRes.configHex),
+      );
+      expect(hostConfig.stageLayout).toBe(c.hostStage);
+
+      // Guest joins existing room (even with a different stageLayout in payload) and inherits host config
+      const guestJoin = await postJoin(c.roomId, guestIp, {
+        stageLayout: c.guestRequestedStage,
+      });
+      expect(guestJoin.status).toBe(200);
+      const guestRes = parseJoinRoomResponse(await guestJoin.json());
+      expect(guestRes.slot).toBe(2);
+      const guestConfig = NULLSWARM_PROTOCOL_CODEC.decodeConfig(
+        hexToBytes(guestRes.configHex),
+      );
+      expect(guestConfig.stageLayout).toBe(c.hostStage);
+      expect(guestRes.configHex).toBe(hostRes.configHex);
+
+      // Verify WebSocket welcome frame delivers the same stageLayout to Guest
+      const guestFrames: ReturnType<
+        typeof NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame
+      >[] = [];
+      const guestWs = await openRoomSocket(
+        c.roomId,
+        guestRes.sessionToken,
+        guestIp,
+        (evt) => {
+          const bin = coerceBinaryPayload(evt.data);
+          if (bin !== null) {
+            guestFrames.push(NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame(bin));
+          }
+        },
+      );
+      await waitUntil(
+        () => guestFrames.some((f) => f.type === 'welcome'),
+        `guest welcome for ${c.roomId}`,
+      );
+      const welcome = guestFrames.find((f) => f.type === 'welcome');
+      expect(welcome).toBeDefined();
+      if (welcome !== undefined && welcome.type === 'welcome') {
+        expect(welcome.config.stageLayout).toBe(c.hostStage);
+      }
+      guestWs.close(1000, 'done');
+    }
+
+    // Omitting stageLayout defaults to Horizontal Corridor
+    const defaultJoin = await postJoin('ns-stage-default', '203.0.113.70', {
+      playerCount: 2,
+    });
+    expect(defaultJoin.status).toBe(200);
+    const defaultRes = parseJoinRoomResponse(await defaultJoin.json());
+    const defaultCfg = NULLSWARM_PROTOCOL_CODEC.decodeConfig(
+      hexToBytes(defaultRes.configHex),
+    );
+    expect(defaultCfg.stageLayout).toBe(STAGE_LAYOUT_CORRIDOR_H);
+  });
+
+  it('rejects invalid stageLayout (99, non-integer, string) with HTTP 400 and 0 RoomDO SQLite tables', async () => {
+    const invalidBodies: readonly Record<string, unknown>[] = [
+      { playerCount: 2, stageLayout: 99 },
+      { playerCount: 2, stageLayout: 1.5 },
+      { playerCount: 2, stageLayout: '2' },
+    ];
+
+    for (let i = 0; i < invalidBodies.length; i++) {
+      const roomId = `ns-bad-stage-${i}`;
+      const res = await postJoin(roomId, '203.0.113.80', invalidBodies[i]);
+      expect(res.status).toBe(400);
+      const payload: unknown = await res.json();
+      expect(payload).toMatchObject({
+        error: expect.stringContaining('stageLayout'),
+      });
+
+      const stub = env.ROOM_DO.getByName(roomId);
+      const hasTables = await runInDurableObject(stub, (_inst, state) =>
+        hasRoomMetaTable(state.storage.sql),
+      );
+      expect(hasTables).toBe(false);
+    }
   });
 
   it('enforces 40,000/day QuotaDO cap with 0 RoomDO SQLite tables on 503 reject and 0 setAlarm()', async () => {

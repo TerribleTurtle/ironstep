@@ -10,6 +10,7 @@ import {
   STAGE_LAYOUT_LABELS,
   WEAPON_COUNT,
   WEAPON_METADATA,
+  isValidStageLayout,
 } from '../game/sim/config.ts';
 import type {
   NullSwarmCrateRevealHud,
@@ -49,7 +50,11 @@ export interface NullSwarmHudCallbacks {
   readonly onRestartSolo: () => void;
   readonly onExportReplay: () => void;
   readonly onVerifyReplayBytes: (bytes: Uint8Array, filename: string) => void;
-  readonly onJoinRoom: (roomId: string, playerCount: number) => void;
+  readonly onJoinRoom: (
+    roomId: string,
+    playerCount: number,
+    stageLayout: StageLayoutId,
+  ) => void;
   readonly onLeaveRoom: () => void;
   readonly onRewindSafeSpot: (tick: number) => void;
   readonly onPickDraft: (choice: 1 | 2 | 3) => void;
@@ -205,6 +210,7 @@ export class NullSwarmHud {
   private readonly themeBtn: HTMLButtonElement;
   private readonly coopDetailsEl: HTMLDetailsElement;
   private readonly roomInputEl: HTMLInputElement;
+  private readonly coopStageSelectEl: HTMLSelectElement;
   private readonly roomInfoEl: HTMLSpanElement;
   private readonly safeSpotBtn: HTMLButtonElement;
 
@@ -792,6 +798,7 @@ export class NullSwarmHud {
 
     const roomInput = document.createElement('input');
     roomInput.id = 'ns-room-id';
+    roomInput.name = 'roomId';
     roomInput.className = 'ns-input';
     roomInput.type = 'text';
     roomInput.value = 'null-alpha-01';
@@ -805,6 +812,7 @@ export class NullSwarmHud {
 
     const playerSelect = document.createElement('select');
     playerSelect.id = 'ns-player-count';
+    playerSelect.name = 'playerCount';
     playerSelect.className = 'ns-select';
     for (const count of [2, 3, 4]) {
       const opt = document.createElement('option');
@@ -812,6 +820,23 @@ export class NullSwarmHud {
       opt.textContent = `${count}P`;
       playerSelect.appendChild(opt);
     }
+
+    const coopStageLabel = document.createElement('label');
+    coopStageLabel.htmlFor = 'ns-coop-stage';
+    coopStageLabel.textContent = 'Stage';
+
+    const coopStageSelect = document.createElement('select');
+    coopStageSelect.id = 'ns-coop-stage';
+    coopStageSelect.name = 'stageLayout';
+    coopStageSelect.className = 'ns-select';
+    for (const opt of STAGE_PICKER_OPTIONS) {
+      const optionEl = document.createElement('option');
+      optionEl.value = String(opt.id);
+      optionEl.textContent = STAGE_LAYOUT_LABELS[opt.id];
+      coopStageSelect.appendChild(optionEl);
+    }
+    coopStageSelect.value = String(this.selectedStageLayout);
+    this.coopStageSelectEl = coopStageSelect;
 
     const joinBtn = document.createElement('button');
     joinBtn.type = 'submit';
@@ -846,12 +871,17 @@ export class NullSwarmHud {
       evt.preventDefault();
       const id = roomInput.value.trim();
       const count = Number.parseInt(playerSelect.value, 10) || 2;
+      const parsedStage = Number.parseInt(coopStageSelect.value, 10);
+      const stageLayout: StageLayoutId = isValidStageLayout(parsedStage)
+        ? parsedStage
+        : this.selectedStageLayout;
       if (id.length > 0) {
+        this.selectStageOption(stageLayout);
         if (this.pauseDialogEl.open) {
           this.pauseDialogEl.returnValue = 'handoff';
           this.pauseDialogEl.close();
         }
-        callbacks.onJoinRoom(id, count);
+        callbacks.onJoinRoom(id, count, stageLayout);
       }
     });
 
@@ -860,6 +890,8 @@ export class NullSwarmHud {
       roomInput,
       playersLabel,
       playerSelect,
+      coopStageLabel,
+      coopStageSelect,
       joinBtn,
       leaveBtn,
       safeSpotBtn,
@@ -997,11 +1029,16 @@ export class NullSwarmHud {
 
   private selectStageOption(layoutId: StageLayoutId): void {
     this.selectedStageLayout = layoutId;
+    this.coopStageSelectEl.value = String(layoutId);
     for (const item of this.stageRadioButtons) {
       const checked = item.id === layoutId;
       item.btn.setAttribute('aria-checked', checked ? 'true' : 'false');
       item.btn.tabIndex = checked ? 0 : -1;
     }
+  }
+
+  public setSelectedStageLayout(layoutId: StageLayoutId): void {
+    this.selectStageOption(layoutId);
   }
 
   private readStageSeed(): number {
@@ -1463,7 +1500,7 @@ export class NullSwarmHud {
       roomState.phase === 'connected' &&
       roomState.roomId !== null
     ) {
-      this.roomInfoEl.textContent = `Room ${roomState.roomId} · P${roomState.slot} (${roomState.connectedPlayerCount}/${roomState.config.playerCount})`;
+      this.roomInfoEl.textContent = `Room ${roomState.roomId} · P${roomState.slot} (${roomState.connectedPlayerCount}/${roomState.config.playerCount}) · ${STAGE_LAYOUT_LABELS[roomState.config.stageLayout]}`;
       const latestSafeSpot =
         roomState.latestSafeSpots[roomState.latestSafeSpots.length - 1];
       if (latestSafeSpot !== undefined) {

@@ -469,7 +469,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
       exportCurrentReplay();
     },
     onVerifyReplayBytes: handleVerifyReplayBytes,
-    onJoinRoom: (roomId, playerCount) => {
+    onJoinRoom: (roomId, playerCount, stageLayout) => {
       sound.unlock();
       if (!isValidRoomId(roomId)) {
         hud.setStatusMessage('Invalid room ID (use 3-32 letters, numbers, - or _)');
@@ -487,13 +487,15 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.resetSession();
       hud.setStatusMessage(`Joining room ${roomId}...`);
       void roomClient
-        .connect(roomId, { playerCount })
+        .connect(roomId, { playerCount, stageLayout })
         .then((state) => {
           if (state.phase !== 'connected') {
             return;
           }
           renderer.setFocusSlot(state.slot);
-          hud.setStatusMessage(`Connected to ${roomId} as P${state.slot}`);
+          hud.setStatusMessage(
+            `Connected to ${roomId} as P${state.slot} (${STAGE_LAYOUT_LABELS[state.config.stageLayout]})`,
+          );
         })
         .catch((err: unknown) => {
           hud.setStatusMessage(
@@ -630,8 +632,10 @@ export function mountApp(mountEl: HTMLElement): () => void {
     readStoredToken,
     writeStoredToken,
     createTabChannel,
-    onSessionConfig: (seed) => {
+    onSessionConfig: (seed, config) => {
       currentSeed = seed >>> 0;
+      currentStageLayout = config.stageLayout;
+      hud.setSelectedStageLayout(config.stageLayout);
     },
     onStateChange: (state) => {
       latestRoomState = state;
@@ -672,6 +676,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
   ): void {
     currentSeed = seed >>> 0;
     currentStageLayout = stageLayout;
+    hud.setSelectedStageLayout(stageLayout);
     const cfg = createDefaultNullSwarmConfig({
       playerCount: 1,
       stageLayout,
