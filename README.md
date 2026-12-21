@@ -1,6 +1,6 @@
 # Ironstep — Deterministic Lockstep Engine & Showcase Monorepo
 
-Engine-first TypeScript workspace monorepo housing **[`@terribleturtles/ironstep`](packages/engine/README.md)** (a MIT-licensed, genre-agnostic deterministic-lockstep simulation and Cloudflare Durable Object multiplayer engine) and **[Pylon Fall](apps/pylonfall/README.md)** (its active co-op swarm-defense game and live proving ground at **https://pylonfall.terribleturtles.dev**).
+Engine-first TypeScript workspace monorepo housing **[`@terribleturtles/ironstep`](packages/engine/README.md)** (a MIT-licensed, genre-agnostic deterministic-lockstep simulation and Cloudflare Durable Object multiplayer engine), **[Pylon Fall](apps/pylonfall/README.md)** (its live co-op swarm-defense proving ground at **https://pylonfall.terribleturtles.dev**), and **[Null Swarm](apps/nullswarm/README.md)** (its `30 Hz` `1–4P` cyber bullet-heaven survivor showcase).
 
 ## Monorepo Layout
 
@@ -19,33 +19,40 @@ packages/
 scripts/
 └── browser/          # Shared zero-dep Chrome CDP & PNG pixel-sampling harness (parameterized per app)
 apps/
-└── pylonfall/        # Co-op Swarm Defense game consuming @terribleturtles/ironstep/* by package name
-    ├── cloudflare.config.ts # cf 1.0 Worker + SQLite RoomDO, LeaderboardDO, QuotaDO & R2 sim archive
-    ├── vite.config.ts       # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
-    ├── scripts/             # Headless sim/v<semver>.js archive builder & app CDP browser verification wrapper
-    ├── server/              # Pylon Fall Worker router (delegating /api/rooms/*), GameLockstepAdapter, LeaderboardDO & R2 host
-    └── src/                 # Pure SwarmSim, PixiJS v8 WebGPU/WebGL2 renderer, procedural Web Audio & HUD
+├── pylonfall/        # 20 Hz Co-op Swarm Defense game consuming @terribleturtles/ironstep/* by package name
+│   ├── cloudflare.config.ts # cf 1.0 Worker + SQLite RoomDO, LeaderboardDO, QuotaDO (40k/day) & R2 sim archive
+│   ├── vite.config.ts       # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
+│   ├── scripts/             # Headless sim/v<semver>.js archive builder & app CDP browser verification wrapper
+│   ├── server/              # Pylon Fall Worker router (delegating /api/rooms/*), GameLockstepAdapter, LeaderboardDO & R2 host
+│   └── src/                 # Pure SwarmSim, PixiJS v8 WebGPU/WebGL2 renderer, procedural Web Audio & HUD
+└── nullswarm/        # 30 Hz 1–4P Co-op Cyber Survivor consuming @terribleturtles/ironstep/* by package name
+    ├── cloudflare.config.ts     # cf 1.0 Worker + isolated SQLite RoomDO & QuotaDO (40k/day, rate limits '2001'/'2002')
+    ├── vite.config.ts           # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
+    ├── vitest.workers.config.ts # Isolated workerd Vitest project (workers:nullswarm) wired into root vitest.config.ts
+    ├── server/                  # Null Swarm Worker router (roomEdgeRouter), RoomDO adapter (30 Hz), & QuotaDO
+    └── src/                     # Pure 30 Hz NullSwarmSim, < 96 KB SystemRestoreRing Rollback, .nswm ReplayCodec, PixiJS v8 & HUD
 ```
 
 ## Quick Start
 
 ```bash
 npm install
-npm run dev
+npm run dev                 # Pylon Fall (apps/pylonfall)
+npm run dev -w apps/nullswarm # Null Swarm (apps/nullswarm)
 ```
 
 ### Verification, Packaging & Build Gates
 
-All workspace verification commands run from the monorepo root (and app-level equivalents also run directly from `apps/pylonfall/`):
+All workspace verification commands run from the monorepo root (and app-level equivalents also run directly inside `apps/pylonfall/` or `apps/nullswarm/`):
 
 ```bash
 npm run build -w packages/engine       # clean dual-tsconfig (cloudflare + client) dist/ emit for @terribleturtles/ironstep
 npm pack --dry-run -w packages/engine  # verify published tarball contains strictly dist/ + package metadata/docs (0 src/ or .map leaks)
-npm run verify                         # build engine + strict tsc (engine + client + server) + ESLint boundaries + Vitest (unit + workerd) + Vite build
+npm run verify                         # build engine + strict tsc (engine + both apps) + ESLint boundaries + Vitest (unit + both workerd projects) + Vite builds
 npm run build:sim                      # standalone single-chunk headless apps/pylonfall/dist/sim/v<semver>.js ES archive bundle
 npm run build:sim:freeze:dry-run       # zero-write preview of the write-once R2 sim archive freeze plan & SHA-256 digest
-npm run build:cf                       # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle
-npm run deploy:dry-run                 # zero-mutation Cloudflare deploy preview verifying Worker & Durable Object bindings
+npm run build:cf                       # Pylon Fall cf 1.0 Worker + Static Assets + sim archive (Null Swarm: npm run build:cf -w apps/nullswarm)
+npm run deploy:dry-run                 # zero-mutation Pylon Fall deploy preview (Null Swarm: npm run deploy:dry-run -w apps/nullswarm)
 npm run test:browser                   # real-Chrome CDP WebGPU pixel-truth checks across DPR 1.0/1.5/2.0, 1440p, 4P co-op & mobile touch
 ```
 
@@ -57,14 +64,15 @@ npm run test:browser                   # real-Chrome CDP WebGPU pixel-truth chec
 
 ## Showcase Games & Roadmap
 
-- **[Pylon Fall](apps/pylonfall/README.md)** (`apps/pylonfall` · live at **https://pylonfall.terribleturtles.dev**): `20 Hz` `1–8` player co-op swarm-defense game with sculpted `80×80`–`192×192` canyon flow fields, BFS Relay Pylon power networks, shared paused blueprints, compact `SWMR` binary replays, and immutable R2 headless sim archives.
-- **Null Swarm** (`apps/nullswarm` · *in development*): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta lockstep streams, non-blocking co-op roguelike upgrade drafting, `Int32`-clamped endless scaling, and cheat-proof **Smart System Rollback** (restoring pre-breach arena state while keeping earned XP and cyber-mods).
+- **[Pylon Fall](apps/pylonfall/README.md)** (`apps/pylonfall` · live at **https://pylonfall.terribleturtles.dev**): `20 Hz` `1–8` player co-op swarm-defense game with sculpted `80×80`–`192×192` canyon flow fields, BFS Relay Pylon power networks, shared paused blueprints, compact `SWMR` binary replays, and immutable R2 headless sim archives (`40,000`/day `QuotaDO` cap).
+- **[Null Swarm](apps/nullswarm/README.md)** (`apps/nullswarm` · core slice landed): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta lockstep streams, `Int32`-clamped endless scaling, isolated `RoomDO`/`QuotaDO` (`40,000`/day cap), and cheat-proof **Smart System Rollback** (`< 96 KB` `SystemRestoreRing` restoring pre-breach arena state with `1.5 s` Reboot Shield + EMP pulse while keeping earned XP and upgrades; next: expanded cyber arsenal, enemy roster + boss, non-blocking co-op draft, procedural audio, and Chrome CDP gate).
 - **Post-Showcase Engine Tracks:** Opt-in speculative rollback & local forced-rollback sync-test driver, optional WebRTC P2P DataChannel transport, self-hosted Node/Bun (`/node`) WebSocket + SQLite room adapter, public starter kit + determinism ESLint preset, and companion `no_std`/`wasm32` Rust simulation core.
 
 ## Documentation
 
 - **Engine Package Reference:** [`packages/engine/README.md`](packages/engine/README.md)
 - **Pylon Fall Gameplay, Controls & Architecture:** [`apps/pylonfall/README.md`](apps/pylonfall/README.md)
+- **Null Swarm Gameplay, Controls & Architecture:** [`apps/nullswarm/README.md`](apps/nullswarm/README.md)
 
 ## License
 
