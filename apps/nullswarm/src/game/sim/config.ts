@@ -7,15 +7,52 @@ import {
 } from '@terribleturtles/ironstep/sim';
 import type { BaseSimCommand, BaseSimConfig } from '@terribleturtles/ironstep/sim';
 
-export const SIM_VERSION = '0.1.0' as const;
+export const SIM_VERSION = '0.2.0' as const;
 export const SIM_TICK_HZ = 30 as const;
 export const SIM_TICK_MS = tickHzToMs(SIM_TICK_HZ);
 
 export const ARENA_WIDTH = 64 as const;
 export const ARENA_HEIGHT = 64 as const;
-/** Maximum Q10 coordinate inside the 64x64 arena (fits losslessly in Uint16: 0..65535). */
+/** Local 64x64 sliding SpatialGrid window ceiling in Q10. */
 export const ARENA_MAX_COORD_Q10 = (ARENA_WIDTH << Q10_SHIFT) - 1;
 export const ARENA_MARGIN_Q10 = Q10_SCALE;
+
+/** Stage layout modes (`0 = Random` resolved deterministically from run seed into `1..3`). */
+export const STAGE_LAYOUT_RANDOM = 0 as const;
+export const STAGE_LAYOUT_CORRIDOR_H = 1 as const;
+export const STAGE_LAYOUT_CORRIDOR_V = 2 as const;
+export const STAGE_LAYOUT_OPEN_FIELD = 3 as const;
+export const STAGE_LAYOUT_COUNT = 4 as const;
+
+export type StageLayoutId =
+  | typeof STAGE_LAYOUT_RANDOM
+  | typeof STAGE_LAYOUT_CORRIDOR_H
+  | typeof STAGE_LAYOUT_CORRIDOR_V
+  | typeof STAGE_LAYOUT_OPEN_FIELD;
+
+export type ResolvedStageLayoutId =
+  | typeof STAGE_LAYOUT_CORRIDOR_H
+  | typeof STAGE_LAYOUT_CORRIDOR_V
+  | typeof STAGE_LAYOUT_OPEN_FIELD;
+
+export const STAGE_LAYOUT_LABELS: Readonly<Record<StageLayoutId, string>> = {
+  [STAGE_LAYOUT_RANDOM]: 'Random',
+  [STAGE_LAYOUT_CORRIDOR_H]: 'Horizontal Corridor',
+  [STAGE_LAYOUT_CORRIDOR_V]: 'Vertical Shaft',
+  [STAGE_LAYOUT_OPEN_FIELD]: 'Open Field',
+} as const;
+
+/** Corridor/shaft navigable half-width (`22` tiles total span between solid walls). */
+export const CORRIDOR_HALF_SPAN_TILES = 11 as const;
+export const CORRIDOR_HALF_SPAN_Q10 = CORRIDOR_HALF_SPAN_TILES * Q10_SCALE;
+export const STAGE_CHUNK_TILES = 16 as const;
+export const STAGE_PILLAR_HALF_Q10 = 1280 as const;
+/** Effectively infinite scrolling world extent (`+/- 4,096` tiles, Int32-safe everywhere). */
+export const WORLD_HALF_EXTENT_TILES = 4096 as const;
+export const WORLD_MIN_COORD_Q10 = -WORLD_HALF_EXTENT_TILES * Q10_SCALE;
+export const WORLD_MAX_COORD_Q10 = WORLD_HALF_EXTENT_TILES * Q10_SCALE;
+/** Enemies further than `34` tiles from the squad relocate ahead off-screen (keeps `64x64` grid & `Int16` restore offsets exact). */
+export const ENEMY_RELOCATE_RADIUS_Q10 = 34 * Q10_SCALE;
 
 export const SYSTEM_PLAYER_ID = 0 as const;
 export const MIN_PLAYER_COUNT = 1 as const;
@@ -36,6 +73,8 @@ export const MAX_ENDLESS_STAT = 1_000_000_000 as const;
 
 /** 5:00 starter run length at 30 Hz (`9,000` ticks). */
 export const STARTER_RUN_TICKS = 9_000 as const;
+/** Mid-run Mini-Boss spawn time at 30 Hz (`2:30` = `4,500` ticks, Surge 5). */
+export const MINI_BOSS_SPAWN_TICKS = 4_500 as const;
 /** Climax Kernel Warden spawn time at 30 Hz (`4:30` = `8,100` ticks, Surge 9). */
 export const CLIMAX_BOSS_SPAWN_TICKS = 8_100 as const;
 /** Repeating Endless Kernel Warden cadence (`3:00` = `5,400` ticks). */
@@ -95,6 +134,8 @@ export type NullSwarmDigestSlotLabel =
 
 /** Isolated `deriveSeed` domain tag (`'DRAF'`) for upgrade drafts. */
 export const DOMAIN_DRAFT = 0x44524146 as const;
+/** Isolated `deriveSeed` domain tag (`'STAG'`) for stage layout & chunk pillar generation. */
+export const DOMAIN_STAGE = 0x53544147 as const;
 
 /** Compact render frame entity types (packed into low 4 bits of `kindAndFlags`). */
 export const RENDER_ENTITY_RUNNER = 0 as const;
@@ -115,6 +156,8 @@ export const RENDER_FLAG_INVULN = 1 << 10;
 export const RENDER_FLAG_DEAD = 1 << 11;
 export const RENDER_FLAG_SLOWED = 1 << 12;
 export const RENDER_FLAG_TELEGRAPH = 1 << 13;
+export const RENDER_FLAG_HIT_FLASH = 1 << 14;
+export const RENDER_FLAG_ELITE = 1 << 15;
 
 /** Compact FX event kinds (`FX_STRIDE_I32 = 6`). */
 export const FX_KIND_HIT = 1 as const;
@@ -131,6 +174,7 @@ export const FX_KIND_RUNNER_HIT = 11 as const;
 export const FX_KIND_PICKUP = 12 as const;
 export const FX_KIND_PULSE_FIRE = 13 as const;
 export const FX_KIND_BOSS_SPAWN = 14 as const;
+export const FX_KIND_CRATE_OPEN = 15 as const;
 
 export const FX_KIND_IDS = [
   FX_KIND_HIT,
@@ -147,6 +191,7 @@ export const FX_KIND_IDS = [
   FX_KIND_PICKUP,
   FX_KIND_PULSE_FIRE,
   FX_KIND_BOSS_SPAWN,
+  FX_KIND_CRATE_OPEN,
 ] as const;
 
 export type FxKindId = (typeof FX_KIND_IDS)[number];
@@ -162,7 +207,8 @@ export function isCriticalFxKind(kind: number): boolean {
     kind === FX_KIND_BOSS_SLAM ||
     kind === FX_KIND_BOSS_SPAWN ||
     kind === FX_KIND_LEVEL_UP ||
-    kind === FX_KIND_RUNNER_HIT
+    kind === FX_KIND_RUNNER_HIT ||
+    kind === FX_KIND_CRATE_OPEN
   );
 }
 
@@ -174,7 +220,7 @@ export const WEAPON_NULL_BEAM = 3 as const;
 export const WEAPON_LOGIC_BOMB = 4 as const;
 export const WEAPON_NANO_SEEKER = 5 as const;
 export const WEAPON_COUNT = 6 as const;
-export const WEAPON_MAX_LEVEL = 8 as const;
+export const WEAPON_MAX_LEVEL = 6 as const;
 export const MAX_ORBIT_BLADES = 6 as const;
 
 export type WeaponId =
@@ -213,6 +259,7 @@ export const ENEMY_KIND_COUNT = 5 as const;
 /** Live enemy flags (not stored in SystemRestoreSlot to keep ring < 96 KB). */
 export const ENEMY_FLAG_NONE = 0 as const;
 export const ENEMY_FLAG_REVERTED = 1 << 0;
+export const ENEMY_FLAG_ELITE = 1 << 1;
 
 /** Enemy behavior states (`enemyState` byte). */
 export const ENEMY_AI_CHASE = 0 as const;
@@ -230,10 +277,14 @@ export const PROJ_KIND_COUNT = 4 as const;
 export const PICKUP_KIND_DATA_SHARD = 0 as const;
 export const PICKUP_KIND_REBOOT_CELL = 1 as const;
 export const PICKUP_KIND_MED_PATCH = 2 as const;
-export const PICKUP_KIND_COUNT = 3 as const;
+export const PICKUP_KIND_SUPPLY_CRATE = 3 as const;
+export const PICKUP_KIND_COUNT = 4 as const;
 
 export interface RunnerTuning {
   readonly speedQ10PerTick: number;
+  readonly accelLerpQ10: number;
+  readonly decelLerpQ10: number;
+  readonly velSnapStopQ10: number;
   readonly dashSpeedQ10PerTick: number;
   readonly dashDurationTicks: number;
   readonly dashCooldownTicks: number;
@@ -247,11 +298,14 @@ export interface RunnerTuning {
 }
 
 export const RUNNER_TUNING = {
-  speedQ10PerTick: 224,
-  dashSpeedQ10PerTick: 640,
+  speedQ10PerTick: 236,
+  accelLerpQ10: 460,
+  decelLerpQ10: 560,
+  velSnapStopQ10: 14,
+  dashSpeedQ10PerTick: 660,
   dashDurationTicks: 6,
   dashCooldownTicks: 45,
-  hitInvulnTicks: 15,
+  hitInvulnTicks: 24,
   collisionRadiusQ10: 420,
   baseMagnetRadiusQ10: 6 * Q10_SCALE,
   maxMagnetRadiusQ10: 24 * Q10_SCALE,
@@ -272,15 +326,16 @@ export interface PulseShardTuning {
 }
 
 export const PULSE_SHARD_TUNING = {
-  baseCooldownTicks: 12,
+  baseCooldownTicks: 11,
   minCooldownTicks: 4,
-  baseDamage: 24,
-  damagePerUpgrade: 8,
-  rangeQ10: 15 * Q10_SCALE,
-  speedQ10PerTick: 720,
-  ttlTicks: 30,
-  hitRadiusQ10: 560,
-} as const satisfies PulseShardTuning;
+  baseDamage: 30,
+  damagePerUpgrade: 14,
+  rangeQ10: 16 * Q10_SCALE,
+  speedQ10PerTick: 780,
+  ttlTicks: 32,
+  hitRadiusQ10: 620,
+  knockbackQ10: 680,
+} as const;
 
 export interface ArcConduitTuning {
   readonly baseCooldownTicks: number;
@@ -409,6 +464,9 @@ export interface WeaponMetadata {
   readonly name: string;
   readonly shortName: string;
   readonly summary: string;
+  readonly evolutionName: string;
+  readonly evolutionPassiveId: PassiveId;
+  readonly evolutionSummary: string;
 }
 
 export const WEAPON_METADATA = [
@@ -416,37 +474,55 @@ export const WEAPON_METADATA = [
     id: WEAPON_PULSE_SHARD,
     name: 'Pulse Shard',
     shortName: 'PULSE',
-    summary: 'Auto-aimed rapid kinetic shard (+spread at Lv4/Lv7)',
+    summary: 'Rapid auto-aim bolts (+bolts at Lv2/Lv4/Lv6) with knockback',
+    evolutionName: 'Hyper Railburst',
+    evolutionPassiveId: PASSIVE_COOLDOWN_TRIM,
+    evolutionSummary: '5-bolt heavy kinetic fan with massive knockback',
   },
   {
     id: WEAPON_ARC_CONDUIT,
     name: 'Arc Conduit',
     shortName: 'ARC',
-    summary: 'Chain-lightning bolt that slows tethered targets',
+    summary: 'Chain-lightning arcs that slow and shock dense packs',
+    evolutionName: 'Storm Singularity',
+    evolutionPassiveId: PASSIVE_MAGNET_COIL,
+    evolutionSummary: '12-chain super lightning with extended shock slow',
   },
   {
     id: WEAPON_ORBITING_BLADES,
     name: 'Orbiting Blades',
     shortName: 'BLADE',
-    summary: 'Q10 LUT cyber-blades slicing surrounding swarms',
+    summary: 'Spinning kinetic ring shoving swarms away from you',
+    evolutionName: 'Sawblade Halo',
+    evolutionPassiveId: PASSIVE_OVERCLOCK_SPEED,
+    evolutionSummary: '6 high-speed heavy knockback saws on a wide ring',
   },
   {
     id: WEAPON_NULL_BEAM,
     name: 'Null Beam',
     shortName: 'BEAM',
-    summary: 'High-energy piercing rail line across the swarm',
+    summary: 'Piercing corridor rail fired along your facing direction',
+    evolutionName: 'Void Lance',
+    evolutionPassiveId: PASSIVE_COOLDOWN_TRIM,
+    evolutionSummary: 'Twin forward+rear mega-rail piercing the entire screen',
   },
   {
     id: WEAPON_LOGIC_BOMB,
     name: 'Logic Bomb',
     shortName: 'BOMB',
-    summary: 'Proximity-triggered AoE cyber mine detonation',
+    summary: 'Proximity blast mine with shockwave knockback',
+    evolutionName: 'Cluster Nova',
+    evolutionPassiveId: PASSIVE_KERNEL_ARMOR,
+    evolutionSummary: 'Twin volatile mega-mines with +50% blast radius',
   },
   {
     id: WEAPON_NANO_SEEKER,
     name: 'Nano Seeker',
     shortName: 'SEEK',
-    summary: 'Generational-handle homing missile lock',
+    summary: 'Homing micro-missiles locking nearest threats (+salvo)',
+    evolutionName: 'Swarm Barrage',
+    evolutionPassiveId: PASSIVE_OVERCLOCK_SPEED,
+    evolutionSummary: 'Rapid 5-missile homing volley with swift re-lock',
   },
 ] as const satisfies readonly WeaponMetadata[];
 
@@ -516,16 +592,16 @@ export const ENEMY_TUNING_BY_KIND = [
   {
     kind: ENEMY_KIND_NULL_MITE,
     name: 'Null Mite',
-    baseHp: 24,
-    hpPerSurge: 10,
-    baseDamage: 12,
-    damagePerSurge: 3,
-    speedQ10PerTick: 124,
+    baseHp: 18,
+    hpPerSurge: 6,
+    baseDamage: 8,
+    damagePerSurge: 2,
+    speedQ10PerTick: 116,
     collisionRadiusQ10: 360,
     separationRadiusQ10: 960,
     separationWeightQ10: 384,
     separationMaxNeighbors: 4,
-    xpValue: 10,
+    xpValue: 12,
     unlockSurge: 0,
     spawnWeight: 55,
     empPushResistQ10: Q10_SCALE,
@@ -533,67 +609,67 @@ export const ENEMY_TUNING_BY_KIND = [
   {
     kind: ENEMY_KIND_FIREWALL_HULK,
     name: 'Firewall Hulk',
-    baseHp: 110,
-    hpPerSurge: 38,
-    baseDamage: 20,
-    damagePerSurge: 5,
-    speedQ10PerTick: 76,
+    baseHp: 72,
+    hpPerSurge: 22,
+    baseDamage: 12,
+    damagePerSurge: 2,
+    speedQ10PerTick: 70,
     collisionRadiusQ10: 580,
     separationRadiusQ10: 1320,
     separationWeightQ10: 460,
     separationMaxNeighbors: 6,
-    xpValue: 28,
-    unlockSurge: 1,
+    xpValue: 34,
+    unlockSurge: 2,
     spawnWeight: 18,
     empPushResistQ10: 512,
   },
   {
     kind: ENEMY_KIND_GLITCH_DASHER,
     name: 'Glitch Dasher',
-    baseHp: 42,
-    hpPerSurge: 14,
-    baseDamage: 16,
-    damagePerSurge: 4,
-    speedQ10PerTick: 142,
+    baseHp: 30,
+    hpPerSurge: 9,
+    baseDamage: 10,
+    damagePerSurge: 2,
+    speedQ10PerTick: 128,
     collisionRadiusQ10: 380,
     separationRadiusQ10: 980,
     separationWeightQ10: 340,
     separationMaxNeighbors: 6,
-    xpValue: 18,
-    unlockSurge: 2,
+    xpValue: 22,
+    unlockSurge: 4,
     spawnWeight: 16,
     empPushResistQ10: 900,
   },
   {
     kind: ENEMY_KIND_LEECH_DRONE,
     name: 'Leech Drone',
-    baseHp: 54,
-    hpPerSurge: 18,
-    baseDamage: 14,
-    damagePerSurge: 3,
-    speedQ10PerTick: 112,
+    baseHp: 38,
+    hpPerSurge: 11,
+    baseDamage: 9,
+    damagePerSurge: 2,
+    speedQ10PerTick: 100,
     collisionRadiusQ10: 420,
     separationRadiusQ10: 1160,
     separationWeightQ10: 420,
     separationMaxNeighbors: 6,
-    xpValue: 22,
-    unlockSurge: 3,
+    xpValue: 26,
+    unlockSurge: 6,
     spawnWeight: 14,
     empPushResistQ10: 840,
   },
   {
     kind: ENEMY_KIND_KERNEL_WARDEN,
     name: 'Kernel Warden',
-    baseHp: 1200,
-    hpPerSurge: 320,
-    baseDamage: 28,
-    damagePerSurge: 6,
-    speedQ10PerTick: 92,
+    baseHp: 900,
+    hpPerSurge: 220,
+    baseDamage: 20,
+    damagePerSurge: 4,
+    speedQ10PerTick: 90,
     collisionRadiusQ10: 960,
     separationRadiusQ10: 1800,
     separationWeightQ10: 256,
     separationMaxNeighbors: 4,
-    xpValue: 160,
+    xpValue: 180,
     unlockSurge: 9,
     spawnWeight: 0,
     empPushResistQ10: 256,
@@ -602,10 +678,10 @@ export const ENEMY_TUNING_BY_KIND = [
 
 export const ENEMY_SPECIAL_TUNING = {
   dasherTriggerRangeQ10: 9 * Q10_SCALE,
-  dasherWindupTicks: 15,
-  dasherLungeTicks: 12,
-  dasherLungeSpeedQ10: 430,
-  dasherCooldownTicks: 75,
+  dasherWindupTicks: 20,
+  dasherLungeTicks: 11,
+  dasherLungeSpeedQ10: 360,
+  dasherCooldownTicks: 84,
   leechPreferredMinQ10: 7 * Q10_SCALE,
   leechPreferredMaxQ10: 12 * Q10_SCALE,
   leechFireRangeQ10: 15 * Q10_SCALE,
@@ -624,22 +700,31 @@ export const ENEMY_SPECIAL_TUNING = {
 } as const;
 
 export const SPAWN_TUNING = {
-  initialSpawnIntervalTicks: 24,
-  minSpawnIntervalTicks: 4,
+  initialSpawnIntervalTicks: 34,
+  minSpawnIntervalTicks: 8,
   baseSpawnsPerCycle: 2,
-  maxSpawnsPerCycle: 16,
-  surgeBurstBaseCount: 10,
-  surgeBurstPerWave: 4,
-  surgeBurstCap: 64,
+  maxSpawnsPerCycle: 10,
+  surgeBurstBaseCount: 8,
+  surgeBurstPerWave: 3,
+  surgeBurstCap: 36,
   spawnMinRadiusQ10: 14 * Q10_SCALE,
   spawnMaxRadiusQ10: 22 * Q10_SCALE,
+  spawnOffscreenHalfW_Q10: 25 * Q10_SCALE,
+  spawnOffscreenHalfH_Q10: 16 * Q10_SCALE,
+  spawnBandWidthQ10: 5 * Q10_SCALE,
   pickupTtlTicks: 1_800,
+  pickupHopTicks: 4,
+  pickupHopSpeedQ10: 190,
   medPatchHealAmount: 30,
+  hitFlashTicks: 4,
+  weaponKnockbackQ10: 660,
 } as const;
 
 export const PROGRESSION_TUNING = {
-  baseXpPerLevel: 40,
-  xpStepPerLevel: 25,
+  earlyXpThresholds: [50, 110, 190, 300] as const,
+  midBaseXp: 300,
+  midLinearStep: 130,
+  midQuadraticStep: 42,
   coopExtraXpPerPlayerPct: 35,
 } as const;
 
@@ -654,6 +739,7 @@ export interface NullSwarmConfig extends BaseSimConfig {
   readonly startingHp: number;
   readonly startingRebootCharges: number;
   readonly rulesFlags: number;
+  readonly stageLayout: StageLayoutId;
 }
 
 export interface NullSwarmCommand extends BaseSimCommand {
@@ -683,6 +769,15 @@ export interface NullSwarmBossHud {
   readonly telegraphTotalTicks: number;
 }
 
+export interface NullSwarmCrateRevealHud {
+  readonly tick: number;
+  readonly slot: number;
+  readonly evolvedWeaponId: number;
+  readonly upgradedCardId: number;
+  readonly headline: string;
+  readonly detail: string;
+}
+
 export interface NullSwarmRunnerHud {
   readonly slot: number;
   readonly hp: number;
@@ -692,6 +787,12 @@ export interface NullSwarmRunnerHud {
   readonly upgradeLevel: number;
   readonly pendingDrafts: number;
   readonly alive: boolean;
+  readonly facingX: number;
+  readonly facingY: number;
+  readonly anchorX: number | null;
+  readonly anchorY: number | null;
+  readonly anchorHp: number | null;
+  readonly evolvedWeaponMask: number;
   readonly weaponLevels: readonly number[];
   readonly passiveLevels: readonly number[];
   readonly draftOffers: readonly NullSwarmDraftOfferHud[];
@@ -703,6 +804,7 @@ export interface NullSwarmHudTelemetry {
   readonly surgeWave: number;
   readonly matchStatus: MatchStatus;
   readonly endlessMode: boolean;
+  readonly resolvedStageLayout: ResolvedStageLayoutId;
   readonly activeEnemies: number;
   readonly activeProjectiles: number;
   readonly activePickups: number;
@@ -716,15 +818,29 @@ export interface NullSwarmHudTelemetry {
   readonly lastRebootTick: number;
   readonly hasRestorePoint: boolean;
   readonly latestRestoreTick: number;
+  readonly restoreAnchorTick: number;
   readonly activeBoss: NullSwarmBossHud | null;
+  readonly lastCrateReveal: NullSwarmCrateRevealHud | null;
   readonly runners: readonly NullSwarmRunnerHud[];
 }
 
 export interface NullSwarmWorldDelta {
+  readonly seed: number;
+  readonly stageLayout: ResolvedStageLayoutId;
+  readonly corridorHalfSpanTiles: number;
   readonly arenaWidth: number;
   readonly arenaHeight: number;
   readonly playerCount: number;
   readonly rebootFlashTick: number;
+}
+
+export function isValidStageLayout(raw: number): raw is StageLayoutId {
+  return (
+    raw === STAGE_LAYOUT_RANDOM ||
+    raw === STAGE_LAYOUT_CORRIDOR_H ||
+    raw === STAGE_LAYOUT_CORRIDOR_V ||
+    raw === STAGE_LAYOUT_OPEN_FIELD
+  );
 }
 
 export function isValidMatchStatus(raw: number): raw is MatchStatus {
@@ -763,13 +879,21 @@ export function computeEnemyDamage(kind: number, surgeTier: number): number {
   return clampEndlessStat(def.baseDamage + tier * def.damagePerSurge, 1);
 }
 
-/** Deterministic shared Team XP threshold for advancing from `teamLevel` to `teamLevel + 1`. */
+/** Deterministic shared Team XP threshold (`~12-16` levels across a 5-min run, brisk opening 45s hook). */
 export function computeXpForNextLevel(teamLevel: number, playerCount: number): number {
   const lvl = clampInt(teamLevel, 1, 100_000);
   const players = clampInt(playerCount, MIN_PLAYER_COUNT, MAX_PLAYER_COUNT);
-  const base =
-    PROGRESSION_TUNING.baseXpPerLevel +
-    (lvl - 1) * PROGRESSION_TUNING.xpStepPerLevel;
+  const early = PROGRESSION_TUNING.earlyXpThresholds;
+  let base: number;
+  if (lvl <= early.length) {
+    base = early[lvl - 1] ?? PROGRESSION_TUNING.midBaseXp;
+  } else {
+    const over = lvl - early.length;
+    base =
+      PROGRESSION_TUNING.midBaseXp +
+      over * PROGRESSION_TUNING.midLinearStep +
+      over * over * PROGRESSION_TUNING.midQuadraticStep;
+  }
   const scalePct = 100 + (players - 1) * PROGRESSION_TUNING.coopExtraXpPerPlayerPct;
   return clampEndlessStat(Math.trunc((base * scalePct) / 100), 10);
 }
@@ -789,6 +913,7 @@ export function createDefaultNullSwarmConfig(
     startingRebootCharges:
       overrides.startingRebootCharges ?? DEFAULT_STARTING_REBOOT_CHARGES,
     rulesFlags: overrides.rulesFlags ?? RULE_FLAG_NONE,
+    stageLayout: overrides.stageLayout ?? STAGE_LAYOUT_CORRIDOR_H,
   });
   validateNullSwarmConfig(cfg);
   return cfg;
@@ -862,6 +987,11 @@ export function validateNullSwarmConfig(config: NullSwarmConfig): void {
   ) {
     throw new RangeError(
       `NullSwarmConfig unknown rulesFlags: 0x${(config.rulesFlags >>> 0).toString(16)}`,
+    );
+  }
+  if (!isValidStageLayout(config.stageLayout)) {
+    throw new RangeError(
+      `NullSwarmConfig invalid stageLayout: ${String(config.stageLayout)}`,
     );
   }
 }

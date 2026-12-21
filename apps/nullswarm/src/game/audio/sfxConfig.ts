@@ -4,6 +4,7 @@ import {
   FX_KIND_BOMB_BLAST,
   FX_KIND_BOSS_SLAM,
   FX_KIND_BOSS_SPAWN,
+  FX_KIND_CRATE_OPEN,
   FX_KIND_BOSS_TELEGRAPH,
   FX_KIND_DASH,
   FX_KIND_HIT,
@@ -580,6 +581,7 @@ export const FX_KIND_TO_SFX = {
   [FX_KIND_PICKUP]: 'pickup',
   [FX_KIND_PULSE_FIRE]: 'pulse',
   [FX_KIND_BOSS_SPAWN]: 'boss_spawn',
+  [FX_KIND_CRATE_OPEN]: 'level_up',
 } as const satisfies Record<FxKindId, NullSwarmSfxCueId | null>;
 
 export function getSfxCueForFxKind(fxKind: number): NullSwarmSfxCueId | null {
@@ -612,6 +614,8 @@ export function getSfxCueForFxKind(fxKind: number): NullSwarmSfxCueId | null {
       return FX_KIND_TO_SFX[FX_KIND_PULSE_FIRE];
     case FX_KIND_BOSS_SPAWN:
       return FX_KIND_TO_SFX[FX_KIND_BOSS_SPAWN];
+    case FX_KIND_CRATE_OPEN:
+      return FX_KIND_TO_SFX[FX_KIND_CRATE_OPEN];
     default:
       return null;
   }

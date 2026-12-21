@@ -28,7 +28,6 @@ import {
   INPUT_RIGHT,
   INPUT_UP,
   MATCH_STATUS_ACTIVE,
-  MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   MAX_ENDLESS_STAT,
   REBOOT_SHIELD_TICKS,
@@ -294,24 +293,21 @@ describe('Null Swarm 30 Hz core sim, 1-byte codec, Snapshot v1 & Smart System Ro
     expect(verification.totalKills).toBe(st.totalKills);
   });
 
-  it('captures pre-surge pin at 30s, recovers from DEFEAT via Smart System Rollback, and supports Victory -> Endless Continue', () => {
+  it('captures pre-surge pin at 30s, auto-recovers on lethal hit via Smart System Rollback, and supports Victory -> Endless Continue', () => {
     const cfg = createDefaultNullSwarmConfig({
       playerCount: 1,
-      startingHp: 10,
+      startingHp: 120,
       startingRebootCharges: 2,
     });
     const sim = createNullSwarmSim();
     sim.init(55123, cfg);
 
-    // Step across the first surge boundary (900 ticks = 30 s) while keeping runner alive via Reboot if needed
+    // Step across the first surge boundary (900 ticks = 30 s) while kiting down the corridor
     let seq = 1;
     let sawPreSurgePin = false;
-    for (let tick = 1; tick <= SURGE_INTERVAL_TICKS + 10; tick++) {
+    for (let tick = 1; tick <= SURGE_INTERVAL_TICKS + 300; tick++) {
       const cmds: NullSwarmCommand[] = [];
-      if (sim.getState().matchStatus === MATCH_STATUS_DEFEAT && sim.getState().rebootCharges > 0) {
-        cmds.push(createInputDeltaCmd(tick, seq++, 1, ACTION_SYSTEM_REBOOT));
-      } else if (tick === 1) {
-        // Kite in a wide direction to avoid early death
+      if (tick === 1) {
         cmds.push(createInputDeltaCmd(tick, seq++, 1, INPUT_RIGHT));
       } else if (tick % 120 === 0) {
         const dir = ((tick / 120) % 4) | 0;
@@ -323,6 +319,7 @@ describe('Null Swarm 30 Hz core sim, 1-byte codec, Snapshot v1 & Smart System Ro
       const pin = sim.getState().restoreRing.slots[RESTORE_PIN_SLOT_INDEX];
       if (pin !== undefined && pin.valid) {
         sawPreSurgePin = true;
+        break;
       }
     }
     expect(sawPreSurgePin).toBe(true);

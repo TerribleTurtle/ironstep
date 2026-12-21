@@ -4,14 +4,17 @@ import {
   Q10_SCALE,
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
+  absInt,
   clampInt,
+  cosQ10,
   createStateDigest,
   fnv1aI32,
   fnv1aU16,
   fnv1aU32,
   fnv1aU8,
+  lerpQ10,
   mulQ10,
-  tileCenterQ10,
+  sinQ10,
 } from '@terribleturtles/ironstep/sim';
 import type {
   PackedFrameMeta,
@@ -27,6 +30,7 @@ import {
   getOrbitBladeCount,
   getOrbitBladeRadiusQ10,
   spawnEnemyAroundSquad,
+  spawnEnemyAt,
   stepEnemies,
   stepPickups,
   stepProjectiles,
@@ -37,12 +41,13 @@ import {
   ACTION_DRAFT_MASK,
   ACTION_DRAFT_SHIFT,
   ACTION_SYSTEM_REBOOT,
-  ARENA_MARGIN_Q10,
-  ARENA_MAX_COORD_Q10,
   CLIMAX_BOSS_SPAWN_TICKS,
+  CORRIDOR_HALF_SPAN_TILES,
   DIAG_NORM_Q10,
   ENDLESS_BOSS_INTERVAL_TICKS,
   ENEMY_AI_TELEGRAPH,
+  ENEMY_FLAG_ELITE,
+  ENEMY_KIND_FIREWALL_HULK,
   ENEMY_KIND_KERNEL_WARDEN,
   ENEMY_KIND_NULL_MITE,
   ENEMY_SPECIAL_TUNING,
@@ -59,6 +64,7 @@ import {
   MATCH_STATUS_VICTORY,
   MAX_ORBIT_BLADES,
   MAX_PLAYER_COUNT,
+  MINI_BOSS_SPAWN_TICKS,
   ORBITING_BLADES_TUNING,
   PASSIVE_COUNT,
   RENDER_ENTITY_ENEMY,
@@ -69,6 +75,8 @@ import {
   RENDER_ENTITY_SLOT_SHIFT,
   RENDER_FLAG_DASHING,
   RENDER_FLAG_DEAD,
+  RENDER_FLAG_ELITE,
+  RENDER_FLAG_HIT_FLASH,
   RENDER_FLAG_INVULN,
   RENDER_FLAG_REBOOT_SHIELD,
   RENDER_FLAG_SLOWED,
@@ -78,9 +86,11 @@ import {
   RUNNER_TUNING,
   SIM_VERSION,
   SPAWN_TUNING,
+  STAGE_LAYOUT_OPEN_FIELD,
   STARTER_RUN_TICKS,
   SURGE_INTERVAL_TICKS,
   WEAPON_COUNT,
+  WEAPON_METADATA,
   WEAPON_ORBITING_BLADES,
   WEAPON_PULSE_SHARD,
   computeXpForNextLevel,
@@ -90,6 +100,7 @@ import type {
   NullSwarmBossHud,
   NullSwarmCommand,
   NullSwarmConfig,
+  NullSwarmCrateRevealHud,
   NullSwarmHudTelemetry,
   NullSwarmRunnerHud,
   NullSwarmWorldDelta,
@@ -99,6 +110,7 @@ import {
   deserializeNullSwarmState,
   serializeNullSwarmState,
 } from './snapshot.ts';
+import { clampAndSlideStagePos } from './stage.ts';
 import {
   applySystemRestore,
   captureRestorePoint,
@@ -167,8 +179,8 @@ function computeSquadCentroid(
     }
   }
   if (alive === 0) {
-    out[0] = tileCenterQ10(state.config.width >> 1);
-    out[1] = tileCenterQ10(state.config.height >> 1);
+    out[0] = 0;
+    out[1] = 0;
     return false;
   }
   out[0] = Math.trunc(sumX / alive) | 0;
@@ -185,6 +197,10 @@ function hashPlayers(state: NullSwarmState): number {
     h = fnv1aI32(h, state.runnerPrevY[p] ?? 0);
     h = fnv1aI32(h, state.runnerPosX[p] ?? 0);
     h = fnv1aI32(h, state.runnerPosY[p] ?? 0);
+    h = fnv1aI32(h, state.runnerVelX[p] ?? 0);
+    h = fnv1aI32(h, state.runnerVelY[p] ?? 0);
+    h = fnv1aI32(h, state.runnerFacingX[p] ?? Q10_SCALE);
+    h = fnv1aI32(h, state.runnerFacingY[p] ?? 0);
     h = fnv1aI32(h, state.runnerHp[p] ?? 0);
     h = fnv1aI32(h, state.runnerMaxHp[p] ?? 0);
     h = fnv1aU8(h, state.runnerHeldInput[p] ?? 0);
@@ -196,6 +212,7 @@ function hashPlayers(state: NullSwarmState): number {
     h = fnv1aU16(h, state.runnerUpgradeLevel[p] ?? 0);
     h = fnv1aU16(h, state.runnerDraftCursor[p] ?? 0);
     h = fnv1aU16(h, state.runnerPendingDrafts[p] ?? 0);
+    h = fnv1aU8(h, state.runnerWeaponEvolved[p] ?? 0);
 
     const wBase = p * WEAPON_COUNT;
     for (let w = 0; w < WEAPON_COUNT; w++) {
@@ -228,6 +245,7 @@ function hashEnemies(state: NullSwarmState): number {
     h = fnv1aI32(h, state.enemyLungeVx[i] ?? 0);
     h = fnv1aI32(h, state.enemyLungeVy[i] ?? 0);
     h = fnv1aU8(h, state.enemyBladeCooldown[i] ?? 0);
+    h = fnv1aU8(h, state.enemyHitFlashTicks[i] ?? 0);
     h = fnv1aU8(h, state.enemyFlags[i] ?? 0);
     const hSlot = state.enemyHandleSlot[i] ?? 0;
     h = fnv1aU16(h, hSlot);
@@ -259,6 +277,7 @@ function hashProjectilesAndPickups(state: NullSwarmState): number {
     h = fnv1aU8(h, state.pickupKind[i] ?? 0);
     h = fnv1aI32(h, state.pickupValue[i] ?? 0);
     h = fnv1aU16(h, state.pickupTtl[i] ?? 0);
+    h = fnv1aU8(h, state.pickupPullTicks[i] ?? 0);
   }
   return h;
 }
@@ -280,21 +299,24 @@ function hashRestoreRing(state: NullSwarmState): number {
     h = fnv1aI32(h, slot.surgeWave);
     h = fnv1aI32(h, slot.nextSpawnTick);
     h = fnv1aI32(h, slot.nextBossClockTicks);
+    h = fnv1aU8(h, slot.miniBossSpawned ? 1 : 0);
     h = fnv1aU8(h, slot.climaxBossSpawned ? 1 : 0);
     h = fnv1aI32(h, slot.enemyCount);
+    h = fnv1aI32(h, slot.anchorX);
+    h = fnv1aI32(h, slot.anchorY);
     h = fnv1aU32(h, slot.prngState[0] ?? 0);
     h = fnv1aU32(h, slot.prngState[1] ?? 0);
     h = fnv1aU32(h, slot.prngState[2] ?? 0);
     h = fnv1aU32(h, slot.prngState[3] ?? 0);
     for (let p = 0; p < pCount; p++) {
-      h = fnv1aU16(h, slot.runnerPosX[p] ?? 0);
-      h = fnv1aU16(h, slot.runnerPosY[p] ?? 0);
+      h = fnv1aI32(h, slot.runnerPosX[p] ?? 0);
+      h = fnv1aI32(h, slot.runnerPosY[p] ?? 0);
       h = fnv1aI32(h, slot.runnerHp[p] ?? 0);
       h = fnv1aU16(h, slot.runnerDashCooldown[p] ?? 0);
     }
     for (let i = 0; i < slot.enemyCount; i++) {
-      h = fnv1aU16(h, slot.enemyPosX[i] ?? 0);
-      h = fnv1aU16(h, slot.enemyPosY[i] ?? 0);
+      h = fnv1aI32(h, slot.enemyRelX[i] ?? 0);
+      h = fnv1aI32(h, slot.enemyRelY[i] ?? 0);
       h = fnv1aI32(h, slot.enemyHp[i] ?? 0);
       h = fnv1aU8(h, slot.enemyKind[i] ?? 0);
       h = fnv1aU16(h, slot.enemyTier[i] ?? 0);
@@ -316,17 +338,24 @@ function hashMeta(state: NullSwarmState): number {
   h = fnv1aI32(h, cfg.startingHp);
   h = fnv1aI32(h, cfg.startingRebootCharges);
   h = fnv1aU32(h, cfg.rulesFlags);
+  h = fnv1aI32(h, cfg.stageLayout);
+  h = fnv1aI32(h, state.resolvedStageLayout);
   h = fnv1aU32(h, state.seed);
   h = fnv1aU32(h, state.tick);
   h = fnv1aI32(h, state.waveClockTicks);
   h = fnv1aI32(h, state.surgeWave);
   h = fnv1aI32(h, state.nextSpawnTick);
   h = fnv1aI32(h, state.nextBossClockTicks);
+  h = fnv1aU8(h, state.miniBossSpawned ? 1 : 0);
   h = fnv1aU8(h, state.climaxBossSpawned ? 1 : 0);
   h = fnv1aU8(h, state.climaxBossDefeated ? 1 : 0);
   h = fnv1aI32(h, state.bossDefeatedCount);
   h = fnv1aU8(h, state.matchStatus);
   h = fnv1aU8(h, state.endlessMode ? 1 : 0);
+  h = fnv1aI32(h, state.lastCrateRevealTick);
+  h = fnv1aU8(h, state.lastCrateRevealSlot);
+  h = fnv1aI32(h, state.lastCrateRevealEvolvedWeapon);
+  h = fnv1aI32(h, state.lastCrateRevealUpgradedCard);
   h = fnv1aI32(h, state.teamXp);
   h = fnv1aI32(h, state.teamLevel);
   h = fnv1aI32(h, state.rebootCharges);
@@ -357,18 +386,20 @@ export class NullSwarmSim
     validateNullSwarmConfig(config);
     const state = createNullSwarmState(seed >>> 0, config);
 
-    const centerTileX = config.width >> 1;
-    const centerTileY = config.height >> 1;
     const offsets = computeRunnerSpawnOffsets(config.playerCount);
 
     for (let p = 0; p < config.playerCount; p++) {
       const off = offsets[p] ?? [0, 0];
-      const rx = tileCenterQ10(centerTileX + off[0]);
-      const ry = tileCenterQ10(centerTileY + off[1]);
+      const rx = (off[0] * Q10_SCALE) | 0;
+      const ry = (off[1] * Q10_SCALE) | 0;
       state.runnerPrevX[p] = rx;
       state.runnerPrevY[p] = ry;
       state.runnerPosX[p] = rx;
       state.runnerPosY[p] = ry;
+      state.runnerVelX[p] = 0;
+      state.runnerVelY[p] = 0;
+      state.runnerFacingX[p] = Q10_SCALE;
+      state.runnerFacingY[p] = 0;
       state.runnerHp[p] = config.startingHp;
       state.runnerMaxHp[p] = config.startingHp;
       state.runnerHeldInput[p] = 0;
@@ -486,8 +517,8 @@ export class NullSwarmSim
       return;
     }
 
-    // 2. Step runners (movement, cooldowns, bounds clamping)
-    const maxBound = ARENA_MAX_COORD_Q10 - ARENA_MARGIN_Q10;
+    // 2. Step runners (snappy micro-accel movement, facing, dash along facing, wall/pillar slide)
+    const layout = state.resolvedStageLayout;
     for (let p = 0; p < pCount; p++) {
       const rx = state.runnerPosX[p] ?? 0;
       const ry = state.runnerPosY[p] ?? 0;
@@ -517,6 +548,8 @@ export class NullSwarmSim
 
       if ((state.runnerHp[p] ?? 0) <= 0) {
         state.runnerDashTicks[p] = 0;
+        state.runnerVelX[p] = 0;
+        state.runnerVelY[p] = 0;
         continue;
       }
 
@@ -528,18 +561,61 @@ export class NullSwarmSim
       if ((held & INPUT_UP) !== 0) dy -= 1;
       if ((held & INPUT_DOWN) !== 0) dy += 1;
 
+      if (dx !== 0 || dy !== 0) {
+        const norm = dx !== 0 && dy !== 0 ? DIAG_NORM_Q10 : Q10_SCALE;
+        state.runnerFacingX[p] = (dx * norm) | 0;
+        state.runnerFacingY[p] = (dy * norm) | 0;
+      }
+
       const dashing = (state.runnerDashTicks[p] ?? 0) > 0;
       if (dashing) {
         state.runnerDashTicks[p] = (state.runnerDashTicks[p] ?? 1) - 1;
       }
 
-      if (dx !== 0 || dy !== 0) {
-        const speed = computeRunnerSpeedQ10(state, p, dashing);
+      let vx = state.runnerVelX[p] ?? 0;
+      let vy = state.runnerVelY[p] ?? 0;
+
+      if (dashing) {
+        const dashSpeed = computeRunnerSpeedQ10(state, p, true);
+        const dirX =
+          dx !== 0 || dy !== 0
+            ? (dx * (dx !== 0 && dy !== 0 ? DIAG_NORM_Q10 : Q10_SCALE)) | 0
+            : (state.runnerFacingX[p] ?? Q10_SCALE);
+        const dirY =
+          dx !== 0 || dy !== 0
+            ? (dy * (dx !== 0 && dy !== 0 ? DIAG_NORM_Q10 : Q10_SCALE)) | 0
+            : (state.runnerFacingY[p] ?? 0);
+        vx = mulQ10(dirX, dashSpeed);
+        vy = mulQ10(dirY, dashSpeed);
+      } else if (dx !== 0 || dy !== 0) {
+        const speed = computeRunnerSpeedQ10(state, p, false);
         const norm = dx !== 0 && dy !== 0 ? DIAG_NORM_Q10 : Q10_SCALE;
-        const stepX = mulQ10(dx * norm, speed);
-        const stepY = mulQ10(dy * norm, speed);
-        state.runnerPosX[p] = clampInt(rx + stepX, ARENA_MARGIN_Q10, maxBound);
-        state.runnerPosY[p] = clampInt(ry + stepY, ARENA_MARGIN_Q10, maxBound);
+        const targetVx = mulQ10(dx * norm, speed);
+        const targetVy = mulQ10(dy * norm, speed);
+        vx = lerpQ10(vx, targetVx, RUNNER_TUNING.accelLerpQ10);
+        vy = lerpQ10(vy, targetVy, RUNNER_TUNING.accelLerpQ10);
+      } else {
+        vx = lerpQ10(vx, 0, RUNNER_TUNING.decelLerpQ10);
+        vy = lerpQ10(vy, 0, RUNNER_TUNING.decelLerpQ10);
+        if (absInt(vx) <= RUNNER_TUNING.velSnapStopQ10) vx = 0;
+        if (absInt(vy) <= RUNNER_TUNING.velSnapStopQ10) vy = 0;
+      }
+
+      state.runnerVelX[p] = vx;
+      state.runnerVelY[p] = vy;
+
+      if (vx !== 0 || vy !== 0) {
+        clampAndSlideStagePos(
+          state.seed,
+          layout,
+          (rx + vx) | 0,
+          (ry + vy) | 0,
+          RUNNER_TUNING.collisionRadiusQ10,
+          state.sepForceScratch,
+          0,
+        );
+        state.runnerPosX[p] = state.sepForceScratch[0] ?? rx;
+        state.runnerPosY[p] = state.sepForceScratch[1] ?? ry;
       }
     }
 
@@ -563,6 +639,70 @@ export class NullSwarmSim
         if (spawnEnemyAroundSquad(state, centroidX, centroidY, state.surgeWave) === -1) {
           break;
         }
+      }
+
+      // Periodic roving Elite on Surge 3 (1:30) and Surge 7 (3:30) dropping Supply Crates
+      if (hasAlive && (state.surgeWave === 3 || state.surgeWave === 7)) {
+        spawnEnemyAroundSquad(
+          state,
+          centroidX,
+          centroidY,
+          state.surgeWave,
+          ENEMY_KIND_FIREWALL_HULK,
+          true,
+          350,
+        );
+      }
+
+      // Open Field Encirclement Swarm Ring on even surges >= 2 (classic VS circle cage!)
+      if (
+        hasAlive &&
+        state.resolvedStageLayout === STAGE_LAYOUT_OPEN_FIELD &&
+        state.surgeWave >= 2 &&
+        state.surgeWave % 2 === 0
+      ) {
+        const ringCount = Math.min(24, 14 + state.surgeWave);
+        const ringRadius = SPAWN_TUNING.spawnOffscreenHalfW_Q10;
+        for (let r = 0; r < ringCount; r++) {
+          const angle = Math.trunc((r * 256) / ringCount) & 255;
+          const rx = (centroidX + mulQ10(cosQ10(angle), ringRadius)) | 0;
+          const ry = (centroidY + mulQ10(sinQ10(angle), ringRadius)) | 0;
+          if (spawnEnemyAt(state, rx, ry, ENEMY_KIND_NULL_MITE, state.surgeWave) === -1) {
+            break;
+          }
+        }
+      }
+    }
+
+    // 2:30 Mid-run Mini-Boss (Elite Firewall Hulk dropping a Supply Crate for Weapon Evolution)
+    if (
+      hasAlive &&
+      !state.endlessMode &&
+      !state.miniBossSpawned &&
+      state.waveClockTicks >= MINI_BOSS_SPAWN_TICKS &&
+      state.waveClockTicks < CLIMAX_BOSS_SPAWN_TICKS
+    ) {
+      captureRestorePoint(state, true);
+      state.miniBossSpawned = true;
+      const miniIdx = spawnEnemyAroundSquad(
+        state,
+        centroidX,
+        centroidY,
+        state.surgeWave,
+        ENEMY_KIND_FIREWALL_HULK,
+        true,
+        600,
+      );
+      if (miniIdx !== -1) {
+        pushTickFx(
+          state,
+          FX_KIND_BOSS_SPAWN,
+          state.enemyPosX[miniIdx] ?? centroidX,
+          state.enemyPosY[miniIdx] ?? centroidY,
+          0,
+          0,
+          state.surgeWave,
+        );
       }
     }
 
@@ -675,6 +815,14 @@ export class NullSwarmSim
     }
 
     if (aliveRunners === 0) {
+      // Auto-trigger Squad-Wide System Reboot as a Chrono Second Wind when charges remain
+      if (state.rebootCharges > 0 && !rebootTriggeredThisTick) {
+        const restoreSlot = selectBestRestoreSlot(state);
+        if (restoreSlot !== null) {
+          applySystemRestore(state, restoreSlot);
+          return;
+        }
+      }
       state.matchStatus = MATCH_STATUS_DEFEAT;
       state.worldVersion = (state.worldVersion + 1) | 0;
       return;
@@ -777,6 +925,10 @@ export class NullSwarmSim
       if ((state.enemyState[i] ?? 0) === ENEMY_AI_TELEGRAPH) {
         flags |= RENDER_FLAG_TELEGRAPH;
       }
+      if ((state.enemyHitFlashTicks[i] ?? 0) > 0) flags |= RENDER_FLAG_HIT_FLASH;
+      if (((state.enemyFlags[i] ?? 0) & ENEMY_FLAG_ELITE) !== 0) {
+        flags |= RENDER_FLAG_ELITE;
+      }
       out[base] = state.enemyPrevX[i] ?? 0;
       out[base + 1] = state.enemyPrevY[i] ?? 0;
       out[base + 2] = state.enemyPosX[i] ?? 0;
@@ -824,10 +976,14 @@ export class NullSwarmSim
       const bladeLvl = state.runnerWeaponLevels[wBase + WEAPON_ORBITING_BLADES] ?? 0;
       if (bladeLvl <= 0) continue;
       const oc = state.runnerWeaponOverclock[wBase + WEAPON_ORBITING_BLADES] ?? 0;
-      const bladeCount = getOrbitBladeCount(bladeLvl, oc);
-      const radiusQ10 = getOrbitBladeRadiusQ10(bladeLvl);
+      const bladeEvo = ((state.runnerWeaponEvolved[p] ?? 0) & (1 << WEAPON_ORBITING_BLADES)) !== 0;
+      const bladeCount = getOrbitBladeCount(bladeLvl, oc, bladeEvo);
+      const radiusQ10 = getOrbitBladeRadiusQ10(bladeLvl) + (bladeEvo ? 640 : 0);
       const currAngle = state.runnerBladeAngle[p] ?? 0;
-      const step = ORBITING_BLADES_TUNING.baseAngularStep + Math.trunc(bladeLvl / 2);
+      const step =
+        ORBITING_BLADES_TUNING.baseAngularStep +
+        Math.trunc(bladeLvl / 2) +
+        (bladeEvo ? 3 : 0);
       const prevAngle = (currAngle - step) & 255;
 
       const prevRx = state.runnerPrevX[p] ?? 0;
@@ -868,6 +1024,7 @@ export class NullSwarmSim
       }
     }
 
+    const anchorSlot = selectBestRestoreSlot(state);
     const runners: NullSwarmRunnerHud[] = [];
     for (let p = 0; p < pCount; p++) {
       const hp = state.runnerHp[p] ?? 0;
@@ -902,6 +1059,12 @@ export class NullSwarmSim
         upgradeLevel: state.runnerUpgradeLevel[p] ?? 0,
         pendingDrafts,
         alive: hp > 0,
+        facingX: state.runnerFacingX[p] ?? Q10_SCALE,
+        facingY: state.runnerFacingY[p] ?? 0,
+        anchorX: anchorSlot !== null ? (anchorSlot.runnerPosX[p] ?? 0) : null,
+        anchorY: anchorSlot !== null ? (anchorSlot.runnerPosY[p] ?? 0) : null,
+        anchorHp: anchorSlot !== null ? (anchorSlot.runnerHp[p] ?? 0) : null,
+        evolvedWeaponMask: state.runnerWeaponEvolved[p] ?? 0,
         weaponLevels,
         passiveLevels,
         draftOffers,
@@ -923,6 +1086,33 @@ export class NullSwarmSim
       };
     }
 
+    let lastCrateReveal: NullSwarmCrateRevealHud | null = null;
+    if (state.lastCrateRevealTick >= 0) {
+      const evoW = state.lastCrateRevealEvolvedWeapon;
+      const upgW = state.lastCrateRevealUpgradedCard;
+      if (evoW >= 0 && evoW < WEAPON_METADATA.length) {
+        const meta = WEAPON_METADATA[evoW] ?? WEAPON_METADATA[0];
+        lastCrateReveal = {
+          tick: state.lastCrateRevealTick,
+          slot: state.lastCrateRevealSlot,
+          evolvedWeaponId: evoW,
+          upgradedCardId: -1,
+          headline: `EVOLVED: ${meta.evolutionName}`,
+          detail: meta.evolutionSummary,
+        };
+      } else {
+        const meta = WEAPON_METADATA[upgW] ?? WEAPON_METADATA[0];
+        lastCrateReveal = {
+          tick: state.lastCrateRevealTick,
+          slot: state.lastCrateRevealSlot,
+          evolvedWeaponId: -1,
+          upgradedCardId: upgW,
+          headline: `SUPPLY JACKPOT: ${meta.name}`,
+          detail: '+1 Weapon Level, +30 HP Repair & +120 Team XP',
+        };
+      }
+    }
+
     const latestRestoreTick = getLatestRestoreTick(state);
     const hud: NullSwarmHudTelemetry = {
       tick: state.tick,
@@ -930,6 +1120,7 @@ export class NullSwarmSim
       surgeWave: state.surgeWave,
       matchStatus: state.matchStatus,
       endlessMode: state.endlessMode,
+      resolvedStageLayout: state.resolvedStageLayout,
       activeEnemies: state.enemyCount,
       activeProjectiles: state.projectileCount,
       activePickups: state.pickupCount,
@@ -943,13 +1134,18 @@ export class NullSwarmSim
       lastRebootTick: state.lastRebootTick,
       hasRestorePoint: latestRestoreTick >= 0,
       latestRestoreTick,
+      restoreAnchorTick: anchorSlot !== null ? anchorSlot.capturedTick : -1,
       activeBoss,
+      lastCrateReveal,
       runners,
     };
 
     const worldDelta: NullSwarmWorldDelta | null =
       state.worldVersion !== lastWorldVersion
         ? {
+            seed: state.seed,
+            stageLayout: state.resolvedStageLayout,
+            corridorHalfSpanTiles: CORRIDOR_HALF_SPAN_TILES,
             arenaWidth: state.config.width,
             arenaHeight: state.config.height,
             playerCount: pCount,

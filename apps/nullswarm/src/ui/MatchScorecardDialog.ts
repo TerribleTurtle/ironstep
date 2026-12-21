@@ -3,12 +3,13 @@ import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   SIM_TICK_HZ,
-  WEAPON_METADATA,
+  STAGE_LAYOUT_LABELS,
 } from '../game/sim/config.ts';
 import type {
   MatchStatus,
   NullSwarmHudTelemetry,
 } from '../game/sim/config.ts';
+import { formatArsenalSummary } from './hudHelpers.ts';
 
 export interface ScorecardSyncInput {
   readonly hud: NullSwarmHudTelemetry;
@@ -86,6 +87,7 @@ export class MatchScorecardDialog {
     const dialog = document.createElement('dialog');
     dialog.className = 'ns-scorecard-dialog';
     dialog.setAttribute('aria-labelledby', 'ns-scorecard-title');
+    dialog.setAttribute('closedby', 'closerequest');
 
     const title = document.createElement('h2');
     title.id = 'ns-scorecard-title';
@@ -145,9 +147,17 @@ export class MatchScorecardDialog {
         );
         return;
       }
-      void file.arrayBuffer().then((buf) => {
-        this.callbacks.onVerifyReplayBytes(new Uint8Array(buf), file.name);
-      });
+      void file
+        .arrayBuffer()
+        .then((buf) => {
+          this.callbacks.onVerifyReplayBytes(new Uint8Array(buf), file.name);
+        })
+        .catch((err: unknown) => {
+          this.setReplayStatus(
+            `Failed to read ${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+            false,
+          );
+        });
     });
 
     const replayBar = document.createElement('div');
@@ -276,7 +286,8 @@ export class MatchScorecardDialog {
     if (!this.rootEl.open) {
       this.rootEl.returnValue = '';
       this.rootEl.showModal();
-      this.retrySameBtn.focus();
+      const target = this.retrySameBtn.disabled ? this.resumeBtn : this.retrySameBtn;
+      target.focus();
     }
   }
 
@@ -301,9 +312,11 @@ export class MatchScorecardDialog {
       const focusTarget =
         !this.rebootBtn.hidden && !this.rebootBtn.disabled
           ? this.rebootBtn
-          : status === MATCH_STATUS_VICTORY
+          : status === MATCH_STATUS_VICTORY && !this.newSeedBtn.disabled
             ? this.newSeedBtn
-            : this.retrySameBtn;
+            : !this.retrySameBtn.disabled
+              ? this.retrySameBtn
+              : this.resumeBtn;
       focusTarget.focus();
     }
   }
@@ -319,20 +332,20 @@ export class MatchScorecardDialog {
         ? 'defeat'
         : 'active';
 
+    const stageLabel = STAGE_LAYOUT_LABELS[hud.resolvedStageLayout];
+
     if (isVictory) {
       this.titleEl.textContent = 'CLIMAX CLEARED';
-      this.subtitleEl.textContent =
-        'Kernel Warden neutralized. Continue Endless scaling or launch another deterministic seed.';
+      this.subtitleEl.textContent = `${stageLabel} cleared — Kernel Warden neutralized. Continue Endless scaling or launch another seed.`;
     } else if (isDefeat) {
       this.titleEl.textContent = 'SQUAD DOWN';
       this.subtitleEl.textContent =
         hud.rebootCharges > 0
-          ? `Trigger Smart System Rollback to restore arena while keeping Level ${hud.teamLevel} & cyber-mods.`
-          : 'Run terminated. Retry this exact seed or spin a fresh cyber run.';
+          ? `${stageLabel} · Trigger System Reboot to rewind -4s while keeping Level ${hud.teamLevel} & loadout.`
+          : `${stageLabel} · Run terminated. Retry this exact seed or spin a fresh run.`;
     } else {
       this.titleEl.textContent = 'RUN SCORECARD & .NSWM REPLAY';
-      this.subtitleEl.textContent =
-        'Inspect live telemetry, export a compact tick-0 .nswm replay, or verify a saved run headlessly.';
+      this.subtitleEl.textContent = `${stageLabel} · Inspect live telemetry, export a tick-0 .nswm replay, or verify a saved run headlessly.`;
     }
 
     this.timeVal.textContent = formatClock(hud.waveClockTicks);
@@ -346,17 +359,10 @@ export class MatchScorecardDialog {
 
     const runner =
       hud.runners.find((r) => r.slot === localSlot) ?? hud.runners[0];
-    const owned: string[] = [];
-    if (runner !== undefined) {
-      for (let w = 0; w < WEAPON_METADATA.length; w++) {
-        const lvl = runner.weaponLevels[w] ?? 0;
-        const meta = WEAPON_METADATA[w];
-        if (lvl > 0 && meta !== undefined) {
-          owned.push(`${meta.shortName} ${lvl}`);
-        }
-      }
-    }
-    this.arsenalVal.textContent = owned.length > 0 ? owned.join(' · ') : 'PULSE 1';
+    this.arsenalVal.textContent =
+      runner !== undefined
+        ? formatArsenalSummary(runner.weaponLevels, runner.evolvedWeaponMask)
+        : 'PULSE 1';
     this.seedVal.textContent = String(seed >>> 0);
 
     if (isVictory && !hud.endlessMode) {

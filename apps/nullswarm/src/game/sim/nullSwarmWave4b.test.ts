@@ -106,18 +106,18 @@ function hasFxKind(fx: Int32Array | null | undefined, kind: number): boolean {
 
 describe('Null Swarm Wave 4b: 6 cyber weapons, 4 enemies + Kernel Warden boss, draft & Snapshot v2', () => {
   it('fires all 6 cyber weapons deterministically (Pulse Shard, Arc Conduit slow, Orbiting Blades LUT, Null Beam pierce, Logic Bomb AoE, Nano Seeker)', () => {
-    // 1. Pulse Shard Lv7 spread (3 bolts)
+    // 1. Pulse Shard Lv6 max spread (4 bolts)
     {
       const sim = createNullSwarmSim();
       sim.init(101, createDefaultNullSwarmConfig({ playerCount: 1 }));
       const st = sim.getState();
       st.nextSpawnTick = 999_999;
-      st.runnerWeaponLevels[WEAPON_PULSE_SHARD] = 7;
+      st.runnerWeaponLevels[WEAPON_PULSE_SHARD] = 6;
       const rx = st.runnerPosX[0] ?? 0;
       const ry = st.runnerPosY[0] ?? 0;
       spawnEnemyAt(st, rx + 5 * Q10_SCALE, ry, ENEMY_KIND_FIREWALL_HULK, 2);
       sim.step(1, []);
-      expect(st.projectileCount).toBe(3);
+      expect(st.projectileCount).toBe(4);
     }
 
     // 2. Arc Conduit chain lightning + deterministic slow debuff
@@ -416,7 +416,7 @@ describe('Null Swarm Wave 4b: 6 cyber weapons, 4 enemies + Kernel Warden boss, d
 
     const rx = st.runnerPosX[0] ?? 0;
     const ry = st.runnerPosY[0] ?? 0;
-    spawnPickup(st, rx + 4 * Q10_SCALE, ry, PICKUP_KIND_DATA_SHARD, 65);
+    spawnPickup(st, rx + 4 * Q10_SCALE, ry, PICKUP_KIND_DATA_SHARD, 80);
     spawnPickup(st, rx - 3 * Q10_SCALE, ry, PICKUP_KIND_REBOOT_CELL, 50);
     spawnPickup(st, rx, ry + 3 * Q10_SCALE, PICKUP_KIND_MED_PATCH, 30);
     st.runnerHp[0] = 60;
@@ -524,7 +524,7 @@ describe('Null Swarm Wave 4b: 6 cyber weapons, 4 enemies + Kernel Warden boss, d
     const header = inspectNullSwarmSnapshotHeader(bytes, SIM_VERSION);
     expect(header.magic).toBe(SNAPSHOT_MAGIC);
     expect(header.formatVersion).toBe(SNAPSHOT_FORMAT_VERSION);
-    expect(header.formatVersion).toBe(2);
+    expect(header.formatVersion).toBe(3);
 
     const restored = createNullSwarmSim();
     restored.deserialize(bytes);

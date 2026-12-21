@@ -24,6 +24,7 @@ import {
   MAX_PLAYER_COUNT,
   MIN_PLAYER_COUNT,
   SIM_VERSION,
+  isValidStageLayout,
   validateNullSwarmConfig,
 } from './config.ts';
 import type { NullSwarmCommand, NullSwarmConfig } from './config.ts';
@@ -39,8 +40,8 @@ export {
 };
 export type { ReplayCodec, VarintDecodeResult };
 
-/** Canonical binary byte size of a serialized 10-field little-endian NullSwarmConfig block. */
-export const NULLSWARM_CONFIG_BYTE_LENGTH = 40 as const;
+/** Canonical binary byte size of a serialized 11-field little-endian NullSwarmConfig block. */
+export const NULLSWARM_CONFIG_BYTE_LENGTH = 44 as const;
 
 /** Binary replay magic "NSWM" (Null Swarm Replay) in little-endian u32. */
 export const NSWM_MAGIC = 0x4d57534e as const;
@@ -86,7 +87,7 @@ export function assertValidNullSwarmCommand(
   }
 }
 
-/** Serialize all 10 `NullSwarmConfig` fields into a canonical 40-byte little-endian block. */
+/** Serialize all 11 `NullSwarmConfig` fields into a canonical 44-byte little-endian block. */
 export function writeNullSwarmConfigLE(
   config: NullSwarmConfig,
   target?: Uint8Array,
@@ -130,11 +131,12 @@ export function writeNullSwarmConfigLE(
   writeI32(config.startingHp);
   writeI32(config.startingRebootCharges);
   writeU32(config.rulesFlags);
+  writeI32(config.stageLayout);
 
   return out;
 }
 
-/** Decode and validate a canonical 40-byte little-endian `NullSwarmConfig` block. */
+/** Decode and validate a canonical 44-byte little-endian `NullSwarmConfig` block. */
 export function readNullSwarmConfigLE(
   bytes: Uint8Array,
   byteOffset = 0,
@@ -166,17 +168,33 @@ export function readNullSwarmConfigLE(
     return val;
   };
 
+  const tickHz = readI32();
+  const width = readI32();
+  const height = readI32();
+  const maxEnemies = readI32();
+  const maxProjectiles = readI32();
+  const maxPickups = readI32();
+  const playerCount = readI32();
+  const startingHp = readI32();
+  const startingRebootCharges = readI32();
+  const rulesFlags = readU32();
+  const rawStageLayout = readI32();
+  if (!isValidStageLayout(rawStageLayout)) {
+    throw new RangeError(`NullSwarmConfig invalid stageLayout: ${rawStageLayout}`);
+  }
+
   const config: NullSwarmConfig = Object.freeze({
-    tickHz: readI32(),
-    width: readI32(),
-    height: readI32(),
-    maxEnemies: readI32(),
-    maxProjectiles: readI32(),
-    maxPickups: readI32(),
-    playerCount: readI32(),
-    startingHp: readI32(),
-    startingRebootCharges: readI32(),
-    rulesFlags: readU32(),
+    tickHz,
+    width,
+    height,
+    maxEnemies,
+    maxProjectiles,
+    maxPickups,
+    playerCount,
+    startingHp,
+    startingRebootCharges,
+    rulesFlags,
+    stageLayout: rawStageLayout,
   });
 
   validateNullSwarmConfig(config);
@@ -197,7 +215,8 @@ export function nullSwarmConfigsEqual(
     a.playerCount === b.playerCount &&
     a.startingHp === b.startingHp &&
     a.startingRebootCharges === b.startingRebootCharges &&
-    a.rulesFlags === b.rulesFlags
+    a.rulesFlags === b.rulesFlags &&
+    a.stageLayout === b.stageLayout
   );
 }
 

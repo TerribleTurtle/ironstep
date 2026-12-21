@@ -2,7 +2,10 @@ import { TextureSource } from 'pixi.js';
 import { describe, expect, it } from 'vitest';
 import { FX_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import {
+  FX_KIND_BEAM,
+  FX_KIND_BOMB_BLAST,
   FX_KIND_BOSS_SLAM,
+  FX_KIND_CRATE_OPEN,
   FX_KIND_HIT,
   FX_KIND_IDS,
   FX_KIND_KILL,
@@ -21,6 +24,10 @@ import {
 } from './atlas.ts';
 import {
   ATLAS_SLOT_COUNT,
+  BUILTIN_THEME_PACKS,
+  CAMERA_ZOOM,
+  DEEP_SPACE_VAULT_THEME,
+  EMBER_FOUNDRY_THEME,
   FX_THEMES,
   JUICE_THEME,
   NEON_ATLAS_THEME,
@@ -153,5 +160,41 @@ describe('Null Swarm PixiJS v8 neon atlas, ParticleContainer pools & combat juic
     expect(overlay.getTrauma()).toBeGreaterThan(0);
     overlay.setShakeEnabled(false);
     expect(overlay.getTrauma()).toBe(0);
+  });
+
+  it('supports swappable ThemePacks, big-moment-only screen shake, and pooled floating damage numbers', () => {
+    expect(ATLAS_SLOT_COUNT).toBe(13);
+    expect(CAMERA_ZOOM).toBeGreaterThan(1.2);
+    expect(BUILTIN_THEME_PACKS.length).toBeGreaterThanOrEqual(2);
+    expect(DEEP_SPACE_VAULT_THEME.id).not.toBe(EMBER_FOUNDRY_THEME.id);
+    expect(DEEP_SPACE_VAULT_THEME.palette.bgHex).not.toBe(
+      EMBER_FOUNDRY_THEME.palette.bgHex,
+    );
+    expect(isCriticalFxKind(FX_KIND_CRATE_OPEN)).toBe(true);
+
+    const overlay = new NullSwarmFxOverlay();
+    overlay.syncTickAndIngest(0, null, 1000, false);
+
+    // Routine weapons (Null Beam, Logic Bomb) must NEVER trigger screen shake
+    const routineWeaponFx = packFx([
+      [FX_KIND_BEAM, 0, 0, 8192, 0, 760],
+      [FX_KIND_BOMB_BLAST, 1024, 1024, 3600, 0, 1],
+    ]);
+    overlay.syncTickAndIngest(1, routineWeaponFx, 1033, false);
+    expect(overlay.getTrauma()).toBe(0);
+
+    // Hit FX populates floating damage number pool cleanly
+    const hitFx = packFx([
+      [FX_KIND_HIT, 2048, 1024, 0, 0, 42],
+      [FX_KIND_HIT, 3072, 1024, 1, 0, 120],
+    ]);
+    overlay.syncTickAndIngest(2, hitFx, 1066, false);
+    expect(overlay.getActiveDamageNumberCount()).toBe(2);
+    expect(overlay.getTrauma()).toBe(0);
+
+    // Big moment (Runner Hit) DOES trigger trauma
+    const hitRunnerFx = packFx([[FX_KIND_RUNNER_HIT, 0, 0, 512, 0, 12]]);
+    overlay.syncTickAndIngest(3, hitRunnerFx, 1100, false);
+    expect(overlay.getTrauma()).toBeCloseTo(JUICE_THEME.runnerHitTrauma, 5);
   });
 });

@@ -1,10 +1,13 @@
 import {
   Application,
+  BitmapFont,
+  BitmapText,
   CanvasSource,
   Container,
   Graphics,
   Texture,
   TextureSource,
+  TilingSprite,
 } from 'pixi.js';
 import { Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import type {
@@ -12,16 +15,19 @@ import type {
   RendererModule,
 } from '@terribleturtles/ironstep/sim';
 import {
-  ARENA_HEIGHT,
-  ARENA_WIDTH,
+  CORRIDOR_HALF_SPAN_TILES,
   DEFAULT_MAX_ENEMIES,
   DEFAULT_MAX_PICKUPS,
   DEFAULT_MAX_PROJECTILES,
+  ENEMY_KIND_FIREWALL_HULK,
   ENEMY_KIND_KERNEL_WARDEN,
   MAX_ORBIT_BLADES,
   MAX_PLAYER_COUNT,
   PICKUP_KIND_COUNT,
   PROJ_KIND_COUNT,
+  PROJ_KIND_ENEMY_BOLT,
+  PROJ_KIND_NANO_SEEKER,
+  PROJ_KIND_PULSE_SHARD,
   RENDER_ENTITY_ENEMY,
   RENDER_ENTITY_ORBIT_BLADE,
   RENDER_ENTITY_PICKUP,
@@ -32,31 +38,49 @@ import {
   RENDER_ENTITY_TYPE_MASK,
   RENDER_FLAG_DASHING,
   RENDER_FLAG_DEAD,
+  RENDER_FLAG_ELITE,
+  RENDER_FLAG_HIT_FLASH,
   RENDER_FLAG_REBOOT_SHIELD,
   RENDER_FLAG_SLOWED,
   RENDER_FLAG_TELEGRAPH,
+  STAGE_CHUNK_TILES,
+  STAGE_LAYOUT_CORRIDOR_H,
+  STAGE_LAYOUT_CORRIDOR_V,
 } from '../sim/config.ts';
 import type {
   NullSwarmHudTelemetry,
   NullSwarmWorldDelta,
+  ResolvedStageLayoutId,
 } from '../sim/config.ts';
+import { getStageChunkPillar } from '../sim/stage.ts';
 import {
   createNeonAtlasTextures,
   createPreallocatedParticlePool,
+  createProceduralFloorTileCanvas,
   createProceduralNeonAtlasCanvas,
 } from './atlas.ts';
 import type { PooledParticleLayer } from './atlas.ts';
 import { NullSwarmFxOverlay } from './fxOverlay.ts';
 import {
   ATLAS_SLOT,
+  CAMERA_FOLLOW_RATE,
+  CAMERA_ZOOM,
+  DEEP_SPACE_VAULT_THEME,
+  FX_RENDER_CONFIG,
   JUICE_THEME,
   MAX_RENDER_DPR,
   NEON_ATLAS_THEME,
   NON_BOSS_ENEMY_KINDS,
-  NULLSWARM_THEME,
   OFF_SCREEN_COORD,
   TILE_PX,
+  applyThemePackCssVars,
 } from './theme.ts';
+import type { NullSwarmThemePack } from './theme.ts';
+
+const PARTICLE_WORLD_ORIGIN = -200_000 as const;
+const PARTICLE_WORLD_SPAN = 400_000 as const;
+const DMG_FONT_NAME = 'NullSwarmDmgFont' as const;
+let dmgFontInstalled = false;
 
 function readPrefersReducedMotion(): boolean {
   if (
@@ -113,7 +137,12 @@ export class PixiNullSwarmRenderer
   private readonly fxOverlayController = new NullSwarmFxOverlay();
   private readonly slowMarkerCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 2);
   private readonly telegraphMarkerCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 2);
+  private readonly hitFlashCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 3);
+  private readonly eliteCoords = new Float32Array(128 * 2);
+  private readonly projTrailCoords = new Float32Array(DEFAULT_MAX_PROJECTILES * 5);
+  private readonly pillarRectScratch = new Int32Array(4);
 
+  private themePack: NullSwarmThemePack = DEEP_SPACE_VAULT_THEME;
   private resizeObserver: ResizeObserver | null = null;
   private reducedMotionQuery: MediaQueryList | null = null;
   private reducedMotionListener: ((ev: MediaQueryListEvent) => void) | null = null;
@@ -123,7 +152,10 @@ export class PixiNullSwarmRenderer
   private appDestroyed = false;
   private backendLabel = 'INIT';
 
+  private floorSprite: TilingSprite | null = null;
+  private floorTexture: Texture | null = null;
   private worldContainer: Container | null = null;
+  private stageGraphics: Graphics | null = null;
   private atlasSource: TextureSource | null = null;
   private atlasTextures: readonly Texture[] = [];
   private enemyLayers: readonly PooledParticleLayer[] = [];
@@ -132,18 +164,29 @@ export class PixiNullSwarmRenderer
   private bladeLayer: PooledParticleLayer | null = null;
   private runnerOverlay: Graphics | null = null;
   private fxGraphics: Graphics | null = null;
+  private dmgTextPool: readonly BitmapText[] = [];
   private screenOverlay: Graphics | null = null;
 
   private readonly enemyCounts = new Int32Array(NON_BOSS_ENEMY_KINDS.length);
   private readonly projectileCounts = new Int32Array(PROJ_KIND_COUNT);
   private readonly pickupCounts = new Int32Array(PICKUP_KIND_COUNT);
 
-  private arenaWidthTiles: number = ARENA_WIDTH;
-  private arenaHeightTiles: number = ARENA_HEIGHT;
-  private cameraFocusSlot = 1;
+  private stageSeed = 0;
+  private stageLayout: ResolvedStageLayoutId = STAGE_LAYOUT_CORRIDOR_H;
+  private corridorHalfSpanTiles: number = CORRIDOR_HALF_SPAN_TILES;
+  private lastStageDrawChunkX = Number.NaN;
+  private lastStageDrawChunkY = Number.NaN;
+  private stageDirty = true;
 
-  public constructor(hostEl: HTMLElement) {
+  private cameraFocusSlot = 1;
+  private smoothCamX = 0;
+  private smoothCamY = 0;
+  private hasCameraInit = false;
+  private lastRenderMs = 0;
+
+  public constructor(hostEl: HTMLElement, themePack: NullSwarmThemePack = DEEP_SPACE_VAULT_THEME) {
     this.hostEl = hostEl;
+    this.themePack = themePack;
     this.app = new Application();
     this.fxOverlayController.setShakeEnabled(readPersistedShakeEnabled());
     this.prefersReducedMotion = readPrefersReducedMotion();
@@ -157,6 +200,30 @@ export class PixiNullSwarmRenderer
       mq.addEventListener('change', this.reducedMotionListener);
     }
     this.initPromise = this.setup();
+  }
+
+  public getThemePack(): NullSwarmThemePack {
+    return this.themePack;
+  }
+
+  /** Swap the active visual ThemePack (floor texture, walls/pillars, palette, and HUD CSS vars). */
+  public setThemePack(pack: NullSwarmThemePack): void {
+    this.themePack = pack;
+    this.stageDirty = true;
+    const shell = this.hostEl.parentElement;
+    if (shell !== null) {
+      applyThemePackCssVars(pack, shell);
+    }
+    if (!this.ready || this.disposed) return;
+    this.app.renderer.background.color = pack.palette.bgHex;
+    if (this.floorSprite !== null) {
+      const prevTex = this.floorTexture;
+      const floorCanvas = createProceduralFloorTileCanvas(pack);
+      const nextTex = new Texture({ source: new CanvasSource({ resource: floorCanvas }) });
+      this.floorSprite.texture = nextTex;
+      this.floorTexture = nextTex;
+      prevTex?.destroy(true);
+    }
   }
 
   public setFocusSlot(slot: number): void {
@@ -184,6 +251,11 @@ export class PixiNullSwarmRenderer
 
   public resetVisualEffects(): void {
     this.fxOverlayController.reset(this.fxGraphics, this.screenOverlay);
+    this.hasCameraInit = false;
+    this.stageDirty = true;
+    for (const txt of this.dmgTextPool) {
+      txt.visible = false;
+    }
   }
 
   public async whenReady(): Promise<void> {
@@ -199,7 +271,7 @@ export class PixiNullSwarmRenderer
 
     await this.app.init({
       preference: 'webgpu',
-      background: NULLSWARM_THEME.bgHex,
+      background: this.themePack.palette.bgHex,
       antialias: true,
       autoDensity: true,
       resolution: clampedDpr,
@@ -225,6 +297,11 @@ export class PixiNullSwarmRenderer
     this.app.stage.eventMode = 'none';
     this.app.stage.interactiveChildren = false;
 
+    const shell = this.hostEl.parentElement;
+    if (shell !== null) {
+      applyThemePackCssVars(this.themePack, shell);
+    }
+
     const canvas = this.app.canvas;
     canvas.tabIndex = 0;
     canvas.setAttribute('role', 'application');
@@ -237,78 +314,56 @@ export class PixiNullSwarmRenderer
     this.resizeObserver = new ResizeObserver(() => {
       if (!this.disposed) {
         this.app.queueResize();
+        this.stageDirty = true;
       }
     });
     this.resizeObserver.observe(this.hostEl);
 
+    // Infinite scrolling metallic deck-plate floor (screen-space TilingSprite)
+    const floorCanvas = createProceduralFloorTileCanvas(this.themePack);
+    const floorTex = new Texture({ source: new CanvasSource({ resource: floorCanvas }) });
+    this.floorTexture = floorTex;
+    const floorSprite = new TilingSprite({
+      texture: floorTex,
+      width: Math.max(1, this.app.screen.width),
+      height: Math.max(1, this.app.screen.height),
+    });
+    floorSprite.tileScale.set(CAMERA_ZOOM);
+    floorSprite.eventMode = 'none';
+    this.app.stage.addChild(floorSprite);
+    this.floorSprite = floorSprite;
+
     const world = new Container();
     world.eventMode = 'none';
     world.interactiveChildren = false;
+    world.scale.set(CAMERA_ZOOM);
     this.app.stage.addChild(world);
     this.worldContainer = world;
 
-    const arenaPxW = this.arenaWidthTiles * TILE_PX;
-    const arenaPxH = this.arenaHeightTiles * TILE_PX;
+    // Chunk-cached corridor walls & seeded pillars (redrawn only on chunk entry or stage change)
+    const stageGraphics = new Graphics();
+    world.addChild(stageGraphics);
+    this.stageGraphics = stageGraphics;
 
-    // Static cyber circuit grid drawn once (0 per-frame re-tessellation)
-    const grid = new Graphics();
-    grid.rect(0, 0, arenaPxW, arenaPxH).fill(NULLSWARM_THEME.arenaFillHex);
-    for (let x = 0; x <= this.arenaWidthTiles; x++) {
-      const px = x * TILE_PX;
-      const isMajor = x % 4 === 0;
-      grid
-        .moveTo(px, 0)
-        .lineTo(px, arenaPxH)
-        .stroke({
-          width: isMajor ? 1.5 : 1,
-          color: isMajor
-            ? NULLSWARM_THEME.gridMajorHex
-            : NULLSWARM_THEME.gridMinorHex,
-          alpha: isMajor ? 0.72 : 0.32,
-        });
-    }
-    for (let y = 0; y <= this.arenaHeightTiles; y++) {
-      const py = y * TILE_PX;
-      const isMajor = y % 4 === 0;
-      grid
-        .moveTo(0, py)
-        .lineTo(arenaPxW, py)
-        .stroke({
-          width: isMajor ? 1.5 : 1,
-          color: isMajor
-            ? NULLSWARM_THEME.gridMajorHex
-            : NULLSWARM_THEME.gridMinorHex,
-          alpha: isMajor ? 0.72 : 0.32,
-        });
-    }
-    // Subtle circuit intersection nodes on major 8-tile landmarks
-    for (let y = 4; y < this.arenaHeightTiles; y += 8) {
-      for (let x = 4; x < this.arenaWidthTiles; x += 8) {
-        grid
-          .circle(x * TILE_PX, y * TILE_PX, 2.5)
-          .fill({ color: NULLSWARM_THEME.gridNodeHex, alpha: 0.25 });
-      }
-    }
-    grid
-      .rect(-4, -4, arenaPxW + 8, arenaPxH + 8)
-      .stroke({ width: 6, color: NULLSWARM_THEME.arenaOuterGlowHex, alpha: 0.28 });
-    grid
-      .rect(0, 0, arenaPxW, arenaPxH)
-      .stroke({ width: 3, color: NULLSWARM_THEME.arenaBorderHex, alpha: 0.92 });
-    world.addChild(grid);
-
-    // Build ONE procedural cyber-neon sprite atlas shared by all ParticleContainers
+    // Build ONE procedural silhouette atlas shared by all ParticleContainers
     const atlasCanvas = createProceduralNeonAtlasCanvas();
     const atlasSource = new CanvasSource({ resource: atlasCanvas });
     const atlasTextures = createNeonAtlasTextures(atlasSource);
     this.atlasSource = atlasSource;
     this.atlasTextures = atlasTextures;
 
-    // Pre-allocated ParticleContainer pools for Pickups (3 kinds, dynamicProperties: { position: true })
+    // Pre-allocated ParticleContainer pools for Pickups (4 kinds incl. Golden Supply Crate)
     const pickupSlots = [
       ATLAS_SLOT.pickupShard,
       ATLAS_SLOT.pickupReboot,
       ATLAS_SLOT.pickupMed,
+      ATLAS_SLOT.pickupCrate,
+    ] as const;
+    const pickupScales = [
+      NEON_ATLAS_THEME.pickupParticleScale,
+      NEON_ATLAS_THEME.pickupParticleScale * 1.25,
+      NEON_ATLAS_THEME.pickupParticleScale * 1.25,
+      NEON_ATLAS_THEME.crateParticleScale,
     ] as const;
     const pickupLayers: PooledParticleLayer[] = [];
     for (let k = 0; k < PICKUP_KIND_COUNT; k++) {
@@ -318,11 +373,11 @@ export class PixiNullSwarmRenderer
       const layer = createPreallocatedParticlePool(
         tex,
         cap,
-        arenaPxW,
-        arenaPxH,
-        k === 0
-          ? NEON_ATLAS_THEME.pickupParticleScale
-          : NEON_ATLAS_THEME.pickupParticleScale * 1.25,
+        PARTICLE_WORLD_SPAN,
+        PARTICLE_WORLD_SPAN,
+        pickupScales[k] ?? NEON_ATLAS_THEME.pickupParticleScale,
+        PARTICLE_WORLD_ORIGIN,
+        PARTICLE_WORLD_ORIGIN,
       );
       world.addChild(layer.container);
       pickupLayers.push(layer);
@@ -345,21 +400,23 @@ export class PixiNullSwarmRenderer
       const layer = createPreallocatedParticlePool(
         tex,
         DEFAULT_MAX_ENEMIES,
-        arenaPxW,
-        arenaPxH,
+        PARTICLE_WORLD_SPAN,
+        PARTICLE_WORLD_SPAN,
         cfg.scale,
+        PARTICLE_WORLD_ORIGIN,
+        PARTICLE_WORLD_ORIGIN,
       );
       world.addChild(layer.container);
       enemyLayers.push(layer);
     }
     this.enemyLayers = enemyLayers;
 
-    // Pre-allocated ParticleContainer pools for 4 projectile kinds
+    // Pre-allocated ParticleContainer pools for 4 projectile kinds (high-contrast hostile orb on top)
     const projConfigs = [
       { slot: ATLAS_SLOT.projPulse, scale: NEON_ATLAS_THEME.projParticleScale },
       { slot: ATLAS_SLOT.projBomb, scale: NEON_ATLAS_THEME.bombParticleScale },
-      { slot: ATLAS_SLOT.projSeeker, scale: NEON_ATLAS_THEME.projParticleScale * 1.15 },
-      { slot: ATLAS_SLOT.projEnemyBolt, scale: NEON_ATLAS_THEME.projParticleScale },
+      { slot: ATLAS_SLOT.projSeeker, scale: NEON_ATLAS_THEME.projParticleScale * 1.08 },
+      { slot: ATLAS_SLOT.projEnemyBolt, scale: NEON_ATLAS_THEME.enemyBoltParticleScale },
     ] as const;
     const projectileLayers: PooledParticleLayer[] = [];
     for (let k = 0; k < PROJ_KIND_COUNT; k++) {
@@ -370,24 +427,28 @@ export class PixiNullSwarmRenderer
       const layer = createPreallocatedParticlePool(
         tex,
         DEFAULT_MAX_PROJECTILES,
-        arenaPxW,
-        arenaPxH,
+        PARTICLE_WORLD_SPAN,
+        PARTICLE_WORLD_SPAN,
         cfg.scale,
+        PARTICLE_WORLD_ORIGIN,
+        PARTICLE_WORLD_ORIGIN,
       );
       world.addChild(layer.container);
       projectileLayers.push(layer);
     }
     this.projectileLayers = projectileLayers;
 
-    // Pre-allocated ParticleContainer pool for Orbiting Blades
+    // Pre-allocated ParticleContainer pool for Orbiting Sawblades
     const bladeTex = atlasTextures[ATLAS_SLOT.orbitBlade];
     if (bladeTex !== undefined) {
       const bladeLayer = createPreallocatedParticlePool(
         bladeTex,
         MAX_PLAYER_COUNT * MAX_ORBIT_BLADES,
-        arenaPxW,
-        arenaPxH,
+        PARTICLE_WORLD_SPAN,
+        PARTICLE_WORLD_SPAN,
         NEON_ATLAS_THEME.bladeParticleScale,
+        PARTICLE_WORLD_ORIGIN,
+        PARTICLE_WORLD_ORIGIN,
       );
       world.addChild(bladeLayer.container);
       this.bladeLayer = bladeLayer;
@@ -401,6 +462,35 @@ export class PixiNullSwarmRenderer
     world.addChild(fxGraphics);
     this.fxGraphics = fxGraphics;
 
+    // Pre-allocated BitmapText pool for crisp VS floating damage numbers (0 per-frame allocs)
+    if (!dmgFontInstalled) {
+      BitmapFont.install({
+        name: DMG_FONT_NAME,
+        style: {
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+          fontSize: 15,
+          fontWeight: 'bold',
+          fill: 0xffffff,
+          stroke: { color: 0x090a0f, width: 3 },
+        },
+        chars: [['0', '9'], '!', '+', '-'],
+      });
+      dmgFontInstalled = true;
+    }
+    const dmgPool: BitmapText[] = [];
+    for (let i = 0; i < FX_RENDER_CONFIG.maxDamageNumbers; i++) {
+      const txt = new BitmapText({
+        text: '0',
+        style: { fontFamily: DMG_FONT_NAME, fontSize: 14 },
+      });
+      txt.anchor.set(0.5);
+      txt.visible = false;
+      txt.eventMode = 'none';
+      world.addChild(txt);
+      dmgPool.push(txt);
+    }
+    this.dmgTextPool = dmgPool;
+
     // Screen-space overlay (danger vignette + System Rollback scanlines) unaffected by world shake
     const screenOverlay = new Graphics();
     this.app.stage.addChild(screenOverlay);
@@ -408,6 +498,108 @@ export class PixiNullSwarmRenderer
 
     this.ready = true;
     this.app.render();
+  }
+
+  /** Redraw visible corridor/shaft walls and seeded architectural pillars strictly on chunk change. */
+  private redrawStageGeometry(camX: number, camY: number): void {
+    const g = this.stageGraphics;
+    if (g === null) return;
+
+    const chunkPx = STAGE_CHUNK_TILES * TILE_PX;
+    const chunkX = Math.floor(camX / chunkPx);
+    const chunkY = Math.floor(camY / chunkPx);
+    if (
+      !this.stageDirty &&
+      chunkX === this.lastStageDrawChunkX &&
+      chunkY === this.lastStageDrawChunkY
+    ) {
+      return;
+    }
+
+    this.lastStageDrawChunkX = chunkX;
+    this.lastStageDrawChunkY = chunkY;
+    this.stageDirty = false;
+    g.clear();
+
+    const pal = this.themePack.palette;
+    const scaleToPx = TILE_PX / Q10_SCALE;
+    const halfSpanPx = this.corridorHalfSpanTiles * TILE_PX;
+    const spanChunks = 3;
+    const wallExtent = (spanChunks + 2) * chunkPx;
+
+    // Solid corridor / shaft architectural walls with amber hazard trim
+    if (this.stageLayout === STAGE_LAYOUT_CORRIDOR_H) {
+      const minX = chunkX * chunkPx - wallExtent;
+      const width = wallExtent * 2 + chunkPx;
+      const wallThick = 420;
+      g.rect(minX, -halfSpanPx - wallThick, width, wallThick).fill(pal.wallFillHex);
+      g.rect(minX, halfSpanPx, width, wallThick).fill(pal.wallFillHex);
+      g.rect(minX, -halfSpanPx - 6, width, 6).fill(pal.wallTrimHex);
+      g.rect(minX, halfSpanPx, width, 6).fill(pal.wallTrimHex);
+      g.moveTo(minX, -halfSpanPx).lineTo(minX + width, -halfSpanPx).stroke({
+        width: 2.5,
+        color: pal.wallHazardHex,
+        alpha: 0.85,
+      });
+      g.moveTo(minX, halfSpanPx).lineTo(minX + width, halfSpanPx).stroke({
+        width: 2.5,
+        color: pal.wallHazardHex,
+        alpha: 0.85,
+      });
+    } else if (this.stageLayout === STAGE_LAYOUT_CORRIDOR_V) {
+      const minY = chunkY * chunkPx - wallExtent;
+      const height = wallExtent * 2 + chunkPx;
+      const wallThick = 420;
+      g.rect(-halfSpanPx - wallThick, minY, wallThick, height).fill(pal.wallFillHex);
+      g.rect(halfSpanPx, minY, wallThick, height).fill(pal.wallFillHex);
+      g.rect(-halfSpanPx - 6, minY, 6, height).fill(pal.wallTrimHex);
+      g.rect(halfSpanPx, minY, 6, height).fill(pal.wallTrimHex);
+      g.moveTo(-halfSpanPx, minY).lineTo(-halfSpanPx, minY + height).stroke({
+        width: 2.5,
+        color: pal.wallHazardHex,
+        alpha: 0.85,
+      });
+      g.moveTo(halfSpanPx, minY).lineTo(halfSpanPx, minY + height).stroke({
+        width: 2.5,
+        color: pal.wallHazardHex,
+        alpha: 0.85,
+      });
+    }
+
+    // Seeded architectural cover pillars (exact physics AABB match via stage.ts!)
+    for (let dy = -spanChunks; dy <= spanChunks; dy++) {
+      for (let dx = -spanChunks; dx <= spanChunks; dx++) {
+        if (
+          !getStageChunkPillar(
+            this.stageSeed,
+            this.stageLayout,
+            chunkX + dx,
+            chunkY + dy,
+            this.pillarRectScratch,
+            0,
+          )
+        ) {
+          continue;
+        }
+        const x0 = (this.pillarRectScratch[0] ?? 0) * scaleToPx;
+        const y0 = (this.pillarRectScratch[1] ?? 0) * scaleToPx;
+        const x1 = (this.pillarRectScratch[2] ?? 0) * scaleToPx;
+        const y1 = (this.pillarRectScratch[3] ?? 0) * scaleToPx;
+        const pw = x1 - x0;
+        const ph = y1 - y0;
+        // Ground contact shadow
+        g.rect(x0 + 4, y0 + 5, pw, ph).fill({ color: 0x000000, alpha: 0.42 });
+        // Solid structural monolith + beveled top cap
+        g.rect(x0, y0, pw, ph)
+          .fill(pal.pillarFillHex)
+          .stroke({ width: 2.2, color: pal.pillarBorderHex, alpha: 0.92 });
+        g.rect(x0 + 6, y0 + 6, Math.max(4, pw - 12), Math.max(4, ph - 12)).stroke({
+          width: 1.2,
+          color: pal.wallHazardHex,
+          alpha: 0.35,
+        });
+      }
+    }
   }
 
   public render(
@@ -430,14 +622,35 @@ export class PixiNullSwarmRenderer
       return;
     }
 
+    const delta = frame.meta.worldDelta;
+    if (delta !== null && delta !== undefined) {
+      if (
+        delta.seed !== this.stageSeed ||
+        delta.stageLayout !== this.stageLayout ||
+        delta.corridorHalfSpanTiles !== this.corridorHalfSpanTiles
+      ) {
+        this.stageSeed = delta.seed;
+        this.stageLayout = delta.stageLayout;
+        this.corridorHalfSpanTiles = delta.corridorHalfSpanTiles;
+        this.stageDirty = true;
+      }
+    }
+
     const nowMs =
       typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const dtSec =
+      this.lastRenderMs > 0
+        ? Math.max(0, Math.min(0.1, (nowMs - this.lastRenderMs) * 0.001))
+        : 0.016;
+    this.lastRenderMs = nowMs;
     const prefersReducedMotion = this.prefersReducedMotion;
+    const pal = this.themePack.palette;
 
     const clampedAlpha = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     const scaleToPx = TILE_PX / Q10_SCALE;
     const words = new Int32Array(frame.unitBuf);
     const activeCount = frame.meta.activeUnits;
+    const hud = frame.meta.hud;
 
     this.enemyCounts.fill(0);
     this.projectileCounts.fill(0);
@@ -445,12 +658,35 @@ export class PixiNullSwarmRenderer
     let bladeCount = 0;
     let slowMarkerCount = 0;
     let telegraphMarkerCount = 0;
+    let hitFlashCount = 0;
+    let eliteCount = 0;
+    let projTrailCount = 0;
 
-    let camX = (this.arenaWidthTiles * TILE_PX) / 2;
-    let camY = (this.arenaHeightTiles * TILE_PX) / 2;
+    let targetCamX = this.smoothCamX;
+    let targetCamY = this.smoothCamY;
     let foundFocus = false;
 
     runnerOverlay.clear();
+
+    // Draw visible Time-Anchor ghosts + dotted tether lines BEFORE runners so hero stays crisp on top
+    if (hud !== undefined && hud.rebootCharges > 0) {
+      for (let p = 0; p < hud.runners.length; p++) {
+        const rHud = hud.runners[p];
+        if (rHud === undefined || rHud.anchorX === null || rHud.anchorY === null) continue;
+        const ax = rHud.anchorX * scaleToPx;
+        const ay = rHud.anchorY * scaleToPx;
+        const pulse = 1 + 0.08 * Math.sin(nowMs * 0.007 + p);
+        // Translucent chrono-ring + ghost silhouette showing exact rewind landing spot
+        runnerOverlay
+          .circle(ax, ay, 15 * pulse)
+          .fill({ color: pal.anchorGhostHex, alpha: 0.14 })
+          .stroke({ width: 1.8, color: pal.anchorGhostHex, alpha: 0.68 });
+        runnerOverlay
+          .circle(ax, ay, 7)
+          .fill({ color: pal.anchorGhostHex, alpha: 0.42 })
+          .stroke({ width: 1.4, color: 0xe0f2fe, alpha: 0.78 });
+      }
+    }
 
     for (let i = 0; i < activeCount; i++) {
       const base = i * UNIT_STRIDE_I32;
@@ -471,80 +707,141 @@ export class PixiNullSwarmRenderer
         const isDead = (kindAndFlags & RENDER_FLAG_DEAD) !== 0;
         const isDashing = (kindAndFlags & RENDER_FLAG_DASHING) !== 0;
         const hasShield = (kindAndFlags & RENDER_FLAG_REBOOT_SHIELD) !== 0;
+        const runnerHud = hud?.runners[subKind - 1];
 
         if (!foundFocus || subKind === this.cameraFocusSlot) {
-          camX = xPx;
-          camY = yPx;
+          targetCamX = xPx;
+          targetCamY = yPx;
           if (subKind === this.cameraFocusSlot) {
             foundFocus = true;
           }
         }
 
+        // Subtle dotted tether connecting runner -> their Time-Anchor ghost
+        if (
+          hud !== undefined &&
+          hud.rebootCharges > 0 &&
+          runnerHud !== undefined &&
+          runnerHud.anchorX !== null &&
+          runnerHud.anchorY !== null
+        ) {
+          const ax = runnerHud.anchorX * scaleToPx;
+          const ay = runnerHud.anchorY * scaleToPx;
+          const dx = ax - xPx;
+          const dy = ay - yPx;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 22) {
+            const dots = Math.min(12, Math.max(3, Math.floor(dist / 22)));
+            for (let d = 1; d < dots; d++) {
+              const frac = d / dots;
+              runnerOverlay
+                .circle(xPx + dx * frac, yPx + dy * frac, 1.6)
+                .fill({ color: pal.anchorGhostHex, alpha: 0.36 });
+            }
+          }
+        }
+
         const baseColor = isDead
-          ? NULLSWARM_THEME.runnerDeadHex
+          ? pal.runnerDeadHex
           : isDashing
-            ? NULLSWARM_THEME.runnerDashHex
-            : (NULLSWARM_THEME.runnerColors[(subKind - 1) & 3] ??
-              NULLSWARM_THEME.runnerColors[0]);
+            ? pal.runnerDashHex
+            : (pal.runnerColors[(subKind - 1) & 3] ?? pal.runnerColors[0]);
+
+        // Subtle walk bob when moving
+        const moved = Math.abs(currX - prevX) + Math.abs(currY - prevY) > 10;
+        const bobY =
+          !isDead && moved && !prefersReducedMotion
+            ? Math.sin(nowMs * 0.022) * 1.8
+            : 0;
+        const drawY = yPx + bobY;
+
+        // Soft ground shadow anchoring the character
+        runnerOverlay
+          .ellipse(xPx, yPx + 10, 11, 5)
+          .fill({ color: 0x000000, alpha: 0.45 });
 
         if (hasShield) {
           runnerOverlay
-            .circle(xPx, yPx, 22)
-            .fill({ color: NULLSWARM_THEME.rebootShieldHex, alpha: 0.14 })
-            .stroke({
-              width: 2.5,
-              color: NULLSWARM_THEME.rebootShieldHex,
-              alpha: 0.92,
-            });
+            .circle(xPx, drawY, 21)
+            .fill({ color: pal.rebootShieldHex, alpha: 0.16 })
+            .stroke({ width: 2.5, color: pal.rebootShieldHex, alpha: 0.94 });
         }
 
         if (isDashing) {
           runnerOverlay
-            .circle(xPx, yPx, 17)
-            .stroke({ width: 2, color: NULLSWARM_THEME.runnerDashHex, alpha: 0.7 });
+            .circle(xPx, drawY, 16)
+            .stroke({ width: 2.2, color: pal.runnerDashHex, alpha: 0.78 });
         }
 
-        const r = 12;
+        // Distinct Space-Hunter silhouette: armored chassis + shoulder pads + directional visor
+        const fx = (runnerHud?.facingX ?? Q10_SCALE) / Q10_SCALE;
+        const fy = (runnerHud?.facingY ?? 0) / Q10_SCALE;
+        const flen = Math.hypot(fx, fy) || 1;
+        const ux = fx / flen;
+        const uy = fy / flen;
+
+        // Outer dark contrast outline + rounded armored body
         runnerOverlay
-          .poly([xPx, yPx - r, xPx + r, yPx, xPx, yPx + r, xPx - r, yPx], true)
+          .circle(xPx, drawY, 11)
           .fill(baseColor)
-          .stroke({ width: 2.2, color: 0xffffff, alpha: isDead ? 0.25 : 0.92 });
+          .stroke({ width: 2.4, color: 0x090a0f, alpha: 0.95 });
+        // Directional visor pointing along runnerFacing
         if (!isDead) {
           runnerOverlay
-            .circle(xPx, yPx, 4)
-            .fill({ color: 0xffffff, alpha: 0.9 });
+            .circle(xPx + ux * 5.2, drawY + uy * 5.2, 4.4)
+            .fill(0xf59e0b)
+            .stroke({ width: 1.2, color: 0xffffff, alpha: 0.95 });
         }
 
+        // Diegetic HP bar + Reboot charge pips tucked cleanly below the hero's feet
         const hp = hpWord & 0xffff;
         const maxHp = Math.max(1, (hpWord >>> 16) & 0xffff);
         const ratio = Math.max(0, Math.min(1, hp / maxHp));
         const barW = 30;
         const barH = 4;
         const barX = xPx - barW / 2;
-        const barY = yPx - 22;
-        runnerOverlay.rect(barX, barY, barW, barH).fill(NULLSWARM_THEME.hpBackHex);
+        const barY = yPx + 17;
+        runnerOverlay
+          .rect(barX - 1, barY - 1, barW + 2, barH + 2)
+          .fill({ color: 0x000000, alpha: 0.75 });
+        runnerOverlay.rect(barX, barY, barW, barH).fill(pal.hpBackHex);
         if (ratio > 0) {
           runnerOverlay
             .rect(barX, barY, barW * ratio, barH)
-            .fill(
-              ratio > 0.3
-                ? NULLSWARM_THEME.hpFillHex
-                : NULLSWARM_THEME.hpLowHex,
-            );
+            .fill(ratio > 0.3 ? pal.hpFillHex : pal.hpLowHex);
+        }
+
+        // Tiny sky-blue Reboot charge pips right under the HP bar for the focused hero
+        if (hud !== undefined && subKind === this.cameraFocusSlot && hud.rebootCharges > 0) {
+          const pips = Math.min(5, hud.rebootCharges);
+          const pipGap = 6;
+          const startPipX = xPx - ((pips - 1) * pipGap) / 2;
+          for (let c = 0; c < pips; c++) {
+            runnerOverlay
+              .circle(startPipX + c * pipGap, barY + 8, 2.2)
+              .fill({ color: pal.anchorGhostHex, alpha: 0.92 });
+          }
         }
       } else if (entityType === RENDER_ENTITY_ENEMY) {
         const slowed = (kindAndFlags & RENDER_FLAG_SLOWED) !== 0;
         const telegraph = (kindAndFlags & RENDER_FLAG_TELEGRAPH) !== 0;
+        const hitFlash = (kindAndFlags & RENDER_FLAG_HIT_FLASH) !== 0;
+        const isElite = (kindAndFlags & RENDER_FLAG_ELITE) !== 0;
 
         if (subKind === ENEMY_KIND_KERNEL_WARDEN) {
-          const r = 25;
-          const fill = telegraph
-            ? NULLSWARM_THEME.enemyTelegraphHex
-            : slowed
-              ? NULLSWARM_THEME.enemySlowedHex
-              : NULLSWARM_THEME.enemyWardenHex;
+          const r = 26;
+          const fill = hitFlash
+            ? 0xffffff
+            : telegraph
+              ? pal.enemyTelegraphHex
+              : slowed
+                ? pal.enemySlowedHex
+                : pal.enemyWardenHex;
           runnerOverlay
-            .circle(xPx, yPx, r + 6)
+            .ellipse(xPx, yPx + r + 2, r * 0.9, 9)
+            .fill({ color: 0x000000, alpha: 0.5 });
+          runnerOverlay
+            .circle(xPx, yPx, r + 7)
             .fill({ color: fill, alpha: 0.16 });
           runnerOverlay
             .poly(
@@ -561,24 +858,27 @@ export class PixiNullSwarmRenderer
               true,
             )
             .fill(fill)
-            .stroke({ width: 3, color: 0xffffff, alpha: 0.95 });
+            .stroke({ width: 3, color: 0x090a0f, alpha: 0.95 });
           runnerOverlay
-            .circle(xPx, yPx, 8)
-            .fill({ color: 0x0f172a, alpha: 0.85 })
-            .stroke({ width: 2, color: 0xfef08a, alpha: 0.9 });
+            .circle(xPx, yPx, 8.5)
+            .fill({ color: 0x090a0f, alpha: 0.9 })
+            .stroke({ width: 2.2, color: 0xfef08a, alpha: 0.95 });
 
           const hp = hpWord & 0xffff;
           const maxHp = Math.max(1, (hpWord >>> 16) & 0xffff);
           const ratio = Math.max(0, Math.min(1, hp / maxHp));
-          const barW = 58;
+          const barW = 62;
           const barH = 6;
           runnerOverlay
-            .rect(xPx - barW / 2, yPx - 36, barW, barH)
-            .fill(NULLSWARM_THEME.hpBackHex);
+            .rect(xPx - barW / 2 - 1, yPx - 39, barW + 2, barH + 2)
+            .fill({ color: 0x000000, alpha: 0.8 });
+          runnerOverlay
+            .rect(xPx - barW / 2, yPx - 38, barW, barH)
+            .fill(pal.hpBackHex);
           if (ratio > 0) {
             runnerOverlay
-              .rect(xPx - barW / 2, yPx - 36, barW * ratio, barH)
-              .fill(NULLSWARM_THEME.enemyWardenHex);
+              .rect(xPx - barW / 2, yPx - 38, barW * ratio, barH)
+              .fill(pal.enemyWardenHex);
           }
         } else {
           const layerIdx =
@@ -601,6 +901,32 @@ export class PixiNullSwarmRenderer
             this.telegraphMarkerCoords[telegraphMarkerCount * 2 + 1] = yPx;
             telegraphMarkerCount++;
           }
+          if (hitFlash && hitFlashCount < DEFAULT_MAX_ENEMIES) {
+            const off = hitFlashCount * 3;
+            this.hitFlashCoords[off] = xPx;
+            this.hitFlashCoords[off + 1] = yPx;
+            this.hitFlashCoords[off + 2] =
+              subKind === ENEMY_KIND_FIREWALL_HULK ? 14 : 9.5;
+            hitFlashCount++;
+          }
+          if (isElite && eliteCount < 128) {
+            this.eliteCoords[eliteCount * 2] = xPx;
+            this.eliteCoords[eliteCount * 2 + 1] = yPx;
+            eliteCount++;
+            // Mini HP bar above crate-bearing Elite / Mini-Boss
+            const hp = hpWord & 0xffff;
+            const maxHp = Math.max(1, (hpWord >>> 16) & 0xffff);
+            const ratio = Math.max(0, Math.min(1, hp / maxHp));
+            const barW = 36;
+            runnerOverlay
+              .rect(xPx - barW / 2, yPx - 25, barW, 4)
+              .fill(pal.hpBackHex);
+            if (ratio > 0) {
+              runnerOverlay
+                .rect(xPx - barW / 2, yPx - 25, barW * ratio, 4)
+                .fill(pal.enemyEliteAuraHex);
+            }
+          }
         }
       } else if (entityType === RENDER_ENTITY_PROJECTILE) {
         const layerIdx =
@@ -612,6 +938,25 @@ export class PixiNullSwarmRenderer
           p.x = xPx;
           p.y = yPx;
           this.projectileCounts[layerIdx] = idx + 1;
+        }
+        if (
+          (subKind === PROJ_KIND_PULSE_SHARD ||
+            subKind === PROJ_KIND_NANO_SEEKER ||
+            subKind === PROJ_KIND_ENEMY_BOLT) &&
+          projTrailCount < DEFAULT_MAX_PROJECTILES
+        ) {
+          const off = projTrailCount * 5;
+          this.projTrailCoords[off] = prevX * scaleToPx;
+          this.projTrailCoords[off + 1] = prevY * scaleToPx;
+          this.projTrailCoords[off + 2] = xPx;
+          this.projTrailCoords[off + 3] = yPx;
+          this.projTrailCoords[off + 4] =
+            subKind === PROJ_KIND_ENEMY_BOLT
+              ? pal.enemyBoltHex
+              : subKind === PROJ_KIND_NANO_SEEKER
+                ? pal.nanoSeekerHex
+                : pal.pulseShardHex;
+          projTrailCount++;
         }
       } else if (entityType === RENDER_ENTITY_PICKUP) {
         const layerIdx =
@@ -633,6 +978,24 @@ export class PixiNullSwarmRenderer
         }
       }
     }
+
+    // Smooth exponential camera follow (snaps cleanly on first frame or Reboot warp > 160px)
+    const camJumpDist = Math.hypot(
+      targetCamX - this.smoothCamX,
+      targetCamY - this.smoothCamY,
+    );
+    if (!this.hasCameraInit || camJumpDist > 160 || prefersReducedMotion) {
+      this.smoothCamX = targetCamX;
+      this.smoothCamY = targetCamY;
+      this.hasCameraInit = true;
+    } else {
+      const followAlpha = 1 - Math.exp(-CAMERA_FOLLOW_RATE * dtSec);
+      this.smoothCamX += (targetCamX - this.smoothCamX) * followAlpha;
+      this.smoothCamY += (targetCamY - this.smoothCamY) * followAlpha;
+    }
+
+    // Update scrolling walls & seeded pillars only when crossing a 16-tile chunk boundary
+    this.redrawStageGeometry(this.smoothCamX, this.smoothCamY);
 
     // Park unused pooled particles off-screen and hide empty containers
     for (let k = 0; k < this.pickupLayers.length; k++) {
@@ -657,7 +1020,7 @@ export class PixiNullSwarmRenderer
       parkUnusedParticles(this.bladeLayer, bladeCount);
     }
 
-    // Ingest tick FX once per unique tick, decay trauma, and render world + screen juice
+    // Ingest tick FX once per unique tick, decay trauma, render FX + floating damage numbers
     this.fxOverlayController.syncTickAndIngest(
       frame.meta.tick,
       frame.meta.fxEvents,
@@ -672,7 +1035,14 @@ export class PixiNullSwarmRenderer
       slowMarkerCount,
       this.telegraphMarkerCoords,
       telegraphMarkerCount,
+      this.hitFlashCoords,
+      hitFlashCount,
+      this.eliteCoords,
+      eliteCount,
+      this.projTrailCoords,
+      projTrailCount,
     );
+    this.fxOverlayController.syncDamageNumberTexts(this.dmgTextPool, nowMs);
 
     const screenW = this.app.screen.width;
     const screenH = this.app.screen.height;
@@ -681,10 +1051,20 @@ export class PixiNullSwarmRenderer
       prefersReducedMotion,
     );
 
-    world.position.set(
-      screenW / 2 - camX + shake.dx,
-      screenH / 2 - camY + shake.dy,
-    );
+    const worldX = screenW / 2 - this.smoothCamX * CAMERA_ZOOM + shake.dx;
+    const worldY = screenH / 2 - this.smoothCamY * CAMERA_ZOOM + shake.dy;
+    world.position.set(worldX, worldY);
+
+    if (this.floorSprite !== null) {
+      if (
+        this.floorSprite.width !== screenW ||
+        this.floorSprite.height !== screenH
+      ) {
+        this.floorSprite.width = screenW;
+        this.floorSprite.height = screenH;
+      }
+      this.floorSprite.tilePosition.set(worldX, worldY);
+    }
 
     this.fxOverlayController.renderScreenOverlay(
       screenOverlay,
@@ -707,12 +1087,15 @@ export class PixiNullSwarmRenderer
       this.reducedMotionQuery = null;
       this.reducedMotionListener = null;
     }
+    this.floorTexture?.destroy(true);
+    this.floorTexture = null;
     for (const tex of this.atlasTextures) {
       tex.destroy(false);
     }
     this.atlasTextures = [];
     this.atlasSource?.destroy();
     this.atlasSource = null;
+    this.dmgTextPool = [];
     this.app.destroy(
       { removeView: true, releaseGlobalResources: true },
       { children: true, texture: true, textureSource: true },
@@ -738,5 +1121,6 @@ export {
 export {
   createNeonAtlasTextures,
   createPreallocatedParticlePool,
+  createProceduralFloorTileCanvas,
   createProceduralNeonAtlasCanvas,
 };

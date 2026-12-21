@@ -92,20 +92,25 @@ export async function readHud(cdp) {
   return await evalJs(
     cdp,
     `(() => {
-      const stats = {};
-      for (const s of document.querySelectorAll('.ns-stat')) {
-        const lbl = s.querySelector('.ns-stat-label')?.textContent?.trim() ?? '';
-        const val = s.querySelector('.ns-stat-value')?.textContent?.trim() ?? '';
-        if (lbl) stats[lbl] = val;
-      }
       const stage = document.querySelector('.ns-stage');
       const canvas = stage?.querySelector('canvas');
       const topbar = document.querySelector('.ns-topbar');
-      const rebootBtn = document.querySelector('button.ns-btn-reboot');
+      const clockEl = document.querySelector('.ns-clock');
+      const subMetaEl = document.querySelector('.ns-sub-meta');
+      const killsEl = document.querySelector('.ns-stat-kills .ns-stat-value');
+      const levelEl = document.querySelector('.ns-stat-level .ns-stat-value');
+      const arsenalGrid = document.querySelector('.ns-arsenal-grid');
+      const rebootBtn = document.querySelector('.ns-topbar button.ns-btn-reboot');
+      const menuBtn = document.querySelector('button.ns-btn-menu');
       const pauseBtn = document.querySelector('button.ns-btn-pause');
       const muteBtn = document.querySelector('button.ns-btn-mute');
       const shakeBtn = document.querySelector('button.ns-btn-shake');
+      const mouseSteerBtn = document.querySelector('button.ns-btn-mouse-steer');
+      const themeBtn = document.querySelector('button.ns-btn-theme');
       const xpBar = document.getElementById('ns-xp-progress');
+      const stageDialog = document.querySelector('dialog.ns-stage-picker-dialog');
+      const pauseDialog = document.querySelector('dialog.ns-pause-dialog');
+      const crateDialog = document.querySelector('dialog.ns-crate-dialog');
       const soloDialog = document.querySelector('dialog.ns-draft-dialog');
       const coopStrip = document.querySelector('.ns-draft-strip');
       const scorecard = document.querySelector('dialog.ns-scorecard-dialog');
@@ -131,27 +136,46 @@ export async function readHud(cdp) {
       const safeSpotBtn = Array.from(document.querySelectorAll('.ns-coop-form button')).find(
         (b) => (b.textContent ?? '').includes('Safe-Spot'),
       );
+      const xpRect = xpBar ? xpBar.getBoundingClientRect().toJSON() : null;
+      const clockRect = clockEl ? clockEl.getBoundingClientRect().toJSON() : null;
+      const rebootChargesRaw = rebootBtn?.getAttribute('data-reboot-charges') ?? '0';
       return {
         backend: stage?.getAttribute('data-backend') ?? '',
+        mouseSteeringActive: stage?.getAttribute('data-mouse-steering') === 'true',
         matchState: topbar?.getAttribute('data-match-state') ?? '',
-        clock: stats['TIME'] ?? '',
-        surge: stats['SURGE'] ?? '',
-        hp: stats['HP'] ?? '',
-        kills: Number.parseInt((stats['KILLS'] ?? '0').replace(/[^0-9]/g, ''), 10) || 0,
-        level: Number.parseInt((stats['LVL'] ?? '1').replace(/[^0-9]/g, ''), 10) || 1,
-        arsenal: stats['MODS'] ?? '',
+        clock: clockEl?.textContent?.trim() ?? '',
+        subMeta: subMetaEl?.textContent?.trim() ?? '',
+        kills: Number.parseInt((killsEl?.textContent ?? '0').replace(/[^0-9]/g, ''), 10) || 0,
+        level: Number.parseInt((levelEl?.textContent ?? '1').replace(/[^0-9]/g, ''), 10) || 1,
+        arsenal: arsenalGrid?.getAttribute('data-arsenal') ?? '',
+        ownedWeaponCount: document.querySelectorAll('.ns-arsenal-slot-weapon[data-owned="true"]').length,
+        hasBottomBar: document.querySelector('.ns-bottombar') !== null,
         xpValue: xpBar instanceof HTMLProgressElement ? xpBar.value : 0,
         xpMax: xpBar instanceof HTMLProgressElement ? xpBar.max : 0,
+        xpRect,
+        clockRect,
+        rebootCharges: Number.parseInt(rebootChargesRaw, 10) || 0,
         rebootText: (rebootBtn?.textContent ?? '').trim(),
         rebootDisabled: rebootBtn instanceof HTMLButtonElement ? rebootBtn.disabled : false,
+        menuHasAriaPressed: menuBtn ? menuBtn.hasAttribute('aria-pressed') : false,
         pauseText: (pauseBtn?.textContent ?? '').trim(),
         pauseHasAriaPressed: pauseBtn ? pauseBtn.hasAttribute('aria-pressed') : false,
         mutePressed: muteBtn?.getAttribute('aria-pressed') === 'true',
         shakePressed: shakeBtn?.getAttribute('aria-pressed') === 'true',
+        mouseSteerPressed: mouseSteerBtn?.getAttribute('aria-pressed') === 'true',
+        themeText: (themeBtn?.textContent ?? '').trim(),
         roomInfo: document.querySelector('.ns-room-info')?.textContent?.trim() ?? '',
         statusLive: document.querySelector('.ns-status-live')?.textContent?.trim() ?? '',
         safeSpotVisible: safeSpotBtn instanceof HTMLElement ? !safeSpotBtn.hidden : false,
         safeSpotText: (safeSpotBtn?.textContent ?? '').trim(),
+        stagePickerOpen: stageDialog instanceof HTMLDialogElement ? stageDialog.open : false,
+        stageOptionCount: stageDialog
+          ? stageDialog.querySelectorAll('.ns-stage-card[role="radio"]').length
+          : 0,
+        pauseMenuOpen: pauseDialog instanceof HTMLDialogElement ? pauseDialog.open : false,
+        crateDialogExists: crateDialog instanceof HTMLDialogElement,
+        crateDialogClosedBy: crateDialog?.getAttribute('closedby') ?? '',
+        crateDialogOpen: crateDialog instanceof HTMLDialogElement ? crateDialog.open : false,
         soloDraftOpen: soloDialog instanceof HTMLDialogElement ? soloDialog.open : false,
         coopDraftVisible: coopStrip instanceof HTMLElement ? !coopStrip.hidden : false,
         scorecardOpen: scorecard instanceof HTMLDialogElement ? scorecard.open : false,
@@ -192,13 +216,13 @@ export async function waitForReady(cdp) {
   return ready;
 }
 
-export async function mouseMove(cdp, x, y) {
+export async function mouseMove(cdp, x, y, buttons = 0) {
   await cdp.send('Input.dispatchMouseEvent', {
     type: 'mouseMoved',
     x,
     y,
-    button: 'none',
-    buttons: 0,
+    button: buttons === 1 ? 'left' : 'none',
+    buttons,
   });
 }
 

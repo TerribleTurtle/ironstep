@@ -4,16 +4,21 @@
  *
  * Reuses root `scripts/browser/{cdpHarness,pngPixels}.mjs` (0 extra npm deps) to verify:
  *   1. Desktop DPR 1.0 (1280x720), DPR 1.5 (1280x720), and DPR 2.0 (1024x640 -> 1280x720 resize):
- *      - Runner visibly centered, neon ParticleContainer enemy pool uploads rendered, live 30 Hz ticks
- *      - Zero console errors, uncaught page exceptions, >=400 HTTP responses, or Chrome Audits issues
- *      - Accessibility floor (>=12px font, 1 <h1>, <main>, focusable canvas, Pause without aria-pressed)
- *      - Web Audio digital signal peak probe (>0.001 unmuted, <=0.0005 muted, localStorage persisted, M hotkey)
- *      - Shake toggle, Shift Cyber Dash, R Smart System Rollback (charge decrement + EMP)
+ *      - Stage Picker boot overlay (4 stages, stage switching, Deploy Run)
+ *      - Full-bleed Survivor HUD (edge-to-edge top XP bar, centered clock, top-left weapon/mod icon tray,
+ *        top-right kills/level + single Pause/Gear menu, zero desktop bottom bar)
+ *      - Runner visibly centered, off-screen enemies entering via ParticleContainer, live 30 Hz ticks
+ *      - Hold-mouse-to-move steering press/drag/release
+ *      - Pause/Gear menu: Shake, Hold-Mouse toggle, Theme Pack swap, Web Audio digital peak probe,
+ *        M hotkey + localStorage persistence
+ *      - Shift Cyber Dash, R Smart System Rollback (charge decrement 2 -> 1), native Crate Reveal dialog
  *      - Cyber Scorecard modal Tab focus containment, .nswm export + headless import verification,
  *        Retry Same Seed / New Seed & JSHeapUsedSize stability
+ *      - Zero console errors, uncaught page exceptions, >=400 HTTP responses, or Chrome Audits issues
  *   2. Multi-tab 2P Co-op Lockstep (Host + Guest):
- *      - 2P RoomDO connection, 1 B input-delta movement sync, Smart System Rollback across tabs,
- *        non-blocking 1/2/3 Co-op Draft strip (0 combat freeze), and disconnect Safe-Spot
+ *      - 2P RoomDO connection via Pause/Gear Co-op panel, 1 B input-delta movement sync,
+ *        non-blocking 1/2/3 Co-op Draft strip (0 combat freeze), Smart System Rollback across tabs,
+ *        and disconnect Safe-Spot
  *   3. Landscape Mobile (844x390 @3x):
  *      - DPR-2 backing buffer clamp (1688x780), coarse/no-hover & short-landscape CSS, hidden .ns-kbd,
  *        dismissible portrait nudge (390x844), virtual thumbstick + Dash/Reboot touch controls,
@@ -41,6 +46,7 @@ import {
   dispatchTouch,
   evalJs,
   holdKey,
+  mouseMove,
   pressKey,
   readHud,
   readJsHeapUsedBytes,
@@ -76,7 +82,20 @@ function parseCliUrl(argv) {
   return externalUrl;
 }
 
-async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChecks, testResize }) {
+async function deployFromStagePicker(cdp, stageId = 1) {
+  await clickSelectorTrusted(cdp, `dialog.ns-stage-picker-dialog button[data-stage-id="${stageId}"]`);
+  await waitFrames(cdp, 2);
+  await clickSelectorTrusted(cdp, 'dialog.ns-stage-picker-dialog button.ns-btn-deploy');
+  // Allow the 200ms top-layer dialog & backdrop close transition to finish before pixel-truth checks
+  await sleep(260);
+  await waitFrames(cdp, 4);
+}
+
+async function runDesktopScenario(
+  cdp,
+  url,
+  { name, width, height, dpr, stageId, expectedStageToken, fullChecks, testResize },
+) {
   const failures = [];
   const check = (cond, msg) => {
     if (!cond) failures.push(msg);
@@ -90,7 +109,27 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
   });
 
   await cdp.send('Page.navigate', { url });
-  const initialHud = await waitForReady(cdp);
+  const bootHud = await waitForReady(cdp);
+
+  // Stage Picker must greet the player on boot with 4 pickable stages
+  check(
+    bootHud.stagePickerOpen && bootHud.stageOptionCount === 4,
+    `Expected Stage Picker open with 4 stages on boot [dpr=${dpr}], got open=${bootHud.stagePickerOpen} count=${bootHud.stageOptionCount}`,
+  );
+  check(
+    bootHud.crateDialogExists && bootHud.crateDialogClosedBy === 'any',
+    `Expected native Supply Crate Reveal <dialog closedby="any"> present in DOM`,
+  );
+
+  // Pick requested stage layout and deploy the live 30 Hz run
+  await deployFromStagePicker(cdp, stageId);
+  const initialHud = await readHud(cdp);
+  check(
+    !initialHud.stagePickerOpen &&
+      initialHud.matchState === 'live' &&
+      initialHud.subMeta.includes(expectedStageToken),
+    `Expected live run in "${expectedStageToken}" after Stage Picker deploy, got open=${initialHud.stagePickerOpen} state="${initialHud.matchState}" subMeta="${initialHud.subMeta}"`,
+  );
 
   const fontCheck = await readMinVisibleFont(cdp);
   check(
@@ -106,12 +145,31 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
     `Expected focusable canvas (tabIndex=0, role="application"), got tabIndex=${initialHud.canvasTabIndex} role="${initialHud.canvasRole}"`,
   );
   check(
-    !initialHud.pauseHasAriaPressed,
-    'Expected dynamic Pause/Resume button NOT to set aria-pressed',
+    !initialHud.pauseHasAriaPressed && !initialHud.menuHasAriaPressed,
+    'Expected dynamic Pause/Menu buttons NOT to set aria-pressed',
   );
   check(
     fontCheck.minVisibleFontPx >= 11.99,
     `Expected live-DOM min visible font >= 12px [dpr=${dpr}], got ${fontCheck.minVisibleFontPx}px (${fontCheck.minVisibleFontSample})`,
+  );
+
+  // Full-bleed Survivor HUD layout verification
+  const clockCenterX = initialHud.clockRect
+    ? initialHud.clockRect.left + initialHud.clockRect.width * 0.5
+    : -1;
+  check(
+    initialHud.xpRect !== null &&
+      initialHud.xpRect.width >= width - 4 &&
+      initialHud.xpRect.top <= 4,
+    `Expected edge-to-edge top XP bar [dpr=${dpr}], got ${JSON.stringify(initialHud.xpRect)}`,
+  );
+  check(
+    Math.abs(clockCenterX - width * 0.5) <= 44,
+    `Expected centered run clock near x=${width * 0.5} [dpr=${dpr}], got x=${clockCenterX}`,
+  );
+  check(
+    initialHud.ownedWeaponCount >= 1 && !initialHud.hasBottomBar,
+    `Expected top-left weapon tray (>=1 owned) and zero desktop bottom bar, got owned=${initialHud.ownedWeaponCount} bottomBar=${initialHud.hasBottomBar}`,
   );
 
   // Verify logical canvas backing store scales cleanly with DPR (capped at 2)
@@ -122,7 +180,7 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
     `Expected canvas backing buffer ~${Math.round(width * expectedDpr)}x${Math.round(height * expectedDpr)} [dpr=${dpr}], got ${initialHud.canvasPixelW}x${initialHud.canvasPixelH}`,
   );
 
-  // Verify runner cyan diamond visibly rendered at viewport center
+  // Verify runner armored silhouette visibly rendered at viewport center
   const startPng = await capturePng(cdp);
   const runnerCenter = countPixelsNearCss(
     startPng,
@@ -130,15 +188,15 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
     Math.round(height * 0.5),
     width,
     height,
-    18,
+    22,
     isRunnerCyan,
   );
   check(
     runnerCenter.matches >= 12,
-    `Expected runner cyan pixels at viewport center (${Math.round(width * 0.5)}, ${Math.round(height * 0.5)}) [dpr=${dpr}], matched ${runnerCenter.matches}`,
+    `Expected runner pixels at viewport center (${Math.round(width * 0.5)}, ${Math.round(height * 0.5)}) [dpr=${dpr}], matched ${runnerCenter.matches}`,
   );
 
-  // Wait for live 30 Hz enemies to spawn and verify ParticleContainer upload pixel truth
+  // Wait for off-screen 30 Hz enemies to enter viewport and verify ParticleContainer upload pixel truth
   let enemyPx = 0;
   await pollUntil(
     async () => {
@@ -148,14 +206,14 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
         24,
         64,
         width - 24,
-        height - 48,
+        height - 24,
         width,
         height,
         isEnemyNeon,
       );
       return enemyPx >= 16;
     },
-    { timeoutMs: 7000, intervalMs: 250, throwOnTimeout: false },
+    { timeoutMs: 11000, intervalMs: 250, throwOnTimeout: false },
   );
   check(
     enemyPx >= 16,
@@ -180,23 +238,66 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
       Math.round(newH * 0.5),
       newW,
       newH,
-      20,
+      24,
       isRunnerCyan,
     );
     check(
       Math.abs(resizedHud.canvasPixelW - Math.round(newW * expectedDpr)) <= 2 &&
         Math.abs(resizedHud.canvasPixelH - Math.round(newH * expectedDpr)) <= 2 &&
-        resizedCenter.matches >= 12,
-      `Expected clean DPR-2 resize to ${newW}x${newH} with centered runner, got px=${resizedHud.canvasPixelW}x${resizedHud.canvasPixelH} centerPx=${resizedCenter.matches}`,
+        resizedCenter.matches >= 12 &&
+        resizedHud.xpRect !== null &&
+        resizedHud.xpRect.width >= newW - 4,
+      `Expected clean DPR-2 resize to ${newW}x${newH} with centered runner & full-bleed XP bar, got px=${resizedHud.canvasPixelW}x${resizedHud.canvasPixelH} centerPx=${resizedCenter.matches} xpW=${resizedHud.xpRect?.width}`,
     );
   }
 
   if (fullChecks) {
-    // 1. Shake toggle (real user gesture also unlocks Web Audio)
+    // 1. Hold-mouse-to-move steering press -> drag -> release on full-bleed stage
+    const steerX = Math.round(width * 0.5 + 180);
+    const steerY = Math.round(height * 0.5);
+    await mouseMove(cdp, steerX, steerY, 0);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: steerX,
+      y: steerY,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await sleep(160);
+    const steeringActiveHud = await readHud(cdp);
+    await mouseMove(cdp, steerX, Math.round(height * 0.5 + 140), 1);
+    await sleep(180);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: steerX,
+      y: Math.round(height * 0.5 + 140),
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    await waitFrames(cdp, 2);
+    const steeringReleasedHud = await readHud(cdp);
     check(
-      !initialHud.mutePressed && initialHud.shakePressed,
-      `Expected initial Mute=false & Shake=true, got mute=${initialHud.mutePressed} shake=${initialHud.shakePressed}`,
+      steeringActiveHud.mouseSteeringActive && !steeringReleasedHud.mouseSteeringActive,
+      `Expected hold-mouse-to-move to activate on press and release cleanly, got active=${steeringActiveHud.mouseSteeringActive} afterRelease=${steeringReleasedHud.mouseSteeringActive}`,
     );
+
+    // 2. Open Pause / Gear Menu -> verify auto-pause + Shake + Hold-Mouse toggle + Theme Pack swap + Audio probe
+    await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
+    await waitFrames(cdp, 4);
+    const pausedMenuHud = await readHud(cdp);
+    check(
+      pausedMenuHud.pauseMenuOpen && pausedMenuHud.matchState === 'paused',
+      `Expected Pause/Gear menu to open and pause solo run, got open=${pausedMenuHud.pauseMenuOpen} state="${pausedMenuHud.matchState}"`,
+    );
+    check(
+      !pausedMenuHud.mutePressed &&
+        pausedMenuHud.shakePressed &&
+        pausedMenuHud.mouseSteerPressed,
+      `Expected initial Mute=false, Shake=true, Hold-Mouse=true, got mute=${pausedMenuHud.mutePressed} shake=${pausedMenuHud.shakePressed} mouse=${pausedMenuHud.mouseSteerPressed}`,
+    );
+
     await clickSelectorTrusted(cdp, 'button.ns-btn-shake');
     await waitFrames(cdp, 2);
     const shakeOff = await readHud(cdp);
@@ -206,7 +307,26 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
     const shakeOn = await readHud(cdp);
     check(shakeOn.shakePressed, 'Expected Shake button aria-pressed="true" after second click');
 
-    // 2. Web Audio digital signal probe (unmuted > 0.001 -> M mute <= 0.0005 -> unmute > 0.001)
+    // Toggle Hold-Mouse Move off & back on
+    await clickSelectorTrusted(cdp, 'button.ns-btn-mouse-steer');
+    await waitFrames(cdp, 2);
+    check(!(await readHud(cdp)).mouseSteerPressed, 'Expected Hold-Mouse toggle to flip false');
+    await clickSelectorTrusted(cdp, 'button.ns-btn-mouse-steer');
+    await waitFrames(cdp, 2);
+    check((await readHud(cdp)).mouseSteerPressed, 'Expected Hold-Mouse toggle to flip back true');
+
+    // Cycle Theme Pack (Deep Space Vault -> Ember Foundry -> Deep Space Vault)
+    await clickSelectorTrusted(cdp, 'button.ns-btn-theme');
+    await waitFrames(cdp, 2);
+    const emberHud = await readHud(cdp);
+    check(
+      emberHud.themeText.includes('Ember Foundry'),
+      `Expected Theme Pack switcher to swap to Ember Foundry, got "${emberHud.themeText}"`,
+    );
+    await clickSelectorTrusted(cdp, 'button.ns-btn-theme');
+    await waitFrames(cdp, 2);
+
+    // 3. Web Audio digital signal probe (unmuted > 0.001 -> M mute <= 0.0005 -> unmute > 0.001)
     const audioProbe = await evalJs(
       cdp,
       `(async () => {
@@ -277,7 +397,16 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
       `Expected unmuting to restore audio peak > 0.001, got pressed=${unmutedHud.mutePressed} probe=${JSON.stringify(unmutedProbe)}`,
     );
 
-    // 3. WASD movement, Shift Cyber Dash, and R Smart System Rollback (2 -> 1 charge)
+    // Close Pause/Gear menu and verify live resume
+    await clickButtonByPrefix(cdp, 'Resume', 'dialog.ns-pause-dialog');
+    await waitFrames(cdp, 4);
+    const resumedHud = await readHud(cdp);
+    check(
+      !resumedHud.pauseMenuOpen && resumedHud.matchState === 'live',
+      `Expected closing Pause/Gear menu to resume solo run, got open=${resumedHud.pauseMenuOpen} state="${resumedHud.matchState}"`,
+    );
+
+    // 4. WASD movement, Shift Cyber Dash, R Smart System Rollback (2 -> 1), and 1P solo Level-Up Draft pick + resume
     await holdKey(cdp, 'd', 'KeyD', 350);
     await pressKey(cdp, 'Shift', 'ShiftLeft', 16);
     await sleep(120);
@@ -285,16 +414,61 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
     const afterReboot = await pollUntil(
       async () => {
         const h = await readHud(cdp);
-        return h.rebootText.includes('(1)') ? h : null;
+        return h.rebootCharges === 1 ? h : null;
       },
       { timeoutMs: 4000, intervalMs: 60, throwOnTimeout: false },
     );
     check(
-      afterReboot !== null && afterReboot.rebootText.includes('(1)'),
-      `Expected R Smart System Rollback to consume 1 charge (2 -> 1), got "${(await readHud(cdp)).rebootText}"`,
+      afterReboot !== null && afterReboot.rebootCharges === 1,
+      `Expected R Smart System Rollback to consume 1 charge (2 -> 1), got charges=${(await readHud(cdp)).rebootCharges}`,
     );
 
-    // 4. Open Cyber Scorecard, verify 8 metrics, Tab focus containment, .nswm export + import verify
+    // Sweep steadily along corridor into killed enemies to collect >= 50 XP -> Level 2 solo draft modal
+    let soloDraftObserved = false;
+    const soloLegs = [
+      ['d', 'KeyD', 3200],
+      ['w', 'KeyW', 700],
+      ['d', 'KeyD', 2600],
+      ['s', 'KeyS', 1100],
+      ['a', 'KeyA', 3200],
+      ['w', 'KeyW', 700],
+      ['a', 'KeyA', 2600],
+    ];
+    for (const [k, code, dur] of soloLegs) {
+      await holdKey(cdp, k, code, dur);
+      const h = await readHud(cdp);
+      if (h.soloDraftOpen) {
+        soloDraftObserved = true;
+        break;
+      }
+    }
+    if (soloDraftObserved) {
+      const draftOpenHud = await readHud(cdp);
+      check(
+        draftOpenHud.matchState === 'paused' && !draftOpenHud.coopDraftVisible,
+        `Expected 1P solo draft modal to pause without showing Co-op strip, got state="${draftOpenHud.matchState}" coopStrip=${draftOpenHud.coopDraftVisible}`,
+      );
+      await pressKey(cdp, '1', 'Digit1', 49);
+      const afterSoloDraft = await pollUntil(
+        async () => {
+          const h = await readHud(cdp);
+          return !h.soloDraftOpen && h.matchState === 'live' ? h : null;
+        },
+        { timeoutMs: 4000, intervalMs: 60, throwOnTimeout: false },
+      );
+      check(
+        afterSoloDraft !== null,
+        `Expected pressing 1 in 1P solo draft modal to close modal and resume live, got open=${(await readHud(cdp)).soloDraftOpen} state="${(await readHud(cdp)).matchState}"`,
+      );
+    }
+    check(
+      soloDraftObserved,
+      `Expected 1P solo corridor roam to reach Level 2 draft modal, got lvl=${(await readHud(cdp)).level} xp=${(await readHud(cdp)).xpValue}/${(await readHud(cdp)).xpMax} kills=${(await readHud(cdp)).kills}`,
+    );
+
+    // 5. Open Pause/Gear -> Cyber Scorecard, verify 8 metrics, Tab focus containment, .nswm export + import verify
+    await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
+    await waitFrames(cdp, 3);
     await clickSelectorTrusted(cdp, 'button.ns-btn-scorecard');
     await waitFrames(cdp, 4);
     const scHud = await readHud(cdp);
@@ -317,7 +491,7 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
     }
     check(!escapedFocus, 'Expected native Scorecard <dialog> Tab focus to stay contained');
 
-    // Intercept exported .nswm Blob bytes during real Export .nswm click, then feed into file input to verify headlessly!
+    // Intercept exported .nswm Blob bytes during real Export .nswm click, then feed into file input to verify headlessly
     await evalJs(
       cdp,
       `(() => {
@@ -342,48 +516,52 @@ async function runDesktopScenario(cdp, url, { name, width, height, dpr, fullChec
       `Expected Export .nswm to succeed inside Scorecard, got "${(await readHud(cdp)).scorecardReplayStatus}"`,
     );
 
-    // Feed exported .nswm blob straight into <input type="file"> via DataTransfer
-    await evalJs(
-      cdp,
-      `(async () => {
-        const blob = window.__nsLastExportBlob;
-        const input = document.querySelector('dialog.ns-scorecard-dialog input[type="file"]');
-        if (!(blob instanceof Blob) || !(input instanceof HTMLInputElement)) {
-          throw new Error('Missing exported .nswm blob or file input');
-        }
-        const buf = await blob.arrayBuffer();
-        const file = new File([buf], 'roundtrip.nswm', { type: 'application/octet-stream' });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        input.files = dt.files;
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-      })()`,
-    );
-    const verifiedStatus = await pollUntil(
-      async () => {
-        const h = await readHud(cdp);
-        return h.scorecardReplayStatus.includes('VERIFIED roundtrip.nswm') ? h : null;
-      },
-      { timeoutMs: 8000, intervalMs: 80, throwOnTimeout: false },
-    );
-    check(
-      verifiedStatus !== null && verifiedStatus.scorecardReplayTone === 'ok',
-      `Expected imported .nswm replay to verify bit-identically (even across Smart System Rollback!), got "${(await readHud(cdp)).scorecardReplayStatus}"`,
-    );
+    if (exportStatus !== null) {
+      // Feed exported .nswm blob straight into <input type="file"> via DataTransfer
+      await evalJs(
+        cdp,
+        `(async () => {
+          const blob = window.__nsLastExportBlob;
+          const input = document.querySelector('dialog.ns-scorecard-dialog input[type="file"]');
+          if (!(blob instanceof Blob) || !(input instanceof HTMLInputElement)) {
+            throw new Error('Missing exported .nswm blob or file input');
+          }
+          const buf = await blob.arrayBuffer();
+          const file = new File([buf], 'roundtrip.nswm', { type: 'application/octet-stream' });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`,
+      );
+      const verifiedStatus = await pollUntil(
+        async () => {
+          const h = await readHud(cdp);
+          return h.scorecardReplayStatus.includes('VERIFIED roundtrip.nswm') ? h : null;
+        },
+        { timeoutMs: 8000, intervalMs: 80, throwOnTimeout: false },
+      );
+      check(
+        verifiedStatus !== null && verifiedStatus.scorecardReplayTone === 'ok',
+        `Expected imported .nswm replay to verify bit-identically (even across Smart System Rollback!), got "${(await readHud(cdp)).scorecardReplayStatus}"`,
+      );
+    }
 
-    // 5. Retry Same Seed -> keeps seed 1337, restores 2 reboot charges; New Seed -> fresh seed + JSHeapUsedSize stability
+    // 6. Retry Same Seed -> keeps seed 1337, restores 2 reboot charges; New Seed -> fresh seed + JSHeapUsedSize stability
     const heapBefore = await readJsHeapUsedBytes(cdp);
     await clickButtonByPrefix(cdp, 'Retry Same Seed', 'dialog.ns-scorecard-dialog');
     await waitFrames(cdp, 6);
     const afterRetry = await readHud(cdp);
     check(
       !afterRetry.scorecardOpen &&
-        afterRetry.rebootText.includes('(2)') &&
+        afterRetry.rebootCharges === 2 &&
         afterRetry.statusLive.includes(`Seed ${PINNED_VERIFY_SEED}`),
-      `Expected Retry Same Seed to keep Seed ${PINNED_VERIFY_SEED} & reset charges to 2, got status="${afterRetry.statusLive}" reboot="${afterRetry.rebootText}"`,
+      `Expected Retry Same Seed to keep Seed ${PINNED_VERIFY_SEED} & reset charges to 2, got status="${afterRetry.statusLive}" charges=${afterRetry.rebootCharges}`,
     );
 
     for (let cycle = 0; cycle < 2; cycle++) {
+      await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
+      await waitFrames(cdp, 3);
       await clickSelectorTrusted(cdp, 'button.ns-btn-scorecard');
       await waitFrames(cdp, 3);
       await clickButtonByPrefix(cdp, 'New Seed', 'dialog.ns-scorecard-dialog');
@@ -432,7 +610,9 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     await hostCdp.send('Page.navigate', { url });
     await waitForReady(hostCdp);
 
-    // Host opens Co-op Relay panel, enters fresh roomId, selects 2P, and joins
+    // Host clicks Co-op Relay from Stage Picker -> opens Pause/Gear menu with Co-op panel open
+    await clickButtonByPrefix(hostCdp, 'Co-op Relay', 'dialog.ns-stage-picker-dialog');
+    await waitFrames(hostCdp, 3);
     await evalJs(
       hostCdp,
       `(() => {
@@ -462,7 +642,7 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
       },
     );
 
-    // Guest joins in a second tab
+    // Guest joins in a second tab via Stage Picker -> Co-op Relay
     guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors, { width, height });
     await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
       width,
@@ -473,6 +653,8 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     await guestTab.cdp.send('Page.navigate', { url });
     await waitForReady(guestTab.cdp);
 
+    await clickButtonByPrefix(guestTab.cdp, 'Co-op Relay', 'dialog.ns-stage-picker-dialog');
+    await waitFrames(guestTab.cdp, 3);
     await evalJs(
       guestTab.cdp,
       `(() => {
@@ -498,19 +680,19 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
 
     // Ensure unpaused so 30 Hz co-op ticks stream across both tabs
     if (synced.h.matchState === 'paused') {
-      await clickSelectorTrusted(hostCdp, 'button.ns-btn-pause');
+      await pressKey(hostCdp, ' ', 'Space', 32);
     }
 
-    // Wait ~1.8s at center so initial Pulse Shard kills drop Data Shards on the 14-tile ring,
-    // then roam ~14 tiles outward in opposite loops (1 B input-delta sync) to vacuum >= 54 XP -> Lvl 2 Co-op Draft
+    // Sweep steadily outward along the corridor into killed enemies to vacuum >= 67 XP -> Lvl 2 Co-op Draft
     await sleep(1600);
     const legs = [
-      ['d', 'KeyD', 'a', 'KeyA', 2100],
-      ['s', 'KeyS', 'w', 'KeyW', 2000],
-      ['a', 'KeyA', 'd', 'KeyD', 2400],
-      ['w', 'KeyW', 's', 'KeyS', 2400],
-      ['d', 'KeyD', 'a', 'KeyA', 2200],
-      ['s', 'KeyS', 'w', 'KeyW', 2200],
+      ['d', 'KeyD', 'a', 'KeyA', 3200],
+      ['w', 'KeyW', 's', 'KeyS', 750],
+      ['d', 'KeyD', 'a', 'KeyA', 2800],
+      ['s', 'KeyS', 'w', 'KeyW', 1100],
+      ['a', 'KeyA', 'd', 'KeyD', 3200],
+      ['w', 'KeyW', 's', 'KeyS', 750],
+      ['a', 'KeyA', 'd', 'KeyD', 2800],
     ];
     let coopDraftObserved = false;
     for (const [hk, hCode, gk, gCode, durMs] of legs) {
@@ -568,16 +750,16 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     const afterCoopReboot = await pollUntil(
       async () => {
         const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
-        return h.rebootText.includes('(1)') && g.rebootText.includes('(1)') ? { h, g } : null;
+        return h.rebootCharges === 1 && g.rebootCharges === 1 ? { h, g } : null;
       },
       { timeoutMs: 5000, intervalMs: 80, throwOnTimeout: false },
     );
     check(
       afterCoopReboot !== null,
-      `Expected 2P Smart System Rollback to sync reboot charge (2 -> 1) across Host and Guest, got host="${(await readHud(hostCdp)).rebootText}" guest="${(await readHud(guestTab.cdp)).rebootText}"`,
+      `Expected 2P Smart System Rollback to sync reboot charge (2 -> 1) across Host and Guest, got host=${(await readHud(hostCdp)).rebootCharges} guest=${(await readHud(guestTab.cdp)).rebootCharges}`,
     );
 
-    // Close Guest tab -> verify Host receives disconnect Safe-Spot
+    // Close Guest tab -> verify Host surfaces disconnect Safe-Spot in Co-op panel
     await guestTab.close();
     guestTab = null;
     const safeSpot = await pollUntil(
@@ -627,8 +809,12 @@ async function runMobileLandscapeScenario(cdp, url) {
     });
 
     await cdp.send('Page.navigate', { url });
-    const hud = await waitForReady(cdp);
-    backend = hud.backend;
+    const bootHud = await waitForReady(cdp);
+    backend = bootHud.backend;
+
+    // Deploy from Stage Picker on mobile landscape
+    await clickButtonByPrefix(cdp, 'Deploy Run', 'dialog.ns-stage-picker-dialog');
+    await waitFrames(cdp, 6);
 
     const metrics = await evalJs(
       cdp,
@@ -766,17 +952,17 @@ async function runMobileLandscapeScenario(cdp, url) {
       const afterTouchReboot = await pollUntil(
         async () => {
           const h = await readHud(cdp);
-          return h.rebootText.includes('(1)') ? h : null;
+          return h.rebootCharges === 1 ? h : null;
         },
         { timeoutMs: 4000, intervalMs: 80, throwOnTimeout: false },
       );
       check(
         afterTouchReboot !== null,
-        `Expected touch REBOOT button to trigger Smart System Rollback (2 -> 1), got "${(await readHud(cdp)).rebootText}"`,
+        `Expected touch REBOOT button to trigger Smart System Rollback (2 -> 1), got charges=${(await readHud(cdp)).rebootCharges}`,
       );
     }
 
-    // Verify solo visibilitychange auto-pause
+    // Verify solo visibilitychange auto-pause opens Pause Menu & Resume unpauses cleanly
     await evalJs(
       cdp,
       `(() => {
@@ -791,12 +977,22 @@ async function runMobileLandscapeScenario(cdp, url) {
     await waitFrames(cdp, 6);
     const hiddenHud = await readHud(cdp);
     check(
-      hiddenHud.matchState === 'paused',
-      `Expected solo mobile run to auto-pause on visibilityState=hidden, got "${hiddenHud.matchState}"`,
+      hiddenHud.matchState === 'paused' && hiddenHud.pauseMenuOpen,
+      `Expected solo mobile run to auto-pause & open Pause Menu on visibilityState=hidden, got state="${hiddenHud.matchState}" pauseMenuOpen=${hiddenHud.pauseMenuOpen}`,
     );
 
-    // Open Scorecard dialog and verify it fits unclipped within 844x390 (100dvh)
-    await clickSelectorTrusted(cdp, 'button.ns-btn-scorecard');
+    // Resume from visibilitychange auto-pause -> verify live, then open Pause -> Scorecard (100dvh)
+    await clickButtonByPrefix(cdp, 'Resume', 'dialog.ns-pause-dialog');
+    await waitFrames(cdp, 6);
+    const resumedMobileHud = await readHud(cdp);
+    check(
+      !resumedMobileHud.pauseMenuOpen && resumedMobileHud.matchState === 'live',
+      `Expected clicking Resume after visibilitychange to restore live run, got open=${resumedMobileHud.pauseMenuOpen} state="${resumedMobileHud.matchState}"`,
+    );
+
+    await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
+    await waitFrames(cdp, 3);
+    await clickButtonByPrefix(cdp, 'Scorecard', 'dialog.ns-pause-dialog');
     await waitFrames(cdp, 4);
     const dialogBox = await evalJs(
       cdp,
@@ -867,26 +1063,32 @@ async function main() {
 
     const desktopScenarios = [
       {
-        name: 'Desktop DPR 1.0 (1280x720 + audio/shake/rollback/.nswm/heap)',
+        name: 'Desktop DPR 1.0 (1280x720 + Stage Picker/HUD/mouse-steer/Pause/audio/shake/rollback/.nswm/heap)',
         width: 1280,
         height: 720,
         dpr: 1,
+        stageId: 1,
+        expectedStageToken: 'CORRIDOR',
         fullChecks: true,
         testResize: false,
       },
       {
-        name: 'Desktop HiDPI DPR 1.5 (1280x720)',
+        name: 'Desktop HiDPI DPR 1.5 (1280x720 + Vertical Shaft)',
         width: 1280,
         height: 720,
         dpr: 1.5,
+        stageId: 2,
+        expectedStageToken: 'SHAFT',
         fullChecks: false,
         testResize: false,
       },
       {
-        name: 'Desktop HiDPI DPR 2.0 (1024x640 -> resize 1280x720)',
+        name: 'Desktop HiDPI DPR 2.0 (1024x640 -> resize 1280x720 + Open Field)',
         width: 1024,
         height: 640,
         dpr: 2,
+        stageId: 3,
+        expectedStageToken: 'OPEN FIELD',
         fullChecks: false,
         testResize: true,
       },
@@ -933,7 +1135,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        '\nNull Swarm browser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, DPR 1.0/1.5/2.0, audio/shake/.nswm/heap, 2P co-op & 844x390 @3x mobile touch verified).',
+        '\nNull Swarm browser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, Stage Picker, Full-Bleed HUD, Hold-Mouse, Pause/Gear, DPR 1.0/1.5/2.0, audio/shake/.nswm/heap, 2P co-op & 844x390 @3x mobile touch verified).',
       );
     }
   } finally {
