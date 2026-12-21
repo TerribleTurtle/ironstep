@@ -11,6 +11,7 @@
     "build:cf": "npm run build:engine && cf build",
     "build:sim": "npm run build:engine && node scripts/build-sim-archive.mjs",
     "build:sim:freeze:dry-run": "npm run build:engine && node scripts/build-sim-archive.mjs --freeze --r2 --dry-run",
+    "build:sim:freeze:r2": "npm run build:engine && node scripts/build-sim-archive.mjs --freeze --r2",
     "build:sim:check-r2": "npm run build:engine && node scripts/build-sim-archive.mjs --check-r2",
     "preview": "vite preview",
     "deploy": "npm run build:engine && cf deploy",

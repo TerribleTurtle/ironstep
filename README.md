@@ -5,6 +5,9 @@ Engine-first TypeScript workspace monorepo housing **[`@terribleturtles/ironstep
 ## Monorepo Layout
 
 ```text
+.github/
+└── workflows/
+    └── ci-deploy.yml # Secret-free PR/push verify + 11/11 Chrome CDP gate & serialized main production deploy
 packages/
 └── engine/           # @terribleturtles/ironstep (MIT, "files": ["dist"], zero root barrel)
     └── src/
@@ -17,7 +20,8 @@ packages/
         └── cloudflare/ # Hibernating SQLite LockstepRoomDO (GameLockstepAdapter), QuotaDO (0 setAlarm())
                         # & reusable /api/rooms/* edge router + security guards (roomEdgeRouter, 0 ambient Env)
 scripts/
-└── browser/          # Shared zero-dep Chrome CDP & PNG pixel-sampling harness (parameterized per app)
+├── browser/              # Shared zero-dep Chrome CDP & PNG pixel-sampling harness (parameterized per app)
+└── verify-live-smoke.mjs # Post-deploy HTTPS security, CSP, CSRF, R2 sim archive & 0-.js.map smoke verifier
 apps/
 ├── pylonfall/        # 20 Hz Co-op Swarm Defense game consuming @terribleturtles/ironstep/* by package name
 │   ├── cloudflare.config.ts # cf 1.0 Worker + SQLite RoomDO, LeaderboardDO, QuotaDO (40k/day) & R2 sim archive
@@ -52,10 +56,20 @@ npm pack --dry-run -w packages/engine  # verify published tarball contains stric
 npm run verify                         # build engine + strict tsc (engine + both apps) + ESLint boundaries + Vitest (unit + both workerd projects) + Vite builds
 npm run build:sim                      # standalone single-chunk headless apps/pylonfall/dist/sim/v<semver>.js ES archive bundle
 npm run build:sim:freeze:dry-run       # zero-write preview of the write-once R2 sim archive freeze plan & SHA-256 digest
+npm run build:sim:freeze:r2            # write-once R2 sim archive freeze (requires Cloudflare R2 credentials)
+npm run build:sim:check-r2             # read-only SHA-256 verification against live Cloudflare R2
 npm run build:cf                       # Pylon Fall cf 1.0 Worker + Static Assets + sim archive (Null Swarm: npm run build:cf -w apps/nullswarm)
 npm run deploy:dry-run                 # zero-mutation Pylon Fall deploy preview (Null Swarm: npm run deploy:dry-run -w apps/nullswarm)
 npm run test:browser                   # real-Chrome CDP WebGPU pixel-truth checks across BOTH Pylon Fall (6 scenarios) & Null Swarm (5 scenarios)
+npm run verify:live                    # post-deploy HTTPS headers, CSP, CSRF, R2 sim archive & 0-.js.map smoke gate
 ```
+
+### CI/CD Pipeline (`.github/workflows/ci-deploy.yml`)
+
+GitHub Actions (`https://github.com/TerribleTurtle/ironstep`, `permissions: { contents: read }`, Node `22` on `ubuntu-latest`) separates untrusted PR verification from serialized production cutovers:
+
+- **`verify` (`pull_request`, `push` to `main`, `workflow_dispatch`; `0` secrets):** runs `npm ci`, `npm run verify`, `npm pack --dry-run -w packages/engine`, `npm run test:browser` (`11/11` headless-Chrome scenarios using Linux CI SwiftShader WebGL2 & `--mute-audio` flags), `npm run build:sim:freeze:dry-run`, and per-app `npx cf build` + fail-closed `0`-`*.map` static-asset check + `npx cf deploy --prebuilt --dry-run` (`0` `.cloudflare/output` artifact uploads so `'hidden'` server Worker sourcemaps never leak).
+- **`deploy` (`push` to `main` only, `production` Environment, `concurrency: cloudflare-production`):** freezes immutable `sim/v0.4.0.js` into `pylonfall-sim-archive` R2 (`build:sim:freeze:r2` + `build:sim:check-r2`) **before** deploying `apps/pylonfall` (**https://pylonfall.terribleturtles.dev**) and `apps/nullswarm` (**https://nullswarm.terribleturtles.dev**, pending initial `main` CI cutover), followed by `npm run verify:live`.
 
 ## Six-Subpath Engine Boundaries
 

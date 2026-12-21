@@ -4,6 +4,10 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TerribleTurtle/ironstep.git"
+  },
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -15,10 +19,12 @@
     "build:cf": "npm run build:cf -w apps/pylonfall",
     "build:sim": "npm run build:sim -w apps/pylonfall",
     "build:sim:freeze:dry-run": "npm run build:sim:freeze:dry-run -w apps/pylonfall",
+    "build:sim:freeze:r2": "npm run build:sim:freeze:r2 -w apps/pylonfall",
     "build:sim:check-r2": "npm run build:sim:check-r2 -w apps/pylonfall",
     "preview": "npm run preview -w apps/pylonfall",
     "deploy": "npm run deploy -w apps/pylonfall",
     "deploy:dry-run": "npm run deploy:dry-run -w apps/pylonfall",
+    "verify:live": "node scripts/verify-live-smoke.mjs",
     "typecheck:only": "npm run typecheck -w packages/engine && npm run typecheck:only -w apps/pylonfall && npm run typecheck:only -w apps/nullswarm",
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "lint": "eslint .",

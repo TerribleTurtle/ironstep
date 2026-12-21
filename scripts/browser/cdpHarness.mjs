@@ -266,6 +266,40 @@ export async function startViteServer({
   };
 }
 
+export const LINUX_CI_CHROME_FLAGS = Object.freeze([
+  '--no-sandbox',
+  '--disable-setuid-sandbox',
+  '--disable-dev-shm-usage',
+  '--use-gl=angle',
+  '--use-angle=swiftshader',
+  '--enable-unsafe-swiftshader',
+  '--mute-audio',
+]);
+
+export function buildHeadlessChromeArgs({
+  debugPort,
+  userDataDir,
+  windowWidth = 1280,
+  windowHeight = 720,
+  platform = process.platform,
+  env = process.env,
+} = {}) {
+  const isLinuxCi = platform === 'linux' && env?.CI === 'true';
+  return [
+    '--headless=new',
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    `--window-size=${windowWidth},${windowHeight}`,
+    ...(isLinuxCi ? LINUX_CI_CHROME_FLAGS : []),
+    'about:blank',
+  ];
+}
+
 export async function startHeadlessChrome({
   tempPrefix = 'ironstep-cdp-',
   windowWidth = 1280,
@@ -278,18 +312,12 @@ export async function startHeadlessChrome({
 
   const child = spawn(
     chromeBin,
-    [
-      '--headless=new',
-      `--remote-debugging-port=${debugPort}`,
-      `--user-data-dir=${userDataDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-timer-throttling',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding',
-      `--window-size=${windowWidth},${windowHeight}`,
-      'about:blank',
-    ],
+    buildHeadlessChromeArgs({
+      debugPort,
+      userDataDir,
+      windowWidth,
+      windowHeight,
+    }),
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
 

@@ -4,7 +4,7 @@ Browser-native `30 Hz` deterministic-lockstep **1–4P Co-op Cyber Bullet-Heaven
 
 ## Quick Start
 
-Run locally from the monorepo root (or inside `apps/nullswarm/`):
+Deployed via GitHub Actions (`.github/workflows/ci-deploy.yml`) to **https://nullswarm.terribleturtles.dev** (pending initial `main` CI cutover), or run locally from the monorepo root (or inside `apps/nullswarm/`):
 
 ```bash
 npm install
@@ -22,6 +22,7 @@ npx vitest run --config vitest.unit.config.ts apps/nullswarm       # Null Swarm 
 npx vitest run --config apps/nullswarm/vitest.workers.config.ts    # isolated Cloudflare workerd RoomDO (30 Hz) & QuotaDO (40k) tests
 npm run build:cf -w apps/nullswarm                                 # Cloudflare cf 1.0 Worker + Static Assets production bundle
 npm run deploy:dry-run -w apps/nullswarm                           # zero-mutation Cloudflare deploy preview verifying bindings & 40k cap
+npm run verify:live                                                # post-deploy HTTPS headers, CSP, CSRF & 0-.js.map smoke check (monorepo root)
 ```
 
 ## Controls

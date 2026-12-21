@@ -3,7 +3,7 @@ import { defineConfig } from 'vitest/config';
 
 export const UNIT_TEST_INCLUDE_GLOBS = [
   'packages/engine/src/{sim,spatial,protocol,runtime,net}/**/*.test.ts',
-  'packages/engine/src/boundary.test.ts',
+  'packages/engine/src/*.test.ts',
   'apps/*/src/**/*.test.ts',
 ] as const;
 

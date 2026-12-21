@@ -7,4 +7,10 @@ coverage/
 .dev.vars*
 .env*
 *.local
+*.log
+*.tsbuildinfo
 .DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

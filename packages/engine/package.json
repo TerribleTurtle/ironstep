@@ -4,6 +4,11 @@
   "description": "Deterministic fixed-point lockstep simulation, binary protocol, Web Worker render bridge, and Cloudflare Durable Object multiplayer engine.",
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TerribleTurtle/ironstep.git",
+    "directory": "packages/engine"
+  },
   "sideEffects": false,
   "files": [
     "dist"

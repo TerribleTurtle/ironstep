@@ -15,7 +15,7 @@
     "src/protocol/**/*.test.ts",
     "src/runtime/**/*.test.ts",
     "src/net/**/*.test.ts",
-    "src/boundary.test.ts",
+    "src/*.test.ts",
     "../../vitest.config.ts",
     "../../vitest.unit.config.ts",
     "../../vitest.workers.config.ts"
