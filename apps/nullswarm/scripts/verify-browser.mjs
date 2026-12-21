@@ -878,10 +878,15 @@ async function runMobileLandscapeScenario(cdp, url) {
     const bootHud = await waitForReady(cdp);
     backend = bootHud.backend;
 
-    // Deploy from Stage Picker on mobile landscape
-    await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', true);
-    await clickButtonByPrefix(cdp, 'Deploy Run', 'dialog.ns-stage-picker-dialog');
-    await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', false);
+    // Deploy Vertical Shaft (stage 2) from Stage Picker on mobile landscape so all 3 non-random stages have CDP coverage
+    await deployFromStagePicker(cdp, 2);
+    const mobileStartHud = await readHud(cdp);
+    check(
+      !mobileStartHud.stagePickerOpen &&
+        mobileStartHud.matchState === 'live' &&
+        mobileStartHud.subMeta.includes('SHAFT'),
+      `Expected mobile run in "SHAFT" (stage 2) after Stage Picker deploy, got open=${mobileStartHud.stagePickerOpen} state="${mobileStartHud.matchState}" subMeta="${mobileStartHud.subMeta}"`,
+    );
 
     const metrics = await evalJs(
       cdp,

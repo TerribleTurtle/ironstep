@@ -1329,7 +1329,22 @@ export async function runDesktopScenario(
           }
         })()`,
       );
-      await waitForSimReady(cdp, 0);
+      const rePinnedSeedHud = await pollUntil(
+        async () => {
+          const h = await readHud(cdp);
+          return h.devSeed === '1337' && h.tick === 0 ? h : null;
+        },
+        {
+          timeoutMs: 5000,
+          intervalMs: 40,
+          throwOnTimeout: false,
+          description: 're-pin seed 1337 in Ready-Up',
+        },
+      );
+      check(
+        rePinnedSeedHud !== null,
+        `Expected Ready-Up seed blur to re-pin live sim seed to 1337, got "${(await readHud(cdp)).devSeed}"`,
+      );
 
       // Verify live ARIA affordability transition when spending credits below blueprint costs (650 cr -> 5x 120 cr Lasers = 50 cr left)
       await clickButtonByPrefix(cdp, 'Dev Tools', '#pf-player-menu');

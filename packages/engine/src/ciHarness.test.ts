@@ -846,9 +846,15 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
       /^\s+needs:\s*\n\s+-\s*verify-unit\s*\n\s+-\s*verify-browser-pylonfall\s*\n\s+-\s*verify-browser-nullswarm\s*$/m,
     );
     expect(verifyBlock).not.toContain('actions/checkout@');
-    expect(verifyBlock).toContain('needs.verify-unit.result');
-    expect(verifyBlock).toContain('needs.verify-browser-pylonfall.result');
-    expect(verifyBlock).toContain('needs.verify-browser-nullswarm.result');
+    expect(verifyBlock).toContain(
+      'VERIFY_UNIT_RESULT: ${{ needs.verify-unit.result }}',
+    );
+    expect(verifyBlock).toContain(
+      'VERIFY_BROWSER_PYLONFALL_RESULT: ${{ needs.verify-browser-pylonfall.result }}',
+    );
+    expect(verifyBlock).toContain(
+      'VERIFY_BROWSER_NULLSWARM_RESULT: ${{ needs.verify-browser-nullswarm.result }}',
+    );
     const verifyAggregatorSteps = extractJobStepBlocks(verifyBlock);
     expect(verifyAggregatorSteps.length).toBe(1);
     const aggregatorRunIdx = verifyAggregatorSteps[0]?.indexOf('run: |') ?? -1;
@@ -856,7 +862,13 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
     const aggregatorRunScript =
       verifyAggregatorSteps[0]?.slice(aggregatorRunIdx) ?? '';
     expect(aggregatorRunScript).not.toContain('${{');
-    expect(aggregatorRunScript).toContain('!= "success"');
+    expect(aggregatorRunScript).toContain('[ "${VERIFY_UNIT_RESULT}" != "success" ]');
+    expect(aggregatorRunScript).toContain(
+      '[ "${VERIFY_BROWSER_PYLONFALL_RESULT}" != "success" ]',
+    );
+    expect(aggregatorRunScript).toContain(
+      '[ "${VERIFY_BROWSER_NULLSWARM_RESULT}" != "success" ]',
+    );
     expect(aggregatorRunScript).toContain('exit 1');
 
     const deployBlock = extractWorkflowJobBlock(yaml, 'deploy');

@@ -450,50 +450,73 @@ export async function runMobileLandscapeScenario(cdp, url) {
       `Expected solo match to auto-pause on document visibilityState=hidden, got matchState="${pausedAfterHide.matchState}"`,
     );
 
-    // 8. Verify Match Dialog fits unclipped and scrollable within 100dvh on 844x390 landscape phone
+    // 8. Verify Match Dialog fits unclipped in 844x390 AND genuinely scrolls when 100dvh shrinks below its height
     //    Measure synchronously via showModal() before rAF MatchOverlayDialog.sync(ACTIVE) auto-closes it.
-    const dialogBox = await evalJs(
-      cdp,
-      `(() => {
-        const d = document.querySelector('dialog.pf-match-dialog');
-        if (!(d instanceof HTMLDialogElement)) return null;
-        const prevTransition = d.style.transition;
-        d.style.transition = 'none';
-        d.dataset.outcome = 'defeat';
-        const title = document.getElementById('pf-match-title');
-        if (title) title.textContent = 'DEFEAT';
-        for (const dd of d.querySelectorAll('.pf-match-stat dd')) {
-          if (!dd.textContent) dd.textContent = '1,337';
-        }
-        try {
-          d.returnValue = '';
-          if (!d.open) d.showModal();
-          const r = d.getBoundingClientRect();
-          const s = getComputedStyle(d);
-          if (d.scrollHeight > d.clientHeight) {
-            d.scrollTop = 16;
+    const measureMatchDialog = async (requireOverflowScroll) =>
+      await evalJs(
+        cdp,
+        `(() => {
+          const d = document.querySelector('dialog.pf-match-dialog');
+          if (!(d instanceof HTMLDialogElement)) return null;
+          const prevTransition = d.style.transition;
+          d.style.transition = 'none';
+          d.dataset.outcome = 'defeat';
+          const title = document.getElementById('pf-match-title');
+          if (title) title.textContent = 'DEFEAT';
+          const subtitle = d.querySelector('.pf-match-subtitle');
+          if (subtitle) {
+            subtitle.textContent =
+              'Core breached during Wave 1 (Calm). Retry this canyon seed or rewind 20s to fortify the choke.';
           }
-          const scrolledOk = d.scrollHeight <= d.clientHeight || d.scrollTop > 0;
-          d.scrollTop = 0;
-          return {
-            open: d.open,
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-            height: r.height,
-            overflowY: s.overflowY,
-            scrolledOk,
-          };
-        } finally {
-          if (d.open) {
+          const sampleStats = [
+            '01:23 / 05:00',
+            '1 / 5 (Calm)',
+            '0/100 (-100 dmg)',
+            '412',
+            '+140/s',
+            '9 / 2',
+            '1337',
+          ];
+          const statValues = Array.from(d.querySelectorAll('.pf-match-stat dd'));
+          statValues.forEach((dd, idx) => {
+            dd.textContent = sampleStats[idx] ?? '1,337';
+          });
+          try {
             d.returnValue = '';
-            d.close();
+            if (!d.open) d.showModal();
+            const r = d.getBoundingClientRect();
+            const s = getComputedStyle(d);
+            const overflowsY = d.scrollHeight > d.clientHeight;
+            d.scrollTop = 16;
+            const scrolledOk = ${requireOverflowScroll ? 'overflowsY && d.scrollTop > 0' : '!overflowsY || d.scrollTop > 0'};
+            const scrollHeight = d.scrollHeight;
+            const clientHeight = d.clientHeight;
+            const scrollTop = d.scrollTop;
+            d.scrollTop = 0;
+            return {
+              open: d.open,
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+              height: r.height,
+              overflowY: s.overflowY,
+              scrollHeight,
+              clientHeight,
+              scrollTop,
+              scrolledOk,
+            };
+          } finally {
+            if (d.open) {
+              d.returnValue = '';
+              d.close();
+            }
+            d.style.transition = prevTransition;
           }
-          d.style.transition = prevTransition;
-        }
-      })()`,
-    );
+        })()`,
+      );
+
+    const dialogBox = await measureMatchDialog(false);
     check(
       dialogBox !== null &&
         dialogBox.open &&
@@ -503,7 +526,27 @@ export async function runMobileLandscapeScenario(cdp, url) {
         dialogBox.right <= width + 1 &&
         dialogBox.overflowY === 'auto' &&
         dialogBox.scrolledOk,
-      `Expected Defeat modal dialog unclipped and scrollable inside 844x390 (100dvh), got box=${JSON.stringify(dialogBox)}`,
+      `Expected Defeat modal dialog unclipped inside 844x390 (100dvh), got box=${JSON.stringify(dialogBox)}`,
+    );
+
+    const tightHeight = 240;
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height: tightHeight,
+      deviceScaleFactor: dpr,
+      mobile: true,
+      screenOrientation: { type: 'landscapePrimary', angle: 90 },
+    });
+    await waitFrames(cdp, 2);
+    const tightDialogBox = await measureMatchDialog(true);
+    check(
+      tightDialogBox !== null &&
+        tightDialogBox.open &&
+        tightDialogBox.top >= 0 &&
+        tightDialogBox.bottom <= tightHeight + 1 &&
+        tightDialogBox.overflowY === 'auto' &&
+        tightDialogBox.scrolledOk,
+      `Expected Defeat modal dialog to clamp and genuinely scroll inside tight 844x${tightHeight} (100dvh), got box=${JSON.stringify(tightDialogBox)}`,
     );
   } catch (err) {
     failures.push(err instanceof Error ? err.message : String(err));

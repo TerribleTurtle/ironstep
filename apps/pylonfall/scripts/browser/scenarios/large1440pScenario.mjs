@@ -172,7 +172,22 @@ export async function runLarge1440pScenario(cdp, url) {
       }
     })()`,
   );
-  await waitForSimReady(cdp, 0);
+  const rePinned1440pHud = await pollUntil(
+    async () => {
+      const h = await readHud(cdp);
+      return h.devSeed === '1337' && h.tick === 0 ? h : null;
+    },
+    {
+      timeoutMs: 5000,
+      intervalMs: 40,
+      throwOnTimeout: false,
+      description: 're-pin seed 1337 before 192x192 map check',
+    },
+  );
+  check(
+    rePinned1440pHud !== null,
+    `Expected Ready-Up seed blur to re-pin 1440p live sim seed to 1337, got "${(await readHud(cdp)).devSeed}"`,
+  );
 
   // Switch to 192x192 Stress -> Core at exact center (50% > 41.7% old crop cutoff!) + lower-right Wall placement check
   await clickButtonByPrefix(cdp, '192×192', '.pf-ready-card');

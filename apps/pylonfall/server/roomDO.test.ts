@@ -1792,17 +1792,26 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
           rigHost
             .getReceivedTexts()
             .filter((t) => t === WS_KEEPALIVE_PONG).length >
-            hostPongsBeforeCursor &&
+          hostPongsBeforeCursor,
+        'host cursor-leave flood pong barrier',
+      );
+      const guestPongsBeforeBarrier = rigGuest
+        .getReceivedTexts()
+        .filter((t) => t === WS_KEEPALIVE_PONG).length;
+      rigGuest.sendRawText(WS_KEEPALIVE_PING);
+      await waitUntil(
+        () =>
           rigGuest
-            .getReceivedSummary()
-            .slice(guestSummaryBeforeCursor)
-            .some((s) => s.startsWith('bin:0x1d:')),
-        'cursor-leave flood roundtrip',
+            .getReceivedTexts()
+            .filter((t) => t === WS_KEEPALIVE_PONG).length >
+          guestPongsBeforeBarrier,
+        'guest cursor-leave flood FIFO drain barrier',
       );
       const relayedCursors = rigGuest
         .getReceivedSummary()
         .slice(guestSummaryBeforeCursor)
         .filter((s) => s.startsWith('bin:0x1d:'));
+      expect(relayedCursors.length).toBeGreaterThanOrEqual(1);
       expect(relayedCursors.length).toBeLessThanOrEqual(2);
 
       // 3. webSocketError followed by webSocketClose on the same player socket must create ONLY 1 Safe-Spot (attachment cleared!)

@@ -149,7 +149,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        '\nBrowser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, audio/shake/modal Tab trap/JSHeapUsedSize verified across DPR 1.0/2.0).',
+        '\nBrowser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, DPR 1.0 full suite + DPR 2.0 resize/click alignment, 1440p 192x192, 4P co-op & 844x390 @3x mobile verified).',
       );
     }
   } finally {
