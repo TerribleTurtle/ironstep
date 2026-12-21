@@ -1254,6 +1254,7 @@ export class NullSwarmHud {
       window.clearTimeout(this.crateBannerTimerId);
       this.crateBannerTimerId = null;
     }
+    this.scorecardDialog.dispose();
   }
 
   public update(

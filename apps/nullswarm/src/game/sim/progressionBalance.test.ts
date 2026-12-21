@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { Q10_SCALE, digestsEqual } from '@terribleturtles/ironstep/sim';
 import {
+  ACTION_DASH,
+  ACTION_DRAFT_SHIFT,
+  ACTION_SYSTEM_REBOOT,
   ENEMY_FLAG_ELITE,
   ENEMY_KIND_NULL_MITE,
   INPUT_DOWN,
@@ -8,6 +11,7 @@ import {
   INPUT_RIGHT,
   INPUT_UP,
   MATCH_STATUS_ACTIVE,
+  MATCH_STATUS_DEFEAT,
   MINI_BOSS_SPAWN_TICKS,
   PASSIVE_COOLDOWN_TRIM,
   PASSIVE_COUNT,
@@ -16,6 +20,8 @@ import {
   PROJ_KIND_ENEMY_BOLT,
   RENDER_FLAG_HIT_FLASH,
   STAGE_LAYOUT_CORRIDOR_H,
+  STAGE_LAYOUT_CORRIDOR_V,
+  STAGE_LAYOUT_OPEN_FIELD,
   WEAPON_COUNT,
   WEAPON_MAX_LEVEL,
   WEAPON_NULL_BEAM,
@@ -24,6 +30,7 @@ import {
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
 } from './config.ts';
+import type { MatchStatus, ResolvedStageLayoutId } from './config.ts';
 import { damageEnemy, spawnEnemyAt, spawnPickup } from './combat.ts';
 import { generateDraftCardIds } from './draft.ts';
 import { createNullSwarmSim } from './nullSwarmSim.ts';
@@ -207,5 +214,202 @@ describe('Wave 2: Survivor XP Curve, 6-Level Weapons, Knockback, Supply Crates &
     const restored = createNullSwarmSim();
     restored.deserialize(snap);
     expect(digestsEqual(sim.hash(), restored.hash())).toBe(true);
+  });
+});
+
+interface NullSwarmBeginnerRunResult {
+  readonly seed: number;
+  readonly stageLayout: ResolvedStageLayoutId;
+  readonly matchStatus: MatchStatus;
+  readonly waveClockTicks: number;
+  readonly surgeWave: number;
+  readonly teamLevel: number;
+  readonly totalKills: number;
+  readonly totalReboots: number;
+}
+
+const NULLSWARM_BEGINNER_SWEEP = {
+  stages: [
+    STAGE_LAYOUT_CORRIDOR_H,
+    STAGE_LAYOUT_CORRIDOR_V,
+    STAGE_LAYOUT_OPEN_FIELD,
+  ] as const,
+  seeds: [1337, 42069] as const,
+  maxTicks: 5_400, // 3:00 beginner playtest window at 30 Hz
+  decisionIntervalTicks: 10, // ~333 ms human reaction cadence
+  draftReadDelayTicks: 18, // ~600 ms reading delay before blind card pick
+} as const;
+
+function runNullSwarmBeginnerBot(
+  seed: number,
+  stageLayout: ResolvedStageLayoutId,
+  mode: 'afk' | 'imperfect_beginner',
+): NullSwarmBeginnerRunResult {
+  // Uses genuine default startingHp (100) and default startingRebootCharges (2)
+  const cfg = createDefaultNullSwarmConfig({
+    playerCount: 1,
+    stageLayout,
+  });
+  const sim = createNullSwarmSim();
+  sim.init(seed, cfg);
+
+  let seq = 1;
+  let lastMask = 0;
+  let heldMoveMask = 0;
+  let decisionStep = 0;
+  let draftVisibleSinceTick = -1;
+  let blindDraftIndex = 0;
+  let lastRebootTriggerTick = -300;
+  let dashSkipParity = 0;
+
+  const scanSq = 8 * Q10_SCALE * (8 * Q10_SCALE);
+  const dangerSq = 2 * Q10_SCALE * (2 * Q10_SCALE);
+
+  for (let tick = 1; tick <= NULLSWARM_BEGINNER_SWEEP.maxTicks; tick++) {
+    const st = sim.getState();
+    if (st.matchStatus !== MATCH_STATUS_ACTIVE) break;
+
+    if (mode === 'afk') {
+      sim.step(tick, []);
+      continue;
+    }
+
+    const rx = st.runnerPosX[0] ?? 0;
+    const ry = st.runnerPosY[0] ?? 0;
+    const hp = st.runnerHp[0] ?? 0;
+    let dangerClose = false;
+
+    if (tick % NULLSWARM_BEGINNER_SWEEP.decisionIntervalTicks === 1) {
+      decisionStep++;
+      // Every 6th window, beginner hesitates and keeps previous drift direction
+      if (decisionStep % 6 !== 0) {
+        let repelX = stageLayout === STAGE_LAYOUT_CORRIDOR_V ? -Math.trunc(rx / 4) : 0;
+        let repelY = stageLayout === STAGE_LAYOUT_CORRIDOR_H ? -Math.trunc(ry / 4) : 0;
+
+        for (let i = 0; i < st.enemyCount; i++) {
+          const dx = rx - (st.enemyPosX[i] ?? 0);
+          const dy = ry - (st.enemyPosY[i] ?? 0);
+          const dSq = dx * dx + dy * dy;
+          if (dSq < scanSq && dSq > 0) {
+            const w = Math.max(1, Math.trunc(scanSq / Math.max(512, dSq)));
+            repelX += Math.trunc((dx * w) / Q10_SCALE);
+            repelY += Math.trunc((dy * w) / Q10_SCALE);
+            if (dSq < dangerSq) dangerClose = true;
+          }
+        }
+
+        let nextMask = 0;
+        if (repelX > 160) nextMask |= INPUT_RIGHT;
+        else if (repelX < -160) nextMask |= INPUT_LEFT;
+        else if (stageLayout !== STAGE_LAYOUT_CORRIDOR_V) {
+          nextMask |= (Math.trunc(tick / 180) & 1) === 0 ? INPUT_RIGHT : INPUT_LEFT;
+        }
+
+        if (repelY > 160) nextMask |= INPUT_DOWN;
+        else if (repelY < -160) nextMask |= INPUT_UP;
+        else if (stageLayout === STAGE_LAYOUT_CORRIDOR_V) {
+          nextMask |= (Math.trunc(tick / 180) & 1) === 0 ? INPUT_DOWN : INPUT_UP;
+        }
+
+        heldMoveMask = nextMask;
+      }
+    }
+
+    // Imperfect Dash: only remembers to dash on alternate close calls
+    let edgeByte = 0;
+    if (dangerClose && (st.runnerDashCooldown[0] ?? 0) === 0) {
+      dashSkipParity++;
+      if ((dashSkipParity & 1) === 1) {
+        edgeByte |= ACTION_DASH;
+      }
+    }
+
+    // Reactive System Reboot when HP dips dangerously low (<= 35)
+    if (
+      hp > 0 &&
+      hp <= 35 &&
+      st.rebootCharges > 0 &&
+      tick - lastRebootTriggerTick >= 240
+    ) {
+      edgeByte |= ACTION_SYSTEM_REBOOT;
+      lastRebootTriggerTick = tick;
+    }
+
+    // Naive draft card pick after a short reading delay (cycles 1 -> 2 -> 3 blindly)
+    const pending = st.runnerPendingDrafts[0] ?? 0;
+    if (pending > 0) {
+      if (draftVisibleSinceTick < 0) {
+        draftVisibleSinceTick = tick;
+      }
+      if (tick - draftVisibleSinceTick >= NULLSWARM_BEGINNER_SWEEP.draftReadDelayTicks) {
+        const rem = blindDraftIndex++ % 3;
+        const pick = rem === 0 ? 1 : rem === 1 ? 2 : 3;
+        edgeByte |= pick << ACTION_DRAFT_SHIFT;
+        draftVisibleSinceTick = -1;
+      }
+    } else {
+      draftVisibleSinceTick = -1;
+    }
+
+    const cmds = [];
+    if (heldMoveMask !== lastMask || edgeByte !== 0) {
+      cmds.push(createInputDeltaCmd(tick, seq++, 1, heldMoveMask | edgeByte));
+      lastMask = heldMoveMask;
+    }
+    sim.step(tick, cmds);
+  }
+
+  const finalState = sim.getState();
+  return {
+    seed,
+    stageLayout,
+    matchStatus: finalState.matchStatus,
+    waveClockTicks: finalState.waveClockTicks,
+    surgeWave: finalState.surgeWave,
+    teamLevel: finalState.teamLevel,
+    totalKills: finalState.totalKills,
+    totalReboots: finalState.totalReboots,
+  };
+}
+
+describe('Step 1e: Null Swarm automated beginner playtest proxy sweeps', () => {
+  it('defeats stationary AFK players across all 3 stage layouts without instant spawn-kills', () => {
+    for (const stageLayout of NULLSWARM_BEGINNER_SWEEP.stages) {
+      const res = runNullSwarmBeginnerBot(1337, stageLayout, 'afk');
+      expect(
+        res.matchStatus,
+        `AFK runner on stage ${stageLayout} should be defeated`,
+      ).toBe(MATCH_STATUS_DEFEAT);
+      expect(res.waveClockTicks).toBeGreaterThan(90);
+      expect(res.waveClockTicks).toBeLessThan(NULLSWARM_BEGINNER_SWEEP.maxTicks);
+    }
+  });
+
+  it('gives imperfect default-HP beginners a fair early XP hook & multi-surge runway across all 3 stages', () => {
+    for (const stageLayout of NULLSWARM_BEGINNER_SWEEP.stages) {
+      for (const seed of NULLSWARM_BEGINNER_SWEEP.seeds) {
+        const res = runNullSwarmBeginnerBot(seed, stageLayout, 'imperfect_beginner');
+        expect(
+          res.waveClockTicks,
+          `beginner seed=${seed} stage=${stageLayout} died too early at clock=${res.waveClockTicks} (surge=${res.surgeWave}, lvl=${res.teamLevel}, kills=${res.totalKills}, reboots=${res.totalReboots})`,
+        ).toBeGreaterThanOrEqual(1_800);
+        expect(
+          res.surgeWave,
+          `beginner seed=${seed} stage=${stageLayout} surge`,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+          res.teamLevel,
+          `beginner seed=${seed} stage=${stageLayout} teamLevel`,
+        ).toBeGreaterThanOrEqual(4);
+        expect(
+          res.teamLevel,
+          `beginner seed=${seed} stage=${stageLayout} teamLevel ceiling`,
+        ).toBeLessThanOrEqual(18);
+        expect(
+          res.totalKills,
+          `beginner seed=${seed} stage=${stageLayout} totalKills`,
+        ).toBeGreaterThanOrEqual(40);
+      }
+    }
   });
 });

@@ -3,6 +3,7 @@ import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   SIM_TICK_HZ,
+  SIM_VERSION,
   STAGE_LAYOUT_LABELS,
 } from '../game/sim/config.ts';
 import type {
@@ -27,6 +28,8 @@ export interface MatchScorecardCallbacks {
   readonly onVerifyReplayBytes: (bytes: Uint8Array, filename: string) => void;
 }
 
+const COPY_FEEDBACK_MS = 2500;
+
 function formatClock(ticks: number): string {
   const totalSec = Math.max(0, Math.floor(ticks / SIM_TICK_HZ));
   const mins = Math.floor(totalSec / 60);
@@ -36,6 +39,72 @@ function formatClock(ticks: number): string {
 
 function formatInt(n: number): string {
   return new Intl.NumberFormat().format(n);
+}
+
+/**
+ * Format a compact, paste-ready plain-text run summary for playtest notes & sharing.
+ */
+export function formatNullSwarmRunSummary(input: ScorecardSyncInput): string {
+  const { hud, localSlot, seed, isCoop } = input;
+  const outcome =
+    hud.matchStatus === MATCH_STATUS_VICTORY
+      ? 'CLIMAX CLEARED'
+      : hud.matchStatus === MATCH_STATUS_DEFEAT
+        ? 'SQUAD DOWN'
+        : 'IN PROGRESS';
+  const stageLabel = STAGE_LAYOUT_LABELS[hud.resolvedStageLayout];
+  const mode = isCoop
+    ? `Co-op (${hud.runners.length}P) · ${stageLabel}`
+    : `Solo · ${stageLabel}`;
+  const runner = hud.runners.find((r) => r.slot === localSlot) ?? hud.runners[0];
+  const arsenal =
+    runner !== undefined
+      ? formatArsenalSummary(runner.weaponLevels, runner.evolvedWeaponMask)
+      : 'PULSE 1';
+  const surge = hud.endlessMode
+    ? `Surge ${hud.surgeWave} (ENDLESS)`
+    : `Surge ${hud.surgeWave}`;
+
+  return [
+    `Null Swarm Run Summary (v${SIM_VERSION})`,
+    `Outcome: ${outcome}`,
+    `Mode: ${mode}`,
+    `Time Survived: ${formatClock(hud.waveClockTicks)}`,
+    `Surge Reached: ${surge}`,
+    `Enemies Defeated: ${formatInt(hud.totalKills)}`,
+    `Bosses Cleared: ${formatInt(hud.bossDefeatedCount)}`,
+    `Team Level: Lvl ${formatInt(hud.teamLevel)}`,
+    `System Reboots: ${hud.totalReboots} used · ${hud.rebootCharges} left`,
+    `Active Arsenal: ${arsenal}`,
+    `Run Seed: ${seed >>> 0}`,
+  ].join('\n');
+}
+
+function legacyCopyInsideDialog(text: string, container: HTMLElement): boolean {
+  if (typeof document.execCommand !== 'function') {
+    return false;
+  }
+  const previousFocus = document.activeElement;
+  const field = document.createElement('textarea');
+  field.name = 'ns-copy-scratch';
+  field.value = text;
+  field.readOnly = true;
+  field.setAttribute('aria-hidden', 'true');
+  field.style.cssText =
+    'position:fixed;inset-block-start:0;inset-inline-start:0;opacity:0;pointer-events:none;inline-size:1px;block-size:1px;';
+  container.append(field);
+  field.focus({ preventScroll: true });
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+  }
 }
 
 function createStatRow(label: string): {
@@ -71,6 +140,9 @@ export class MatchScorecardDialog {
   private readonly arsenalVal: HTMLElement;
   private readonly seedVal: HTMLElement;
   private readonly replayStatusEl: HTMLParagraphElement;
+  private readonly copySummaryBtn: HTMLButtonElement;
+  private readonly copyStatusEl: HTMLParagraphElement;
+  private readonly copyFallbackEl: HTMLTextAreaElement;
   private readonly fileInputEl: HTMLInputElement;
 
   private readonly rebootBtn: HTMLButtonElement;
@@ -80,6 +152,10 @@ export class MatchScorecardDialog {
 
   private dismissedOutcome: MatchStatus = MATCH_STATUS_ACTIVE;
   private manualOpen = false;
+  private lastInput: ScorecardSyncInput | null = null;
+  private copyStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  private copyGeneration = 0;
+  private lastCopyAnnouncement = '';
 
   public constructor(callbacks: MatchScorecardCallbacks) {
     this.callbacks = callbacks;
@@ -175,7 +251,34 @@ export class MatchScorecardDialog {
     importBtn.textContent = 'Import & Verify .nswm';
     importBtn.addEventListener('click', () => fileInput.click());
 
-    replayBar.append(exportBtn, importBtn, fileInput);
+    const copySummaryBtn = document.createElement('button');
+    copySummaryBtn.type = 'button';
+    copySummaryBtn.className = 'ns-btn ns-btn-copy-summary';
+    copySummaryBtn.textContent = 'Copy Run Summary';
+    copySummaryBtn.title = 'Copy structured run telemetry for playtest notes or sharing';
+    copySummaryBtn.addEventListener('click', () => {
+      void this.handleCopyRunSummary();
+    });
+
+    const copyStatus = document.createElement('p');
+    copyStatus.className = 'ns-scorecard-copy-status';
+    copyStatus.setAttribute('role', 'status');
+    copyStatus.setAttribute('aria-live', 'polite');
+    copyStatus.dataset['visible'] = 'false';
+
+    const copyFallback = document.createElement('textarea');
+    copyFallback.id = 'ns-scorecard-copy-fallback';
+    copyFallback.name = 'ns-scorecard-copy-fallback';
+    copyFallback.className = 'ns-scorecard-copy-fallback';
+    copyFallback.readOnly = true;
+    copyFallback.rows = 5;
+    copyFallback.hidden = true;
+    copyFallback.setAttribute('aria-label', 'Run summary text');
+    copyFallback.addEventListener('focus', () => {
+      copyFallback.select();
+    });
+
+    replayBar.append(copySummaryBtn, exportBtn, importBtn, fileInput);
 
     const actionsForm = document.createElement('form');
     actionsForm.method = 'dialog';
@@ -206,9 +309,19 @@ export class MatchScorecardDialog {
     resumeBtn.textContent = 'Close';
 
     actionsForm.append(rebootBtn, retrySameBtn, newSeedBtn, resumeBtn);
-    dialog.append(title, subtitle, stats, replayStatus, replayBar, actionsForm);
+    dialog.append(
+      title,
+      subtitle,
+      stats,
+      replayStatus,
+      copyStatus,
+      copyFallback,
+      replayBar,
+      actionsForm,
+    );
 
     dialog.addEventListener('close', () => {
+      this.clearCopyFeedback();
       const action = dialog.returnValue;
       dialog.returnValue = '';
       const wasManual = this.manualOpen;
@@ -253,6 +366,9 @@ export class MatchScorecardDialog {
     this.arsenalVal = arsenalRow.val;
     this.seedVal = seedRow.val;
     this.replayStatusEl = replayStatus;
+    this.copySummaryBtn = copySummaryBtn;
+    this.copyStatusEl = copyStatus;
+    this.copyFallbackEl = copyFallback;
     this.fileInputEl = fileInput;
     this.rebootBtn = rebootBtn;
     this.retrySameBtn = retrySameBtn;
@@ -267,8 +383,10 @@ export class MatchScorecardDialog {
   public reset(): void {
     this.dismissedOutcome = MATCH_STATUS_ACTIVE;
     this.manualOpen = false;
+    this.lastInput = null;
     this.replayStatusEl.hidden = true;
     this.replayStatusEl.textContent = '';
+    this.clearCopyFeedback();
     if (this.rootEl.open) {
       this.rootEl.close();
     }
@@ -322,6 +440,7 @@ export class MatchScorecardDialog {
   }
 
   private populate(input: ScorecardSyncInput): void {
+    this.lastInput = input;
     const { hud, localSlot, seed, isCoop } = input;
     const isVictory = hud.matchStatus === MATCH_STATUS_VICTORY;
     const isDefeat = hud.matchStatus === MATCH_STATUS_DEFEAT;
@@ -383,7 +502,123 @@ export class MatchScorecardDialog {
       hud.matchStatus === MATCH_STATUS_ACTIVE ? 'Resume Run' : 'Close';
   }
 
+  private buildCurrentSummaryText(): string {
+    if (this.lastInput !== null) {
+      return formatNullSwarmRunSummary(this.lastInput);
+    }
+    return [
+      `Null Swarm Run Summary (v${SIM_VERSION})`,
+      `Outcome: ${this.titleEl.textContent ?? 'RUN'}`,
+      `Time Survived: ${this.timeVal.textContent ?? '—'}`,
+      `Surge Reached: ${this.surgeVal.textContent ?? '—'}`,
+      `Enemies Defeated: ${this.killsVal.textContent ?? '—'}`,
+      `Bosses Cleared: ${this.bossVal.textContent ?? '—'}`,
+      `Team Level: ${this.levelVal.textContent ?? '—'}`,
+      `System Reboots: ${this.rebootsVal.textContent ?? '—'}`,
+      `Active Arsenal: ${this.arsenalVal.textContent ?? '—'}`,
+      `Run Seed: ${this.seedVal.textContent ?? '—'}`,
+    ].join('\n');
+  }
+
+  private clearCopyFeedback(): void {
+    this.copyGeneration++;
+    if (this.copyStatusTimer !== null) {
+      clearTimeout(this.copyStatusTimer);
+      this.copyStatusTimer = null;
+    }
+    this.copySummaryBtn.removeAttribute('data-copied');
+    this.copySummaryBtn.removeAttribute('data-failed');
+    this.copyStatusEl.dataset['visible'] = 'false';
+    this.copyStatusEl.removeAttribute('data-tone');
+    this.copyStatusEl.textContent = '';
+    this.copyFallbackEl.hidden = true;
+    this.copyFallbackEl.value = '';
+  }
+
+  private announceCopyFeedback(message: string, ok: boolean, keepFallback: boolean): void {
+    if (this.copyStatusTimer !== null) {
+      clearTimeout(this.copyStatusTimer);
+      this.copyStatusTimer = null;
+    }
+    this.copySummaryBtn.removeAttribute('data-copied');
+    this.copySummaryBtn.removeAttribute('data-failed');
+    this.copyStatusEl.textContent = '';
+    this.copyStatusEl.dataset['tone'] = ok ? 'ok' : 'fallback';
+    this.copyStatusEl.dataset['visible'] = 'true';
+    this.copySummaryBtn.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+    if (!keepFallback) {
+      this.copyFallbackEl.hidden = true;
+      this.copyFallbackEl.value = '';
+    }
+    let nextMessage = message;
+    if (nextMessage === this.lastCopyAnnouncement) {
+      nextMessage += '\u00A0';
+    }
+    this.lastCopyAnnouncement = nextMessage;
+    this.copyStatusEl.textContent = nextMessage;
+
+    if (!keepFallback) {
+      this.copyStatusTimer = setTimeout(() => {
+        this.copyStatusTimer = null;
+        this.copySummaryBtn.removeAttribute('data-copied');
+        this.copySummaryBtn.removeAttribute('data-failed');
+        this.copyStatusEl.dataset['visible'] = 'false';
+        this.copyStatusEl.textContent = '';
+      }, COPY_FEEDBACK_MS);
+    }
+  }
+
+  private async handleCopyRunSummary(): Promise<void> {
+    const gen = ++this.copyGeneration;
+    const summary = this.buildCurrentSummaryText();
+    this.copySummaryBtn.dataset['lastCopiedSummary'] = summary;
+
+    let copied = false;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard !== undefined &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(summary);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (gen !== this.copyGeneration || !this.rootEl.open) {
+      return;
+    }
+
+    if (!copied) {
+      copied = legacyCopyInsideDialog(summary, this.rootEl);
+    }
+
+    if (copied) {
+      this.announceCopyFeedback('Run summary copied', true, false);
+      return;
+    }
+
+    this.copyFallbackEl.value = summary;
+    this.copyFallbackEl.hidden = false;
+    this.copyFallbackEl.focus({ preventScroll: true });
+    this.copyFallbackEl.select();
+    this.announceCopyFeedback(
+      'Clipboard blocked — press Ctrl+C / Cmd+C to copy',
+      false,
+      true,
+    );
+  }
+
   public triggerImportPicker(): void {
     this.fileInputEl.click();
+  }
+
+  public dispose(): void {
+    this.clearCopyFeedback();
+    if (this.rootEl.open) {
+      this.rootEl.close();
+    }
   }
 }

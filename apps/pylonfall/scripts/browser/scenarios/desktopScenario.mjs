@@ -1293,6 +1293,62 @@ export async function runDesktopScenario(
 
       const originalSeed = defeatHud.dialogStats['Map Seed'] ?? '';
 
+      // Verify 1-click Copy Run Summary (clipboard path + blocked-clipboard manual fallback)
+      await clickButtonByPrefix(cdp, 'Copy Run Summary', 'dialog.pf-match-dialog');
+      await waitFrames(cdp, 3);
+      const afterCopySummaryHud = await readHud(cdp);
+      check(
+        afterCopySummaryHud.dialogCopyStatusVisible &&
+          afterCopySummaryHud.dialogCopyStatusRole === 'status' &&
+          afterCopySummaryHud.dialogCopyStatusText.includes('Run summary copied') &&
+          afterCopySummaryHud.dialogLastCopiedSummary.includes('Pylon Fall Run Summary') &&
+          afterCopySummaryHud.dialogLastCopiedSummary.includes('Outcome: DEFEAT') &&
+          afterCopySummaryHud.dialogLastCopiedSummary.includes(`Map Seed: ${originalSeed}`),
+        `Expected Copy Run Summary to copy structured telemetry with role="status", got vis=${afterCopySummaryHud.dialogCopyStatusVisible} role="${afterCopySummaryHud.dialogCopyStatusRole}" text="${afterCopySummaryHud.dialogCopyStatusText}" payloadLen=${afterCopySummaryHud.dialogLastCopiedSummary.length}`,
+      );
+
+      // Verify manual fallback textarea appears when clipboard + execCommand are blocked
+      await evalJs(
+        cdp,
+        `(() => {
+          window.__pfOrigClipboard = navigator.clipboard;
+          window.__pfOrigExecCommand = document.execCommand;
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: () => Promise.reject(new Error('blocked')) },
+          });
+          document.execCommand = () => false;
+        })()`,
+      );
+      try {
+        await clickButtonByPrefix(cdp, 'Copy Run Summary', 'dialog.pf-match-dialog');
+        await waitFrames(cdp, 3);
+        const fallbackHud = await readHud(cdp);
+        check(
+          fallbackHud.dialogCopyFallbackVisible &&
+            fallbackHud.dialogCopyFallbackValue.includes('Pylon Fall Run Summary') &&
+            fallbackHud.dialogCopyStatusText.includes('Clipboard blocked'),
+          `Expected blocked clipboard to reveal selectable Run Summary fallback textarea, got visible=${fallbackHud.dialogCopyFallbackVisible} status="${fallbackHud.dialogCopyStatusText}"`,
+        );
+      } finally {
+        await evalJs(
+          cdp,
+          `(() => {
+            if ('__pfOrigClipboard' in window) {
+              Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: window.__pfOrigClipboard,
+              });
+              delete window.__pfOrigClipboard;
+            }
+            if ('__pfOrigExecCommand' in window) {
+              document.execCommand = window.__pfOrigExecCommand;
+              delete window.__pfOrigExecCommand;
+            }
+          })()`,
+        );
+      }
+
       // Click Retry Same Seed inside <dialog> -> closes modal, restarts Wave 1 LIVE with the exact same seed
       await clickButtonByPrefix(cdp, 'Retry Same Seed', 'dialog.pf-match-dialog');
       await waitForOverlaySettled(cdp, 'dialog.pf-match-dialog', false);

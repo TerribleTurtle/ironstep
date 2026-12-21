@@ -1,15 +1,20 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  BAD_INTERNET_LATENCY_PROFILE_MS,
   CdpSession,
   DEFAULT_CDP_TIMEOUT_MS,
   REPO_ROOT,
+  clearBadInternetConditions,
   createCdpMonitorCollector,
   findChromeBinary,
   getFreePort,
+  installWebSocketJitterHook,
   openExtraTab,
   pollUntil,
+  readWebSocketJitterStats,
   resolveViteBinPath,
+  setBadInternetConditions,
   sleep,
   startHeadlessChrome as startSharedHeadlessChrome,
   startViteServer as startSharedViteServer,
@@ -20,15 +25,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, '../..');
 
 export {
+  BAD_INTERNET_LATENCY_PROFILE_MS,
   CdpSession,
   DEFAULT_CDP_TIMEOUT_MS,
   REPO_ROOT,
+  clearBadInternetConditions,
   createCdpMonitorCollector,
   findChromeBinary,
   getFreePort,
+  installWebSocketJitterHook,
   openExtraTab,
   pollUntil,
+  readWebSocketJitterStats,
   resolveViteBinPath,
+  setBadInternetConditions,
   sleep,
   waitForHttp,
 };

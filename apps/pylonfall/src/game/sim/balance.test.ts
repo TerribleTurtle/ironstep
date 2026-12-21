@@ -1,17 +1,23 @@
 import { describe, expect, it } from 'vitest';
-import { tileCenterQ10 } from '@terribleturtles/ironstep/sim';
-import { Q10_SCALE } from '@terribleturtles/ironstep/sim';
+import { Q10_SCALE, isqrt, tileCenterQ10 } from '@terribleturtles/ironstep/sim';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
   BUILDING_EXTRACTOR,
+  BUILDING_NONE,
   BUILDING_PYLON,
+  BUILDING_TURRET_ARC,
+  BUILDING_TURRET_GATLING,
   BUILDING_TURRET_LASER,
   BUILDING_TURRET_MORTAR,
+  BUILDING_TURRET_PULSE,
+  BUILDING_WALL,
   COOP_ECONOMY_CONFIG,
   COOP_WAVE_SCALE_Q10,
   LARGE_CONFIG,
   MATCH_CONFIG,
+  MATCH_STATUS_DEFEAT,
+  MATCH_STATUS_VICTORY,
   MAX_PLAYER_COUNT,
   MIN_PLAYER_COUNT,
   POWER_STATE_UNPOWERED,
@@ -33,13 +39,15 @@ import {
   createCompetitiveConfig,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
+  getBuildingBuildCost,
   getCoopPassiveIncomePerSec,
   getCoopStartingCredits,
   getCoopWaveScaleQ10,
   scaleWaveGroupCount,
 } from './config.ts';
-import type { SwarmSimConfig } from './config.ts';
+import type { PlaceableBuildingId, SwarmCommand, SwarmSimConfig } from './config.ts';
 import { formatWaveBurstForecast } from './hudFormat.ts';
+import { evaluateBuildingPlacement } from './placement.ts';
 import { rebuildTopology, spawnUnit } from './state.ts';
 import { SwarmSim, createSwarmSim } from './swarmSim.ts';
 
@@ -559,4 +567,466 @@ describe('Wave G1 Candidate B balance invariants', () => {
       );
     }
   });
+});
+
+type BeginnerBotProfile = 'afk' | 'imperfect_beginner' | 'expanding_novice';
+
+interface PylonFallBotRunResult {
+  readonly seed: number;
+  readonly matchStatus: number;
+  readonly wave: number;
+  readonly survivedTicks: number;
+  readonly coreHp: number;
+  readonly totalKilled: number;
+  readonly peakIncomePerSec: number;
+  readonly placedCount: number;
+  readonly pylonsLost: number;
+}
+
+const BEGINNER_SWEEP_FIXTURES = {
+  seeds: [1337, 2026, 4242, 7777, 9001, 12345] as const,
+  afkSeeds: [1337, 4242, 9001] as const,
+  expandingSeeds: [1337, 2026, 4242, 7777] as const,
+  ringOffsets: [
+    [4, 0],
+    [-4, 0],
+    [0, 4],
+    [0, -4],
+    [4, 2],
+    [-4, -2],
+    [2, 4],
+    [-2, -4],
+    [4, -2],
+    [-4, 2],
+    [-2, 4],
+    [2, -4],
+    [6, 0],
+    [-6, 0],
+    [0, 6],
+    [0, -6],
+    [5, 3],
+    [-5, -3],
+    [3, 5],
+    [-3, -5],
+    [5, -3],
+    [-5, 3],
+    [-3, 5],
+    [3, -5],
+    [7, 1],
+    [-7, -1],
+    [1, 7],
+    [-1, -7],
+    [7, -1],
+    [-7, 1],
+    [-1, 7],
+    [1, -7],
+  ] as const,
+  pylonOffsets: [
+    [5, 0],
+    [-5, 0],
+    [0, 5],
+    [0, -5],
+  ] as const,
+  wallOffsets: [
+    [6, 1],
+    [6, -1],
+    [-6, 1],
+    [-6, -1],
+    [1, 6],
+    [-1, 6],
+    [1, -6],
+    [-1, -6],
+  ] as const,
+  beginnerTurretCycle: [
+    BUILDING_TURRET_PULSE,
+    BUILDING_TURRET_GATLING,
+    BUILDING_TURRET_PULSE,
+    BUILDING_TURRET_MORTAR,
+    BUILDING_TURRET_GATLING,
+  ] as const,
+  beginnerLateTurretCycle: [
+    BUILDING_TURRET_MORTAR,
+    BUILDING_TURRET_PULSE,
+    BUILDING_TURRET_LASER,
+    BUILDING_TURRET_ARC,
+    BUILDING_TURRET_GATLING,
+  ] as const,
+  expandingEarlyCycle: [
+    BUILDING_TURRET_PULSE,
+    BUILDING_TURRET_GATLING,
+    BUILDING_TURRET_MORTAR,
+    BUILDING_TURRET_ARC,
+  ] as const,
+  expandingMidCycle: [
+    BUILDING_TURRET_LASER,
+    BUILDING_TURRET_MORTAR,
+    BUILDING_TURRET_LASER,
+    BUILDING_TURRET_ARC,
+    BUILDING_TURRET_GATLING,
+  ] as const,
+} as const;
+
+function runPylonFallBeginnerBot(
+  seed: number,
+  profile: BeginnerBotProfile,
+): PylonFallBotRunResult {
+  const config = createCompetitiveConfig(STANDARD_CONFIG, 1);
+  const sim = createSwarmSim();
+  sim.init(seed, config);
+  const st = sim.getState();
+  const cx = st.coreTileX;
+  const cy = st.coreTileY;
+
+  // Locate nearby starter ore tiles (within 6 tiles of Core) and nearest Rich Ore pocket
+  const starterOreCoords: Array<readonly [number, number]> = [];
+  const richOreCoords: Array<readonly [number, number, number]> = [];
+  for (let ty = 0; ty < st.height; ty++) {
+    for (let tx = 0; tx < st.width; tx++) {
+      const tile = st.tiles[ty * st.width + tx];
+      const dx = tx - cx;
+      const dy = ty - cy;
+      const dSq = dx * dx + dy * dy;
+      if (tile === TILE_ORE && dSq <= 36) {
+        starterOreCoords.push([tx, ty]);
+      } else if (tile === TILE_ORE_RICH) {
+        richOreCoords.push([tx, ty, dSq]);
+      }
+    }
+  }
+  richOreCoords.sort((a, b) => a[2] - b[2]);
+  const primaryRichTarget = richOreCoords[0];
+  const richPocketCoords: Array<readonly [number, number]> = [];
+  const expansionPylonSpots: Array<readonly [number, number]> = [];
+  if (primaryRichTarget !== undefined) {
+    const [rx, ry] = primaryRichTarget;
+    for (const [tx, ty] of richOreCoords) {
+      const ddx = tx - rx;
+      const ddy = ty - ry;
+      if (ddx * ddx + ddy * ddy <= 16) {
+        richPocketCoords.push([tx, ty]);
+      }
+    }
+    // Plan 2-hop relay path from Core (reach 5) -> Hop 1 (reach 12) -> Hop 2 near Rich Ore
+    const dist = isqrt((rx - cx) * (rx - cx) + (ry - cy) * (ry - cy));
+    if (dist > 5) {
+      const step1Dist = Math.min(5, dist - 1);
+      const h1x = cx + Math.trunc(((rx - cx) * step1Dist) / dist);
+      const h1y = cy + Math.trunc(((ry - cy) * step1Dist) / dist);
+      expansionPylonSpots.push([h1x, h1y]);
+      if (dist > 15) {
+        const step2Dist = Math.min(15, dist - 2);
+        const h2x = cx + Math.trunc(((rx - cx) * step2Dist) / dist);
+        const h2y = cy + Math.trunc(((ry - cy) * step2Dist) / dist);
+        expansionPylonSpots.push([h2x, h2y]);
+      }
+    }
+  }
+
+  let seq = 1;
+  let placedCount = 0;
+  let turretCursor = 0;
+  let ringCursor = 0;
+  let wallCursor = 0;
+  let lastPylonActionTick = -200;
+
+  const tryPlace = (
+    tick: number,
+    tx: number,
+    ty: number,
+    buildingId: PlaceableBuildingId,
+    requirePowered: boolean,
+  ): SwarmCommand | null => {
+    const evalRes = evaluateBuildingPlacement(
+      st.tiles,
+      st.buildings,
+      st.buildingPowerState,
+      st.width,
+      st.height,
+      st.coreTileX,
+      st.coreTileY,
+      st.coreHp,
+      st.credits,
+      st.config,
+      tx,
+      ty,
+      buildingId,
+    );
+    if (!evalRes.valid) return null;
+    if (requirePowered && !evalRes.willBePowered) return null;
+    placedCount++;
+    return createPlaceBuildingCmd(tick, seq++, BALANCE_FIXTURES.playerId, tx, ty, buildingId);
+  };
+
+  const tryPlaceNear = (
+    tick: number,
+    baseX: number,
+    baseY: number,
+    buildingId: PlaceableBuildingId,
+    requirePowered: boolean,
+  ): SwarmCommand | null => {
+    const offsets = [
+      [0, 0],
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [1, 1],
+      [-1, -1],
+      [1, -1],
+      [-1, 1],
+    ] as const;
+    for (const [ox, oy] of offsets) {
+      const cmd = tryPlace(tick, baseX + ox, baseY + oy, buildingId, requirePowered);
+      if (cmd !== null) return cmd;
+    }
+    return null;
+  };
+
+  const firstActionTick = profile === 'imperfect_beginner' ? 100 : 40;
+  const actionCadenceTicks = profile === 'imperfect_beginner' ? 40 : 20;
+  const maxExtractors = profile === 'imperfect_beginner' ? 3 : starterOreCoords.length;
+  const pylonRebuildCooldown = profile === 'imperfect_beginner' ? 140 : 40;
+
+  for (let tick = 1; tick <= MATCH_CONFIG.durationTicks; tick++) {
+    const cmds: SwarmCommand[] = [];
+
+    if (
+      profile !== 'afk' &&
+      tick >= firstActionTick &&
+      (tick - firstActionTick) % actionCadenceTicks === 0
+    ) {
+      // Imperfect beginner hesitates / reads HUD on every 5th action window
+      const hesitates =
+        profile === 'imperfect_beginner' &&
+        Math.trunc((tick - firstActionTick) / actionCadenceTicks) % 5 === 4;
+
+      if (!hesitates) {
+        let acted = false;
+
+        // 1. Build starter extractors (imperfect beginner caps at 3/4 and ignores outer rich ore)
+        let builtExtractors = 0;
+        for (let i = 0; i < starterOreCoords.length; i++) {
+          const coord = starterOreCoords[i];
+          if (coord === undefined) continue;
+          const cell = coord[1] * st.width + coord[0];
+          if (st.buildings[cell] === BUILDING_EXTRACTOR) {
+            builtExtractors++;
+          }
+        }
+        if (
+          builtExtractors < maxExtractors &&
+          st.credits >= getBuildingBuildCost(st.config, BUILDING_EXTRACTOR)
+        ) {
+          for (let i = 0; i < starterOreCoords.length; i++) {
+            const coord = starterOreCoords[i];
+            if (coord === undefined) continue;
+            const cmd = tryPlace(tick, coord[0], coord[1], BUILDING_EXTRACTOR, true);
+            if (cmd !== null) {
+              cmds.push(cmd);
+              acted = true;
+              break;
+            }
+          }
+        }
+
+        // 1b. Expanding novice relays to a Rich Ore pocket after opening defenses are up
+        if (!acted && profile === 'expanding_novice' && tick >= 200) {
+          for (const [px, py] of expansionPylonSpots) {
+            // Skip spot if a pylon already exists in its 3x3 neighborhood
+            let hasNearbyPylon = false;
+            for (let oy = -1; oy <= 1 && !hasNearbyPylon; oy++) {
+              for (let ox = -1; ox <= 1; ox++) {
+                const tx = px + ox;
+                const ty = py + oy;
+                if (
+                  tx >= 0 &&
+                  tx < st.width &&
+                  ty >= 0 &&
+                  ty < st.height &&
+                  st.buildings[ty * st.width + tx] === BUILDING_PYLON
+                ) {
+                  hasNearbyPylon = true;
+                  break;
+                }
+              }
+            }
+            if (!hasNearbyPylon && st.credits >= getBuildingBuildCost(st.config, BUILDING_PYLON)) {
+              const cmd = tryPlaceNear(tick, px, py, BUILDING_PYLON, true);
+              if (cmd !== null) {
+                cmds.push(cmd);
+                acted = true;
+                break;
+              }
+            }
+          }
+          if (!acted && st.credits >= getBuildingBuildCost(st.config, BUILDING_EXTRACTOR)) {
+            for (const [rx, ry] of richPocketCoords) {
+              const cmd = tryPlace(tick, rx, ry, BUILDING_EXTRACTOR, true);
+              if (cmd !== null) {
+                cmds.push(cmd);
+                acted = true;
+                break;
+              }
+            }
+          }
+        }
+
+        // 2. Maintain cardinal Relay Pylons (with slow reaction delay for imperfect beginner)
+        if (
+          !acted &&
+          tick - lastPylonActionTick >= pylonRebuildCooldown &&
+          st.credits >= getBuildingBuildCost(st.config, BUILDING_PYLON)
+        ) {
+          for (let i = 0; i < BEGINNER_SWEEP_FIXTURES.pylonOffsets.length; i++) {
+            const off = BEGINNER_SWEEP_FIXTURES.pylonOffsets[i];
+            if (off === undefined) continue;
+            const tx = cx + off[0];
+            const ty = cy + off[1];
+            const cell = ty * st.width + tx;
+            if (st.buildings[cell] !== BUILDING_NONE) continue;
+            const cmd = tryPlace(tick, tx, ty, BUILDING_PYLON, true);
+            if (cmd !== null) {
+              cmds.push(cmd);
+              lastPylonActionTick = tick;
+              acted = true;
+              break;
+            }
+          }
+        }
+
+        // 3. Occasional outer wall buffer
+        if (
+          !acted &&
+          tick >= 400 &&
+          wallCursor < BEGINNER_SWEEP_FIXTURES.wallOffsets.length &&
+          st.credits >= getBuildingBuildCost(st.config, BUILDING_WALL) &&
+          turretCursor % 4 === 3
+        ) {
+          const off = BEGINNER_SWEEP_FIXTURES.wallOffsets[wallCursor++];
+          if (off !== undefined) {
+            const cmd = tryPlace(tick, cx + off[0], cy + off[1], BUILDING_WALL, false);
+            if (cmd !== null) {
+              cmds.push(cmd);
+              acted = true;
+            }
+          }
+        }
+
+        // 4. Place defense turret around the Core ring
+        if (!acted) {
+          const cycle =
+            profile === 'imperfect_beginner'
+              ? tick >= 2400
+                ? BEGINNER_SWEEP_FIXTURES.beginnerLateTurretCycle
+                : BEGINNER_SWEEP_FIXTURES.beginnerTurretCycle
+              : tick >= 1400
+                ? BEGINNER_SWEEP_FIXTURES.expandingMidCycle
+                : BEGINNER_SWEEP_FIXTURES.expandingEarlyCycle;
+          const desiredTurret = cycle[turretCursor % cycle.length] ?? BUILDING_TURRET_PULSE;
+          if (st.credits >= getBuildingBuildCost(st.config, desiredTurret)) {
+            const totalSlots = BEGINNER_SWEEP_FIXTURES.ringOffsets.length;
+            for (let attempt = 0; attempt < totalSlots; attempt++) {
+              const idx = (ringCursor + attempt) % totalSlots;
+              const off = BEGINNER_SWEEP_FIXTURES.ringOffsets[idx];
+              if (off === undefined) continue;
+              const cmd = tryPlace(tick, cx + off[0], cy + off[1], desiredTurret, true);
+              if (cmd !== null) {
+                cmds.push(cmd);
+                ringCursor = (idx + 1) % totalSlots;
+                turretCursor++;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    sim.step(tick, cmds);
+    if (st.matchStatus === MATCH_STATUS_DEFEAT || st.matchStatus === MATCH_STATUS_VICTORY) {
+      break;
+    }
+  }
+
+  return {
+    seed,
+    matchStatus: st.matchStatus,
+    wave: st.wave,
+    survivedTicks: st.matchEndTick > 0 ? st.matchEndTick : st.tick,
+    coreHp: st.coreHp,
+    totalKilled: st.totalKilled,
+    peakIncomePerSec: st.peakIncomePerSec,
+    placedCount,
+    pylonsLost: st.pylonsLost,
+  };
+}
+
+describe('Step 1e: Pylon Fall automated beginner playtest proxy sweeps', () => {
+  it('defeats zero-build AFK players deterministically while sparing the 0:30 Calm opener', () => {
+    for (const seed of BEGINNER_SWEEP_FIXTURES.afkSeeds) {
+      const res = runPylonFallBeginnerBot(seed, 'afk');
+      expect(res.matchStatus, `AFK seed ${seed} should lose`).toBe(MATCH_STATUS_DEFEAT);
+      expect(res.coreHp).toBe(0);
+      expect(res.survivedTicks).toBeGreaterThan(600);
+      expect(res.survivedTicks).toBeLessThan(MATCH_CONFIG.durationTicks);
+      expect(res.totalKilled).toBe(0);
+    }
+  });
+
+  it(
+    'gives imperfect beginners a fair multi-wave runway across seeds without instant Wave 2 wipes',
+    () => {
+      const runs = BEGINNER_SWEEP_FIXTURES.seeds.map((seed) =>
+        runPylonFallBeginnerBot(seed, 'imperfect_beginner'),
+      );
+      for (const res of runs) {
+        expect(
+          res.peakIncomePerSec,
+          `beginner seed ${res.seed} should power starter extractors`,
+        ).toBeGreaterThanOrEqual(STANDARD_CONFIG.passiveIncomePerSec + 12);
+        expect(res.placedCount, `beginner seed ${res.seed} placed count`).toBeGreaterThanOrEqual(8);
+        expect(
+          res.wave,
+          `beginner seed ${res.seed} wiped too early at tick ${res.survivedTicks} (wave ${res.wave}, kills=${res.totalKilled})`,
+        ).toBeGreaterThanOrEqual(3);
+        expect(
+          res.survivedTicks,
+          `beginner seed ${res.seed} survived ticks`,
+        ).toBeGreaterThanOrEqual(2400);
+        expect(
+          res.totalKilled,
+          `beginner seed ${res.seed} kills`,
+        ).toBeGreaterThanOrEqual(200);
+        // Imperfect starter-only play should still feel genuine pressure (not lossless auto-win)
+        expect(
+          res.coreHp < STANDARD_CONFIG.coreMaxHp || res.matchStatus === MATCH_STATUS_DEFEAT,
+          `beginner seed ${res.seed} should face real wave pressure`,
+        ).toBe(true);
+      }
+    },
+    30_000,
+  );
+
+  it(
+    'rewards expanding to Rich Ore and mixing Laser/Arc counters with higher income & deeper progression than starter-only play',
+    () => {
+      for (const seed of BEGINNER_SWEEP_FIXTURES.expandingSeeds) {
+        const beginner = runPylonFallBeginnerBot(seed, 'imperfect_beginner');
+        const expanding = runPylonFallBeginnerBot(seed, 'expanding_novice');
+        expect(
+          expanding.peakIncomePerSec,
+          `seed ${seed} expanding peakIncome (${expanding.peakIncomePerSec}) should beat starter-only beginner (${beginner.peakIncomePerSec})`,
+        ).toBeGreaterThan(beginner.peakIncomePerSec);
+        expect(
+          expanding.survivedTicks,
+          `seed ${seed} expanding survival (${expanding.survivedTicks}) should meet or beat beginner (${beginner.survivedTicks})`,
+        ).toBeGreaterThanOrEqual(beginner.survivedTicks);
+        expect(
+          expanding.totalKilled,
+          `seed ${seed} expanding kills (${expanding.totalKilled}) should beat beginner (${beginner.totalKilled})`,
+        ).toBeGreaterThan(beginner.totalKilled);
+      }
+    },
+    30_000,
+  );
 });

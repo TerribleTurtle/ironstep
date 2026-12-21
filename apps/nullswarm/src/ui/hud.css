@@ -962,6 +962,62 @@ body,
   color: #fecdd3;
 }
 
+.ns-scorecard-copy-status {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #a7f3d0;
+  opacity: 0;
+  pointer-events: none;
+  min-block-size: 1.1em;
+}
+
+.ns-scorecard-copy-status[data-visible='true'] {
+  opacity: 1;
+}
+
+.ns-scorecard-copy-status[data-tone='fallback'] {
+  color: #fde68a;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ns-scorecard-copy-status {
+    transition: opacity 150ms ease-out;
+  }
+}
+
+.ns-scorecard-copy-fallback {
+  flex: 0 0 auto;
+  inline-size: 100%;
+  min-block-size: 96px;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.56);
+  background: rgba(15, 23, 42, 0.92);
+  color: var(--ns-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+@media (pointer: coarse) {
+  .ns-scorecard-copy-fallback {
+    font-size: 16px;
+  }
+}
+
+.ns-btn-copy-summary[data-copied] {
+  border-color: rgba(34, 197, 94, 0.75);
+  color: #bbf7d0;
+}
+
+.ns-btn-copy-summary[data-failed] {
+  border-color: rgba(245, 158, 11, 0.75);
+  color: #fef3c7;
+}
+
 .ns-scorecard-replay-bar,
 .ns-scorecard-actions {
   display: flex;
