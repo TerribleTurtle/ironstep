@@ -28,7 +28,7 @@
     "typecheck:only": "npm run typecheck -w packages/engine && npm run typecheck:only -w apps/pylonfall && npm run typecheck:only -w apps/nullswarm",
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "lint": "eslint .",
-    "test:only": "vitest run",
+    "test:only": "vitest run --config vitest.unit.config.ts && vitest run --config vitest.workers.config.ts && vitest run --config apps/nullswarm/vitest.workers.config.ts",
     "test": "npm run build:engine && npm run test:only",
     "test:browser": "npm run test:browser -w apps/pylonfall && npm run test:browser -w apps/nullswarm",
     "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run test:only && npm run build:vite -w apps/pylonfall && npm run build:vite -w apps/nullswarm"

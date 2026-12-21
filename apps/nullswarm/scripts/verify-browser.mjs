@@ -423,16 +423,25 @@ async function runDesktopScenario(
       `Expected R Smart System Rollback to consume 1 charge (2 -> 1), got charges=${(await readHud(cdp)).rebootCharges}`,
     );
 
-    // Sweep steadily along corridor into killed enemies to collect >= 50 XP -> Level 2 solo draft modal
+    // Sweep steadily along corridor in 800ms chunks to hit Level 2 solo draft modal without multi-level overshoot
     let soloDraftObserved = false;
     const soloLegs = [
-      ['d', 'KeyD', 3200],
+      ['d', 'KeyD', 800],
+      ['d', 'KeyD', 800],
+      ['d', 'KeyD', 800],
+      ['d', 'KeyD', 800],
       ['w', 'KeyW', 700],
-      ['d', 'KeyD', 2600],
-      ['s', 'KeyS', 1100],
-      ['a', 'KeyA', 3200],
+      ['d', 'KeyD', 800],
+      ['d', 'KeyD', 800],
+      ['d', 'KeyD', 800],
+      ['s', 'KeyS', 900],
+      ['a', 'KeyA', 800],
+      ['a', 'KeyA', 800],
+      ['a', 'KeyA', 800],
+      ['a', 'KeyA', 800],
       ['w', 'KeyW', 700],
-      ['a', 'KeyA', 2600],
+      ['a', 'KeyA', 800],
+      ['a', 'KeyA', 800],
     ];
     for (const [k, code, dur] of soloLegs) {
       await holdKey(cdp, k, code, dur);
@@ -448,7 +457,14 @@ async function runDesktopScenario(
         draftOpenHud.matchState === 'paused' && !draftOpenHud.coopDraftVisible,
         `Expected 1P solo draft modal to pause without showing Co-op strip, got state="${draftOpenHud.matchState}" coopStrip=${draftOpenHud.coopDraftVisible}`,
       );
-      await pressKey(cdp, '1', 'Digit1', 49);
+      // Drain up to 3 queued drafts cleanly in case a shard cluster granted >1 level on the same tick
+      for (let pick = 0; pick < 3; pick++) {
+        const cur = await readHud(cdp);
+        if (!cur.soloDraftOpen) break;
+        await pressKey(cdp, '1', 'Digit1', 49);
+        await sleep(240);
+        await waitFrames(cdp, 4);
+      }
       const afterSoloDraft = await pollUntil(
         async () => {
           const h = await readHud(cdp);
@@ -550,7 +566,9 @@ async function runDesktopScenario(
     // 6. Retry Same Seed -> keeps seed 1337, restores 2 reboot charges; New Seed -> fresh seed + JSHeapUsedSize stability
     const heapBefore = await readJsHeapUsedBytes(cdp);
     await clickButtonByPrefix(cdp, 'Retry Same Seed', 'dialog.ns-scorecard-dialog');
-    await waitFrames(cdp, 6);
+    // Allow 200ms top-layer dialog & backdrop close fade to finish before next trusted click
+    await sleep(240);
+    await waitFrames(cdp, 4);
     const afterRetry = await readHud(cdp);
     check(
       !afterRetry.scorecardOpen &&
@@ -561,11 +579,12 @@ async function runDesktopScenario(
 
     for (let cycle = 0; cycle < 2; cycle++) {
       await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
-      await waitFrames(cdp, 3);
+      await waitFrames(cdp, 4);
       await clickSelectorTrusted(cdp, 'button.ns-btn-scorecard');
-      await waitFrames(cdp, 3);
+      await waitFrames(cdp, 4);
       await clickButtonByPrefix(cdp, 'New Seed', 'dialog.ns-scorecard-dialog');
-      await waitFrames(cdp, 6);
+      await sleep(240);
+      await waitFrames(cdp, 4);
     }
     const afterNewSeed = await readHud(cdp);
     const heapAfter = await readJsHeapUsedBytes(cdp);
@@ -983,7 +1002,8 @@ async function runMobileLandscapeScenario(cdp, url) {
 
     // Resume from visibilitychange auto-pause -> verify live, then open Pause -> Scorecard (100dvh)
     await clickButtonByPrefix(cdp, 'Resume', 'dialog.ns-pause-dialog');
-    await waitFrames(cdp, 6);
+    await sleep(240);
+    await waitFrames(cdp, 4);
     const resumedMobileHud = await readHud(cdp);
     check(
       !resumedMobileHud.pauseMenuOpen && resumedMobileHud.matchState === 'live',
@@ -991,7 +1011,7 @@ async function runMobileLandscapeScenario(cdp, url) {
     );
 
     await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
-    await waitFrames(cdp, 3);
+    await waitFrames(cdp, 4);
     await clickButtonByPrefix(cdp, 'Scorecard', 'dialog.ns-pause-dialog');
     await waitFrames(cdp, 4);
     const dialogBox = await evalJs(

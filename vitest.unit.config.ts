@@ -32,7 +32,6 @@ export default defineConfig({
       '**/dist/**',
       'packages/engine/src/cloudflare/**',
     ],
-    isolate: false,
     testTimeout: 15_000,
   },
 });
