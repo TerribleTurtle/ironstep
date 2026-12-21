@@ -27,6 +27,7 @@ import {
   ENDLESS_BOSS_INTERVAL_TICKS,
   ENEMY_AI_LUNGE,
   ENEMY_AI_TELEGRAPH,
+  ENEMY_FLAG_REVERTED,
   ENEMY_KIND_COUNT,
   ENEMY_KIND_FIREWALL_HULK,
   ENEMY_KIND_GLITCH_DASHER,
@@ -90,7 +91,10 @@ import {
   inspectNullSwarmSnapshotHeader,
   serializeNullSwarmState,
 } from './snapshot.ts';
-import { rebuildEnemySpatialGrid } from './state.ts';
+import {
+  captureRestorePoint,
+  rebuildEnemySpatialGrid,
+} from './state.ts';
 
 function hasFxKind(fx: Int32Array | null | undefined, kind: number): boolean {
   if (fx === null || fx === undefined) return false;
@@ -723,4 +727,115 @@ describe('Null Swarm Wave 4b: 6 cyber weapons, 4 enemies + Kernel Warden boss, d
     fullClone.deserialize(fullSnap);
     expect(digestsEqual(fullCapSim.hash(), fullClone.hash())).toBe(true);
   }, 30_000);
+
+  it('blocks infinite Kernel Warden boss farming across Smart System Rollback while preserving first-time climax victory', () => {
+    // 1. Endless mode: killing a reverted boss grants 0 bossDefeatedCount, 0 rebootCharge refund, and 0 shard/med pickups
+    {
+      const sim = createNullSwarmSim();
+      sim.init(901, createDefaultNullSwarmConfig({ playerCount: 1, startingHp: 500 }));
+      const st = sim.getState();
+      st.nextSpawnTick = 999_999;
+      st.endlessMode = true;
+      st.climaxBossDefeated = true;
+      st.bossDefeatedCount = 1;
+      st.rebootCharges = 2;
+      st.runnerWeaponLevels[WEAPON_PULSE_SHARD] = 0;
+      st.runnerWeaponLevels[WEAPON_NULL_BEAM] = 5;
+
+      const rx = st.runnerPosX[0] ?? 0;
+      const ry = st.runnerPosY[0] ?? 0;
+      const bossIdx = spawnEnemyAt(st, rx + 4 * Q10_SCALE, ry, ENEMY_KIND_KERNEL_WARDEN, 12);
+      st.enemyHp[bossIdx] = 1;
+      rebuildEnemySpatialGrid(st);
+
+      // Capture a rolling restore point while the boss is still alive
+      st.tick = 100;
+      st.waveClockTicks = 100;
+      captureRestorePoint(st, false);
+
+      // Advance past RESTORE_TARGET_MIN_AGE_TICKS (120) so slot 0 is selected on rollback
+      st.tick = 225;
+      st.waveClockTicks = 225;
+
+      // Tick 226: kill the original boss -> grants +1 bossDefeatedCount, +1 rebootCharge, XP shards + Med Patch
+      sim.step(226, []);
+      expect(findActiveBossIndex(st)).toBe(-1);
+      expect(st.bossDefeatedCount).toBe(2);
+      expect(st.rebootCharges).toBe(3);
+      expect(st.pickupCount).toBeGreaterThan(0);
+
+      // Tick 227: trigger Smart System Rollback back to tick 100 where the boss was alive
+      st.runnerWeaponLevels[WEAPON_NULL_BEAM] = 0;
+      sim.step(227, [createInputDeltaCmd(227, 1, 1, ACTION_SYSTEM_REBOOT)]);
+      const revivedIdx = findActiveBossIndex(st);
+      expect(revivedIdx).toBeGreaterThanOrEqual(0);
+      expect((st.enemyFlags[revivedIdx] ?? 0) & ENEMY_FLAG_REVERTED).toBe(ENEMY_FLAG_REVERTED);
+      expect(st.rebootCharges).toBe(2);
+      expect(st.pickupCount).toBe(0);
+
+      // Tick 228: kill the reverted boss -> MUST NOT refund rebootCharges, increment bossDefeatedCount, or drop loot
+      st.runnerWeaponLevels[WEAPON_NULL_BEAM] = 5;
+      sim.step(228, []);
+      expect(findActiveBossIndex(st)).toBe(-1);
+      expect(st.bossDefeatedCount).toBe(2);
+      expect(st.rebootCharges).toBe(2);
+      expect(st.pickupCount).toBe(0);
+    }
+
+    // 2. Starter run climax: rewinding mid-boss-fight and defeating the reverted climax boss still triggers VICTORY
+    {
+      const sim = createNullSwarmSim();
+      sim.init(902, createDefaultNullSwarmConfig({ playerCount: 1, startingHp: 500 }));
+      const st = sim.getState();
+      st.nextSpawnTick = 999_999;
+      st.endlessMode = false;
+      st.climaxBossDefeated = false;
+      st.bossDefeatedCount = 0;
+      st.rebootCharges = 2;
+      st.runnerWeaponLevels[WEAPON_PULSE_SHARD] = 0;
+      st.runnerWeaponLevels[WEAPON_NULL_BEAM] = 0;
+
+      const rx = st.runnerPosX[0] ?? 0;
+      const ry = st.runnerPosY[0] ?? 0;
+      const bossIdx = spawnEnemyAt(st, rx + 4 * Q10_SCALE, ry, ENEMY_KIND_KERNEL_WARDEN, 10);
+      st.enemyHp[bossIdx] = 1;
+      rebuildEnemySpatialGrid(st);
+
+      st.tick = 100;
+      st.waveClockTicks = 100;
+      captureRestorePoint(st, false);
+
+      st.tick = 225;
+      st.waveClockTicks = 225;
+      sim.step(226, [createInputDeltaCmd(226, 1, 1, ACTION_SYSTEM_REBOOT)]);
+      expect(st.rebootCharges).toBe(1);
+      expect(findActiveBossIndex(st)).toBeGreaterThanOrEqual(0);
+
+      st.runnerWeaponLevels[WEAPON_NULL_BEAM] = 5;
+      sim.step(227, []);
+      expect(findActiveBossIndex(st)).toBe(-1);
+      expect(st.climaxBossDefeated).toBe(true);
+      expect(st.matchStatus).toBe(MATCH_STATUS_VICTORY);
+      expect(st.rebootCharges).toBe(1);
+      expect(st.pickupCount).toBe(0);
+    }
+  });
+
+  it('rejects tampered Snapshot v2 restore slots with future capturedTick or negative wave clocks', () => {
+    const sim = createNullSwarmSim();
+    sim.init(903, createDefaultNullSwarmConfig({ playerCount: 1 }));
+    const st = sim.getState();
+    st.nextSpawnTick = 999_999;
+    sim.step(1, []);
+    captureRestorePoint(st, false);
+
+    // Mutate valid slot 0 to a future tick before serializing
+    const slot0 = st.restoreRing.slots[0];
+    expect(slot0).toBeDefined();
+    if (slot0 !== undefined) {
+      slot0.capturedTick = st.tick + 500;
+    }
+    const tampered = serializeNullSwarmState(st);
+    expect(() => deserializeNullSwarmState(tampered)).toThrow(RangeError);
+  });
 });

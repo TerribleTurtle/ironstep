@@ -517,20 +517,22 @@ export function damageEnemy(
     pushTickFx(state, FX_KIND_KILL, ex, ey, 0, 0, kind);
 
     if (kind === ENEMY_KIND_KERNEL_WARDEN) {
-      state.bossDefeatedCount = clampEndlessStat(state.bossDefeatedCount + 1, 0);
-      state.rebootCharges = Math.min(
-        MAX_REBOOT_CHARGES,
-        (state.rebootCharges | 0) + 1,
-      );
-      const shardCount = ENEMY_SPECIAL_TUNING.wardenDeathShardCount;
-      const perShardXp = Math.max(10, Math.trunc(def.xpValue / shardCount));
-      for (let s = 0; s < shardCount; s++) {
-        const angle = Math.trunc((s * 256) / shardCount) & 255;
-        const sx = ex + mulQ10(cosQ10(angle), 1800);
-        const sy = ey + mulQ10(sinQ10(angle), 1800);
-        spawnPickup(state, sx, sy, PICKUP_KIND_DATA_SHARD, perShardXp);
+      if ((flags & ENEMY_FLAG_REVERTED) === 0) {
+        state.bossDefeatedCount = clampEndlessStat(state.bossDefeatedCount + 1, 0);
+        state.rebootCharges = Math.min(
+          MAX_REBOOT_CHARGES,
+          (state.rebootCharges | 0) + 1,
+        );
+        const shardCount = ENEMY_SPECIAL_TUNING.wardenDeathShardCount;
+        const perShardXp = Math.max(10, Math.trunc(def.xpValue / shardCount));
+        for (let s = 0; s < shardCount; s++) {
+          const angle = Math.trunc((s * 256) / shardCount) & 255;
+          const sx = ex + mulQ10(cosQ10(angle), 1800);
+          const sy = ey + mulQ10(sinQ10(angle), 1800);
+          spawnPickup(state, sx, sy, PICKUP_KIND_DATA_SHARD, perShardXp);
+        }
+        spawnPickup(state, ex, ey, PICKUP_KIND_MED_PATCH, SPAWN_TUNING.medPatchHealAmount);
       }
-      spawnPickup(state, ex, ey, PICKUP_KIND_MED_PATCH, SPAWN_TUNING.medPatchHealAmount);
 
       if (!state.endlessMode && !state.climaxBossDefeated) {
         state.climaxBossDefeated = true;

@@ -1,4 +1,4 @@
-import { digestsEqual, stepReplayTicks } from '@terribleturtles/ironstep/sim';
+import { stepReplayTicks } from '@terribleturtles/ironstep/sim';
 import type { StateDigest } from '@terribleturtles/ironstep/sim';
 import {
   MAX_NSWM_FINAL_TICK,
@@ -63,9 +63,7 @@ export function verifyNswmReplay(
   const actualHash = actualDigest.root >>> 0;
 
   return {
-    verified:
-      actualHash === expectedHash &&
-      digestsEqual(actualDigest, sim.hash()),
+    verified: actualHash === expectedHash,
     finalTick: decoded.finalTick,
     expectedHash,
     actualHash,

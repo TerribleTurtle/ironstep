@@ -233,6 +233,10 @@ export function createBrowserAudioBackend(): AudioBackendPort | null {
 
       osc.connect(gain);
       gain.connect(masterGain);
+      osc.onended = (): void => {
+        osc.disconnect();
+        gain.disconnect();
+      };
       osc.start(t0);
       osc.stop(params.stopTime);
     },
@@ -268,6 +272,11 @@ export function createBrowserAudioBackend(): AudioBackendPort | null {
       src.connect(filter);
       filter.connect(gain);
       gain.connect(masterGain);
+      src.onended = (): void => {
+        src.disconnect();
+        filter.disconnect();
+        gain.disconnect();
+      };
       src.start(t0);
       src.stop(params.stopTime);
     },

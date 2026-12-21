@@ -559,10 +559,23 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
       continue;
     }
     slot.capturedTick = reader.readU32LE();
+    if (slot.capturedTick > state.tick) {
+      throw new RangeError(
+        `Restore slot ${s} capturedTick ${slot.capturedTick} exceeds snapshot tick ${state.tick}`,
+      );
+    }
     slot.waveClockTicks = reader.readI32LE();
     slot.surgeWave = reader.readI32LE();
     slot.nextSpawnTick = reader.readI32LE();
     slot.nextBossClockTicks = reader.readI32LE();
+    if (
+      slot.waveClockTicks < 0 ||
+      slot.surgeWave < 0 ||
+      slot.nextSpawnTick < 0 ||
+      slot.nextBossClockTicks < 0
+    ) {
+      throw new RangeError(`Restore slot ${s} contains negative clock or wave state`);
+    }
     slot.climaxBossSpawned = readBoolByte(reader, `restoreSlot[${s}].climaxBossSpawned`);
     const slotEnemies = reader.readU16LE();
     if (slotEnemies > header.config.maxEnemies) {
@@ -579,14 +592,22 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
     for (let p = 0; p < pCount; p++) {
       slot.runnerPosX[p] = reader.readU16LE();
       slot.runnerPosY[p] = reader.readU16LE();
-      slot.runnerHp[p] = reader.readI32LE();
+      const rHp = reader.readI32LE();
+      if (rHp < 0) {
+        throw new RangeError(`Restore slot ${s} negative runnerHp: ${rHp}`);
+      }
+      slot.runnerHp[p] = rHp;
       slot.runnerDashCooldown[p] = reader.readU16LE();
     }
 
     for (let i = 0; i < slotEnemies; i++) {
       slot.enemyPosX[i] = reader.readU16LE();
       slot.enemyPosY[i] = reader.readU16LE();
-      slot.enemyHp[i] = reader.readI32LE();
+      const eHp = reader.readI32LE();
+      if (eHp < 0) {
+        throw new RangeError(`Restore slot ${s} negative enemyHp: ${eHp}`);
+      }
+      slot.enemyHp[i] = eHp;
       const kind = reader.readByte();
       if (kind >= ENEMY_KIND_COUNT) {
         throw new RangeError(`Restore slot ${s} invalid enemyKind: ${kind}`);

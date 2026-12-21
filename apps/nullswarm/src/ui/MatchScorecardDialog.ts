@@ -133,10 +133,18 @@ export class MatchScorecardDialog {
     fileInput.accept = '.nswm,application/octet-stream';
     fileInput.className = 'ns-sr-only';
     fileInput.setAttribute('aria-label', 'Import .nswm replay file for verification');
+    const MAX_NSWM_IMPORT_BYTES = 2 * 1024 * 1024;
     fileInput.addEventListener('change', () => {
       const file = fileInput.files?.[0];
       fileInput.value = '';
       if (file === undefined) return;
+      if (file.size > MAX_NSWM_IMPORT_BYTES) {
+        this.setReplayStatus(
+          `Rejected ${file.name}: file exceeds 2 MiB replay limit (${file.size} B)`,
+          false,
+        );
+        return;
+      }
       void file.arrayBuffer().then((buf) => {
         this.callbacks.onVerifyReplayBytes(new Uint8Array(buf), file.name);
       });

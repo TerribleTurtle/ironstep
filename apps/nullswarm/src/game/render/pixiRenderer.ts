@@ -115,8 +115,12 @@ export class PixiNullSwarmRenderer
   private readonly telegraphMarkerCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 2);
 
   private resizeObserver: ResizeObserver | null = null;
+  private reducedMotionQuery: MediaQueryList | null = null;
+  private reducedMotionListener: ((ev: MediaQueryListEvent) => void) | null = null;
+  private prefersReducedMotion = false;
   private ready = false;
   private disposed = false;
+  private appDestroyed = false;
   private backendLabel = 'INIT';
 
   private worldContainer: Container | null = null;
@@ -142,6 +146,16 @@ export class PixiNullSwarmRenderer
     this.hostEl = hostEl;
     this.app = new Application();
     this.fxOverlayController.setShakeEnabled(readPersistedShakeEnabled());
+    this.prefersReducedMotion = readPrefersReducedMotion();
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.reducedMotionQuery = mq;
+      this.prefersReducedMotion = mq.matches;
+      this.reducedMotionListener = (ev: MediaQueryListEvent): void => {
+        this.prefersReducedMotion = ev.matches;
+      };
+      mq.addEventListener('change', this.reducedMotionListener);
+    }
     this.initPromise = this.setup();
   }
 
@@ -418,7 +432,7 @@ export class PixiNullSwarmRenderer
 
     const nowMs =
       typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const prefersReducedMotion = readPrefersReducedMotion();
+    const prefersReducedMotion = this.prefersReducedMotion;
 
     const clampedAlpha = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     const scaleToPx = TILE_PX / Q10_SCALE;
@@ -684,8 +698,15 @@ export class PixiNullSwarmRenderer
   }
 
   private destroyApp(): void {
+    if (this.appDestroyed) return;
+    this.appDestroyed = true;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    if (this.reducedMotionQuery !== null && this.reducedMotionListener !== null) {
+      this.reducedMotionQuery.removeEventListener('change', this.reducedMotionListener);
+      this.reducedMotionQuery = null;
+      this.reducedMotionListener = null;
+    }
     for (const tex of this.atlasTextures) {
       tex.destroy(false);
     }
@@ -703,7 +724,7 @@ export class PixiNullSwarmRenderer
     this.disposed = true;
     this.ready = false;
     void this.initPromise.then(() => {
-      if (this.app.renderer !== undefined) {
+      if (!this.appDestroyed && this.app.renderer !== null && this.app.renderer !== undefined) {
         this.destroyApp();
       }
     });

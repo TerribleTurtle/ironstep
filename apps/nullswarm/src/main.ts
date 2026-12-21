@@ -353,6 +353,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
       void roomClient
         .connect(roomId, { playerCount })
         .then((state) => {
+          if (state.phase !== 'connected') {
+            return;
+          }
           renderer.setFocusSlot(state.slot);
           hud.setStatusMessage(`Connected to ${roomId} as P${state.slot}`);
         })
