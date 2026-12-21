@@ -208,7 +208,7 @@ export class RoomClient {
         this.overlays.refreshDisplayNames();
       },
       onClearOverlays: (scope) => {
-        if (scope === 'blueprints_only') {
+        if (scope === 'pending_only') {
           this.overlays.clearPendingBlueprints();
         } else if (scope === 'hydration') {
           this.overlays.clearPendingBlueprints();
