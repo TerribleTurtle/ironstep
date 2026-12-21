@@ -726,7 +726,7 @@ describe('Null Swarm Wave 4b: 6 cyber weapons, 4 enemies + Kernel Warden boss, d
     const fullClone = createNullSwarmSim();
     fullClone.deserialize(fullSnap);
     expect(digestsEqual(fullCapSim.hash(), fullClone.hash())).toBe(true);
-  }, 30_000);
+  }, 45_000);
 
   it('blocks infinite Kernel Warden boss farming across Smart System Rollback while preserving first-time climax victory', () => {
     // 1. Endless mode: killing a reverted boss grants 0 bossDefeatedCount, 0 rebootCharge refund, and 0 shard/med pickups

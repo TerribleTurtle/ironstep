@@ -41,6 +41,15 @@ export function resolveStageLayout(
   return STAGE_LAYOUT_OPEN_FIELD;
 }
 
+const PILLAR_CACHE_SIZE = 32 as const;
+const PILLAR_CACHE_MASK = PILLAR_CACHE_SIZE - 1;
+const PILLAR_CACHE_SEED = new Int32Array(PILLAR_CACHE_SIZE);
+const PILLAR_CACHE_LAYOUT = new Uint8Array(PILLAR_CACHE_SIZE); // 0 = empty, 1..3 = valid layout
+const PILLAR_CACHE_CX = new Int32Array(PILLAR_CACHE_SIZE);
+const PILLAR_CACHE_CY = new Int32Array(PILLAR_CACHE_SIZE);
+const PILLAR_CACHE_HAS = new Uint8Array(PILLAR_CACHE_SIZE);
+const PILLAR_CACHE_RECT = new Int32Array(PILLAR_CACHE_SIZE * 4);
+
 /**
  * Deterministically compute the solid pillar AABB `[minX, minY, maxX, maxY]` (in Q10)
  * for chunk `(chunkX, chunkY)`, or return `false` if this chunk has no solid pillar.
@@ -57,62 +66,107 @@ export function getStageChunkPillar(
   const cx = chunkX | 0;
   const cy = chunkY | 0;
 
-  // Corridors only place pillars along the navigable band (chunkY in {-1, 0} for H, chunkX in {-1, 0} for V)
-  if (layout === STAGE_LAYOUT_CORRIDOR_H && cy !== 0 && cy !== -1) {
+  // Corridors only place pillars along the navigable band (chunkY === 0 for H, chunkX === 0 for V)
+  if (layout === STAGE_LAYOUT_CORRIDOR_H && cy !== 0) {
     return false;
   }
-  if (layout === STAGE_LAYOUT_CORRIDOR_V && cx !== 0 && cx !== -1) {
+  if (layout === STAGE_LAYOUT_CORRIDOR_V && cx !== 0) {
     return false;
+  }
+
+  const seedI32 = seed | 0;
+  const cacheSlot = ((cx * 7 + cy * 13 + layout * 3) & PILLAR_CACHE_MASK) >>> 0;
+  if (
+    PILLAR_CACHE_LAYOUT[cacheSlot] === layout &&
+    PILLAR_CACHE_SEED[cacheSlot] === seedI32 &&
+    PILLAR_CACHE_CX[cacheSlot] === cx &&
+    PILLAR_CACHE_CY[cacheSlot] === cy
+  ) {
+    if (PILLAR_CACHE_HAS[cacheSlot] === 0) {
+      return false;
+    }
+    const base = cacheSlot << 2;
+    outRect[outOffset] = PILLAR_CACHE_RECT[base] ?? 0;
+    outRect[outOffset + 1] = PILLAR_CACHE_RECT[base + 1] ?? 0;
+    outRect[outOffset + 2] = PILLAR_CACHE_RECT[base + 2] ?? 0;
+    outRect[outOffset + 3] = PILLAR_CACHE_RECT[base + 3] ?? 0;
+    return true;
   }
 
   const h = deriveSeed(seed >>> 0, DOMAIN_STAGE, cx & 0xffff, cy & 0xffff);
 
-  let centerX: number;
-  let centerY: number;
+  let hasPillar = true;
+  let centerX = 0;
+  let centerY = 0;
   const half = STAGE_PILLAR_HALF_Q10;
 
   if (layout === STAGE_LAYOUT_CORRIDOR_H) {
-    // Only use cy === 0 to generate one staggered architectural pillar per 16-tile corridor segment
-    if (cy !== 0) return false;
     // Skip central spawn segment so runners always start with wide-open breathing room
-    if (cx === 0 || cx === -1) return false;
-    // Place pillar on ~65% of corridor segments
-    if ((h & 0xff) < 90) return false;
-    const localTileX = 4 + ((h >>> 8) % 9); // tiles 4..12 inside 16-tile segment
-    const lanePick = (h >>> 16) % 3; // top alcove, center divider, or bottom alcove (always >= 6 tiles clear)
-    const tileY = lanePick === 0 ? -6 : lanePick === 1 ? 0 : 6;
-    centerX = ((cx * STAGE_CHUNK_TILES + localTileX) << Q10_SHIFT) | 0;
-    centerY = (tileY << Q10_SHIFT) | 0;
+    if (cx === 0 || cx === -1 || (h & 0xff) < 90) {
+      hasPillar = false;
+    } else {
+      const localTileX = 4 + ((h >>> 8) % 9); // tiles 4..12 inside 16-tile segment
+      const lanePick = (h >>> 16) % 3; // top alcove, center divider, or bottom alcove (always >= 6 tiles clear)
+      const tileY = lanePick === 0 ? -6 : lanePick === 1 ? 0 : 6;
+      centerX = ((cx * STAGE_CHUNK_TILES + localTileX) << Q10_SHIFT) | 0;
+      centerY = (tileY << Q10_SHIFT) | 0;
+    }
   } else if (layout === STAGE_LAYOUT_CORRIDOR_V) {
-    if (cx !== 0) return false;
-    if (cy === 0 || cy === -1) return false;
-    if ((h & 0xff) < 90) return false;
-    const localTileY = 4 + ((h >>> 8) % 9);
-    const lanePick = (h >>> 16) % 3;
-    const tileX = lanePick === 0 ? -6 : lanePick === 1 ? 0 : 6;
-    centerX = (tileX << Q10_SHIFT) | 0;
-    centerY = ((cy * STAGE_CHUNK_TILES + localTileY) << Q10_SHIFT) | 0;
+    if (cy === 0 || cy === -1 || (h & 0xff) < 90) {
+      hasPillar = false;
+    } else {
+      const localTileY = 4 + ((h >>> 8) % 9);
+      const lanePick = (h >>> 16) % 3;
+      const tileX = lanePick === 0 ? -6 : lanePick === 1 ? 0 : 6;
+      centerX = (tileX << Q10_SHIFT) | 0;
+      centerY = ((cy * STAGE_CHUNK_TILES + localTileY) << Q10_SHIFT) | 0;
+    }
   } else {
     // Open Field: ~60% of 16x16 chunks get a cover pillar, never overlapping the origin spawn clearing
-    if ((h & 0xff) < 102) return false;
-    const localTileX = 3 + ((h >>> 8) % 10);
-    const localTileY = 3 + ((h >>> 16) % 10);
-    centerX = ((cx * STAGE_CHUNK_TILES + localTileX) << Q10_SHIFT) | 0;
-    centerY = ((cy * STAGE_CHUNK_TILES + localTileY) << Q10_SHIFT) | 0;
+    if ((h & 0xff) < 102) {
+      hasPillar = false;
+    } else {
+      const localTileX = 3 + ((h >>> 8) % 10);
+      const localTileY = 3 + ((h >>> 16) % 10);
+      centerX = ((cx * STAGE_CHUNK_TILES + localTileX) << Q10_SHIFT) | 0;
+      centerY = ((cy * STAGE_CHUNK_TILES + localTileY) << Q10_SHIFT) | 0;
+    }
   }
 
   // Strictly guarantee spawn clearing around (0, 0)
   if (
+    hasPillar &&
     absInt(centerX) < ORIGIN_SAFE_RADIUS_Q10 + half &&
     absInt(centerY) < ORIGIN_SAFE_RADIUS_Q10 + half
   ) {
+    hasPillar = false;
+  }
+
+  PILLAR_CACHE_SEED[cacheSlot] = seedI32;
+  PILLAR_CACHE_LAYOUT[cacheSlot] = layout;
+  PILLAR_CACHE_CX[cacheSlot] = cx;
+  PILLAR_CACHE_CY[cacheSlot] = cy;
+
+  if (!hasPillar) {
+    PILLAR_CACHE_HAS[cacheSlot] = 0;
     return false;
   }
 
-  outRect[outOffset] = (centerX - half) | 0;
-  outRect[outOffset + 1] = (centerY - half) | 0;
-  outRect[outOffset + 2] = (centerX + half) | 0;
-  outRect[outOffset + 3] = (centerY + half) | 0;
+  const minX = (centerX - half) | 0;
+  const minY = (centerY - half) | 0;
+  const maxX = (centerX + half) | 0;
+  const maxY = (centerY + half) | 0;
+  const base = cacheSlot << 2;
+  PILLAR_CACHE_HAS[cacheSlot] = 1;
+  PILLAR_CACHE_RECT[base] = minX;
+  PILLAR_CACHE_RECT[base + 1] = minY;
+  PILLAR_CACHE_RECT[base + 2] = maxX;
+  PILLAR_CACHE_RECT[base + 3] = maxY;
+
+  outRect[outOffset] = minX;
+  outRect[outOffset + 1] = minY;
+  outRect[outOffset + 2] = maxX;
+  outRect[outOffset + 3] = maxY;
   return true;
 }
 
@@ -164,35 +218,34 @@ export function clampAndSlideStagePos(
 
   const baseChunkX = (px >> Q10_SHIFT) >> CHUNK_SHIFT;
   const baseChunkY = (py >> Q10_SHIFT) >> CHUNK_SHIFT;
-  const radSq = radiusQ10 * radiusQ10;
+  const pillarChunkX = layout === STAGE_LAYOUT_CORRIDOR_V ? 0 : baseChunkX;
+  const pillarChunkY = layout === STAGE_LAYOUT_CORRIDOR_H ? 0 : baseChunkY;
 
-  for (let dy = -1; dy <= 1; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      if (
-        !getStageChunkPillar(
-          seed,
-          layout,
-          baseChunkX + dx,
-          baseChunkY + dy,
-          PILLAR_RECT_SCRATCH,
-          0,
-        )
-      ) {
-        continue;
-      }
-      const minX = PILLAR_RECT_SCRATCH[0] ?? 0;
-      const minY = PILLAR_RECT_SCRATCH[1] ?? 0;
-      const maxX = PILLAR_RECT_SCRATCH[2] ?? 0;
-      const maxY = PILLAR_RECT_SCRATCH[3] ?? 0;
+  // Pillars are strictly inset >= 1.75 tiles from chunk boundaries (> max entity radius),
+  // so only the single owning chunk can ever overlap an entity circle.
+  if (
+    getStageChunkPillar(
+      seed,
+      layout,
+      pillarChunkX,
+      pillarChunkY,
+      PILLAR_RECT_SCRATCH,
+      0,
+    )
+  ) {
+    const minX = PILLAR_RECT_SCRATCH[0] ?? 0;
+    const minY = PILLAR_RECT_SCRATCH[1] ?? 0;
+    const maxX = PILLAR_RECT_SCRATCH[2] ?? 0;
+    const maxY = PILLAR_RECT_SCRATCH[3] ?? 0;
 
-      const closestX = clampInt(px, minX, maxX);
-      const closestY = clampInt(py, minY, maxY);
-      const diffX = (px - closestX) | 0;
-      const diffY = (py - closestY) | 0;
-      const dSq = diffX * diffX + diffY * diffY;
+    const closestX = clampInt(px, minX, maxX);
+    const closestY = clampInt(py, minY, maxY);
+    const diffX = (px - closestX) | 0;
+    const diffY = (py - closestY) | 0;
+    const dSq = diffX * diffX + diffY * diffY;
+    const radSq = radiusQ10 * radiusQ10;
 
-      if (dSq >= radSq) continue;
-
+    if (dSq < radSq) {
       if (dSq === 0) {
         // Center is inside AABB: eject along shallowest axis
         const penLeft = absInt(px - minX);
@@ -213,10 +266,13 @@ export function clampAndSlideStagePos(
         px = (px + (PUSH_VEC_SCRATCH[0] ?? 0)) | 0;
         py = (py + (PUSH_VEC_SCRATCH[1] ?? 0)) | 0;
       }
+      clampStageWalls(layout, px, py, radiusQ10, outPos, outOffset);
+      return;
     }
   }
 
-  clampStageWalls(layout, px, py, radiusQ10, outPos, outOffset);
+  outPos[outOffset] = px;
+  outPos[outOffset + 1] = py;
 }
 
 /** Fast stage bounds + pillar hit check for linear projectiles. */
@@ -244,7 +300,9 @@ export function isInsideStageBounds(
   }
   const cx = (x >> Q10_SHIFT) >> CHUNK_SHIFT;
   const cy = (y >> Q10_SHIFT) >> CHUNK_SHIFT;
-  if (getStageChunkPillar(seed, layout, cx, cy, PILLAR_RECT_SCRATCH, 0)) {
+  const pCx = layout === STAGE_LAYOUT_CORRIDOR_V ? 0 : cx;
+  const pCy = layout === STAGE_LAYOUT_CORRIDOR_H ? 0 : cy;
+  if (getStageChunkPillar(seed, layout, pCx, pCy, PILLAR_RECT_SCRATCH, 0)) {
     if (
       x >= (PILLAR_RECT_SCRATCH[0] ?? 0) &&
       x <= (PILLAR_RECT_SCRATCH[2] ?? 0) &&
