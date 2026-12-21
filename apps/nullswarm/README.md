@@ -4,7 +4,7 @@ Browser-native `30 Hz` deterministic-lockstep **1–4P Co-op Cyber Bullet-Heaven
 
 ## Quick Start
 
-Deployed via GitHub Actions (`.github/workflows/ci-deploy.yml`) to **https://nullswarm.terribleturtles.dev** (pending initial `main` CI cutover), or run locally from the monorepo root (or inside `apps/nullswarm/`):
+Play live at **https://nullswarm.terribleturtles.dev** (deployed via `.github/workflows/ci-deploy.yml`), or run locally from the monorepo root (or inside `apps/nullswarm/`):
 
 ```bash
 npm install
@@ -79,3 +79,4 @@ src/
 - [x] **Core Slice:** `40k/40k` `QuotaDO` split, `apps/nullswarm` scaffold, `30 Hz` `1–4P` Q10 core sim (*Pulse Shard* + *Null Mite*), `< 96 KB` `SystemRestoreRing` Smart System Rollback, Snapshot v1 + `.nswm` replay codec, `RoomDO` Worker, and minimal playable PixiJS v8 HUD
 - [x] **Cyber Arsenal, Threat Roster & Co-op Draft:** `6` cyber weapons (incl. generational-handle *Nano Seeker*), `4` enemy archetypes + *Kernel Warden* climax/endless boss, Q10 magnet data shards, shared Team XP + isolated `deriveSeed` upgrade draft (`1P` instant pause `<dialog>` / `2–4P` non-blocking `1`/`2`/`3` HUD strip), Snapshot v2 (`NSS2`), and headless endless `Int32` soak tests
 - [x] **Neon Polish, Procedural Audio & Chrome CDP Gate:** 12-slot procedural cyber-neon sprite atlas & `ParticleContainer` pools (`dynamicProperties: { position: true }`, DPR-2 clamp, `releaseGlobalResources: true`), System Rollback scanline/EMP FX, trauma-squared camera shake, priority-budgeted FX ring, `14`-voice zero-asset procedural Web Audio cyber synth (`M` mute), responsive `844×390 @3x` landscape-mobile touch HUD + "One More Run" `.nswm` cyber scorecard verifier, and real-Chrome WebGPU CDP gate wired into root `npm run test:browser`
+- [x] **Live Deployment (Playtest & Feedback Phase):** Automated GitHub Actions CI/CD deployment to **https://nullswarm.terribleturtles.dev** (`40,000`/day `QuotaDO` cap, `0` `.js.map` leaks, `verify:live` green) — currently gathering live playtest feedback before starting post-showcase engine work
