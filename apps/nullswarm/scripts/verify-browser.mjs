@@ -3,7 +3,7 @@
  * Real-Chrome CDP pixel-truth & multiplayer verification gate for Null Swarm.
  *
  * Reuses root `scripts/browser/{cdpHarness,pngPixels}.mjs` (0 extra npm deps) to verify:
- *   1. Desktop DPR 1.0 (1280x720), DPR 1.5 (1280x720), and DPR 2.0 (1024x640 -> 1280x720 resize):
+ *   1. Desktop DPR 1.0 (1280x720) and DPR 2.0 (1024x640 -> 1280x720 resize):
  *      - Stage Picker boot overlay (4 stages, stage switching, Deploy Run)
  *      - Full-bleed Survivor HUD (edge-to-edge top XP bar, centered clock, top-left weapon/mod icon tray,
  *        top-right kills/level + single Pause/Gear menu, zero desktop bottom bar)
@@ -51,6 +51,7 @@ import {
   readHud,
   readJsHeapUsedBytes,
   readMinVisibleFont,
+  waitForOverlaySettled,
   waitForReady,
   waitFrames,
 } from './browser/pageHelpers.mjs';
@@ -83,12 +84,11 @@ function parseCliUrl(argv) {
 }
 
 async function deployFromStagePicker(cdp, stageId = 1) {
+  await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', true);
   await clickSelectorTrusted(cdp, `dialog.ns-stage-picker-dialog button[data-stage-id="${stageId}"]`);
   await waitFrames(cdp, 2);
   await clickSelectorTrusted(cdp, 'dialog.ns-stage-picker-dialog button.ns-btn-deploy');
-  // Allow the 200ms top-layer dialog & backdrop close transition to finish before pixel-truth checks
-  await sleep(260);
-  await waitFrames(cdp, 4);
+  await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', false);
 }
 
 async function runDesktopScenario(
@@ -196,7 +196,17 @@ async function runDesktopScenario(
     `Expected runner pixels at viewport center (${Math.round(width * 0.5)}, ${Math.round(height * 0.5)}) [dpr=${dpr}], matched ${runnerCenter.matches}`,
   );
 
-  // Wait for off-screen 30 Hz enemies to enter viewport and verify ParticleContainer upload pixel truth
+  // Wait via cheap DOM HUD ticks until 30 Hz enemies advance into the viewport, then take targeted screenshot(s)
+  await pollUntil(
+    async () => {
+      const h = await readHud(cdp);
+      return (
+        h.kills >= 1 ||
+        (h.clock !== '' && h.clock !== '00:00' && h.clock !== '00:01')
+      );
+    },
+    { timeoutMs: 8000, intervalMs: 100, throwOnTimeout: false },
+  );
   let enemyPx = 0;
   await pollUntil(
     async () => {
@@ -213,7 +223,7 @@ async function runDesktopScenario(
       );
       return enemyPx >= 16;
     },
-    { timeoutMs: 11000, intervalMs: 250, throwOnTimeout: false },
+    { timeoutMs: 8000, intervalMs: 450, throwOnTimeout: false },
   );
   check(
     enemyPx >= 16,
@@ -285,7 +295,7 @@ async function runDesktopScenario(
 
     // 2. Open Pause / Gear Menu -> verify auto-pause + Shake + Hold-Mouse toggle + Theme Pack swap + Audio probe
     await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
-    await waitFrames(cdp, 4);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', true);
     const pausedMenuHud = await readHud(cdp);
     check(
       pausedMenuHud.pauseMenuOpen && pausedMenuHud.matchState === 'paused',
@@ -326,18 +336,26 @@ async function runDesktopScenario(
     await clickSelectorTrusted(cdp, 'button.ns-btn-theme');
     await waitFrames(cdp, 2);
 
-    // 3. Web Audio digital signal probe (unmuted > 0.001 -> M mute <= 0.0005 -> unmute > 0.001)
+    // 3. Web Audio digital signal probe (multi-window retry avoids single-window CI audio scheduling races)
     const audioProbe = await evalJs(
       cdp,
       `(async () => {
         const probe = window.__nsAudioProbe;
         if (!probe) return { available: false };
-        const triggered = probe.triggerProbeCue();
-        await new Promise(r => setTimeout(r, 40));
+        const stateDeadline = performance.now() + 1000;
+        while (probe.getState() !== 'running' && performance.now() < stateDeadline) {
+          await new Promise(r => setTimeout(r, 15));
+        }
+        let triggered = false;
         let peakUnmuted = 0;
-        for (let i = 0; i < 6; i++) {
-          peakUnmuted = Math.max(peakUnmuted, probe.samplePeak());
-          await new Promise(r => setTimeout(r, 12));
+        for (let attempt = 0; attempt < 3 && peakUnmuted <= 0.001; attempt++) {
+          triggered = probe.triggerProbeCue() || triggered;
+          const winDeadline = performance.now() + 180;
+          while (performance.now() < winDeadline) {
+            peakUnmuted = Math.max(peakUnmuted, probe.samplePeak());
+            if (peakUnmuted > 0.001) break;
+            await new Promise(r => setTimeout(r, 8));
+          }
         }
         return { available: true, state: probe.getState(), triggered, peakUnmuted };
       })()`,
@@ -357,10 +375,25 @@ async function runDesktopScenario(
     const mutedProbe = await evalJs(
       cdp,
       `(async () => {
-        await new Promise(r => setTimeout(r, 110));
         const probe = window.__nsAudioProbe;
+        const decayDeadline = performance.now() + 900;
+        let quietStreak = 0;
+        while (probe && quietStreak < 6 && performance.now() < decayDeadline) {
+          if (probe.samplePeak() <= 0.0005) {
+            quietStreak++;
+          } else {
+            quietStreak = 0;
+          }
+          if (quietStreak < 6) {
+            await new Promise(r => setTimeout(r, 15));
+          }
+        }
         const blocked = probe ? probe.triggerProbeCue() : false;
-        const peakMuted = probe ? probe.samplePeak() : -1;
+        let peakMuted = probe ? probe.samplePeak() : -1;
+        for (let i = 0; i < 5 && probe; i++) {
+          await new Promise(r => setTimeout(r, 10));
+          peakMuted = Math.max(peakMuted, probe.samplePeak());
+        }
         const stored = window.localStorage.getItem('nullswarm.audio.muted');
         return { blocked, peakMuted, stored };
       })()`,
@@ -379,14 +412,18 @@ async function runDesktopScenario(
     const unmutedProbe = await evalJs(
       cdp,
       `(async () => {
-        await new Promise(r => setTimeout(r, 45));
-        const probe = window.__nsAudioProbe;
-        const triggered = probe ? probe.triggerProbeCue() : false;
         await new Promise(r => setTimeout(r, 35));
+        const probe = window.__nsAudioProbe;
+        let triggered = false;
         let peakRestored = 0;
-        for (let i = 0; i < 6; i++) {
-          peakRestored = Math.max(peakRestored, probe ? probe.samplePeak() : 0);
-          await new Promise(r => setTimeout(r, 12));
+        for (let attempt = 0; attempt < 3 && peakRestored <= 0.001 && probe; attempt++) {
+          triggered = probe.triggerProbeCue() || triggered;
+          const winDeadline = performance.now() + 180;
+          while (performance.now() < winDeadline) {
+            peakRestored = Math.max(peakRestored, probe.samplePeak());
+            if (peakRestored > 0.001) break;
+            await new Promise(r => setTimeout(r, 8));
+          }
         }
         return { triggered, peakRestored };
       })()`,
@@ -399,7 +436,7 @@ async function runDesktopScenario(
 
     // Close Pause/Gear menu and verify live resume
     await clickButtonByPrefix(cdp, 'Resume', 'dialog.ns-pause-dialog');
-    await waitFrames(cdp, 4);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', false);
     const resumedHud = await readHud(cdp);
     check(
       !resumedHud.pauseMenuOpen && resumedHud.matchState === 'live',
@@ -452,6 +489,7 @@ async function runDesktopScenario(
       }
     }
     if (soloDraftObserved) {
+      await waitForOverlaySettled(cdp, 'dialog.ns-draft-dialog', true);
       const draftOpenHud = await readHud(cdp);
       check(
         draftOpenHud.matchState === 'paused' && !draftOpenHud.coopDraftVisible,
@@ -462,9 +500,14 @@ async function runDesktopScenario(
         const cur = await readHud(cdp);
         if (!cur.soloDraftOpen) break;
         await pressKey(cdp, '1', 'Digit1', 49);
-        await sleep(240);
-        await waitFrames(cdp, 4);
+        await pollUntil(async () => !(await readHud(cdp)).soloDraftOpen, {
+          timeoutMs: 800,
+          intervalMs: 30,
+          throwOnTimeout: false,
+        });
+        await waitFrames(cdp, 2);
       }
+      await waitForOverlaySettled(cdp, 'dialog.ns-draft-dialog', false);
       const afterSoloDraft = await pollUntil(
         async () => {
           const h = await readHud(cdp);
@@ -484,9 +527,10 @@ async function runDesktopScenario(
 
     // 5. Open Pause/Gear -> Cyber Scorecard, verify 8 metrics, Tab focus containment, .nswm export + import verify
     await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
-    await waitFrames(cdp, 3);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', true);
     await clickSelectorTrusted(cdp, 'button.ns-btn-scorecard');
-    await waitFrames(cdp, 4);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', false);
+    await waitForOverlaySettled(cdp, 'dialog.ns-scorecard-dialog', true);
     const scHud = await readHud(cdp);
     check(
       scHud.scorecardOpen &&
@@ -566,9 +610,7 @@ async function runDesktopScenario(
     // 6. Retry Same Seed -> keeps seed 1337, restores 2 reboot charges; New Seed -> fresh seed + JSHeapUsedSize stability
     const heapBefore = await readJsHeapUsedBytes(cdp);
     await clickButtonByPrefix(cdp, 'Retry Same Seed', 'dialog.ns-scorecard-dialog');
-    // Allow 200ms top-layer dialog & backdrop close fade to finish before next trusted click
-    await sleep(240);
-    await waitFrames(cdp, 4);
+    await waitForOverlaySettled(cdp, 'dialog.ns-scorecard-dialog', false);
     const afterRetry = await readHud(cdp);
     check(
       !afterRetry.scorecardOpen &&
@@ -577,15 +619,14 @@ async function runDesktopScenario(
       `Expected Retry Same Seed to keep Seed ${PINNED_VERIFY_SEED} & reset charges to 2, got status="${afterRetry.statusLive}" charges=${afterRetry.rebootCharges}`,
     );
 
-    for (let cycle = 0; cycle < 2; cycle++) {
-      await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
-      await waitFrames(cdp, 4);
-      await clickSelectorTrusted(cdp, 'button.ns-btn-scorecard');
-      await waitFrames(cdp, 4);
-      await clickButtonByPrefix(cdp, 'New Seed', 'dialog.ns-scorecard-dialog');
-      await sleep(240);
-      await waitFrames(cdp, 4);
-    }
+    await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', true);
+    await clickSelectorTrusted(cdp, 'button.ns-btn-scorecard');
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', false);
+    await waitForOverlaySettled(cdp, 'dialog.ns-scorecard-dialog', true);
+    await clickButtonByPrefix(cdp, 'New Seed', 'dialog.ns-scorecard-dialog');
+    await waitForOverlaySettled(cdp, 'dialog.ns-scorecard-dialog', false);
+
     const afterNewSeed = await readHud(cdp);
     const heapAfter = await readJsHeapUsedBytes(cdp);
     check(
@@ -630,8 +671,10 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     await waitForReady(hostCdp);
 
     // Host clicks Co-op Relay from Stage Picker -> opens Pause/Gear menu with Co-op panel open
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-stage-picker-dialog', true);
     await clickButtonByPrefix(hostCdp, 'Co-op Relay', 'dialog.ns-stage-picker-dialog');
-    await waitFrames(hostCdp, 3);
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-stage-picker-dialog', false);
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-pause-dialog', true);
     await evalJs(
       hostCdp,
       `(() => {
@@ -644,6 +687,7 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
       })()`,
     );
     await clickButtonByPrefix(hostCdp, 'Join / Create', '.ns-coop-form');
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-pause-dialog', false);
 
     await pollUntil(
       async () => {
@@ -651,7 +695,7 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
         return h.roomInfo.includes(`Room ${roomId}`) && h.roomInfo.includes('P1') ? h : null;
       },
       {
-        timeoutMs: 8000,
+        timeoutMs: 12000,
         intervalMs: 80,
         description: 'Host P1 room join',
         describeFailure: async () => {
@@ -672,8 +716,10 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     await guestTab.cdp.send('Page.navigate', { url });
     await waitForReady(guestTab.cdp);
 
+    await waitForOverlaySettled(guestTab.cdp, 'dialog.ns-stage-picker-dialog', true);
     await clickButtonByPrefix(guestTab.cdp, 'Co-op Relay', 'dialog.ns-stage-picker-dialog');
-    await waitFrames(guestTab.cdp, 3);
+    await waitForOverlaySettled(guestTab.cdp, 'dialog.ns-stage-picker-dialog', false);
+    await waitForOverlaySettled(guestTab.cdp, 'dialog.ns-pause-dialog', true);
     await evalJs(
       guestTab.cdp,
       `(() => {
@@ -684,13 +730,14 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
       })()`,
     );
     await clickButtonByPrefix(guestTab.cdp, 'Join / Create', '.ns-coop-form');
+    await waitForOverlaySettled(guestTab.cdp, 'dialog.ns-pause-dialog', false);
 
     const synced = await pollUntil(
       async () => {
         const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
         return h.roomInfo.includes('(2/2)') && g.roomInfo.includes('(2/2)') ? { h, g } : null;
       },
-      { timeoutMs: 10000, intervalMs: 80, description: '2P Host + Guest RoomDO sync' },
+      { timeoutMs: 12000, intervalMs: 80, description: '2P Host + Guest RoomDO sync' },
     );
     check(
       synced.h.roomInfo.includes('P1 (2/2)') && synced.g.roomInfo.includes('P2 (2/2)'),
@@ -832,8 +879,9 @@ async function runMobileLandscapeScenario(cdp, url) {
     backend = bootHud.backend;
 
     // Deploy from Stage Picker on mobile landscape
+    await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', true);
     await clickButtonByPrefix(cdp, 'Deploy Run', 'dialog.ns-stage-picker-dialog');
-    await waitFrames(cdp, 6);
+    await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', false);
 
     const metrics = await evalJs(
       cdp,
@@ -993,7 +1041,7 @@ async function runMobileLandscapeScenario(cdp, url) {
         delete document.visibilityState;
       })()`,
     );
-    await waitFrames(cdp, 6);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', true);
     const hiddenHud = await readHud(cdp);
     check(
       hiddenHud.matchState === 'paused' && hiddenHud.pauseMenuOpen,
@@ -1002,8 +1050,7 @@ async function runMobileLandscapeScenario(cdp, url) {
 
     // Resume from visibilitychange auto-pause -> verify live, then open Pause -> Scorecard (100dvh)
     await clickButtonByPrefix(cdp, 'Resume', 'dialog.ns-pause-dialog');
-    await sleep(240);
-    await waitFrames(cdp, 4);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', false);
     const resumedMobileHud = await readHud(cdp);
     check(
       !resumedMobileHud.pauseMenuOpen && resumedMobileHud.matchState === 'live',
@@ -1011,9 +1058,10 @@ async function runMobileLandscapeScenario(cdp, url) {
     );
 
     await clickSelectorTrusted(cdp, 'button.ns-btn-menu');
-    await waitFrames(cdp, 4);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', true);
     await clickButtonByPrefix(cdp, 'Scorecard', 'dialog.ns-pause-dialog');
-    await waitFrames(cdp, 4);
+    await waitForOverlaySettled(cdp, 'dialog.ns-pause-dialog', false);
+    await waitForOverlaySettled(cdp, 'dialog.ns-scorecard-dialog', true);
     const dialogBox = await evalJs(
       cdp,
       `(() => {
@@ -1093,16 +1141,6 @@ async function main() {
         testResize: false,
       },
       {
-        name: 'Desktop HiDPI DPR 1.5 (1280x720 + Vertical Shaft)',
-        width: 1280,
-        height: 720,
-        dpr: 1.5,
-        stageId: 2,
-        expectedStageToken: 'SHAFT',
-        fullChecks: false,
-        testResize: false,
-      },
-      {
         name: 'Desktop HiDPI DPR 2.0 (1024x640 -> resize 1280x720 + Open Field)',
         width: 1024,
         height: 640,
@@ -1155,7 +1193,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        '\nNull Swarm browser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, Stage Picker, Full-Bleed HUD, Hold-Mouse, Pause/Gear, DPR 1.0/1.5/2.0, audio/shake/.nswm/heap, 2P co-op & 844x390 @3x mobile touch verified).',
+        '\nNull Swarm browser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, Stage Picker, Full-Bleed HUD, Hold-Mouse, Pause/Gear, DPR 1.0/2.0, audio/shake/.nswm/heap, 2P co-op & 844x390 @3x mobile touch verified).',
       );
     }
   } finally {

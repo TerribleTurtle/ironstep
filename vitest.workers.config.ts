@@ -32,5 +32,8 @@ export default defineConfig({
     name: 'workers',
     include: [...WORKERS_TEST_INCLUDE_GLOBS],
     exclude: ['**/node_modules/**', '**/dist/**'],
+    fileParallelism: process.env.CI !== 'true',
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
   },
 });

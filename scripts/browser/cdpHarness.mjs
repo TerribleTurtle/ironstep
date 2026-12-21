@@ -389,6 +389,9 @@ export function createCdpMonitorCollector() {
     await session.send('Network.enable');
     await session.send('Performance.enable');
     await session.send('Audits.enable');
+    await session.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
     try {
       await session.send('HeapProfiler.enable');
     } catch {

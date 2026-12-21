@@ -29,6 +29,21 @@ import { NULLSWARM_IP_HASH_SALT_PREFIX } from './roomDO.ts';
 
 const BASE_ORIGIN = 'http://relay.nullswarm.test';
 
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  label = 'condition',
+  timeoutMs = 8_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for [${label}]`);
+}
+
 async function postJoin(
   roomId: string,
   clientIp: string,
@@ -135,7 +150,14 @@ describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () 
       }),
     );
 
-    await new Promise((r) => setTimeout(r, 150));
+    const roomStub = env.ROOM_DO.getByName(roomId);
+    await waitUntil(
+      async () =>
+        p1Texts.includes(WS_KEEPALIVE_PONG) &&
+        p1Frames.some((f) => f.type === 'welcome') &&
+        (await roomStub.getRoomInspection()).currentTick > 0,
+      'welcome, keepalive pong, and 30 Hz tick advance',
+    );
 
     expect(p1Texts).toContain(WS_KEEPALIVE_PONG);
     const welcome = p1Frames.find((f) => f.type === 'welcome');
@@ -167,13 +189,20 @@ describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () 
       );
     }
 
-    await new Promise((r) => setTimeout(r, 80));
+    const pongsBeforeFlush = p1Texts.filter((t) => t === WS_KEEPALIVE_PONG).length;
+    ws1.send(WS_KEEPALIVE_PING);
+    await waitUntil(
+      () => p1Texts.filter((t) => t === WS_KEEPALIVE_PONG).length > pongsBeforeFlush,
+      'snapshotUpload and heartbeat processed on ws1',
+    );
 
     // Disconnect P2 mid-match to verify Safe-Spot creation
     ws2.close(1000, 'test disconnect');
-    await new Promise((r) => setTimeout(r, 80));
+    await waitUntil(
+      async () => (await roomStub.getRoomInspection()).safeSpots.length >= 1,
+      'P2 disconnect Safe-Spot creation',
+    );
 
-    const roomStub = env.ROOM_DO.getByName(roomId);
     const inspection = await roomStub.getRoomInspection();
     expect(inspection.initialized).toBe(true);
     expect(inspection.currentTick).toBeGreaterThan(0);

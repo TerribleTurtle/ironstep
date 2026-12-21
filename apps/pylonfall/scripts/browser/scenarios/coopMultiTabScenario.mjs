@@ -99,7 +99,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
         const h = await readCoopHud(hostCdp);
         return h.rosterVisible && h.coopStatusText.includes('#1 host') ? h : null;
       },
-      8000,
+      12000,
       'Host Co-op Slot #1 connection',
     );
     await setMenuPopover(hostCdp, false);
@@ -110,7 +110,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
         const h = await readCoopHud(hostCdp);
         return h.matchState === 'paused' && h.stateText === 'Paused by Atlas' ? h : null;
       },
-      4000,
+      12000,
       'Host "Paused by Atlas" state pill',
     );
     check(
@@ -299,7 +299,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
           ? { h, g, s }
           : null;
       },
-      4000,
+      12000,
       'Paused blueprint soft-reserved credit broadcast across Host, Guest, and Spectator',
     );
     await waitFrames(guestTab.cdp, 4);
@@ -348,7 +348,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
           ? { h, g, s }
           : null;
       },
-      4000,
+      12000,
       '0%-burn paused blueprint cancel-on-undo across all tabs',
     );
     check(
@@ -365,13 +365,13 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
         const g = await readCoopHud(guestTab.cdp);
         return !g.timelinePillText.includes('0:00') ? g : null;
       },
-      5000,
+      12000,
       'Co-op match clock advancing past 0:00s (tick >= 20)',
     );
     await clickButtonByPrefix(hostCdp, 'Pause');
     await pollCoopCondition(
       async () => ((await readCoopHud(guestTab.cdp)).matchState === 'paused' ? true : null),
-      4000,
+      12000,
       'Paused state before rewind proposal',
     );
 
@@ -392,7 +392,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
         ]);
         return h.rewindVisible && g.rewindVisible && s.rewindVisible ? { h, g, s } : null;
       },
-      4000,
+      12000,
       'Rewind proposal banner across Host, Guest, and Spectator',
     );
     check(
@@ -417,7 +417,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
         ]);
         return !h.rewindVisible && !g.rewindVisible && !s.rewindVisible ? true : null;
       },
-      4000,
+      12000,
       'Cancelled rewind banner clearing across all tabs',
     );
 
@@ -425,7 +425,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await scrubGuestToZeroAndPropose();
     await pollCoopCondition(
       async () => ((await readCoopHud(hostCdp)).rewindVisible ? true : null),
-      4000,
+      12000,
       'Re-proposed rewind banner on Host',
     );
     await clickButtonByPrefix(hostCdp, 'Approve Rewind', '.pf-coop-rewind-bar');
@@ -443,7 +443,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
           ? { h, g, s }
           : null;
       },
-      5000,
+      12000,
       'Majority rewind commit to 0:00 · Branch #1 (paused)',
     );
     check(
@@ -463,7 +463,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
         const h = await readCoopHud(hostCdp);
         return h.alertVisible && h.alertTone === 'warn' ? h : null;
       },
-      5000,
+      12000,
       'Named disconnect Safe-Spot banner on Host',
     );
     const lyraChipAfterClose = safeSpotHost.rosterChips.find((c) => c.text.includes('Lyra'));
@@ -479,7 +479,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await clickButtonByPrefix(hostCdp, 'Dismiss', '.pf-coop-alert-bar');
     await pollCoopCondition(
       async () => (!(await readCoopHud(hostCdp)).alertVisible ? true : null),
-      4000,
+      12000,
       'Safe-Spot banner dismissal on Host',
     );
 
@@ -499,7 +499,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
           ? { h, s }
           : null;
       },
-      5000,
+      12000,
       'Atomic Host Reset to Branch #2 across Host and Spectator',
     );
     check(

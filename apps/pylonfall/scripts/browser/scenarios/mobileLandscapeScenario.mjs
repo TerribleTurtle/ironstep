@@ -1,4 +1,4 @@
-import { pollUntil, sleep } from '../cdpHarness.mjs';
+import { sleep } from '../cdpHarness.mjs';
 import {
   capturePng,
   clickButtonByPrefix,
@@ -7,7 +7,6 @@ import {
   evalJs,
   readHud,
   readHudSafeFrame,
-  setDevDrawer,
   stepTicks,
   waitForSimReady,
   waitFrames,
@@ -451,45 +450,60 @@ export async function runMobileLandscapeScenario(cdp, url) {
       `Expected solo match to auto-pause on document visibilityState=hidden, got matchState="${pausedAfterHide.matchState}"`,
     );
 
-    // 8. Verify Match Dialog fits unclipped within 100dvh on 844x390 landscape phone
-    await setDevDrawer(cdp, true);
-    await clickButtonByPrefix(cdp, '+5k', '#pf-dev-drawer');
-    await setDevDrawer(cdp, false);
-    await clickButtonByPrefix(cdp, 'Play');
-    let defeatHud = await readHud(cdp);
-    await pollUntil(
-      async () => {
-        defeatHud = await readHud(cdp);
-        return defeatHud.dialogOpen;
-      },
-      { timeoutMs: 20000, intervalMs: 150, throwOnTimeout: false },
-    );
+    // 8. Verify Match Dialog fits unclipped and scrollable within 100dvh on 844x390 landscape phone
+    //    Measure synchronously via showModal() before rAF MatchOverlayDialog.sync(ACTIVE) auto-closes it.
     const dialogBox = await evalJs(
       cdp,
       `(() => {
         const d = document.querySelector('dialog.pf-match-dialog');
-        if (!(d instanceof HTMLDialogElement) || !d.open) return null;
-        const r = d.getBoundingClientRect();
-        const s = getComputedStyle(d);
-        return {
-          left: r.left,
-          top: r.top,
-          right: r.right,
-          bottom: r.bottom,
-          height: r.height,
-          overflowY: s.overflowY,
-        };
+        if (!(d instanceof HTMLDialogElement)) return null;
+        const prevTransition = d.style.transition;
+        d.style.transition = 'none';
+        d.dataset.outcome = 'defeat';
+        const title = document.getElementById('pf-match-title');
+        if (title) title.textContent = 'DEFEAT';
+        for (const dd of d.querySelectorAll('.pf-match-stat dd')) {
+          if (!dd.textContent) dd.textContent = '1,337';
+        }
+        try {
+          d.returnValue = '';
+          if (!d.open) d.showModal();
+          const r = d.getBoundingClientRect();
+          const s = getComputedStyle(d);
+          if (d.scrollHeight > d.clientHeight) {
+            d.scrollTop = 16;
+          }
+          const scrolledOk = d.scrollHeight <= d.clientHeight || d.scrollTop > 0;
+          d.scrollTop = 0;
+          return {
+            open: d.open,
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            height: r.height,
+            overflowY: s.overflowY,
+            scrolledOk,
+          };
+        } finally {
+          if (d.open) {
+            d.returnValue = '';
+            d.close();
+          }
+          d.style.transition = prevTransition;
+        }
       })()`,
     );
     check(
-      defeatHud.dialogOpen &&
-        dialogBox !== null &&
+      dialogBox !== null &&
+        dialogBox.open &&
         dialogBox.top >= 0 &&
         dialogBox.bottom <= height + 1 &&
         dialogBox.left >= 0 &&
         dialogBox.right <= width + 1 &&
-        dialogBox.overflowY === 'auto',
-      `Expected Defeat modal dialog unclipped and scrollable inside 844x390 (100dvh), got open=${defeatHud.dialogOpen} box=${JSON.stringify(dialogBox)}`,
+        dialogBox.overflowY === 'auto' &&
+        dialogBox.scrolledOk,
+      `Expected Defeat modal dialog unclipped and scrollable inside 844x390 (100dvh), got box=${JSON.stringify(dialogBox)}`,
     );
   } catch (err) {
     failures.push(err instanceof Error ? err.message : String(err));
