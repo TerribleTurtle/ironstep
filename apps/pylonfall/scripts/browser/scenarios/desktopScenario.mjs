@@ -917,17 +917,29 @@ export async function runDesktopScenario(
         });
       }
     }
-    const panTarget = findOpenTerrainPoint(
-      pannedPng,
-      width,
-      height,
-      panCandidates,
-      isBuildableFloor,
-    );
-    assert(panTarget !== null, 'Could not find open dark terrain point after WASD pan');
+    let panTarget = null;
+    for (const cand of panCandidates) {
+      const openHit = findOpenTerrainPoint(
+        pannedPng,
+        width,
+        height,
+        [cand],
+        isBuildableFloor,
+      );
+      if (openHit === null) continue;
+      await mouseMove(cdp, openHit.x, openHit.y);
+      await waitFrames(cdp, 2);
+      const hoverHud = await readHud(cdp);
+      if (!hoverHud.placementBadgeVisible) {
+        panTarget = openHit;
+        break;
+      }
+    }
+    assert(panTarget !== null, 'Could not find valid buildable open tile after WASD pan');
     await mouseClick(cdp, panTarget.x, panTarget.y, 'left');
     await mouseMove(cdp, 16, 16);
     await stepTicks(cdp, 2);
+    await waitFrames(cdp, 3);
     const afterPanPlacePng = await capturePng(cdp);
     const panPlaced = countPixelsNearCss(
       afterPanPlacePng,

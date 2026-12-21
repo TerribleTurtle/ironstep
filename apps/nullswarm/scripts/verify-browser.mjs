@@ -794,21 +794,51 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
       `Expected non-blocking 2P Co-op Draft strip on Lvl >= 2 with 0 combat freeze (observed=${coopDraftObserved}, hLvl=${hAfterRoam.level}, gLvl=${gAfterRoam.level}, xp=${hAfterRoam.xpValue}/${hAfterRoam.xpMax}, kills=${hAfterRoam.kills}, hSoloModal=${hAfterRoam.soloDraftOpen}, state="${hAfterRoam.matchState}")`,
     );
 
-    // Pick card [1] on Host & card [2] on Guest while staying LIVE (0 combat freeze)
-    await pressKey(hostCdp, '1', 'Digit1', 49);
-    await pressKey(guestTab.cdp, '2', 'Digit2', 50);
-    const afterDraftPick = await pollUntil(
-      async () => {
-        const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
-        return !h.coopDraftVisible && !g.coopDraftVisible && h.matchState === 'live'
-          ? { h, g }
-          : null;
-      },
-      { timeoutMs: 4000, intervalMs: 80, throwOnTimeout: false },
-    );
+    // Pick card [1] on Host & card [2] on Guest while staying LIVE (0 combat freeze).
+    // Because 2P Co-op stays live, players may bank >1 draft or level up again during the roam/pick window,
+    // so drain any banked drafts via 1/2 and confirm both arsenals advance with zero combat freeze.
+    const hostArsenalBeforePick = hAfterRoam.arsenal;
+    const guestArsenalBeforePick = gAfterRoam.arsenal;
+    await Promise.all([
+      evalJs(hostCdp, 'if (document.activeElement instanceof HTMLElement) document.activeElement.blur()'),
+      evalJs(guestTab.cdp, 'if (document.activeElement instanceof HTMLElement) document.activeElement.blur()'),
+    ]);
+    let afterDraftPick = null;
+    for (let pickAttempt = 0; pickAttempt < 4; pickAttempt++) {
+      const [hCur, gCur] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
+      if (hCur.coopDraftVisible) {
+        await pressKey(hostCdp, '1', 'Digit1', 49);
+      }
+      if (gCur.coopDraftVisible) {
+        await pressKey(guestTab.cdp, '2', 'Digit2', 50);
+      }
+      afterDraftPick = await pollUntil(
+        async () => {
+          const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
+          const hostConsumed =
+            !h.coopDraftVisible || h.arsenal !== hostArsenalBeforePick;
+          const guestConsumed =
+            !g.coopDraftVisible || g.arsenal !== guestArsenalBeforePick;
+          return hostConsumed &&
+            guestConsumed &&
+            h.matchState === 'live' &&
+            g.matchState === 'live'
+            ? { h, g }
+            : null;
+        },
+        { timeoutMs: 4000, intervalMs: 100, throwOnTimeout: false },
+      );
+      if (afterDraftPick !== null && !afterDraftPick.h.coopDraftVisible && !afterDraftPick.g.coopDraftVisible) {
+        break;
+      }
+    }
+    const [hFinalDraft, gFinalDraft] = await Promise.all([
+      readHud(hostCdp),
+      readHud(guestTab.cdp),
+    ]);
     check(
       afterDraftPick !== null,
-      'Expected pressing 1/2 in 2P Co-op to consume non-blocking draft strip without pausing',
+      `Expected pressing 1/2 in 2P Co-op to consume non-blocking draft strip without pausing (host: draft=${hFinalDraft.coopDraftVisible} lvl=${hFinalDraft.level} state="${hFinalDraft.matchState}" arsenal="${hostArsenalBeforePick}"->"${hFinalDraft.arsenal}", guest: draft=${gFinalDraft.coopDraftVisible} lvl=${gFinalDraft.level} state="${gFinalDraft.matchState}" arsenal="${guestArsenalBeforePick}"->"${gFinalDraft.arsenal}")`,
     );
 
     // Trigger Smart System Rollback (R) from Host -> BOTH tabs decrement reboot charges 2 -> 1!
