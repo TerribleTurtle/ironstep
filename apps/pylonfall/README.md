@@ -21,7 +21,7 @@ npm run build:sim                # standalone pure headless dist/sim/v<semver>.j
 npm run build:sim:freeze:dry-run # zero-write preview of the write-once R2 sim archive freeze plan & SHA-256 digest
 npm run build:sim:freeze:r2      # write-once R2 sim archive freeze into pylonfall-sim-archive (requires Cloudflare R2 credentials)
 npm run build:sim:check-r2       # read-only SHA-256 integrity verification against live Cloudflare R2 (pylonfall-sim-archive)
-npm run test:browser -w apps/pylonfall # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, 128x128/192x192 maps, multi-window co-op, and 844x390 @3x landscape mobile touch
+npm run test:browser -w apps/pylonfall # real-Chrome CDP pixel-truth checks across DPR 1.0/2.0, 1440p rail layout, 192x192 map, multi-window co-op (~150 ms jitter), and 844x390 @3x landscape mobile touch
 npm run build:cf                 # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle (deploy preview: npm run deploy:dry-run; live deploy: npm run deploy)
 npm run verify:live              # post-deploy HTTPS headers, CSP, CSRF, R2 sim archive & 0-.js.map smoke check (from monorepo root)
 ```
@@ -30,7 +30,7 @@ npm run verify:live              # post-deploy HTTPS headers, CSP, CSRF, R2 sim 
 
 - **Pan camera:** `W A S D` (always pans), Arrow keys (when canvas is not focused), Middle-mouse drag, `Shift` + Left-drag, or 1-finger touch drag in **Pan / Inspect** mode
 - **Keyboard canvas reticle:** `Tab` to focus the arena canvas (`role="application"`), `Arrow` keys step the tile reticle without panning (suppressing stale pointer hover until real mouse motion and announcing inspected tiles via `aria-live="polite"`), `Enter` places the selected structure, and `Delete` / `Backspace` erases
-- **Zoom & touch controls:** Mouse wheel, trackpad pinch, or two-finger touch pinch (with `10 px` tap-slop and pinch-grace deferral so finger-1 never accidentally builds before pinch); on landscape phones (`<= 500 px` height), a compact single-row top rail, horizontally scrollable `44 px` Build Deck with touch cost/role spec cue, scrollable `100dvh` dialogs, dismissible portrait rotate nudge, `visualViewport`/`orientationchange` refit, and solo background-tab (`visibilitychange`) auto-pause keep mobile play responsive
+- **Zoom & touch controls:** Mouse wheel, trackpad pinch, or two-finger touch pinch (backed by `@terribleturtles/ironstep/runtime` touch capture with `lostpointercapture` recovery, `10 px` tap-slop, and pinch-grace deferral so finger-1 never accidentally builds before pinch); on landscape phones (`<= 500 px` height), a compact single-row top rail, horizontally scrollable `44 px` Build Deck with touch cost/role spec cue, `16 px` coarse inputs against iOS focus zoom, scrollable `100dvh` dialogs, dismissible portrait rotate nudge, `visualViewport`/`orientationchange` refit, and solo background-tab (`visibilitychange`) auto-pause keep mobile play responsive
 - **Select & place buildings (`1–8`):** Left-click or Left-drag continuous placement
   - `1` Wall · `2` Relay Pylon · `3` Ore Extractor (`+6/s` basic ore, `+10/s` rich ore)
   - `4` Pulse · `5` Gatling · `6` Mortar (AoE splash) · `7` Laser (armor-piercing) · `8` Arc (chain slow)
@@ -44,7 +44,7 @@ npm run verify:live              # post-deploy HTTPS headers, CSP, CSRF, R2 sim 
 - **Center camera on Core:** `C` (pans back onto the Core inside the HUD-safe arena while preserving your current zoom level)
 - **Linear Timeline & Replays:** Click the top-right **Timeline · M:SS · Branch #N** pill to expand the player-facing linear rewind scrubber, pin local tick bookmarks (`+ Bookmark`) or click co-op Safe-Spot pins, **Branch Here** (all rewinds land paused so you can react), **Jump Live**, and **Export / Import `.swmr`** (importing auto-expands the Timeline)
 - **Developer telemetry & sandbox spawners:** Press `` ` `` (Backquote) or open **Menu** -> **Dev Tools** to expand renderer backend/FPS/sim/tick/branch/units/walls/hash metrics, **Step +1**, and swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms)
-- **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`) and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, or **Continue Sandbox**
+- **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`), grab paste-ready telemetry via one-click **Copy Run Summary** (with clipboard fallback), and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, or **Continue Sandbox**
 
 ## App Architecture (`apps/pylonfall`)
 

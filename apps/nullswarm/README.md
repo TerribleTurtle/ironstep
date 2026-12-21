@@ -17,7 +17,7 @@ Open the local Vite URL in your browser to start an instant `1P` solo `30 Hz` ru
 
 ```bash
 npm run verify                                                     # full monorepo verify (engine + Pylon Fall + Null Swarm)
-npm run test:browser -w apps/nullswarm                             # real-Chrome WebGPU CDP gate (DPR 1.0/1.5/2.0, audio, 2P co-op, 844x390 @3x touch)
+npm run test:browser -w apps/nullswarm                             # real-Chrome WebGPU CDP gate (DPR 1.0/2.0, audio, 2P co-op stage sync & ~150 ms jitter, landscape + portrait touch)
 npx vitest run --config vitest.unit.config.ts apps/nullswarm       # Null Swarm 30 Hz sim, neon atlas/FX, 14-voice audio, touch HUD & 40-min soak
 npx vitest run --config apps/nullswarm/vitest.workers.config.ts    # isolated Cloudflare workerd RoomDO (30 Hz) & QuotaDO (40k) tests
 npm run build:cf -w apps/nullswarm                                 # Cloudflare cf 1.0 Worker + Static Assets production bundle
@@ -32,8 +32,8 @@ npm run verify:live                                                # post-deploy
 - **Cyber-Mod Draft:** `1` / `2` / `3` or click a card (classic instant local pause `<dialog>` in `1P` solo; non-blocking `1`/`2`/`3` HUD draft strip with `0` combat freezes and banked levels in `2–4P` co-op)
 - **Smart System Rollback / Continue Endless:** `R` or click **System Reboot [R]** (consumes `1` authoritative reboot charge to restore arena positions, HP, enemy swarm, and wave/boss clock back to a `-4..8 s` rolling or pre-surge/pre-boss checkpoint with `1.5 s` Reboot Shield + radial EMP knockback while **keeping earned Team XP, Team Level, cyber weapons/passives, and draft history**; on Climax Victory, continues into `Int32`-safe Endless mode)
 - **Pause / Mute / Shake:** `Space` pauses/resumes, `M` toggles persistent zero-asset Web Audio synth mute (`aria-pressed`), and **Shake** toggles trauma-squared camera shake (auto-disabled under `prefers-reduced-motion: reduce`)
-- **Mobile Touch (`844×390 @3x`):** Bottom-left 8-way virtual cyber thumbstick (`InputDeltaTracker` delta-only bits) + bottom-right **DASH** & **REBOOT** tactile buttons (`>= 44 px` hit targets, DPR-2 canvas clamp, dismissible portrait nudge)
-- **Co-op Relay & `.nswm` Cyber Scorecard:** Expand **Co-op Relay (2–4P Lockstep)** to create/join/leave a room or trigger a Safe-Spot rewind; click **Scorecard / `.nswm`** (or finish a run) to view 8 telemetry metrics, retry the same seed or start a new seed, export a compact tick-0 `.nswm` replay, or import and headlessly verify any `.nswm` binary bit-identically across Smart System Rollbacks
+- **Mobile Touch (Landscape `844×390` & Portrait `390×844` `@3x`):** Floating leash-follow 8-way virtual stick (`@terribleturtles/ironstep/runtime` + `InputDeltaTracker` delta-only bits) + bottom-right **DASH** & **REBOOT** tactile buttons (`>= 44 px` hit targets, DPR-2 canvas clamp, first-class portrait play with no rotate nudge, 3-column landscape draft cards, `16 px` coarse inputs, and scrollable `100dvh` dialogs)
+- **Co-op Relay & `.nswm` Cyber Scorecard:** Expand **Co-op Relay (2–4P Lockstep)** to pick a stage layout (`Horizontal Corridor`, `Vertical Shaft`, `Open Field`, or `Random`, synced automatically from host to guests via `RoomDO`), create/join/leave a room, or trigger a Safe-Spot rewind; click **Scorecard / `.nswm`** (or finish a run) to view 8 telemetry metrics, copy paste-ready stats with one-click **Copy Run Summary** (with clipboard fallback), retry the same seed or start a new seed, export a compact tick-0 `.nswm` replay, or import and headlessly verify any `.nswm` binary bit-identically across Smart System Rollbacks
 
 ## App Architecture (`apps/nullswarm`)
 
@@ -48,7 +48,7 @@ public/
 ├── robots.txt           # Crawler policy allowing / while disallowing /api/
 └── _headers             # Static edge security & no-index headers (X-Robots-Tag, nosniff, DENY, PixiJS-safe CSP)
 scripts/
-├── verify-browser.mjs   # Real-Chrome WebGPU CDP gate (DPR 1.0/1.5/2.0, audio peak probe, .nswm roundtrip, 2P co-op & 844x390 @3x touch)
+├── verify-browser.mjs   # Real-Chrome WebGPU CDP gate (DPR 1.0/2.0, audio peak probe, .nswm roundtrip, 2P co-op stage sync & ~150 ms jitter, landscape + portrait touch)
 └── browser/             # Thin wrappers delegating to root scripts/browser/{cdpHarness,pngPixels}.mjs
 server/
 ├── index.ts             # Edge HTTP & WebSocket router (/api/health, /api/rooms/* via /cloudflare roomEdgeRouter, /api/* 404 seal)
@@ -79,4 +79,4 @@ src/
 - [x] **Core Slice:** `40k/40k` `QuotaDO` split, `apps/nullswarm` scaffold, `30 Hz` `1–4P` Q10 core sim (*Pulse Shard* + *Null Mite*), `< 96 KB` `SystemRestoreRing` Smart System Rollback, Snapshot v1 + `.nswm` replay codec, `RoomDO` Worker, and minimal playable PixiJS v8 HUD
 - [x] **Cyber Arsenal, Threat Roster & Co-op Draft:** `6` cyber weapons (incl. generational-handle *Nano Seeker*), `4` enemy archetypes + *Kernel Warden* climax/endless boss, Q10 magnet data shards, shared Team XP + isolated `deriveSeed` upgrade draft (`1P` instant pause `<dialog>` / `2–4P` non-blocking `1`/`2`/`3` HUD strip), Snapshot v2 (`NSS2`), and headless endless `Int32` soak tests
 - [x] **Neon Polish, Procedural Audio & Chrome CDP Gate:** 12-slot procedural cyber-neon sprite atlas & `ParticleContainer` pools (`dynamicProperties: { position: true }`, DPR-2 clamp, `releaseGlobalResources: true`), System Rollback scanline/EMP FX, trauma-squared camera shake, priority-budgeted FX ring, `14`-voice zero-asset procedural Web Audio cyber synth (`M` mute), responsive `844×390 @3x` landscape-mobile touch HUD + "One More Run" `.nswm` cyber scorecard verifier, and real-Chrome WebGPU CDP gate wired into root `npm run test:browser`
-- [x] **Live Deployment (Playtest & Feedback Phase):** Automated GitHub Actions CI/CD deployment to **https://nullswarm.terribleturtles.dev** (`40,000`/day `QuotaDO` cap, `0` `.js.map` leaks, `verify:live` green) — currently gathering live playtest feedback before starting post-showcase engine work
+- [x] **Live Deployment, Mobile Overhaul & Playtest Proxies (Playtest & Feedback Phase):** Automated GitHub Actions CI/CD deployment to **https://nullswarm.terribleturtles.dev** (`40,000`/day `QuotaDO` cap, `0` `.js.map` leaks, `verify:live` green), host-selected 2–4P co-op stage layouts synced across `RoomDO`, floating-stick portrait/landscape mobile play, beginner balance sweeps, `~150 ms` jitter co-op CDP checks, and one-click Copy Run Summary
