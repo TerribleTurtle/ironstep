@@ -2734,8 +2734,10 @@ body,
   }
 
   .pf-coop-input,
+  .pf-coop-select,
   .pf-ready-seed-input {
     min-block-size: 44px;
+    font-size: 16px;
   }
 
   .pf-scrubber {

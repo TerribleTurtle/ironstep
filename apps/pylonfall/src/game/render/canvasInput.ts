@@ -1,3 +1,15 @@
+import {
+  DEFAULT_TAP_SLOP_PX,
+  createTouchGestureState,
+  reduceTouchDown,
+  reduceTouchEnd,
+  reduceTouchMove,
+} from '@terribleturtles/ironstep/runtime';
+import type {
+  SingleFingerDragPolicy,
+  TouchGesturePhase as RuntimeTouchGesturePhase,
+  TouchGestureState as RuntimeTouchGestureState,
+} from '@terribleturtles/ironstep/runtime';
 import type { PlacementRejectReason } from '../sim/placement.ts';
 
 export type PaintToolMode = 'place' | 'remove';
@@ -119,7 +131,7 @@ export function stepKeyboardReticleTile(
   return { tx, ty };
 }
 
-export const TOUCH_TAP_SLOP_PX = 10 as const;
+export const TOUCH_TAP_SLOP_PX = DEFAULT_TAP_SLOP_PX;
 
 export type TouchGesturePhase =
   | 'idle'
@@ -187,166 +199,182 @@ export interface TouchPointerEndInput {
   readonly slopPx?: number;
 }
 
+function toRuntimeTouchPhase(phase: TouchGesturePhase): RuntimeTouchGesturePhase {
+  switch (phase) {
+    case 'idle':
+      return 'idle';
+    case 'pending_paint':
+    case 'pending_inspect':
+      return 'pending_tap';
+    case 'inspect_pan':
+      return 'pan';
+    case 'multi_touch':
+      return 'multi_touch';
+  }
+}
+
+function fromRuntimeTouchPhase(
+  phase: RuntimeTouchGesturePhase,
+  tool: CanvasToolMode,
+): TouchGesturePhase {
+  switch (phase) {
+    case 'idle':
+      return 'idle';
+    case 'pending_tap':
+      return tool === 'inspect' ? 'pending_inspect' : 'pending_paint';
+    case 'pan':
+      return 'inspect_pan';
+    case 'multi_touch':
+      return 'multi_touch';
+  }
+}
+
+function toRuntimeTouchState(state: TouchGestureState): RuntimeTouchGestureState {
+  const dragPolicy: SingleFingerDragPolicy =
+    state.tool === 'inspect' ? 'pan' : 'suppress_on_slop';
+  return {
+    phase: toRuntimeTouchPhase(state.phase),
+    primaryPointerId: state.primaryPointerId,
+    dragPolicy,
+    startX: state.startX,
+    startY: state.startY,
+    lastX: state.lastX,
+    lastY: state.lastY,
+    movedBeyondSlop: state.movedBeyondSlop,
+    hadMultiTouch: state.hadMultiTouch,
+  };
+}
+
+function fromRuntimeTouchState(
+  runtimeState: RuntimeTouchGestureState,
+  tool: CanvasToolMode,
+  startTileX: number,
+  startTileY: number,
+): TouchGestureState {
+  if (runtimeState.phase === 'idle') {
+    return createInitialTouchGestureState();
+  }
+  return {
+    phase: fromRuntimeTouchPhase(runtimeState.phase, tool),
+    primaryPointerId: runtimeState.primaryPointerId,
+    tool,
+    startX: runtimeState.startX,
+    startY: runtimeState.startY,
+    lastX: runtimeState.lastX,
+    lastY: runtimeState.lastY,
+    startTileX,
+    startTileY,
+    movedBeyondSlop: runtimeState.movedBeyondSlop,
+    hadMultiTouch: runtimeState.hadMultiTouch,
+  };
+}
+
 export function createInitialTouchGestureState(): TouchGestureState {
+  const base = createTouchGestureState();
   return {
     phase: 'idle',
-    primaryPointerId: -1,
+    primaryPointerId: base.primaryPointerId,
     tool: 'inspect',
-    startX: 0,
-    startY: 0,
-    lastX: 0,
-    lastY: 0,
+    startX: base.startX,
+    startY: base.startY,
+    lastX: base.lastX,
+    lastY: base.lastY,
     startTileX: -1,
     startTileY: -1,
-    movedBeyondSlop: false,
-    hadMultiTouch: false,
+    movedBeyondSlop: base.movedBeyondSlop,
+    hadMultiTouch: base.hadMultiTouch,
   };
 }
 
 /**
- * Pure touch gesture reducer:
- * - Defers single-tile build/erase until `pointerup` within `TOUCH_TAP_SLOP_PX`
- *   when `touchPointers` never reached 2 (zero accidental placements before pinch).
- * - Transitions immediately to `multi_touch` when a 2nd finger lands and keeps
- *   `hadMultiTouch` latched until all touch pointers lift.
- * - In `'inspect'` or read-only mode, distinguishes tap-to-inspect (`< slop`)
- *   from 1-finger drag-to-pan (`>= slop`).
+ * Pure touch gesture reducer delegating tap-slop & multi-touch arbitration to
+ * `@terribleturtles/ironstep/runtime` while preserving Pylon Fall tool & tile projection.
  */
 export function reduceTouchPointerDown(
   state: TouchGestureState,
   input: TouchPointerDownInput,
 ): { readonly state: TouchGestureState; readonly effect: TouchGestureEffect } {
-  if (input.activeTouchCount >= 2 || state.hadMultiTouch) {
-    return {
-      state: {
-        ...state,
-        phase: 'multi_touch',
-        hadMultiTouch: true,
-      },
-      effect: input.activeTouchCount === 2 ? { kind: 'enter_pinch' } : { kind: 'none' },
-    };
-  }
-  if (state.phase !== 'idle') {
-    return { state, effect: { kind: 'none' } };
-  }
   const effectiveTool: CanvasToolMode =
-    input.readOnly || input.activeTool === 'inspect' ? 'inspect' : input.activeTool;
-  return {
-    state: {
-      phase: effectiveTool === 'inspect' ? 'pending_inspect' : 'pending_paint',
-      primaryPointerId: input.pointerId,
-      tool: effectiveTool,
-      startX: input.x,
-      startY: input.y,
-      lastX: input.x,
-      lastY: input.y,
-      startTileX: input.tileX,
-      startTileY: input.tileY,
-      movedBeyondSlop: false,
-      hadMultiTouch: false,
-    },
-    effect: { kind: 'none' },
-  };
+    state.phase === 'idle' && input.activeTouchCount < 2 && !state.hadMultiTouch
+      ? input.readOnly || input.activeTool === 'inspect'
+        ? 'inspect'
+        : input.activeTool
+      : state.tool;
+  const startTileX =
+    state.phase === 'idle' && input.activeTouchCount < 2 && !state.hadMultiTouch
+      ? input.tileX
+      : state.startTileX;
+  const startTileY =
+    state.phase === 'idle' && input.activeTouchCount < 2 && !state.hadMultiTouch
+      ? input.tileY
+      : state.startTileY;
+
+  const step = reduceTouchDown(toRuntimeTouchState(state), {
+    pointerId: input.pointerId,
+    x: input.x,
+    y: input.y,
+    activeTouchCount: input.activeTouchCount,
+    dragPolicy: effectiveTool === 'inspect' ? 'pan' : 'suppress_on_slop',
+  });
+
+  const nextState = fromRuntimeTouchState(step.state, effectiveTool, startTileX, startTileY);
+  if (step.action.kind === 'enter_pinch') {
+    return { state: nextState, effect: { kind: 'enter_pinch' } };
+  }
+  return { state: nextState, effect: { kind: 'none' } };
 }
 
 export function reduceTouchPointerMove(
   state: TouchGestureState,
   input: TouchPointerMoveInput,
 ): { readonly state: TouchGestureState; readonly effect: TouchGestureEffect } {
-  if (input.activeTouchCount >= 2 || state.phase === 'multi_touch') {
+  const step = reduceTouchMove(toRuntimeTouchState(state), {
+    pointerId: input.pointerId,
+    x: input.x,
+    y: input.y,
+    activeTouchCount: input.activeTouchCount,
+    ...(input.slopPx !== undefined ? { slopPx: input.slopPx } : {}),
+  });
+  const nextState = fromRuntimeTouchState(
+    step.state,
+    state.tool,
+    state.startTileX,
+    state.startTileY,
+  );
+  if (step.action.kind === 'pinch_move') {
+    return { state: nextState, effect: { kind: 'pinch_move' } };
+  }
+  if (step.action.kind === 'pan_delta') {
     return {
-      state: {
-        ...state,
-        phase: 'multi_touch',
-        hadMultiTouch: true,
-      },
-      effect: input.activeTouchCount === 2 ? { kind: 'pinch_move' } : { kind: 'none' },
+      state: nextState,
+      effect: { kind: 'pan_delta', dx: step.action.dx, dy: step.action.dy },
     };
   }
-  if (input.pointerId !== state.primaryPointerId) {
-    return { state, effect: { kind: 'none' } };
-  }
-  const slop = input.slopPx ?? TOUCH_TAP_SLOP_PX;
-  const distFromStart = Math.hypot(input.x - state.startX, input.y - state.startY);
-  const exceededSlop = state.movedBeyondSlop || distFromStart >= slop;
-
-  if (state.phase === 'pending_paint') {
-    return {
-      state: {
-        ...state,
-        lastX: input.x,
-        lastY: input.y,
-        movedBeyondSlop: exceededSlop,
-      },
-      effect: { kind: 'none' },
-    };
-  }
-
-  if (state.phase === 'pending_inspect') {
-    if (!exceededSlop) {
-      return { state, effect: { kind: 'none' } };
-    }
-    const dx = input.x - state.lastX;
-    const dy = input.y - state.lastY;
-    return {
-      state: {
-        ...state,
-        phase: 'inspect_pan',
-        lastX: input.x,
-        lastY: input.y,
-        movedBeyondSlop: true,
-      },
-      effect: { kind: 'pan_delta', dx, dy },
-    };
-  }
-
-  if (state.phase === 'inspect_pan') {
-    const dx = input.x - state.lastX;
-    const dy = input.y - state.lastY;
-    return {
-      state: {
-        ...state,
-        lastX: input.x,
-        lastY: input.y,
-      },
-      effect: { kind: 'pan_delta', dx, dy },
-    };
-  }
-
-  return { state, effect: { kind: 'none' } };
+  return { state: nextState, effect: { kind: 'none' } };
 }
 
 export function reduceTouchPointerEnd(
   state: TouchGestureState,
   input: TouchPointerEndInput,
 ): { readonly state: TouchGestureState; readonly effect: TouchGestureEffect } {
-  if (input.activeTouchCountAfterDelete > 0) {
-    return {
-      state: {
-        ...state,
-        phase: 'multi_touch',
-        hadMultiTouch: true,
-        movedBeyondSlop: true,
-      },
-      effect: { kind: 'none' },
-    };
-  }
+  const step = reduceTouchEnd(toRuntimeTouchState(state), {
+    pointerId: input.pointerId,
+    x: input.x,
+    y: input.y,
+    activeTouchCountAfterDelete: input.activeTouchCountAfterDelete,
+    isCancel: input.isCancel,
+    isBlocked: input.isInputBlocked,
+    ...(input.slopPx !== undefined ? { slopPx: input.slopPx } : {}),
+  });
+  const nextState = fromRuntimeTouchState(
+    step.state,
+    state.tool,
+    state.startTileX,
+    state.startTileY,
+  );
 
-  const idle = createInitialTouchGestureState();
-  if (
-    input.isCancel ||
-    input.isInputBlocked ||
-    state.hadMultiTouch ||
-    input.pointerId !== state.primaryPointerId
-  ) {
-    return { state: idle, effect: { kind: 'none' } };
-  }
-
-  const slop = input.slopPx ?? TOUCH_TAP_SLOP_PX;
-  const finalDist = Math.hypot(input.x - state.startX, input.y - state.startY);
-  const withinSlop = !state.movedBeyondSlop && finalDist < slop;
-  if (!withinSlop) {
-    return { state: idle, effect: { kind: 'none' } };
+  if (step.action.kind !== 'tap_commit') {
+    return { state: nextState, effect: { kind: 'none' } };
   }
 
   if (
@@ -355,7 +383,7 @@ export function reduceTouchPointerEnd(
     (state.tool === 'place' || state.tool === 'remove')
   ) {
     return {
-      state: idle,
+      state: nextState,
       effect: {
         kind: 'commit_paint',
         tool: state.tool,
@@ -367,7 +395,7 @@ export function reduceTouchPointerEnd(
 
   if (state.phase === 'pending_inspect') {
     return {
-      state: idle,
+      state: nextState,
       effect: {
         kind: 'commit_inspect',
         tileX: input.tileX,
@@ -376,7 +404,7 @@ export function reduceTouchPointerEnd(
     };
   }
 
-  return { state: idle, effect: { kind: 'none' } };
+  return { state: nextState, effect: { kind: 'none' } };
 }
 
 export function shouldClearHoverOnPointerLeave(

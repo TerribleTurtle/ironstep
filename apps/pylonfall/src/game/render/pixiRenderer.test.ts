@@ -1,3 +1,4 @@
+import { TouchPointerSession } from '@terribleturtles/ironstep/runtime';
 import { Graphics, Sprite, Texture, TextureSource } from 'pixi.js';
 import { describe, expect, it } from 'vitest';
 import {
@@ -1339,5 +1340,26 @@ describe('Theme registry & throttled building canvas upload guard', () => {
     expect(g.bounds.isPositive).toBe(false);
 
     g.destroy();
+  });
+
+  it('recovers immediately from lostpointercapture without stranding zombie touch IDs', () => {
+    const session = new TouchPointerSession();
+    expect(session.onPointerDown(41, 200, 160, 'suppress_on_slop')).toEqual({ kind: 'none' });
+    expect(session.activeCount).toBe(1);
+
+    // Capture eviction cancels pointer 41 cleanly instead of leaving it active
+    expect(session.onLostPointerCapture(41)).toEqual({ kind: 'none' });
+    expect(session.activeCount).toBe(0);
+    expect(session.gestureState.phase).toBe('idle');
+
+    // Subsequent single-finger tap commits cleanly
+    expect(session.onPointerDown(42, 220, 180, 'suppress_on_slop')).toEqual({ kind: 'none' });
+    expect(session.onPointerEnd(42, 222, 181)).toEqual({
+      kind: 'tap_commit',
+      startX: 220,
+      startY: 180,
+      endX: 222,
+      endY: 181,
+    });
   });
 });
