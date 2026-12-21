@@ -1,10 +1,7 @@
-import type { Graphics } from 'pixi.js';
+import type { BitmapText, Graphics } from 'pixi.js';
 import { FX_STRIDE_I32, Q10_SCALE } from '@terribleturtles/ironstep/sim';
 import {
-  FX_KIND_BEAM,
-  FX_KIND_BOMB_BLAST,
   FX_KIND_BOSS_SLAM,
-  FX_KIND_BOSS_SPAWN,
   FX_KIND_BOSS_TELEGRAPH,
   FX_KIND_HIT,
   FX_KIND_REBOOT_EMP,
@@ -112,6 +109,15 @@ export class NullSwarmFxOverlay {
   private readonly fxSpawnMsPool = new Float64Array(FX_RENDER_CONFIG.maxActiveFx);
   private readonly fxDurationMsPool = new Float32Array(FX_RENDER_CONFIG.maxActiveFx);
 
+  /** Pre-allocated zero-GC floating damage number ring buffer (`48` slots). */
+  private readonly dmgXPool = new Float32Array(FX_RENDER_CONFIG.maxDamageNumbers);
+  private readonly dmgYPool = new Float32Array(FX_RENDER_CONFIG.maxDamageNumbers);
+  private readonly dmgValPool = new Int32Array(FX_RENDER_CONFIG.maxDamageNumbers);
+  private readonly dmgBigPool = new Uint8Array(FX_RENDER_CONFIG.maxDamageNumbers);
+  private readonly dmgSpawnMsPool = new Float64Array(FX_RENDER_CONFIG.maxDamageNumbers);
+  private dmgActiveCount = 0;
+  private dmgRingCursor = 0;
+
   private fxActiveCount = 0;
   private fxRingCursor = 0;
   private fxHasGeometry = false;
@@ -140,6 +146,10 @@ export class NullSwarmFxOverlay {
     return this.shakeTrauma;
   }
 
+  public getActiveDamageNumberCount(): number {
+    return this.dmgActiveCount;
+  }
+
   public computeShakeOffset(
     nowMs: number,
     prefersReducedMotion: boolean,
@@ -154,6 +164,8 @@ export class NullSwarmFxOverlay {
   public reset(fxGraphics?: Graphics | null, screenGraphics?: Graphics | null): void {
     this.fxActiveCount = 0;
     this.fxRingCursor = 0;
+    this.dmgActiveCount = 0;
+    this.dmgRingCursor = 0;
     this.lastFxTick = -1;
     this.activeBossTelegraph = null;
     this.shakeTrauma = 0;
@@ -203,6 +215,8 @@ export class NullSwarmFxOverlay {
     ) {
       this.fxActiveCount = 0;
       this.fxRingCursor = 0;
+      this.dmgActiveCount = 0;
+      this.dmgRingCursor = 0;
       this.shakeTrauma = 0;
       this.dangerVignetteUntilMs = 0;
       this.rebootScanlineStartMs = -1;
@@ -273,7 +287,24 @@ export class NullSwarmFxOverlay {
       this.fxSpawnMsPool[slot] = nowMs;
       this.fxDurationMsPool[slot] = theme.durationMs;
 
+      if (kind === FX_KIND_HIT && isLiveForwardStep && param > 0) {
+        const cap = FX_RENDER_CONFIG.maxDamageNumbers;
+        const dSlot =
+          this.dmgActiveCount < cap ? this.dmgActiveCount++ : this.dmgRingCursor;
+        if (this.dmgActiveCount >= cap) {
+          this.dmgRingCursor = (dSlot + 1) % cap;
+        }
+        // Deterministic slight horizontal jitter so overlapping hits remain readable
+        const jitterX = ((dSlot % 5) - 2) * 4;
+        this.dmgXPool[dSlot] = srcX + jitterX;
+        this.dmgYPool[dSlot] = srcY - 10;
+        this.dmgValPool[dSlot] = param;
+        this.dmgBigPool[dSlot] = rawDstX > 0 || param >= 60 ? 1 : 0;
+        this.dmgSpawnMsPool[dSlot] = nowMs;
+      }
+
       if (isLiveForwardStep) {
+        // Big-moment-only screen shake: runner damage, boss slams, and System Reboot
         if (kind === FX_KIND_RUNNER_HIT) {
           addedTrauma = Math.max(addedTrauma, JUICE_THEME.runnerHitTrauma);
           sawRunnerHit = true;
@@ -282,12 +313,6 @@ export class NullSwarmFxOverlay {
         } else if (kind === FX_KIND_REBOOT_EMP) {
           addedTrauma = Math.max(addedTrauma, JUICE_THEME.rebootEmpTrauma);
           sawRebootEmp = true;
-        } else if (kind === FX_KIND_BOMB_BLAST) {
-          addedTrauma = Math.max(addedTrauma, JUICE_THEME.bombBlastTrauma);
-        } else if (kind === FX_KIND_BEAM) {
-          addedTrauma = Math.max(addedTrauma, JUICE_THEME.beamTrauma);
-        } else if (kind === FX_KIND_BOSS_SPAWN) {
-          addedTrauma = Math.max(addedTrauma, JUICE_THEME.bossSpawnTrauma);
         }
       }
     }
@@ -305,6 +330,56 @@ export class NullSwarmFxOverlay {
     }
   }
 
+  /** Update pre-allocated `BitmapText` pool for floating VS-style damage numbers (`0` heap allocs). */
+  public syncDamageNumberTexts(
+    textPool: readonly BitmapText[],
+    nowMs: number,
+  ): void {
+    const durMs = FX_RENDER_CONFIG.damageNumberDurationMs;
+    const risePx = FX_RENDER_CONFIG.damageNumberRisePx;
+    let i = 0;
+    while (i < this.dmgActiveCount) {
+      const elapsed = nowMs - (this.dmgSpawnMsPool[i] ?? 0);
+      if (elapsed >= durMs || elapsed < 0) {
+        const last = this.dmgActiveCount - 1;
+        if (i !== last) {
+          this.dmgXPool[i] = this.dmgXPool[last] ?? 0;
+          this.dmgYPool[i] = this.dmgYPool[last] ?? 0;
+          this.dmgValPool[i] = this.dmgValPool[last] ?? 0;
+          this.dmgBigPool[i] = this.dmgBigPool[last] ?? 0;
+          this.dmgSpawnMsPool[i] = this.dmgSpawnMsPool[last] ?? 0;
+        }
+        this.dmgActiveCount = last;
+        continue;
+      }
+      const txt = textPool[i];
+      if (txt !== undefined) {
+        const t = elapsed / durMs;
+        const easeOut = 1 - (1 - t) * (1 - t);
+        const isBig = (this.dmgBigPool[i] ?? 0) !== 0;
+        const valStr = String(this.dmgValPool[i] ?? 0);
+        if (txt.text !== valStr) {
+          txt.text = valStr;
+        }
+        txt.x = this.dmgXPool[i] ?? 0;
+        txt.y = (this.dmgYPool[i] ?? 0) - risePx * easeOut;
+        const scale = isBig ? 1.15 - t * 0.15 : 0.88 - t * 0.1;
+        txt.scale.set(scale);
+        txt.tint = isBig ? 0xfde047 : 0xf8fafc;
+        txt.alpha = t > 0.65 ? Math.max(0, (1 - t) / 0.35) : 1;
+        txt.visible = true;
+      }
+      i++;
+    }
+
+    for (let k = this.dmgActiveCount; k < textPool.length; k++) {
+      const txt = textPool[k];
+      if (txt !== undefined && txt.visible) {
+        txt.visible = false;
+      }
+    }
+  }
+
   public renderFx(
     g: Graphics,
     nowMs: number,
@@ -312,10 +387,19 @@ export class NullSwarmFxOverlay {
     slowMarkerCount: number,
     telegraphMarkerCoords: Float32Array,
     telegraphMarkerCount: number,
+    hitFlashCoords?: Float32Array,
+    hitFlashCount = 0,
+    eliteCoords?: Float32Array,
+    eliteCount = 0,
+    projTrailCoords?: Float32Array,
+    projTrailCount = 0,
   ): void {
     const hasAny =
       slowMarkerCount > 0 ||
       telegraphMarkerCount > 0 ||
+      hitFlashCount > 0 ||
+      eliteCount > 0 ||
+      projTrailCount > 0 ||
       this.activeBossTelegraph !== null ||
       this.fxActiveCount > 0;
 
@@ -329,6 +413,51 @@ export class NullSwarmFxOverlay {
 
     g.clear();
     let drewAny = false;
+
+    // Directional projectile velocity streaks (bold & readable against dark metallic floors)
+    if (projTrailCoords !== undefined && projTrailCount > 0) {
+      for (let i = 0; i < projTrailCount; i++) {
+        const off = i * 5;
+        const x0 = projTrailCoords[off] ?? 0;
+        const y0 = projTrailCoords[off + 1] ?? 0;
+        const x1 = projTrailCoords[off + 2] ?? 0;
+        const y1 = projTrailCoords[off + 3] ?? 0;
+        const color = projTrailCoords[off + 4] ?? 0xfbbf24;
+        const vx = x1 - x0;
+        const vy = y1 - y0;
+        if (vx * vx + vy * vy < 0.25) continue;
+        g.moveTo(x1 - vx * 1.85, y1 - vy * 1.85)
+          .lineTo(x1, y1)
+          .stroke({ width: 3.5, color, alpha: 0.58 });
+      }
+      drewAny = true;
+    }
+
+    // Pulsing golden-amber aura around crate-bearing Elites & Mini-Boss
+    if (eliteCoords !== undefined && eliteCount > 0) {
+      const pulse = 1 + 0.09 * Math.sin(nowMs * 0.008);
+      for (let i = 0; i < eliteCount; i++) {
+        const off = i * 2;
+        const ex = eliteCoords[off] ?? 0;
+        const ey = eliteCoords[off + 1] ?? 0;
+        g.circle(ex, ey, 21 * pulse)
+          .fill({ color: 0xf59e0b, alpha: 0.14 })
+          .stroke({ width: 2.5, color: 0xfde047, alpha: 0.92 });
+      }
+      drewAny = true;
+    }
+
+    // Crisp white enemy hit-flash silhouettes (VS impact feedback)
+    if (hitFlashCoords !== undefined && hitFlashCount > 0) {
+      for (let i = 0; i < hitFlashCount; i++) {
+        const off = i * 3;
+        const hx = hitFlashCoords[off] ?? 0;
+        const hy = hitFlashCoords[off + 1] ?? 0;
+        const hr = hitFlashCoords[off + 2] ?? 10;
+        g.circle(hx, hy, hr).fill({ color: 0xffffff, alpha: 0.78 });
+      }
+      drewAny = true;
+    }
 
     if (slowMarkerCount > 0) {
       const r = FX_RENDER_CONFIG.slowHaloRadiusPx;

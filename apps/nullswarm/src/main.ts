@@ -8,6 +8,7 @@ import type {
   TabBroadcastChannel,
 } from './game/net/roomClient.ts';
 import { PixiNullSwarmRenderer } from './game/render/pixiRenderer.ts';
+import { BUILTIN_THEME_PACKS } from './game/render/theme.ts';
 import {
   ACTION_DASH,
   ACTION_DRAFT_MASK,
@@ -21,6 +22,8 @@ import {
   INPUT_UP,
   MATCH_STATUS_ACTIVE,
   SIM_TICK_HZ,
+  STAGE_LAYOUT_CORRIDOR_H,
+  STAGE_LAYOUT_LABELS,
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
 } from './game/sim/config.ts';
@@ -29,6 +32,7 @@ import type {
   NullSwarmConfig,
   NullSwarmHudTelemetry,
   NullSwarmWorldDelta,
+  StageLayoutId,
 } from './game/sim/config.ts';
 import { shouldAutoPauseForDraft } from './game/sim/draft.ts';
 import {
@@ -36,6 +40,15 @@ import {
   verifyNswmReplay,
 } from './game/sim/replay.ts';
 import { NullSwarmHud } from './ui/Hud.ts';
+import {
+  normalizeLastSeenCrateTick,
+  parseStageQueryParam,
+  shouldTriggerCrateReveal,
+} from './ui/hudHelpers.ts';
+import {
+  combineMoveMasks,
+  computeMouseSteerMoveMask,
+} from './ui/TouchControls.ts';
 
 interface NullSwarmAudioProbe {
   readonly getState: () => 'uninitialized' | 'suspended' | 'running' | 'closed';
@@ -50,6 +63,7 @@ declare global {
 }
 
 const ROOM_TOKEN_STORAGE_PREFIX = 'nullswarm.room.token.' as const;
+const MOUSE_STEER_STORAGE_KEY = 'nullswarm.input.mouseSteer' as const;
 
 function generateSeed(): number {
   if (
@@ -84,6 +98,33 @@ function parseQueryRoom(): string | null {
     return isValidRoomId(trimmed) ? trimmed : null;
   } catch {
     return null;
+  }
+}
+
+function parseQueryAutostart(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get('autostart') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function readStoredMouseSteer(): boolean {
+  try {
+    const raw = window.localStorage.getItem(MOUSE_STEER_STORAGE_KEY);
+    if (raw === '0') return false;
+    if (raw === '1') return true;
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+function writeStoredMouseSteer(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(MOUSE_STEER_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage access errors
   }
 }
 
@@ -164,9 +205,19 @@ export function mountApp(mountEl: HTMLElement): () => void {
   let latestHud: NullSwarmHudTelemetry | undefined;
   let latestRoomState: NullSwarmRoomState | null = null;
   let currentSeed = parseQuerySeed() ?? generateSeed();
+  let currentStageLayout: StageLayoutId =
+    parseStageQueryParam(window.location.search) ?? STAGE_LAYOUT_CORRIDOR_H;
+  let mouseSteerEnabled = readStoredMouseSteer();
+  let themeIndex = 0;
+
   let paused = false;
-  let autoPausedForDraft = false;
-  let autoPausedForScorecard = false;
+  let lastSeenCrateTick = -1;
+
+  let keyMoveMask = 0;
+  let touchMoveMask = 0;
+  let mouseMoveMask = 0;
+  let activeMousePointerId: number | null = null;
+
   let localSeq = 1;
   let rafId = 0;
   let disposed = false;
@@ -183,24 +234,77 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
   let roomClient: NullSwarmRoomClient | null = null;
 
+  function isCoopActive(): boolean {
+    return roomClient !== null && roomClient.isActiveOrConnecting();
+  }
+
   function getLocalSlot(): number {
     return latestRoomState !== null && latestRoomState.phase === 'connected'
       ? latestRoomState.slot
       : 1;
   }
 
+  function syncHeldMoveMask(): void {
+    const combined = combineMoveMasks(keyMoveMask, touchMoveMask, mouseMoveMask);
+    inputTracker.setHeld(combined);
+    flushInputDelta();
+  }
+
+  function releaseMouseSteer(): void {
+    if (activeMousePointerId !== null) {
+      try {
+        hud.stageEl.releasePointerCapture(activeMousePointerId);
+      } catch {
+        // Ignore if capture already released or synthetic event
+      }
+      activeMousePointerId = null;
+    }
+    hud.stageEl.removeAttribute('data-mouse-steering');
+    if (mouseMoveMask !== 0) {
+      mouseMoveMask = 0;
+      syncHeldMoveMask();
+    }
+  }
+
+  function clearAllMoveInputs(): void {
+    keyMoveMask = 0;
+    touchMoveMask = 0;
+    releaseMouseSteer();
+    hud.touchControls.reset();
+    inputTracker.setHeld(0);
+    flushInputDelta();
+  }
+
+  function syncSoloPauseState(): void {
+    if (isCoopActive()) {
+      hud.update(latestHud, paused, getLocalSlot(), latestRoomState, currentSeed);
+      return;
+    }
+    // First allow hud.update to surface any queued solo draft now that a higher modal closed
+    hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
+    const shouldPause = hud.isAnyModalOpen();
+    if (paused !== shouldPause) {
+      paused = shouldPause;
+      host.setPaused(shouldPause);
+      hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
+    }
+  }
+
   function submitDraftPick(choice: 1 | 2 | 3): void {
+    if (latestHud === undefined) return;
+    const localSlot = getLocalSlot();
+    const localRunner =
+      latestHud.runners.find((r) => r.slot === localSlot) ?? latestHud.runners[0];
+    if (localRunner === undefined || localRunner.pendingDrafts <= 0) {
+      return;
+    }
     sound.unlock();
     sound.play('draft_pick');
     inputTracker.setEdgeField(ACTION_DRAFT_MASK, choice << ACTION_DRAFT_SHIFT);
     flushInputDelta();
-    if (
-      autoPausedForDraft &&
-      (roomClient === null || !roomClient.isActiveOrConnecting())
-    ) {
-      autoPausedForDraft = false;
-      paused = false;
-      host.setPaused(false);
+    if (!isCoopActive()) {
+      hud.closeSoloDraftForPick(latestHud.tick);
+      syncSoloPauseState();
     }
   }
 
@@ -216,7 +320,13 @@ export function mountApp(mountEl: HTMLElement): () => void {
           return;
         }
         const exported = await host.exportState({ includeCommands: true });
-        const bytes = exportNswmReplayFromState(exported);
+        const executedCommands = (exported.commands ?? []).filter(
+          (cmd) => cmd.tick <= exported.tick,
+        );
+        const bytes = exportNswmReplayFromState({
+          ...exported,
+          commands: executedCommands,
+        });
         downloadNswm(`nullswarm-solo-t${exported.tick}.nswm`, bytes);
         const msg = `Exported solo .nswm (${bytes.byteLength} B · t=${exported.tick})`;
         hud.setStatusMessage(msg);
@@ -251,6 +361,25 @@ export function mountApp(mountEl: HTMLElement): () => void {
   }
 
   const hud = new NullSwarmHud(mountEl, {
+    onDeployStage: (stageLayout, seed) => {
+      sound.unlock();
+      roomClient?.disconnect();
+      latestRoomState = null;
+      currentStageLayout = stageLayout;
+      startSoloSession(seed, stageLayout, false);
+    },
+    onStagePickerCancel: () => {
+      syncSoloPauseState();
+    },
+    onPauseMenuOpenChange: (open) => {
+      if (open) {
+        clearAllMoveInputs();
+      }
+      syncSoloPauseState();
+    },
+    onCrateDialogClose: () => {
+      syncSoloPauseState();
+    },
     onReboot: () => {
       sound.unlock();
       inputTracker.triggerEdge(ACTION_SYSTEM_REBOOT);
@@ -263,21 +392,19 @@ export function mountApp(mountEl: HTMLElement): () => void {
     },
     onTouchMoveMask: (moveMask) => {
       sound.unlock();
-      inputTracker.setHeld(moveMask);
-      flushInputDelta();
+      touchMoveMask = moveMask & INPUT_MOVE_MASK;
+      syncHeldMoveMask();
     },
     onTogglePause: () => {
       sound.unlock();
-      if (roomClient !== null && roomClient.isActiveOrConnecting()) {
-        if (roomClient.isConnected()) {
+      if (isCoopActive()) {
+        if (roomClient !== null && roomClient.isConnected()) {
           roomClient.sendPause(!paused);
         }
+      } else if (hud.isPauseMenuOpen()) {
+        hud.closePauseMenu();
       } else {
-        autoPausedForDraft = false;
-        autoPausedForScorecard = false;
-        paused = !paused;
-        host.setPaused(paused);
-        hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
+        hud.openPauseMenu(false);
       }
     },
     onToggleMute: () => {
@@ -290,45 +417,52 @@ export function mountApp(mountEl: HTMLElement): () => void {
       const nextShake = renderer.toggleShake();
       hud.setShakePressed(nextShake);
     },
+    onToggleMouseSteer: () => {
+      sound.unlock();
+      mouseSteerEnabled = !mouseSteerEnabled;
+      writeStoredMouseSteer(mouseSteerEnabled);
+      if (!mouseSteerEnabled) {
+        releaseMouseSteer();
+      }
+      hud.setMouseSteerPressed(mouseSteerEnabled);
+    },
+    onCycleTheme: () => {
+      sound.unlock();
+      themeIndex = (themeIndex + 1) % BUILTIN_THEME_PACKS.length;
+      const nextPack = BUILTIN_THEME_PACKS[themeIndex] ?? BUILTIN_THEME_PACKS[0];
+      if (nextPack !== undefined) {
+        renderer.setThemePack(nextPack);
+        hud.setThemeName(nextPack.name);
+        hud.setStatusMessage(`Theme: ${nextPack.name}`);
+      }
+    },
     onOpenScorecard: () => {
       sound.unlock();
       if (latestHud === undefined) return;
-      const isCoopActive = roomClient !== null && roomClient.isActiveOrConnecting();
-      if (!isCoopActive && !paused && latestHud.matchStatus === MATCH_STATUS_ACTIVE) {
-        autoPausedForScorecard = true;
-        paused = true;
-        host.setPaused(true);
-        hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
-      }
+      const coop = isCoopActive();
+      clearAllMoveInputs();
       hud.scorecardDialog.openManual({
         hud: latestHud,
         localSlot: getLocalSlot(),
         seed: currentSeed,
-        isCoop: isCoopActive,
+        isCoop: coop,
       });
+      syncSoloPauseState();
     },
     onResumeFromScorecard: () => {
-      if (
-        autoPausedForScorecard &&
-        (roomClient === null || !roomClient.isActiveOrConnecting())
-      ) {
-        autoPausedForScorecard = false;
-        paused = false;
-        host.setPaused(false);
-        hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
-      }
+      syncSoloPauseState();
     },
     onRetrySameSeed: () => {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
-      startSoloSession(currentSeed);
+      startSoloSession(currentSeed, currentStageLayout, false);
     },
     onRestartSolo: () => {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
-      startSoloSession(generateSeed());
+      startSoloSession(generateSeed(), currentStageLayout, false);
     },
     onExportReplay: () => {
       sound.unlock();
@@ -339,14 +473,16 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       if (!isValidRoomId(roomId)) {
         hud.setStatusMessage('Invalid room ID (use 3-32 letters, numbers, - or _)');
+        syncSoloPauseState();
         return;
       }
       if (roomClient === null) return;
-      autoPausedForDraft = false;
-      autoPausedForScorecard = false;
+      lastSeenCrateTick = -1;
+      clearAllMoveInputs();
       inputTracker.reset(0);
-      hud.touchControls.reset();
       hud.scorecardDialog.reset();
+      hud.resetCrateBanner();
+      hud.resetDraftSuppression();
       renderer.resetVisualEffects();
       sound.resetSession();
       hud.setStatusMessage(`Joining room ${roomId}...`);
@@ -363,12 +499,13 @@ export function mountApp(mountEl: HTMLElement): () => void {
           hud.setStatusMessage(
             `Room error: ${err instanceof Error ? err.message : String(err)}`,
           );
+          syncSoloPauseState();
         });
     },
     onLeaveRoom: () => {
       roomClient?.disconnect();
       latestRoomState = null;
-      startSoloSession(generateSeed());
+      startSoloSession(generateSeed(), currentStageLayout, false);
       hud.setStatusMessage('Returned to 1P solo');
     },
     onRewindSafeSpot: (tick) => {
@@ -385,6 +522,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
   const renderer = new PixiNullSwarmRenderer(hud.stageEl);
   hud.setAudioMutePressed(sound.isMuted());
   hud.setShakePressed(renderer.isShakeEnabled());
+  hud.setMouseSteerPressed(mouseSteerEnabled);
+  hud.setThemeName(renderer.getThemePack().name);
 
   const queryRoom = parseQueryRoom();
   if (queryRoom !== null) {
@@ -406,8 +545,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
     tickHz: SIM_TICK_HZ,
     onFrame: (frame, telemetry) => {
       latestHud = frame.meta.hud;
-      paused = telemetry.paused;
-      const isCoopActive = roomClient !== null && roomClient.isActiveOrConnecting();
+      const coop = isCoopActive();
+      paused = coop ? telemetry.paused : telemetry.paused || hud.isAnyModalOpen();
       const localSlot = getLocalSlot();
 
       sound.processSimFrame(
@@ -416,26 +555,58 @@ export function mountApp(mountEl: HTMLElement): () => void {
         latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE,
       );
 
-      // 1P solo: classic instant local pause on pending draft; 2-4P co-op: 0 combat freezes
       if (latestHud !== undefined) {
-        const localRunner =
-          latestHud.runners.find((r) => r.slot === localSlot) ??
-          latestHud.runners[0];
-        const wantsDraftPause = shouldAutoPauseForDraft(
-          latestHud.runners.length,
-          isCoopActive,
-          localRunner?.pendingDrafts ?? 0,
+        // Clamp crate reveal watermark after System Reboot rewinds so past crates never re-pop
+        lastSeenCrateTick = normalizeLastSeenCrateTick(
+          lastSeenCrateTick,
+          latestHud.tick,
+          latestHud.lastCrateReveal,
         );
-        if (wantsDraftPause && !paused && !hud.scorecardDialog.isOpen()) {
-          autoPausedForDraft = true;
-          paused = true;
-          host.setPaused(true);
+
+        if (
+          latestHud.matchStatus === MATCH_STATUS_ACTIVE &&
+          shouldTriggerCrateReveal(
+            latestHud.lastCrateReveal,
+            localSlot,
+            lastSeenCrateTick,
+          ) &&
+          latestHud.lastCrateReveal !== null
+        ) {
+          lastSeenCrateTick = latestHud.lastCrateReveal.tick;
+          if (!coop && latestHud.runners.length === 1) {
+            clearAllMoveInputs();
+            hud.openCrateReveal(latestHud.lastCrateReveal, false);
+            paused = true;
+            host.setPaused(true);
+          } else {
+            hud.openCrateReveal(latestHud.lastCrateReveal, true);
+          }
         }
       }
 
       hud.update(latestHud, paused, localSlot, latestRoomState, currentSeed);
 
-      if (isCoopActive && roomClient !== null) {
+      // 1P solo: pause immediately whenever a modal (such as Level-Up Draft or Scorecard) opens
+      if (latestHud !== undefined && !coop) {
+        const localRunner =
+          latestHud.runners.find((r) => r.slot === localSlot) ??
+          latestHud.runners[0];
+        const wantsDraftPause =
+          hud.isSoloDraftOpen() &&
+          shouldAutoPauseForDraft(
+            latestHud.runners.length,
+            coop,
+            localRunner?.pendingDrafts ?? 0,
+          );
+        if ((wantsDraftPause || hud.isAnyModalOpen()) && !paused) {
+          clearAllMoveInputs();
+          paused = true;
+          host.setPaused(true);
+          hud.update(latestHud, paused, localSlot, latestRoomState, currentSeed);
+        }
+      }
+
+      if (coop && roomClient !== null) {
         roomClient.notifySimFrame(
           telemetry.sessionId,
           frame.meta.tick,
@@ -446,7 +617,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
       }
     },
     onStatus: (telemetry) => {
-      paused = telemetry.paused;
+      paused = isCoopActive() ? telemetry.paused : hud.isAnyModalOpen();
+      hud.update(latestHud, paused, getLocalSlot(), latestRoomState, currentSeed);
     },
     onError: (msg) => {
       hud.setStatusMessage(`Sim error: ${msg}`);
@@ -464,8 +636,6 @@ export function mountApp(mountEl: HTMLElement): () => void {
     onStateChange: (state) => {
       latestRoomState = state;
       if (state.phase === 'connected') {
-        autoPausedForDraft = false;
-        autoPausedForScorecard = false;
         renderer.setFocusSlot(state.slot);
       }
       hud.update(
@@ -484,8 +654,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
   function flushInputDelta(): void {
     const byte = inputTracker.flush();
     if (byte === null) return;
-    if (roomClient !== null && roomClient.isActiveOrConnecting()) {
-      if (roomClient.isConnected()) {
+    if (isCoopActive()) {
+      if (roomClient !== null && roomClient.isConnected()) {
         roomClient.sendInputByte(byte);
       }
       return;
@@ -495,38 +665,100 @@ export function mountApp(mountEl: HTMLElement): () => void {
     host.enqueue(createInputDeltaCmd(nextTick, localSeq++, 1, byte));
   }
 
-  function startSoloSession(seed: number): void {
+  function startSoloSession(
+    seed: number,
+    stageLayout: StageLayoutId,
+    startPaused: boolean,
+  ): void {
     currentSeed = seed >>> 0;
-    const cfg = createDefaultNullSwarmConfig({ playerCount: 1 });
+    currentStageLayout = stageLayout;
+    const cfg = createDefaultNullSwarmConfig({
+      playerCount: 1,
+      stageLayout,
+    });
+    keyMoveMask = 0;
+    touchMoveMask = 0;
+    mouseMoveMask = 0;
+    activeMousePointerId = null;
+    hud.stageEl.removeAttribute('data-mouse-steering');
     inputTracker.reset(0);
     hud.touchControls.reset();
     hud.scorecardDialog.reset();
+    hud.resetCrateBanner();
+    hud.resetDraftSuppression();
     renderer.resetVisualEffects();
     sound.resetSession();
     localSeq = 1;
-    paused = false;
-    autoPausedForDraft = false;
-    autoPausedForScorecard = false;
+    lastSeenCrateTick = -1;
+    paused = startPaused;
     renderer.setFocusSlot(1);
-    host.init(currentSeed, cfg, { clockMode: 'local', paused: false });
-    hud.setStatusMessage(`Solo run active (Seed ${currentSeed} · 30 Hz)`);
+    host.init(currentSeed, cfg, { clockMode: 'local', paused: startPaused });
+    if (!startPaused) {
+      const stageName = STAGE_LAYOUT_LABELS[stageLayout];
+      hud.setStatusMessage(
+        `${stageName} deployed (Seed ${currentSeed} · 30 Hz)`,
+      );
+    }
   }
 
   const onFirstPointerUnlock = (): void => {
     sound.unlock();
   };
 
-  const onVisibilityChange = (): void => {
+  // Hold-mouse-to-move steering on the full-bleed arena stage
+  const onStagePointerDown = (evt: PointerEvent): void => {
     if (
-      document.visibilityState === 'hidden' &&
-      (roomClient === null || !roomClient.isActiveOrConnecting()) &&
-      !paused
+      !mouseSteerEnabled ||
+      evt.pointerType !== 'mouse' ||
+      evt.button !== 0 ||
+      hud.isAnyModalOpen()
     ) {
-      inputTracker.setHeld(0);
-      hud.touchControls.reset();
-      paused = true;
-      host.setPaused(true);
-      hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
+      return;
+    }
+    sound.unlock();
+    activeMousePointerId = evt.pointerId;
+    hud.stageEl.setAttribute('data-mouse-steering', 'true');
+    try {
+      hud.stageEl.setPointerCapture(evt.pointerId);
+    } catch {
+      // Synthetic CDP pointer events may not support capture
+    }
+    mouseMoveMask = computeMouseSteerMoveMask(
+      evt.clientX,
+      evt.clientY,
+      hud.stageEl.getBoundingClientRect(),
+    );
+    syncHeldMoveMask();
+  };
+
+  const onStagePointerMove = (evt: PointerEvent): void => {
+    if (activeMousePointerId !== evt.pointerId) return;
+    if (hud.isAnyModalOpen() || (evt.buttons & 1) === 0) {
+      releaseMouseSteer();
+      return;
+    }
+    const nextMask = computeMouseSteerMoveMask(
+      evt.clientX,
+      evt.clientY,
+      hud.stageEl.getBoundingClientRect(),
+    );
+    if (nextMask !== mouseMoveMask) {
+      mouseMoveMask = nextMask;
+      syncHeldMoveMask();
+    }
+  };
+
+  const onStagePointerUp = (evt: PointerEvent): void => {
+    if (activeMousePointerId !== evt.pointerId) return;
+    releaseMouseSteer();
+  };
+
+  const onVisibilityChange = (): void => {
+    if (document.visibilityState === 'hidden') {
+      clearAllMoveInputs();
+      if (!isCoopActive() && !hud.isAnyModalOpen()) {
+        hud.openPauseMenu(false);
+      }
     }
   };
 
@@ -534,11 +766,16 @@ export function mountApp(mountEl: HTMLElement): () => void {
     sound.unlock();
 
     if (evt.code === 'Escape') {
-      if (hud.closeCoopPanelIfOpen()) {
-        evt.stopImmediatePropagation();
+      if (hud.isAnyModalOpen()) {
+        // Let native <dialog> handle Escape dismissal
+        return;
       }
+      evt.preventDefault();
+      evt.stopImmediatePropagation();
+      hud.openPauseMenu(false);
       return;
     }
+
     if (isEditableElement(evt.target)) {
       return;
     }
@@ -550,7 +787,12 @@ export function mountApp(mountEl: HTMLElement): () => void {
       return;
     }
 
-    if (hud.scorecardDialog.isOpen()) {
+    if (
+      hud.scorecardDialog.isOpen() ||
+      hud.isStagePickerOpen() ||
+      hud.isPauseMenuOpen() ||
+      hud.isCrateRevealOpen()
+    ) {
       return;
     }
 
@@ -572,8 +814,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
     const moveBit = mapKeyToMoveBit(evt.code);
     if (moveBit !== 0) {
       evt.preventDefault();
-      inputTracker.setHeldBit(moveBit, true);
-      flushInputDelta();
+      keyMoveMask |= moveBit;
+      syncHeldMoveMask();
       return;
     }
 
@@ -595,16 +837,12 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
     if (evt.code === 'Space') {
       evt.preventDefault();
-      if (roomClient !== null && roomClient.isActiveOrConnecting()) {
-        if (roomClient.isConnected()) {
+      if (isCoopActive()) {
+        if (roomClient !== null && roomClient.isConnected()) {
           roomClient.sendPause(!paused);
         }
       } else {
-        autoPausedForDraft = false;
-        autoPausedForScorecard = false;
-        paused = !paused;
-        host.setPaused(paused);
-        hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
+        hud.openPauseMenu(false);
       }
     }
   };
@@ -612,24 +850,32 @@ export function mountApp(mountEl: HTMLElement): () => void {
   const onKeyUp = (evt: KeyboardEvent): void => {
     const moveBit = mapKeyToMoveBit(evt.code);
     if (moveBit !== 0) {
-      inputTracker.setHeldBit(moveBit, false);
-      flushInputDelta();
+      keyMoveMask &= ~moveBit;
+      syncHeldMoveMask();
     }
   };
 
   const onWindowBlur = (): void => {
-    inputTracker.setHeld(0);
-    hud.touchControls.reset();
-    flushInputDelta();
+    clearAllMoveInputs();
   };
 
   window.addEventListener('pointerdown', onFirstPointerUnlock, { passive: true });
+  hud.stageEl.addEventListener('pointerdown', onStagePointerDown);
+  hud.stageEl.addEventListener('pointermove', onStagePointerMove);
+  hud.stageEl.addEventListener('pointerup', onStagePointerUp);
+  hud.stageEl.addEventListener('pointercancel', onStagePointerUp);
+  hud.stageEl.addEventListener('lostpointercapture', onStagePointerUp);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('blur', onWindowBlur);
   document.addEventListener('visibilitychange', onVisibilityChange);
 
-  startSoloSession(currentSeed);
+  // Boot into paused Stage Picker preview unless `?autostart=1`
+  const autostart = parseQueryAutostart();
+  startSoloSession(currentSeed, currentStageLayout, !autostart);
+  if (!autostart) {
+    hud.openStagePicker(currentStageLayout, currentSeed, true);
+  }
 
   const renderLoop = (nowMs: number): void => {
     if (disposed) return;
@@ -646,11 +892,17 @@ export function mountApp(mountEl: HTMLElement): () => void {
     disposed = true;
     window.cancelAnimationFrame(rafId);
     window.removeEventListener('pointerdown', onFirstPointerUnlock);
+    hud.stageEl.removeEventListener('pointerdown', onStagePointerDown);
+    hud.stageEl.removeEventListener('pointermove', onStagePointerMove);
+    hud.stageEl.removeEventListener('pointerup', onStagePointerUp);
+    hud.stageEl.removeEventListener('pointercancel', onStagePointerUp);
+    hud.stageEl.removeEventListener('lostpointercapture', onStagePointerUp);
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
     window.removeEventListener('blur', onWindowBlur);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     delete window.__nsAudioProbe;
+    hud.dispose();
     sound.dispose();
     roomClient?.dispose();
     host.dispose();

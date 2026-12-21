@@ -1,24 +1,48 @@
 import type { NullSwarmRoomState } from '../game/net/roomClient.ts';
 import {
+  MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
+  PASSIVE_COUNT,
+  PASSIVE_METADATA,
   SIM_TICK_HZ,
+  STAGE_LAYOUT_CORRIDOR_H,
+  STAGE_LAYOUT_LABELS,
+  WEAPON_COUNT,
   WEAPON_METADATA,
 } from '../game/sim/config.ts';
 import type {
+  NullSwarmCrateRevealHud,
   NullSwarmDraftOfferHud,
   NullSwarmHudTelemetry,
+  StageLayoutId,
 } from '../game/sim/config.ts';
+import {
+  STAGE_PICKER_OPTIONS,
+  bindDialogLightDismissFallback,
+  createGearIconSvg,
+  createPassiveIconSvg,
+  createStagePreviewSvg,
+  createWeaponIconSvg,
+  formatArsenalSummary,
+  getDraftEvolutionHint,
+} from './hudHelpers.ts';
 import { MatchScorecardDialog } from './MatchScorecardDialog.ts';
 import { TouchControls } from './TouchControls.ts';
 
 export interface NullSwarmHudCallbacks {
+  readonly onDeployStage: (stageLayout: StageLayoutId, seed: number) => void;
+  readonly onStagePickerCancel: () => void;
+  readonly onPauseMenuOpenChange: (open: boolean) => void;
+  readonly onCrateDialogClose: () => void;
   readonly onReboot: () => void;
   readonly onDash: () => void;
   readonly onTouchMoveMask: (moveMask: number) => void;
   readonly onTogglePause: () => void;
   readonly onToggleMute: () => void;
   readonly onToggleShake: () => void;
+  readonly onToggleMouseSteer: () => void;
+  readonly onCycleTheme: () => void;
   readonly onOpenScorecard: () => void;
   readonly onResumeFromScorecard: () => void;
   readonly onRetrySameSeed: () => void;
@@ -71,6 +95,8 @@ function createDraftCardButtons(
 function renderDraftCards(
   buttons: readonly HTMLButtonElement[],
   offers: readonly NullSwarmDraftOfferHud[],
+  weaponLevels: readonly number[],
+  passiveLevels: readonly number[],
 ): void {
   for (let i = 0; i < buttons.length; i++) {
     const btn = buttons[i];
@@ -89,16 +115,44 @@ function renderDraftCards(
         : `Lv${offer.currentLevel} -> Lv${offer.nextLevel}`;
     btn.replaceChildren();
 
+    const row = document.createElement('span');
+    row.className = 'ns-draft-card-top';
+
+    const iconWrap = document.createElement('span');
+    iconWrap.className = offer.isWeapon
+      ? 'ns-draft-card-icon ns-draft-card-icon-weapon'
+      : 'ns-draft-card-icon ns-draft-card-icon-passive';
+    iconWrap.appendChild(
+      offer.isWeapon
+        ? createWeaponIconSvg(offer.cardId)
+        : createPassiveIconSvg(offer.cardId - WEAPON_COUNT),
+    );
+
     const header = document.createElement('span');
     header.className = 'ns-draft-card-head';
     header.textContent = `[${offer.choiceIndex}] ${offer.name} · ${badge} (${lvlText})`;
+
+    row.append(iconWrap, header);
 
     const desc = document.createElement('span');
     desc.className = 'ns-draft-card-desc';
     desc.textContent = offer.summary;
 
-    btn.append(header, desc);
+    btn.append(row, desc);
+
+    const evoHint = getDraftEvolutionHint(offer, weaponLevels, passiveLevels);
+    if (evoHint !== null) {
+      const hint = document.createElement('span');
+      hint.className = 'ns-draft-card-synergy';
+      hint.textContent = evoHint;
+      btn.appendChild(hint);
+    }
   }
+}
+
+interface ArsenalSlotEls {
+  readonly slot: HTMLDivElement;
+  readonly badge: HTMLSpanElement;
 }
 
 export class NullSwarmHud {
@@ -107,43 +161,83 @@ export class NullSwarmHud {
   public readonly scorecardDialog: MatchScorecardDialog;
   public readonly touchControls: TouchControls;
 
+  private readonly callbacks: NullSwarmHudCallbacks;
   private readonly topbarEl: HTMLElement;
   private readonly portraitNudgeEl: HTMLDivElement;
-  private readonly coopDetailsEl: HTMLDetailsElement;
-  private readonly roomInputEl: HTMLInputElement;
+  private readonly xpProgressEl: HTMLProgressElement;
   private readonly clockEl: HTMLSpanElement;
-  private readonly surgeEl: HTMLSpanElement;
-  private readonly hpEl: HTMLSpanElement;
+  private readonly subMetaEl: HTMLSpanElement;
   private readonly killsEl: HTMLSpanElement;
   private readonly levelEl: HTMLSpanElement;
-  private readonly xpProgressEl: HTMLProgressElement;
-  private readonly arsenalEl: HTMLSpanElement;
+  private readonly arsenalGridEl: HTMLDivElement;
+  private readonly weaponSlots: readonly ArsenalSlotEls[];
+  private readonly passiveSlots: readonly ArsenalSlotEls[];
   private readonly rebootBtn: HTMLButtonElement;
-  private readonly pauseBtn: HTMLButtonElement;
-  private readonly muteBtn: HTMLButtonElement;
-  private readonly shakeBtn: HTMLButtonElement;
-  private readonly statusLiveEl: HTMLSpanElement;
-  private readonly roomInfoEl: HTMLSpanElement;
-  private readonly safeSpotBtn: HTMLButtonElement;
+
   private readonly bossBarEl: HTMLDivElement;
   private readonly bossLabelEl: HTMLSpanElement;
   private readonly bossProgressEl: HTMLProgressElement;
-  private readonly soloDraftDialogEl: HTMLDialogElement;
-  private readonly soloDraftTitleEl: HTMLHeadingElement;
-  private readonly soloDraftButtons: readonly HTMLButtonElement[];
+  private readonly crateBannerEl: HTMLDivElement;
+  private readonly toastEl: HTMLDivElement;
+  private readonly statusLiveEl: HTMLSpanElement;
+
   private readonly coopDraftStripEl: HTMLElement;
   private readonly coopDraftHeaderEl: HTMLSpanElement;
   private readonly coopDraftButtons: readonly HTMLButtonElement[];
 
+  // Native <dialog> overlays (Modern Web Guidance top-layer modals)
+  private readonly stagePickerDialogEl: HTMLDialogElement;
+  private readonly stageRadioButtons: readonly {
+    readonly id: StageLayoutId;
+    readonly btn: HTMLButtonElement;
+  }[];
+  private readonly stageSeedInputEl: HTMLInputElement;
+  private readonly stageDeployBtn: HTMLButtonElement;
+  private readonly stageCancelBtn: HTMLButtonElement;
+
+  private readonly pauseDialogEl: HTMLDialogElement;
+  private readonly pauseResumeBtn: HTMLButtonElement;
+  private readonly pauseSquadBtn: HTMLButtonElement;
+  private readonly pauseRebootBtn: HTMLButtonElement;
+  private readonly muteBtn: HTMLButtonElement;
+  private readonly shakeBtn: HTMLButtonElement;
+  private readonly mouseSteerBtn: HTMLButtonElement;
+  private readonly themeBtn: HTMLButtonElement;
+  private readonly coopDetailsEl: HTMLDetailsElement;
+  private readonly roomInputEl: HTMLInputElement;
+  private readonly roomInfoEl: HTMLSpanElement;
+  private readonly safeSpotBtn: HTMLButtonElement;
+
+  private readonly crateDialogEl: HTMLDialogElement;
+  private readonly crateBadgeEl: HTMLSpanElement;
+  private readonly crateIconWrapEl: HTMLDivElement;
+  private readonly crateTitleEl: HTMLHeadingElement;
+  private readonly crateRecipeEl: HTMLParagraphElement;
+  private readonly crateDetailEl: HTMLParagraphElement;
+  private readonly crateContinueBtn: HTMLButtonElement;
+
+  private readonly soloDraftDialogEl: HTMLDialogElement;
+  private readonly soloDraftTitleEl: HTMLHeadingElement;
+  private readonly soloDraftButtons: readonly HTMLButtonElement[];
+
   private latestSafeSpotTick: number | null = null;
   private lastDraftSignature = '';
+  private suppressedDraftTick = -1;
   private lastPauseLabel = '';
-  private lastRebootLabel = '';
+  private lastRebootCount = -1;
+  private lastRebootVictory = false;
+  private selectedStageLayout: StageLayoutId = STAGE_LAYOUT_CORRIDOR_H;
+  private stagePickerBootMode = true;
+  private lastSeed = 1337;
+  private toastTimerId: number | null = null;
+  private crateBannerTimerId: number | null = null;
 
   public constructor(
     mountEl: HTMLElement,
     callbacks: NullSwarmHudCallbacks,
   ) {
+    this.callbacks = callbacks;
+
     const shell = document.createElement('div');
     shell.className = 'ns-shell';
 
@@ -153,6 +247,22 @@ export class NullSwarmHud {
 
     const hud = document.createElement('div');
     hud.className = 'ns-hud';
+
+    // Edge-to-edge top XP bar (flush to top viewport edge)
+    const xpEdgeWrap = document.createElement('div');
+    xpEdgeWrap.className = 'ns-xp-edge-wrap';
+    const xpLabel = document.createElement('label');
+    xpLabel.className = 'ns-sr-only';
+    xpLabel.htmlFor = 'ns-xp-progress';
+    xpLabel.textContent = 'Team XP';
+    const xpProgress = document.createElement('progress');
+    xpProgress.id = 'ns-xp-progress';
+    xpProgress.className = 'ns-xp-edge-bar';
+    xpProgress.max = 50;
+    xpProgress.value = 0;
+    xpEdgeWrap.append(xpLabel, xpProgress);
+    hud.appendChild(xpEdgeWrap);
+    this.xpProgressEl = xpProgress;
 
     // Portrait orientation nudge (mobile portrait only; dismissible)
     const portraitNudge = document.createElement('div');
@@ -172,120 +282,137 @@ export class NullSwarmHud {
     hud.appendChild(portraitNudge);
     this.portraitNudgeEl = portraitNudge;
 
-    // Semantic header topbar
+    // Full-bleed Survivor Top HUD (top-left loadout grid · centered clock · top-right kills/level + gear)
     const topbar = document.createElement('header');
     topbar.className = 'ns-topbar';
     topbar.setAttribute('data-match-state', 'live');
 
-    const title = document.createElement('h1');
-    title.className = 'ns-brand';
-    title.setAttribute('translate', 'no');
-    title.textContent = 'Null Swarm';
-    topbar.appendChild(title);
+    const brandHeading = document.createElement('h1');
+    brandHeading.className = 'ns-brand ns-sr-only';
+    brandHeading.setAttribute('translate', 'no');
+    brandHeading.textContent = 'Null Swarm';
+    topbar.appendChild(brandHeading);
 
-    const stats = document.createElement('div');
-    stats.className = 'ns-stats';
+    // Top-left: Compact weapon & passive icon tray
+    const hudLeft = document.createElement('div');
+    hudLeft.className = 'ns-hud-left';
+    const arsenalGrid = document.createElement('div');
+    arsenalGrid.className = 'ns-arsenal-grid';
+    arsenalGrid.setAttribute('aria-label', 'Equipped weapons and passive mods');
+    arsenalGrid.setAttribute('data-arsenal', 'PULSE 1');
 
-    const makeStat = (
-      label: string,
-      initial: string,
-      extraClass = '',
-    ): HTMLSpanElement => {
-      const wrap = document.createElement('span');
-      wrap.className = extraClass ? `ns-stat ${extraClass}` : 'ns-stat';
-      const lbl = document.createElement('span');
-      lbl.className = 'ns-stat-label';
-      lbl.textContent = label;
-      const val = document.createElement('span');
-      val.className = 'ns-stat-value';
-      val.textContent = initial;
-      wrap.append(lbl, val);
-      stats.appendChild(wrap);
-      return val;
-    };
+    const weaponsRow = document.createElement('div');
+    weaponsRow.className = 'ns-arsenal-row ns-arsenal-weapons';
+    const weaponSlots: ArsenalSlotEls[] = [];
+    for (let w = 0; w < WEAPON_COUNT; w++) {
+      const meta = WEAPON_METADATA[w];
+      const slot = document.createElement('div');
+      slot.className = 'ns-arsenal-slot ns-arsenal-slot-weapon';
+      slot.setAttribute('data-owned', w === 0 ? 'true' : 'false');
+      slot.setAttribute('data-evolved', 'false');
+      slot.title = meta !== undefined ? `${meta.name} — ${meta.summary}` : '';
+      slot.appendChild(createWeaponIconSvg(w, 'ns-slot-svg'));
+      const badge = document.createElement('span');
+      badge.className = 'ns-slot-lvl';
+      badge.textContent = w === 0 ? '1' : '';
+      slot.appendChild(badge);
+      weaponsRow.appendChild(slot);
+      weaponSlots.push({ slot, badge });
+    }
 
-    this.clockEl = makeStat('TIME', '00:00');
-    this.surgeEl = makeStat('SURGE', '0');
-    this.hpEl = makeStat('HP', '100/100');
-    this.killsEl = makeStat('KILLS', '0');
-    this.levelEl = makeStat('LVL', '1');
-    this.arsenalEl = makeStat('MODS', 'PULSE 1', 'ns-stat-arsenal');
+    const passivesRow = document.createElement('div');
+    passivesRow.className = 'ns-arsenal-row ns-arsenal-passives';
+    const passiveSlots: ArsenalSlotEls[] = [];
+    for (let p = 0; p < PASSIVE_COUNT; p++) {
+      const meta = PASSIVE_METADATA[p];
+      const slot = document.createElement('div');
+      slot.className = 'ns-arsenal-slot ns-arsenal-slot-passive';
+      slot.setAttribute('data-owned', 'false');
+      slot.title = meta !== undefined ? `${meta.name} — ${meta.summary}` : '';
+      slot.appendChild(createPassiveIconSvg(p, 'ns-slot-svg'));
+      const badge = document.createElement('span');
+      badge.className = 'ns-slot-lvl';
+      badge.textContent = '';
+      slot.appendChild(badge);
+      passivesRow.appendChild(slot);
+      passiveSlots.push({ slot, badge });
+    }
 
-    const xpWrap = document.createElement('span');
-    xpWrap.className = 'ns-xp-wrap';
-    const xpLabel = document.createElement('label');
-    xpLabel.className = 'ns-stat-label';
-    xpLabel.htmlFor = 'ns-xp-progress';
-    xpLabel.textContent = 'XP';
-    const xpProgress = document.createElement('progress');
-    xpProgress.id = 'ns-xp-progress';
-    xpProgress.className = 'ns-xp-bar';
-    xpProgress.max = 40;
-    xpProgress.value = 0;
-    xpWrap.append(xpLabel, xpProgress);
-    stats.appendChild(xpWrap);
-    this.xpProgressEl = xpProgress;
+    arsenalGrid.append(weaponsRow, passivesRow);
+    hudLeft.appendChild(arsenalGrid);
+    this.arsenalGridEl = arsenalGrid;
+    this.weaponSlots = weaponSlots;
+    this.passiveSlots = passiveSlots;
 
-    topbar.appendChild(stats);
+    // Top-center: Bold run clock & subtle stage/surge line
+    const hudCenter = document.createElement('div');
+    hudCenter.className = 'ns-hud-center';
+    const clockEl = document.createElement('span');
+    clockEl.className = 'ns-clock';
+    clockEl.textContent = '00:00';
+    const subMetaEl = document.createElement('span');
+    subMetaEl.className = 'ns-sub-meta';
+    subMetaEl.textContent = 'SURGE 0 · CORRIDOR';
+    hudCenter.append(clockEl, subMetaEl);
+    this.clockEl = clockEl;
+    this.subMetaEl = subMetaEl;
 
-    const actions = document.createElement('div');
-    actions.className = 'ns-actions';
+    // Top-right: Kills, Level, compact Reboot chip, and single Pause/Gear button
+    const hudRight = document.createElement('div');
+    hudRight.className = 'ns-hud-right';
+
+    const killsChip = document.createElement('span');
+    killsChip.className = 'ns-stat-chip ns-stat-kills';
+    killsChip.title = 'Enemies Defeated';
+    const killsLbl = document.createElement('span');
+    killsLbl.className = 'ns-stat-label';
+    killsLbl.textContent = 'KILLS';
+    const killsVal = document.createElement('span');
+    killsVal.className = 'ns-stat-value';
+    killsVal.textContent = '0';
+    killsChip.append(killsLbl, killsVal);
+    this.killsEl = killsVal;
+
+    const levelChip = document.createElement('span');
+    levelChip.className = 'ns-stat-chip ns-stat-level';
+    levelChip.title = 'Team Level';
+    const levelLbl = document.createElement('span');
+    levelLbl.className = 'ns-stat-label';
+    levelLbl.textContent = 'LV';
+    const levelVal = document.createElement('span');
+    levelVal.className = 'ns-stat-value';
+    levelVal.textContent = '1';
+    levelChip.append(levelLbl, levelVal);
+    this.levelEl = levelVal;
 
     const rebootBtn = document.createElement('button');
     rebootBtn.type = 'button';
-    rebootBtn.className = 'ns-btn ns-btn-reboot';
-    setBtnLabelWithKbd(rebootBtn, 'Reboot (2)', 'R');
+    rebootBtn.className = 'ns-btn ns-btn-reboot ns-hud-chip-btn';
+    rebootBtn.setAttribute('data-reboot-charges', '2');
+    rebootBtn.title = 'System Reboot — Rewind -4s + EMP [R]';
+    setBtnLabelWithKbd(rebootBtn, '↺ 2', 'R');
     rebootBtn.addEventListener('click', () => callbacks.onReboot());
     this.rebootBtn = rebootBtn;
 
-    const pauseBtn = document.createElement('button');
-    pauseBtn.type = 'button';
-    pauseBtn.className = 'ns-btn ns-btn-pause';
-    setBtnLabelWithKbd(pauseBtn, 'Pause', 'Space');
-    pauseBtn.addEventListener('click', () => callbacks.onTogglePause());
-    this.pauseBtn = pauseBtn;
+    const menuBtn = document.createElement('button');
+    menuBtn.type = 'button';
+    menuBtn.className = 'ns-btn ns-btn-menu ns-hud-chip-btn';
+    menuBtn.setAttribute('aria-label', 'Pause and Settings Menu');
+    menuBtn.title = 'Pause / Settings [Esc]';
+    menuBtn.appendChild(createGearIconSvg());
+    const menuKbd = document.createElement('kbd');
+    menuKbd.className = 'ns-kbd';
+    menuKbd.textContent = 'Esc';
+    menuBtn.appendChild(menuKbd);
+    menuBtn.addEventListener('click', () => this.openPauseMenu(false));
 
-    const muteBtn = document.createElement('button');
-    muteBtn.type = 'button';
-    muteBtn.className = 'ns-btn ns-btn-mute';
-    muteBtn.setAttribute('aria-pressed', 'false');
-    setBtnLabelWithKbd(muteBtn, 'Mute', 'M');
-    muteBtn.addEventListener('click', () => callbacks.onToggleMute());
-    this.muteBtn = muteBtn;
+    hudRight.append(killsChip, levelChip, rebootBtn, menuBtn);
 
-    const shakeBtn = document.createElement('button');
-    shakeBtn.type = 'button';
-    shakeBtn.className = 'ns-btn ns-btn-shake';
-    shakeBtn.setAttribute('aria-pressed', 'true');
-    shakeBtn.textContent = 'Shake';
-    shakeBtn.addEventListener('click', () => callbacks.onToggleShake());
-    this.shakeBtn = shakeBtn;
-
-    const scorecardBtn = document.createElement('button');
-    scorecardBtn.type = 'button';
-    scorecardBtn.className = 'ns-btn ns-btn-scorecard';
-    scorecardBtn.textContent = 'Scorecard / .nswm';
-    scorecardBtn.addEventListener('click', () => callbacks.onOpenScorecard());
-
-    const restartBtn = document.createElement('button');
-    restartBtn.type = 'button';
-    restartBtn.className = 'ns-btn ns-btn-restart';
-    restartBtn.textContent = 'New Run';
-    restartBtn.addEventListener('click', () => callbacks.onRestartSolo());
-
-    actions.append(
-      rebootBtn,
-      pauseBtn,
-      muteBtn,
-      shakeBtn,
-      scorecardBtn,
-      restartBtn,
-    );
-    topbar.appendChild(actions);
+    topbar.append(hudLeft, hudCenter, hudRight);
     hud.appendChild(topbar);
     this.topbarEl = topbar;
 
-    // Middle area: boss bar, collapsible Co-op Relay panel, non-blocking co-op draft strip
+    // Middle area: boss bar, non-blocking co-op crate banner, subtle toast, co-op draft strip
     const mid = document.createElement('div');
     mid.className = 'ns-mid';
 
@@ -305,11 +432,356 @@ export class NullSwarmHud {
     this.bossLabelEl = bossLabel;
     this.bossProgressEl = bossProgress;
 
+    const crateBanner = document.createElement('div');
+    crateBanner.className = 'ns-crate-banner';
+    crateBanner.setAttribute('role', 'status');
+    crateBanner.hidden = true;
+    mid.appendChild(crateBanner);
+    this.crateBannerEl = crateBanner;
+
+    const toast = document.createElement('div');
+    toast.className = 'ns-toast';
+    toast.hidden = true;
+    mid.appendChild(toast);
+    this.toastEl = toast;
+
+    // Screen-reader / telemetry polite status region (zero bottom bar!)
+    const statusLive = document.createElement('span');
+    statusLive.className = 'ns-status-live ns-sr-only';
+    statusLive.setAttribute('aria-live', 'polite');
+    hud.appendChild(statusLive);
+    this.statusLiveEl = statusLive;
+
+    // Non-blocking 2-4P Co-op Cyber-Mod Draft Strip (0 combat freezes)
+    const coopStrip = document.createElement('section');
+    coopStrip.className = 'ns-draft-strip';
+    coopStrip.setAttribute('aria-label', 'Co-op Cyber-Mod Draft');
+    coopStrip.hidden = true;
+    const coopHeader = document.createElement('span');
+    coopHeader.className = 'ns-draft-header';
+    coopHeader.textContent = 'CYBER-MOD DRAFT · Press 1 / 2 / 3';
+    const coopRow = document.createElement('div');
+    coopRow.className = 'ns-draft-cards';
+    const coopButtons = createDraftCardButtons(callbacks.onPickDraft);
+    coopRow.append(...coopButtons);
+    coopStrip.append(coopHeader, coopRow);
+    mid.appendChild(coopStrip);
+    this.coopDraftStripEl = coopStrip;
+    this.coopDraftHeaderEl = coopHeader;
+    this.coopDraftButtons = coopButtons;
+
+    hud.appendChild(mid);
+
+    // Virtual Touch Controls (mobile coarse/no-hover only)
+    const touchControls = new TouchControls({
+      onMoveMaskChange: callbacks.onTouchMoveMask,
+      onDash: callbacks.onDash,
+      onReboot: callbacks.onReboot,
+    });
+    hud.appendChild(touchControls.rootEl);
+    this.touchControls = touchControls;
+
+    // =========================================================================
+    // 1. Native <dialog> — Stage Picker Start Overlay
+    // =========================================================================
+    const stageDialog = document.createElement('dialog');
+    stageDialog.className = 'ns-stage-picker-dialog';
+    stageDialog.setAttribute('aria-labelledby', 'ns-stage-picker-title');
+    stageDialog.setAttribute('closedby', 'closerequest');
+
+    const spHeader = document.createElement('div');
+    spHeader.className = 'ns-stage-picker-head';
+    const spTitle = document.createElement('h2');
+    spTitle.id = 'ns-stage-picker-title';
+    spTitle.className = 'ns-stage-picker-title';
+    spTitle.setAttribute('translate', 'no');
+    spTitle.textContent = 'NULL SWARM · DEPLOYMENT SECTOR';
+    const spSub = document.createElement('p');
+    spSub.className = 'ns-stage-picker-sub';
+    spSub.textContent =
+      'Pick a sector, survive 05:00 to face the Kernel Warden, and evolve Lv6 weapons with Supply Crates.';
+    spHeader.append(spTitle, spSub);
+
+    const spGrid = document.createElement('div');
+    spGrid.className = 'ns-stage-grid';
+    spGrid.setAttribute('role', 'radiogroup');
+    spGrid.setAttribute('aria-label', 'Stage layout');
+
+    const stageRadioButtons: { readonly id: StageLayoutId; readonly btn: HTMLButtonElement }[] = [];
+    for (const opt of STAGE_PICKER_OPTIONS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ns-stage-card';
+      btn.setAttribute('role', 'radio');
+      btn.setAttribute('data-stage-id', String(opt.id));
+      btn.setAttribute(
+        'aria-checked',
+        opt.id === this.selectedStageLayout ? 'true' : 'false',
+      );
+      btn.tabIndex = opt.id === this.selectedStageLayout ? 0 : -1;
+
+      const preview = createStagePreviewSvg(opt.id);
+      const copy = document.createElement('span');
+      copy.className = 'ns-stage-card-copy';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'ns-stage-card-name';
+      nameEl.textContent = opt.name;
+      const tagEl = document.createElement('span');
+      tagEl.className = 'ns-stage-card-tag';
+      tagEl.textContent = opt.tag;
+      const descEl = document.createElement('span');
+      descEl.className = 'ns-stage-card-desc';
+      descEl.textContent = opt.description;
+      copy.append(nameEl, tagEl, descEl);
+
+      btn.append(preview, copy);
+      btn.addEventListener('click', () => this.selectStageOption(opt.id));
+      btn.addEventListener('keydown', (evt) => {
+        const idx = STAGE_PICKER_OPTIONS.findIndex((o) => o.id === opt.id);
+        if (idx < 0) return;
+        let nextIdx = -1;
+        if (evt.code === 'ArrowRight' || evt.code === 'ArrowDown') {
+          nextIdx = (idx + 1) % STAGE_PICKER_OPTIONS.length;
+        } else if (evt.code === 'ArrowLeft' || evt.code === 'ArrowUp') {
+          nextIdx =
+            (idx - 1 + STAGE_PICKER_OPTIONS.length) % STAGE_PICKER_OPTIONS.length;
+        }
+        if (nextIdx >= 0) {
+          evt.preventDefault();
+          const nextOpt = STAGE_PICKER_OPTIONS[nextIdx];
+          if (nextOpt !== undefined) {
+            this.selectStageOption(nextOpt.id);
+            this.stageRadioButtons[nextIdx]?.btn.focus();
+          }
+        }
+      });
+      btn.addEventListener('dblclick', () => {
+        this.selectStageOption(opt.id);
+        this.commitStageDeploy();
+      });
+      spGrid.appendChild(btn);
+      stageRadioButtons.push({ id: opt.id, btn });
+    }
+    this.stageRadioButtons = stageRadioButtons;
+
+    const spFooter = document.createElement('div');
+    spFooter.className = 'ns-stage-picker-footer';
+
+    const seedRow = document.createElement('div');
+    seedRow.className = 'ns-seed-row';
+    const seedLabel = document.createElement('label');
+    seedLabel.htmlFor = 'ns-stage-seed';
+    seedLabel.className = 'ns-stat-label';
+    seedLabel.textContent = 'SEED';
+    const seedInput = document.createElement('input');
+    seedInput.id = 'ns-stage-seed';
+    seedInput.className = 'ns-input ns-seed-input';
+    seedInput.type = 'text';
+    seedInput.inputMode = 'numeric';
+    seedInput.maxLength = 10;
+    seedInput.value = '1337';
+    const randSeedBtn = document.createElement('button');
+    randSeedBtn.type = 'button';
+    randSeedBtn.className = 'ns-btn';
+    randSeedBtn.textContent = 'Roll Seed';
+    randSeedBtn.addEventListener('click', () => {
+      const next = ((Date.now() >>> 0) ^ Math.imul(this.lastSeed | 1, 2654435761)) >>> 0 || 1;
+      this.lastSeed = next;
+      seedInput.value = String(next);
+    });
+    seedRow.append(seedLabel, seedInput, randSeedBtn);
+    this.stageSeedInputEl = seedInput;
+
+    const spActions = document.createElement('div');
+    spActions.className = 'ns-stage-picker-actions';
+
+    const spCoopBtn = document.createElement('button');
+    spCoopBtn.type = 'button';
+    spCoopBtn.className = 'ns-btn';
+    spCoopBtn.textContent = 'Co-op Relay';
+    spCoopBtn.addEventListener('click', () => {
+      if (this.stagePickerDialogEl.open) {
+        this.stagePickerDialogEl.returnValue = 'coop';
+        this.stagePickerDialogEl.close();
+      }
+      this.openPauseMenu(true);
+    });
+
+    const spCancelBtn = document.createElement('button');
+    spCancelBtn.type = 'button';
+    spCancelBtn.className = 'ns-btn';
+    spCancelBtn.textContent = 'Back';
+    spCancelBtn.hidden = true;
+    spCancelBtn.addEventListener('click', () => {
+      if (this.stagePickerDialogEl.open) {
+        this.stagePickerDialogEl.returnValue = 'cancel';
+        this.stagePickerDialogEl.close();
+      }
+    });
+    this.stageCancelBtn = spCancelBtn;
+
+    const spDeployBtn = document.createElement('button');
+    spDeployBtn.type = 'button';
+    spDeployBtn.className = 'ns-btn ns-btn-accent ns-btn-deploy';
+    spDeployBtn.textContent = 'Deploy Run';
+    spDeployBtn.autofocus = true;
+    spDeployBtn.addEventListener('click', () => this.commitStageDeploy());
+    this.stageDeployBtn = spDeployBtn;
+
+    spActions.append(spCoopBtn, spCancelBtn, spDeployBtn);
+    spFooter.append(seedRow, spActions);
+
+    stageDialog.append(spHeader, spGrid, spFooter);
+    stageDialog.addEventListener('close', () => {
+      const rv = stageDialog.returnValue;
+      stageDialog.returnValue = '';
+      if (rv === 'deploy' || rv === 'coop') {
+        return;
+      }
+      if (this.stagePickerBootMode) {
+        this.callbacks.onDeployStage(this.selectedStageLayout, this.readStageSeed());
+      } else {
+        this.callbacks.onStagePickerCancel();
+      }
+    });
+    this.stagePickerDialogEl = stageDialog;
+
+    // =========================================================================
+    // 2. Native <dialog> — Pause / Gear Menu (houses Co-op, Audio, Shake, Theme, Mouse, Scorecard)
+    // =========================================================================
+    const pauseDialog = document.createElement('dialog');
+    pauseDialog.className = 'ns-pause-dialog';
+    pauseDialog.setAttribute('aria-labelledby', 'ns-pause-title');
+    pauseDialog.setAttribute('closedby', 'any');
+    bindDialogLightDismissFallback(pauseDialog);
+
+    const pauseHead = document.createElement('div');
+    pauseHead.className = 'ns-pause-head';
+    const pauseTitle = document.createElement('h2');
+    pauseTitle.id = 'ns-pause-title';
+    pauseTitle.className = 'ns-pause-title';
+    pauseTitle.textContent = 'PAUSED · SYSTEM MENU';
+    const pauseResumeBtn = document.createElement('button');
+    pauseResumeBtn.type = 'button';
+    pauseResumeBtn.className = 'ns-btn ns-btn-accent';
+    pauseResumeBtn.textContent = 'Resume';
+    pauseResumeBtn.autofocus = true;
+    pauseResumeBtn.addEventListener('click', () => this.closePauseMenu());
+    pauseHead.append(pauseTitle, pauseResumeBtn);
+    this.pauseResumeBtn = pauseResumeBtn;
+
+    const settingsGrid = document.createElement('div');
+    settingsGrid.className = 'ns-pause-grid';
+
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'ns-btn ns-btn-mute';
+    muteBtn.setAttribute('aria-pressed', 'false');
+    setBtnLabelWithKbd(muteBtn, 'Mute Audio', 'M');
+    muteBtn.addEventListener('click', () => callbacks.onToggleMute());
+    this.muteBtn = muteBtn;
+
+    const shakeBtn = document.createElement('button');
+    shakeBtn.type = 'button';
+    shakeBtn.className = 'ns-btn ns-btn-shake';
+    shakeBtn.setAttribute('aria-pressed', 'true');
+    shakeBtn.textContent = 'Screen Shake: On';
+    shakeBtn.addEventListener('click', () => callbacks.onToggleShake());
+    this.shakeBtn = shakeBtn;
+
+    const mouseSteerBtn = document.createElement('button');
+    mouseSteerBtn.type = 'button';
+    mouseSteerBtn.className = 'ns-btn ns-btn-mouse-steer';
+    mouseSteerBtn.setAttribute('aria-pressed', 'true');
+    mouseSteerBtn.textContent = 'Hold-Mouse Move: On';
+    mouseSteerBtn.addEventListener('click', () => callbacks.onToggleMouseSteer());
+    this.mouseSteerBtn = mouseSteerBtn;
+
+    const themeBtn = document.createElement('button');
+    themeBtn.type = 'button';
+    themeBtn.className = 'ns-btn ns-btn-theme';
+    themeBtn.textContent = 'Theme: Deep Space Vault';
+    themeBtn.addEventListener('click', () => callbacks.onCycleTheme());
+    this.themeBtn = themeBtn;
+
+    settingsGrid.append(muteBtn, shakeBtn, mouseSteerBtn, themeBtn);
+
+    const runActionsRow = document.createElement('div');
+    runActionsRow.className = 'ns-pause-actions';
+
+    const pauseSquadBtn = document.createElement('button');
+    pauseSquadBtn.type = 'button';
+    pauseSquadBtn.className = 'ns-btn ns-btn-pause';
+    setBtnLabelWithKbd(pauseSquadBtn, 'Pause Squad', 'Space');
+    pauseSquadBtn.hidden = true;
+    pauseSquadBtn.addEventListener('click', () => callbacks.onTogglePause());
+    this.pauseSquadBtn = pauseSquadBtn;
+
+    const pauseRebootBtn = document.createElement('button');
+    pauseRebootBtn.type = 'button';
+    pauseRebootBtn.className = 'ns-btn ns-btn-reboot';
+    setBtnLabelWithKbd(pauseRebootBtn, 'System Reboot (2)', 'R');
+    pauseRebootBtn.addEventListener('click', () => {
+      this.closePauseMenu();
+      callbacks.onReboot();
+    });
+    this.pauseRebootBtn = pauseRebootBtn;
+
+    const scorecardBtn = document.createElement('button');
+    scorecardBtn.type = 'button';
+    scorecardBtn.className = 'ns-btn ns-btn-scorecard';
+    scorecardBtn.textContent = 'Scorecard / .nswm';
+    scorecardBtn.addEventListener('click', () => {
+      if (this.pauseDialogEl.open) {
+        this.pauseDialogEl.returnValue = 'handoff';
+        this.pauseDialogEl.close();
+      }
+      callbacks.onOpenScorecard();
+    });
+
+    const changeStageBtn = document.createElement('button');
+    changeStageBtn.type = 'button';
+    changeStageBtn.className = 'ns-btn ns-btn-stage-picker';
+    changeStageBtn.textContent = 'Stage Picker';
+    changeStageBtn.addEventListener('click', () => {
+      if (this.pauseDialogEl.open) {
+        this.pauseDialogEl.returnValue = 'handoff';
+        this.pauseDialogEl.close();
+      }
+      this.openStagePicker(this.selectedStageLayout, this.lastSeed, false);
+    });
+
+    const restartBtn = document.createElement('button');
+    restartBtn.type = 'button';
+    restartBtn.className = 'ns-btn ns-btn-restart';
+    restartBtn.textContent = 'New Seed';
+    restartBtn.addEventListener('click', () => {
+      if (this.pauseDialogEl.open) {
+        this.pauseDialogEl.returnValue = 'handoff';
+        this.pauseDialogEl.close();
+      }
+      callbacks.onRestartSolo();
+    });
+
+    runActionsRow.append(
+      pauseSquadBtn,
+      pauseRebootBtn,
+      scorecardBtn,
+      changeStageBtn,
+      restartBtn,
+    );
+
+    // Collapsible Co-op Relay panel tucked cleanly inside the Pause/Gear menu
     const coopDetails = document.createElement('details');
     coopDetails.className = 'ns-coop-panel';
     const summary = document.createElement('summary');
     summary.textContent = 'Co-op Relay (2–4P Lockstep)';
     coopDetails.appendChild(summary);
+
+    const roomInfo = document.createElement('span');
+    roomInfo.className = 'ns-room-info';
+    roomInfo.textContent = '1P Solo · 30 Hz';
+    this.roomInfoEl = roomInfo;
 
     const form = document.createElement('form');
     form.className = 'ns-coop-form';
@@ -343,14 +815,20 @@ export class NullSwarmHud {
 
     const joinBtn = document.createElement('button');
     joinBtn.type = 'submit';
-    joinBtn.className = 'ns-btn';
+    joinBtn.className = 'ns-btn ns-btn-accent';
     joinBtn.textContent = 'Join / Create';
 
     const leaveBtn = document.createElement('button');
     leaveBtn.type = 'button';
     leaveBtn.className = 'ns-btn';
     leaveBtn.textContent = 'Leave';
-    leaveBtn.addEventListener('click', () => callbacks.onLeaveRoom());
+    leaveBtn.addEventListener('click', () => {
+      if (this.pauseDialogEl.open) {
+        this.pauseDialogEl.returnValue = 'handoff';
+        this.pauseDialogEl.close();
+      }
+      callbacks.onLeaveRoom();
+    });
 
     const safeSpotBtn = document.createElement('button');
     safeSpotBtn.type = 'button';
@@ -369,6 +847,10 @@ export class NullSwarmHud {
       const id = roomInput.value.trim();
       const count = Number.parseInt(playerSelect.value, 10) || 2;
       if (id.length > 0) {
+        if (this.pauseDialogEl.open) {
+          this.pauseDialogEl.returnValue = 'handoff';
+          this.pauseDialogEl.close();
+        }
         callbacks.onJoinRoom(id, count);
       }
     });
@@ -382,62 +864,85 @@ export class NullSwarmHud {
       leaveBtn,
       safeSpotBtn,
     );
-    coopDetails.appendChild(form);
-    mid.appendChild(coopDetails);
+    coopDetails.append(roomInfo, form);
     this.coopDetailsEl = coopDetails;
 
-    // Non-blocking 2-4P Co-op Cyber-Mod Draft Strip (0 combat freezes)
-    const coopStrip = document.createElement('section');
-    coopStrip.className = 'ns-draft-strip';
-    coopStrip.setAttribute('aria-label', 'Co-op Cyber-Mod Draft');
-    coopStrip.hidden = true;
-    const coopHeader = document.createElement('span');
-    coopHeader.className = 'ns-draft-header';
-    coopHeader.textContent = 'CYBER-MOD DRAFT · Press 1 / 2 / 3';
-    const coopRow = document.createElement('div');
-    coopRow.className = 'ns-draft-cards';
-    const coopButtons = createDraftCardButtons(callbacks.onPickDraft);
-    coopRow.append(...coopButtons);
-    coopStrip.append(coopHeader, coopRow);
-    mid.appendChild(coopStrip);
-    this.coopDraftStripEl = coopStrip;
-    this.coopDraftHeaderEl = coopHeader;
-    this.coopDraftButtons = coopButtons;
+    const controlsCheat = document.createElement('p');
+    controlsCheat.className = 'ns-pause-controls';
+    controlsCheat.textContent =
+      'Move: WASD / Arrows / Hold Click · Dash: Shift · Draft: 1 / 2 / 3 · Reboot: R · Mute: M · Pause: Esc / Space';
 
-    hud.appendChild(mid);
-
-    // Virtual Touch Controls (mobile coarse/no-hover)
-    const touchControls = new TouchControls({
-      onMoveMaskChange: callbacks.onTouchMoveMask,
-      onDash: callbacks.onDash,
-      onReboot: callbacks.onReboot,
+    pauseDialog.append(pauseHead, settingsGrid, runActionsRow, coopDetails, controlsCheat);
+    pauseDialog.addEventListener('close', () => {
+      const rv = pauseDialog.returnValue;
+      pauseDialog.returnValue = '';
+      if (rv !== 'handoff') {
+        this.callbacks.onPauseMenuOpenChange(false);
+      }
     });
-    hud.appendChild(touchControls.rootEl);
-    this.touchControls = touchControls;
+    this.pauseDialogEl = pauseDialog;
 
-    // Semantic footer bottom bar (hidden on coarse short-landscape mobile)
-    const bottom = document.createElement('footer');
-    bottom.className = 'ns-bottombar';
+    // =========================================================================
+    // 3. Native <dialog> — Supply Crate Evolution / Jackpot Reveal
+    // =========================================================================
+    const crateDialog = document.createElement('dialog');
+    crateDialog.className = 'ns-crate-dialog';
+    crateDialog.setAttribute('aria-labelledby', 'ns-crate-title');
+    crateDialog.setAttribute('closedby', 'any');
+    bindDialogLightDismissFallback(crateDialog);
 
-    const controlsHint = document.createElement('span');
-    controlsHint.className = 'ns-controls-hint';
-    controlsHint.textContent =
-      'WASD / Arrows: Move · Shift: Dash · 1/2/3: Draft Mod · R: Smart System Rollback · M: Mute · Space: Pause';
+    const crateBadge = document.createElement('span');
+    crateBadge.className = 'ns-crate-badge';
+    crateBadge.textContent = 'SUPPLY CRATE';
 
-    const roomInfo = document.createElement('span');
-    roomInfo.className = 'ns-room-info';
-    roomInfo.textContent = '1P Solo · 30 Hz';
-    this.roomInfoEl = roomInfo;
+    const crateIconWrap = document.createElement('div');
+    crateIconWrap.className = 'ns-crate-emblem';
 
-    const statusLive = document.createElement('span');
-    statusLive.className = 'ns-status-live';
-    statusLive.setAttribute('aria-live', 'polite');
-    this.statusLiveEl = statusLive;
+    const crateTitle = document.createElement('h2');
+    crateTitle.id = 'ns-crate-title';
+    crateTitle.className = 'ns-crate-title';
+    crateTitle.textContent = 'SUPPLY JACKPOT';
 
-    bottom.append(controlsHint, roomInfo, statusLive);
-    hud.appendChild(bottom);
+    const crateRecipe = document.createElement('p');
+    crateRecipe.className = 'ns-crate-recipe';
 
-    // Native <dialog> for 1P Solo Instant Draft Pause
+    const crateDetail = document.createElement('p');
+    crateDetail.className = 'ns-crate-detail';
+
+    const crateForm = document.createElement('form');
+    crateForm.method = 'dialog';
+    crateForm.className = 'ns-crate-actions';
+    const crateContinueBtn = document.createElement('button');
+    crateContinueBtn.type = 'submit';
+    crateContinueBtn.value = 'continue';
+    crateContinueBtn.className = 'ns-btn ns-btn-accent ns-crate-btn';
+    crateContinueBtn.textContent = 'Claim & Continue';
+    crateContinueBtn.autofocus = true;
+    crateForm.appendChild(crateContinueBtn);
+
+    crateDialog.append(
+      crateBadge,
+      crateIconWrap,
+      crateTitle,
+      crateRecipe,
+      crateDetail,
+      crateForm,
+    );
+    crateDialog.addEventListener('close', () => {
+      crateDialog.returnValue = '';
+      this.callbacks.onCrateDialogClose();
+    });
+    this.crateDialogEl = crateDialog;
+    this.crateBadgeEl = crateBadge;
+    this.crateIconWrapEl = crateIconWrap;
+    this.crateTitleEl = crateTitle;
+    this.crateRecipeEl = crateRecipe;
+    this.crateDetailEl = crateDetail;
+    this.crateContinueBtn = crateContinueBtn;
+
+    // =========================================================================
+    // 4. Native <dialog> — 1P Solo Instant Level-Up Draft Pause
+    // =========================================================================
     const soloDialog = document.createElement('dialog');
     soloDialog.className = 'ns-draft-dialog';
     soloDialog.setAttribute('aria-labelledby', 'ns-solo-draft-title');
@@ -463,7 +968,9 @@ export class NullSwarmHud {
     this.soloDraftTitleEl = soloTitle;
     this.soloDraftButtons = soloButtons;
 
-    // Native <dialog> for "One More Run" Cyber Scorecard + .nswm Export/Import
+    // =========================================================================
+    // 5. Native <dialog> — "One More Run" Cyber Scorecard + .nswm Export/Import
+    // =========================================================================
     const scorecardDialog = new MatchScorecardDialog({
       onReboot: callbacks.onReboot,
       onRetrySameSeed: callbacks.onRetrySameSeed,
@@ -474,11 +981,166 @@ export class NullSwarmHud {
     });
     this.scorecardDialog = scorecardDialog;
 
-    shell.append(hud, soloDialog, scorecardDialog.rootEl);
+    shell.append(
+      hud,
+      stageDialog,
+      pauseDialog,
+      crateDialog,
+      soloDialog,
+      scorecardDialog.rootEl,
+    );
     mountEl.replaceChildren(shell);
 
     this.rootEl = shell;
     this.stageEl = stage;
+  }
+
+  private selectStageOption(layoutId: StageLayoutId): void {
+    this.selectedStageLayout = layoutId;
+    for (const item of this.stageRadioButtons) {
+      const checked = item.id === layoutId;
+      item.btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+      item.btn.tabIndex = checked ? 0 : -1;
+    }
+  }
+
+  private readStageSeed(): number {
+    const raw = this.stageSeedInputEl.value.trim();
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      this.lastSeed = parsed >>> 0;
+      return this.lastSeed;
+    }
+    return this.lastSeed >>> 0 || 1;
+  }
+
+  private commitStageDeploy(): void {
+    const seed = this.readStageSeed();
+    if (this.stagePickerDialogEl.open) {
+      this.stagePickerDialogEl.returnValue = 'deploy';
+      this.stagePickerDialogEl.close();
+    }
+    this.callbacks.onDeployStage(this.selectedStageLayout, seed);
+  }
+
+  public openStagePicker(
+    initialStage: StageLayoutId,
+    seed: number,
+    isInitialBoot: boolean,
+  ): void {
+    this.stagePickerBootMode = isInitialBoot;
+    this.lastSeed = seed >>> 0 || 1;
+    this.stageSeedInputEl.value = String(this.lastSeed);
+    this.selectStageOption(initialStage);
+    this.stageCancelBtn.hidden = isInitialBoot;
+    this.stageDeployBtn.textContent = isInitialBoot ? 'Deploy Run' : 'Launch Sector';
+    if (!this.stagePickerDialogEl.open) {
+      this.stagePickerDialogEl.returnValue = '';
+      this.stagePickerDialogEl.showModal();
+      this.stageDeployBtn.focus();
+    }
+  }
+
+  public closeStagePicker(): void {
+    if (this.stagePickerDialogEl.open) {
+      this.stagePickerDialogEl.returnValue = 'cancel';
+      this.stagePickerDialogEl.close();
+    }
+  }
+
+  public isStagePickerOpen(): boolean {
+    return this.stagePickerDialogEl.open;
+  }
+
+  public openPauseMenu(expandCoop = false): void {
+    if (expandCoop) {
+      this.coopDetailsEl.open = true;
+    }
+    if (!this.pauseDialogEl.open) {
+      this.pauseDialogEl.returnValue = '';
+      this.pauseDialogEl.showModal();
+      this.pauseResumeBtn.focus();
+      this.callbacks.onPauseMenuOpenChange(true);
+    }
+  }
+
+  public closePauseMenu(): void {
+    if (this.pauseDialogEl.open) {
+      this.pauseDialogEl.returnValue = 'resume';
+      this.pauseDialogEl.close();
+    }
+  }
+
+  public isPauseMenuOpen(): boolean {
+    return this.pauseDialogEl.open;
+  }
+
+  public openCrateReveal(reveal: NullSwarmCrateRevealHud, isCoop: boolean): void {
+    const isEvo = reveal.evolvedWeaponId >= 0 && reveal.evolvedWeaponId < WEAPON_METADATA.length;
+    if (isCoop) {
+      this.crateBannerEl.hidden = false;
+      this.crateBannerEl.setAttribute('data-kind', isEvo ? 'evolution' : 'jackpot');
+      this.crateBannerEl.textContent = `${reveal.headline} — ${reveal.detail}`;
+      if (this.crateBannerTimerId !== null) {
+        window.clearTimeout(this.crateBannerTimerId);
+      }
+      this.crateBannerTimerId = window.setTimeout(() => {
+        this.crateBannerEl.hidden = true;
+        this.crateBannerTimerId = null;
+      }, 4000);
+      return;
+    }
+
+    this.crateDialogEl.setAttribute('data-kind', isEvo ? 'evolution' : 'jackpot');
+    this.crateBadgeEl.textContent = isEvo
+      ? '★ WEAPON EVOLUTION ★'
+      : 'SUPPLY CRATE JACKPOT';
+    const crateSvg = isEvo
+      ? createWeaponIconSvg(reveal.evolvedWeaponId, 'ns-crate-svg')
+      : reveal.upgradedCardId >= WEAPON_COUNT
+        ? createPassiveIconSvg(reveal.upgradedCardId - WEAPON_COUNT, 'ns-crate-svg')
+        : createWeaponIconSvg(
+            reveal.upgradedCardId >= 0 ? reveal.upgradedCardId : 0,
+            'ns-crate-svg',
+          );
+    this.crateIconWrapEl.replaceChildren(crateSvg);
+    this.crateTitleEl.textContent = reveal.headline;
+
+    if (isEvo) {
+      const meta = WEAPON_METADATA[reveal.evolvedWeaponId] ?? WEAPON_METADATA[0];
+      const passiveMeta = PASSIVE_METADATA[meta.evolutionPassiveId];
+      this.crateRecipeEl.hidden = false;
+      this.crateRecipeEl.textContent =
+        passiveMeta !== undefined
+          ? `${meta.name} Lv6 + ${passiveMeta.name} -> ${meta.evolutionName}`
+          : `${meta.name} Lv6 -> ${meta.evolutionName}`;
+    } else {
+      this.crateRecipeEl.hidden = true;
+      this.crateRecipeEl.textContent = '';
+    }
+    this.crateDetailEl.textContent = reveal.detail;
+
+    if (!this.crateDialogEl.open) {
+      this.crateDialogEl.returnValue = '';
+      this.crateDialogEl.showModal();
+      this.crateContinueBtn.focus();
+    }
+  }
+
+  public isCrateRevealOpen(): boolean {
+    return this.crateDialogEl.open;
+  }
+
+  public resetCrateBanner(): void {
+    if (this.crateBannerTimerId !== null) {
+      window.clearTimeout(this.crateBannerTimerId);
+      this.crateBannerTimerId = null;
+    }
+    this.crateBannerEl.hidden = true;
+    if (this.crateDialogEl.open) {
+      this.crateDialogEl.returnValue = 'reset';
+      this.crateDialogEl.close();
+    }
   }
 
   public setDefaultRoomId(roomId: string): void {
@@ -487,18 +1149,54 @@ export class NullSwarmHud {
 
   public setAudioMutePressed(muted: boolean): void {
     this.muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+    setBtnLabelWithKbd(this.muteBtn, muted ? 'Audio: Muted' : 'Audio: On', 'M');
   }
 
   public setShakePressed(enabled: boolean): void {
     this.shakeBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    this.shakeBtn.textContent = enabled ? 'Screen Shake: On' : 'Screen Shake: Off';
+  }
+
+  public setMouseSteerPressed(enabled: boolean): void {
+    this.mouseSteerBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    this.mouseSteerBtn.textContent = enabled
+      ? 'Hold-Mouse Move: On'
+      : 'Hold-Mouse Move: Off';
+  }
+
+  public setThemeName(name: string): void {
+    this.themeBtn.textContent = `Theme: ${name}`;
   }
 
   public isAnyModalOpen(): boolean {
-    return this.soloDraftDialogEl.open || this.scorecardDialog.isOpen();
+    return (
+      this.stagePickerDialogEl.open ||
+      this.pauseDialogEl.open ||
+      this.crateDialogEl.open ||
+      this.soloDraftDialogEl.open ||
+      this.scorecardDialog.isOpen()
+    );
   }
 
   public isSoloDraftOpen(): boolean {
     return this.soloDraftDialogEl.open;
+  }
+
+  /** Immediately close the 1P solo draft modal after a pick so the worker can resume cleanly. */
+  public closeSoloDraftForPick(currentTick: number): void {
+    this.suppressedDraftTick = currentTick;
+    this.lastDraftSignature = '';
+    if (this.soloDraftDialogEl.open) {
+      this.soloDraftDialogEl.close();
+    }
+  }
+
+  public resetDraftSuppression(): void {
+    this.suppressedDraftTick = -1;
+    this.lastDraftSignature = '';
+    if (this.soloDraftDialogEl.open) {
+      this.soloDraftDialogEl.close();
+    }
   }
 
   public closeCoopPanelIfOpen(): boolean {
@@ -511,10 +1209,34 @@ export class NullSwarmHud {
 
   public setStatusMessage(message: string): void {
     this.statusLiveEl.textContent = message;
+    if (message.trim().length === 0) {
+      this.toastEl.hidden = true;
+      return;
+    }
+    this.toastEl.textContent = message;
+    this.toastEl.hidden = false;
+    if (this.toastTimerId !== null) {
+      window.clearTimeout(this.toastTimerId);
+    }
+    this.toastTimerId = window.setTimeout(() => {
+      this.toastEl.hidden = true;
+      this.toastTimerId = null;
+    }, 3200);
   }
 
   public getPortraitNudgeElement(): HTMLDivElement {
     return this.portraitNudgeEl;
+  }
+
+  public dispose(): void {
+    if (this.toastTimerId !== null) {
+      window.clearTimeout(this.toastTimerId);
+      this.toastTimerId = null;
+    }
+    if (this.crateBannerTimerId !== null) {
+      window.clearTimeout(this.crateBannerTimerId);
+      this.crateBannerTimerId = null;
+    }
   }
 
   public update(
@@ -524,43 +1246,104 @@ export class NullSwarmHud {
     roomState: NullSwarmRoomState | null,
     seed: number,
   ): void {
-    const nextPauseLabel = paused ? 'Resume' : 'Pause';
-    if (nextPauseLabel !== this.lastPauseLabel) {
-      this.lastPauseLabel = nextPauseLabel;
-      setBtnLabelWithKbd(this.pauseBtn, nextPauseLabel, 'Space');
-    }
-
+    this.lastSeed = seed >>> 0 || 1;
     const isCoop = roomState !== null && roomState.phase === 'connected';
     this.topbarEl.setAttribute('data-match-state', paused ? 'paused' : 'live');
 
+    this.pauseSquadBtn.hidden = !isCoop;
+    const nextPauseLabel = paused ? 'Resume Squad' : 'Pause Squad';
+    if (nextPauseLabel !== this.lastPauseLabel) {
+      this.lastPauseLabel = nextPauseLabel;
+      setBtnLabelWithKbd(this.pauseSquadBtn, nextPauseLabel, 'Space');
+    }
+
     if (hud !== undefined) {
       this.clockEl.textContent = formatClock(hud.waveClockTicks);
-      this.surgeEl.textContent = hud.endlessMode
-        ? `${hud.surgeWave} (ENDLESS)`
-        : String(hud.surgeWave);
+
+      const stageShort = STAGE_LAYOUT_LABELS[hud.resolvedStageLayout]
+        .replace('Horizontal ', '')
+        .replace('Vertical ', '')
+        .toUpperCase();
+      const surgeStr = hud.endlessMode
+        ? `ENDLESS · S${hud.surgeWave}`
+        : `SURGE ${hud.surgeWave}`;
+      const coopTag =
+        isCoop && roomState !== null
+          ? ` · P${roomState.slot} (${roomState.connectedPlayerCount}/${roomState.config.playerCount})`
+          : '';
+      this.subMetaEl.textContent = `${surgeStr} · ${stageShort}${coopTag}`;
 
       const localRunner =
         hud.runners.find((r) => r.slot === localSlot) ?? hud.runners[0];
       if (localRunner !== undefined) {
-        this.hpEl.textContent = `${localRunner.hp}/${localRunner.maxHp}`;
-        const owned: string[] = [];
-        for (let w = 0; w < WEAPON_METADATA.length; w++) {
-          const lvl = localRunner.weaponLevels[w] ?? 0;
+        // Update top-left Weapon & Passive Icon Grid
+        this.arsenalGridEl.setAttribute(
+          'data-arsenal',
+          formatArsenalSummary(
+            localRunner.weaponLevels,
+            localRunner.evolvedWeaponMask,
+          ),
+        );
+        for (let w = 0; w < this.weaponSlots.length; w++) {
+          const slotEl = this.weaponSlots[w];
           const meta = WEAPON_METADATA[w];
-          if (lvl > 0 && meta !== undefined) {
-            owned.push(`${meta.shortName} ${lvl}`);
+          if (slotEl === undefined || meta === undefined) continue;
+          const lvl = localRunner.weaponLevels[w] ?? 0;
+          const evolved = (localRunner.evolvedWeaponMask & (1 << w)) !== 0;
+          slotEl.slot.setAttribute('data-owned', lvl > 0 ? 'true' : 'false');
+          slotEl.slot.setAttribute('data-evolved', evolved ? 'true' : 'false');
+          slotEl.badge.textContent = evolved ? '★' : lvl > 0 ? String(lvl) : '';
+          slotEl.slot.title = evolved
+            ? `★ ${meta.evolutionName} — ${meta.evolutionSummary}`
+            : lvl > 0
+              ? `${meta.name} Lv${lvl} — ${meta.summary}`
+              : `${meta.name} (Locked)`;
+        }
+        for (let p = 0; p < this.passiveSlots.length; p++) {
+          const slotEl = this.passiveSlots[p];
+          const meta = PASSIVE_METADATA[p];
+          if (slotEl === undefined || meta === undefined) continue;
+          const lvl = localRunner.passiveLevels[p] ?? 0;
+          slotEl.slot.setAttribute('data-owned', lvl > 0 ? 'true' : 'false');
+          slotEl.badge.textContent = lvl > 0 ? String(lvl) : '';
+          slotEl.slot.title =
+            lvl > 0
+              ? `${meta.name} Lv${lvl} — ${meta.summary}`
+              : `${meta.name} (Not Equipped)`;
+        }
+
+        const isMatchActive = hud.matchStatus === MATCH_STATUS_ACTIVE;
+        if (!isMatchActive) {
+          if (this.crateDialogEl.open) {
+            this.crateDialogEl.returnValue = 'reset';
+            this.crateDialogEl.close();
+          }
+          if (this.soloDraftDialogEl.open) {
+            this.soloDraftDialogEl.close();
           }
         }
-        this.arsenalEl.textContent = owned.length > 0 ? owned.join(' · ') : 'PULSE 1';
 
+        const isSoloRun = !isCoop && hud.runners.length === 1;
+        const blockingOtherModal =
+          !isMatchActive ||
+          this.scorecardDialog.isOpen() ||
+          this.stagePickerDialogEl.open ||
+          this.crateDialogEl.open ||
+          this.pauseDialogEl.open;
         const hasPending =
-          localRunner.pendingDrafts > 0 && localRunner.draftOffers.length === 3;
+          isMatchActive &&
+          localRunner.pendingDrafts > 0 &&
+          localRunner.draftOffers.length === 3;
+        if (hud.tick !== this.suppressedDraftTick) {
+          this.suppressedDraftTick = -1;
+        }
         const soloModalMode =
           hasPending &&
-          !isCoop &&
-          hud.runners.length === 1 &&
-          !this.scorecardDialog.isOpen();
-        const coopStripMode = hasPending && !soloModalMode && !this.scorecardDialog.isOpen();
+          isSoloRun &&
+          !blockingOtherModal &&
+          hud.tick !== this.suppressedDraftTick;
+        const coopStripMode =
+          hasPending && !isSoloRun && !this.scorecardDialog.isOpen();
 
         const sig = hasPending
           ? `${soloModalMode ? 'S' : 'C'}:${localRunner.pendingDrafts}:${localRunner.draftOffers.map((o) => `${o.cardId}-${o.currentLevel}`).join(',')}`
@@ -574,7 +1357,12 @@ export class NullSwarmHud {
               localRunner.pendingDrafts > 1
                 ? `LEVEL UP (+${localRunner.pendingDrafts} queued) · Choose Cyber-Mod [1 / 2 / 3]`
                 : 'LEVEL UP · Choose Cyber-Mod [1 / 2 / 3]';
-            renderDraftCards(this.soloDraftButtons, localRunner.draftOffers);
+            renderDraftCards(
+              this.soloDraftButtons,
+              localRunner.draftOffers,
+              localRunner.weaponLevels,
+              localRunner.passiveLevels,
+            );
           }
           if (!this.soloDraftDialogEl.open) {
             this.soloDraftDialogEl.showModal();
@@ -591,7 +1379,12 @@ export class NullSwarmHud {
                 localRunner.pendingDrafts > 1
                   ? `CO-OP DRAFT (+${localRunner.pendingDrafts} banked) · Press 1 / 2 / 3 while moving`
                   : 'CO-OP DRAFT · Press 1 / 2 / 3 while moving (0 combat freeze)';
-              renderDraftCards(this.coopDraftButtons, localRunner.draftOffers);
+              renderDraftCards(
+                this.coopDraftButtons,
+                localRunner.draftOffers,
+                localRunner.weaponLevels,
+                localRunner.passiveLevels,
+              );
             }
           } else {
             this.coopDraftStripEl.hidden = true;
@@ -634,14 +1427,27 @@ export class NullSwarmHud {
         this.topbarEl.setAttribute('data-match-state', 'defeat');
       }
 
-      const nextRebootLabel = isVictory
-        ? 'Continue Endless'
-        : `Reboot (${hud.rebootCharges})`;
-      if (nextRebootLabel !== this.lastRebootLabel) {
-        this.lastRebootLabel = nextRebootLabel;
-        setBtnLabelWithKbd(this.rebootBtn, nextRebootLabel, 'R');
+      if (
+        hud.rebootCharges !== this.lastRebootCount ||
+        isVictory !== this.lastRebootVictory
+      ) {
+        this.lastRebootCount = hud.rebootCharges;
+        this.lastRebootVictory = isVictory;
+        this.rebootBtn.setAttribute('data-reboot-charges', String(hud.rebootCharges));
+        setBtnLabelWithKbd(
+          this.rebootBtn,
+          isVictory ? 'Endless' : `↺ ${hud.rebootCharges}`,
+          'R',
+        );
+        setBtnLabelWithKbd(
+          this.pauseRebootBtn,
+          isVictory ? 'Continue Endless' : `System Reboot (${hud.rebootCharges})`,
+          'R',
+        );
       }
-      this.rebootBtn.disabled = !isVictory && hud.rebootCharges <= 0;
+      const rebootDisabled = !isVictory && hud.rebootCharges <= 0;
+      this.rebootBtn.disabled = rebootDisabled;
+      this.pauseRebootBtn.disabled = rebootDisabled;
 
       // Sync native Cyber Scorecard <dialog> automatically on Victory / Defeat
       this.scorecardDialog.sync({

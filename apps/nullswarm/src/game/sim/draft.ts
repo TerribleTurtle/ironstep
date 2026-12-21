@@ -66,6 +66,12 @@ export function buildDraftOfferHud(
       const meta = WEAPON_METADATA[cardId] ?? WEAPON_METADATA[0];
       const cur = weaponLevels[cardId] ?? 0;
       const overclock = cur >= WEAPON_MAX_LEVEL;
+      const passiveMeta = PASSIVE_METADATA[meta.evolutionPassiveId] ?? PASSIVE_METADATA[0];
+      const hasPassive = (passiveLevels[meta.evolutionPassiveId] ?? 0) > 0;
+      const evoHint =
+        cur === WEAPON_MAX_LEVEL - 1 && hasPassive
+          ? ` · Ready for ${meta.evolutionName} Crate!`
+          : ` · Evolves w/ ${passiveMeta.shortName}`;
       offers.push({
         choiceIndex,
         cardId,
@@ -76,8 +82,8 @@ export function buildDraftOfferHud(
         nextLevel: overclock ? cur : cur + 1,
         overclock,
         summary: overclock
-          ? `${meta.shortName} Overclock (+15% dmg)`
-          : meta.summary,
+          ? `${meta.shortName} Overclock (+15% dmg) · Crate -> ${meta.evolutionName}`
+          : `${meta.summary}${evoHint}`,
       });
     } else {
       const passiveIdx = cardId - WEAPON_COUNT;

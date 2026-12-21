@@ -1,12 +1,60 @@
 import {
   INPUT_DOWN,
   INPUT_LEFT,
+  INPUT_MOVE_MASK,
   INPUT_RIGHT,
   INPUT_UP,
 } from '../game/sim/config.ts';
 
 export const TOUCH_STICK_DEADZONE_PX = 10 as const;
 export const TOUCH_STICK_MAX_RADIUS_PX = 36 as const;
+export const MOUSE_STEER_DEADZONE_PX = 18 as const;
+
+export interface ViewportRectLike {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Pure 8-way hold-mouse-to-move quantization from pointer `(clientX, clientY)` relative
+ * to the center of the arena canvas rect into Null Swarm's 4-bit movement mask.
+ */
+export function computeMouseSteerMoveMask(
+  clientX: number,
+  clientY: number,
+  rect: ViewportRectLike,
+  deadzonePx: number = MOUSE_STEER_DEADZONE_PX,
+): number {
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return 0;
+  }
+  const centerX = rect.left + rect.width * 0.5;
+  const centerY = rect.top + rect.height * 0.5;
+  return computeStickMoveMask(clientX - centerX, clientY - centerY, deadzonePx);
+}
+
+/**
+ * Prioritize explicit keyboard steering, then virtual touch stick, then hold-mouse steering
+ * so concurrent input sources never fight or leave opposite directional bits stuck.
+ */
+export function combineMoveMasks(
+  keyMask: number,
+  touchMask: number,
+  mouseMask: number,
+): number {
+  const k = keyMask & INPUT_MOVE_MASK;
+  if (k !== 0) return k;
+  const t = touchMask & INPUT_MOVE_MASK;
+  if (t !== 0) return t;
+  return mouseMask & INPUT_MOVE_MASK;
+}
 
 /**
  * Pure 8-way virtual thumbstick quantization from CSS pixel delta `(dx, dy)`
@@ -111,6 +159,11 @@ export class TouchControls {
       evt.preventDefault();
       this.callbacks.onDash();
     });
+    dashBtn.addEventListener('click', (evt) => {
+      if (evt.detail === 0) {
+        this.callbacks.onDash();
+      }
+    });
 
     const rebootBtn = document.createElement('button');
     rebootBtn.type = 'button';
@@ -120,6 +173,11 @@ export class TouchControls {
     rebootBtn.addEventListener('pointerdown', (evt) => {
       evt.preventDefault();
       this.callbacks.onReboot();
+    });
+    rebootBtn.addEventListener('click', (evt) => {
+      if (evt.detail === 0) {
+        this.callbacks.onReboot();
+      }
     });
 
     actionCluster.append(dashBtn, rebootBtn);
