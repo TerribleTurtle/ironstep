@@ -641,7 +641,7 @@ body,
 
 /* --- Live Player Menu Popover (CSS Anchor Positioning with safe fallback) --- */
 .pf-menu-popover {
-  pointer-events: auto;
+  pointer-events: none;
   padding: 14px 16px;
   inline-size: min(372px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
   max-block-size: calc(100dvh - 84px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
@@ -658,6 +658,7 @@ body,
 }
 
 .pf-menu-popover:is(:popover-open, .\:popover-open) {
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1255,7 +1256,7 @@ body,
 
 /* --- Native Controls Popover (tethered via Anchor Positioning with centered fallback) --- */
 .pf-controls-popover {
-  pointer-events: auto;
+  pointer-events: none;
   padding: 12px 14px;
   inline-size: min(332px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
   max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
@@ -1263,6 +1264,10 @@ body,
   overscroll-behavior: contain;
   background: var(--panel-bg-elevated);
   color: var(--text-primary);
+}
+
+.pf-controls-popover:is(:popover-open, .\:popover-open) {
+  pointer-events: auto;
 }
 
 @supports not selector(:popover-open) {
@@ -1593,14 +1598,14 @@ body,
   inset-inline-start: 50%;
   transform: translateX(-50%);
   z-index: 4;
-  inline-size: min(472px, var(--pf-rail-w));
+  inline-size: min(560px, var(--pf-rail-w));
   max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: clamp(9px, 0.8vw, 14px) clamp(12px, 1vw, 16px);
+  padding: clamp(7px, 0.7vw, 14px) clamp(11px, 1vw, 16px);
   display: none;
   flex-direction: column;
-  gap: clamp(6px, 0.55vw, 9px);
+  gap: clamp(4px, 0.5vw, 9px);
   border-color: rgba(52, 210, 247, 0.54);
   background: var(--panel-bg-elevated);
 }
@@ -2367,7 +2372,7 @@ body,
   }
 
   .pf-ready-card {
-    inline-size: min(528px, var(--pf-rail-w));
+    inline-size: min(600px, var(--pf-rail-w));
   }
 
   .pf-hotbar-card {
@@ -2462,9 +2467,9 @@ body,
   }
 
   .pf-ready-card {
-    inline-size: min(424px, var(--pf-rail-w));
-    padding: 8px 11px;
-    gap: 5px;
+    inline-size: min(536px, var(--pf-rail-w));
+    padding: 6px 11px;
+    gap: 4px;
   }
 
   .pf-legend-drawer {
@@ -2692,6 +2697,28 @@ body,
 }
 
 /* --- Coarse-Pointer 44px Touch Targets (placed after desktop breakpoints) --- */
+@media (max-height: 800px) and (min-height: 501px) {
+  .pf-ready-card {
+    padding: 6px 11px;
+    gap: 4px;
+  }
+
+  .pf-ready-seed-input,
+  .pf-ready-seg-group .pf-btn-sm,
+  .pf-ready-seed-row .pf-btn-sm {
+    min-block-size: 26px;
+    padding: 2px 7px;
+  }
+
+  .pf-ready-desc {
+    line-height: 1.22;
+  }
+
+  .pf-ready-start-btn {
+    min-block-size: 30px;
+  }
+}
+
 @media (pointer: coarse) {
   .pf-btn,
   .pf-btn-sm,
@@ -2964,9 +2991,13 @@ body,
     min-block-size: 44px;
   }
 
-  .pf-menu-popover,
+  .pf-menu-popover {
+    max-block-size: calc(100dvh - var(--pf-top-clearance) - 12px - env(safe-area-inset-bottom, 0px));
+    padding: 10px 12px;
+  }
+
   .pf-controls-popover {
-    max-block-size: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    max-block-size: calc(100dvh - var(--pf-dock-clearance) - 12px - env(safe-area-inset-top, 0px));
     padding: 10px 12px;
   }
 

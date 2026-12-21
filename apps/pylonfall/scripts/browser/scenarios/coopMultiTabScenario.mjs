@@ -159,6 +159,14 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await specTab.cdp.send('Page.navigate', {
       url: `${url}${sep}room=${encodeURIComponent(roomId)}&spectator=1`,
     });
+    await pollCoopCondition(
+      async () => {
+        const h = await readHud(specTab.cdp);
+        return h.backend !== 'INIT' && h.backend !== '' ? h : null;
+      },
+      15000,
+      'Spectator WebGPU/WebGL2 renderer bootstrap',
+    );
 
     const syncedTabs = await pollCoopCondition(
       async () => {
@@ -176,7 +184,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
           s.pauseBtnText === 'Spectating';
         return ready ? { h, g, s } : null;
       },
-      10000,
+      15000,
       'Host + Guest + Spectator roster & pausedBySlot hydration',
       async () => {
         const [h, g, s] = await Promise.all([
