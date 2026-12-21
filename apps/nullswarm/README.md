@@ -17,7 +17,8 @@ Open the local Vite URL in your browser to start an instant `1P` solo `30 Hz` ru
 
 ```bash
 npm run verify                                                     # full monorepo verify (engine + Pylon Fall + Null Swarm)
-npx vitest run --config vitest.unit.config.ts apps/nullswarm       # Null Swarm 30 Hz sim, 6 weapons, boss, draft, Snapshot v2 & 40-min soak
+npm run test:browser -w apps/nullswarm                             # real-Chrome WebGPU CDP gate (DPR 1.0/1.5/2.0, audio, 2P co-op, 844x390 @3x touch)
+npx vitest run --config vitest.unit.config.ts apps/nullswarm       # Null Swarm 30 Hz sim, neon atlas/FX, 14-voice audio, touch HUD & 40-min soak
 npx vitest run --config apps/nullswarm/vitest.workers.config.ts    # isolated Cloudflare workerd RoomDO (30 Hz) & QuotaDO (40k) tests
 npm run build:cf -w apps/nullswarm                                 # Cloudflare cf 1.0 Worker + Static Assets production bundle
 npm run deploy:dry-run -w apps/nullswarm                           # zero-mutation Cloudflare deploy preview verifying bindings & 40k cap
@@ -29,8 +30,9 @@ npm run deploy:dry-run -w apps/nullswarm                           # zero-mutati
 - **Cyber Dash:** `Shift` (cooldown-gated burst with dash invulnerability frames)
 - **Cyber-Mod Draft:** `1` / `2` / `3` or click a card (classic instant local pause `<dialog>` in `1P` solo; non-blocking `1`/`2`/`3` HUD draft strip with `0` combat freezes and banked levels in `2–4P` co-op)
 - **Smart System Rollback / Continue Endless:** `R` or click **System Reboot [R]** (consumes `1` authoritative reboot charge to restore arena positions, HP, enemy swarm, and wave/boss clock back to a `-4..8 s` rolling or pre-surge/pre-boss checkpoint with `1.5 s` Reboot Shield + radial EMP knockback while **keeping earned Team XP, Team Level, cyber weapons/passives, and draft history**; on Climax Victory, continues into `Int32`-safe Endless mode)
-- **Pause / Resume:** `Space` or click **Pause**
-- **Co-op Relay & `.nswm` Replays:** Expand **Co-op Relay (2–4P Lockstep)** to create/join/leave a room or trigger a Safe-Spot rewind; click **Export `.nswm`** for a compact tick-0 binary replay verified bit-identically across Smart System Rollbacks
+- **Pause / Mute / Shake:** `Space` pauses/resumes, `M` toggles persistent zero-asset Web Audio synth mute (`aria-pressed`), and **Shake** toggles trauma-squared camera shake (auto-disabled under `prefers-reduced-motion: reduce`)
+- **Mobile Touch (`844×390 @3x`):** Bottom-left 8-way virtual cyber thumbstick (`InputDeltaTracker` delta-only bits) + bottom-right **DASH** & **REBOOT** tactile buttons (`>= 44 px` hit targets, DPR-2 canvas clamp, dismissible portrait nudge)
+- **Co-op Relay & `.nswm` Cyber Scorecard:** Expand **Co-op Relay (2–4P Lockstep)** to create/join/leave a room or trigger a Safe-Spot rewind; click **Scorecard / `.nswm`** (or finish a run) to view 8 telemetry metrics, retry the same seed or start a new seed, export a compact tick-0 `.nswm` replay, or import and headlessly verify any `.nswm` binary bit-identically across Smart System Rollbacks
 
 ## App Architecture (`apps/nullswarm`)
 
@@ -44,19 +46,24 @@ vitest.workers.config.ts # Isolated @cloudflare/vitest-plugin workerd project (w
 public/
 ├── robots.txt           # Crawler policy allowing / while disallowing /api/
 └── _headers             # Static edge security & no-index headers (X-Robots-Tag, nosniff, DENY, PixiJS-safe CSP)
+scripts/
+├── verify-browser.mjs   # Real-Chrome WebGPU CDP gate (DPR 1.0/1.5/2.0, audio peak probe, .nswm roundtrip, 2P co-op & 844x390 @3x touch)
+└── browser/             # Thin wrappers delegating to root scripts/browser/{cdpHarness,pngPixels}.mjs
 server/
 ├── index.ts             # Edge HTTP & WebSocket router (/api/health, /api/rooms/* via /cloudflare roomEdgeRouter, /api/* 404 seal)
 ├── quotaDO.ts           # Null Swarm QuotaDO<Env> binding over @terribleturtles/ironstep/cloudflare
 └── roomDO.ts            # Null Swarm RoomDO + createNullSwarmLockstepAdapter() (30 Hz, salted 'nullswarm-ip:', 0 setAlarm())
 src/
 ├── game/
+│   ├── audio/           # Zero-asset 14-voice procedural Web Audio cyber synth (sfxConfig.ts, soundEngine.ts, DynamicsCompressorNode, M mute)
 │   ├── net/             # Headless NULLSWARM_PROTOCOL_CODEC (nullswarm.v1, NSCB catch-up) & NullSwarmRoomClient facade
 │   ├── sim/             # Pure 30 Hz Q10 NullSwarmSim, 6 weapons (combat.ts), 4 enemies + Kernel Warden boss, Q10 magnet shards,
 │   │                    # isolated deriveSeed draft (draft.ts), 1 B codec, .nswm ReplayCodec, Snapshot v2 (NSS2) & < 96 KB SystemRestoreRing
-│   ├── render/          # PixiJS v8 WebGPU/WebGL2 renderer (pre-allocated ParticleContainer pools, boss telegraph, beam/arc/EMP FX)
+│   ├── render/          # PixiJS v8 WebGPU/WebGL2 renderer (12-slot neon atlas, minimal dynamicProperties ParticleContainer pools,
+│   │                    # priority-budgeted FX ring, trauma^2 shake, danger vignette & System Rollback scanline wave)
 │   └── worker.ts        # Thin Web Worker bootstrap calling startSimWorker(createNullSwarmSim())
-├── ui/                  # Semantic HTML/CSS HUD (hud.css, Hud.ts: boss HP bar, 1P modal draft <dialog>, 2–4P non-blocking 1/2/3 strip)
-└── main.ts              # Composition root (mountApp(), InputDeltaTracker keyboard loop, 1P draft local auto-pause, RAF & HMR teardown)
+├── ui/                  # Semantic HTML/CSS HUD (hud.css, Hud.ts, TouchControls.ts virtual stick, MatchScorecardDialog.ts .nswm verifier)
+└── main.ts              # Composition root (mountApp(), InputDeltaTracker, audio unlock, visibilitychange auto-pause, RAF & HMR teardown)
 ```
 
 ## Core Guarantees
@@ -70,4 +77,4 @@ src/
 
 - [x] **Core Slice:** `40k/40k` `QuotaDO` split, `apps/nullswarm` scaffold, `30 Hz` `1–4P` Q10 core sim (*Pulse Shard* + *Null Mite*), `< 96 KB` `SystemRestoreRing` Smart System Rollback, Snapshot v1 + `.nswm` replay codec, `RoomDO` Worker, and minimal playable PixiJS v8 HUD
 - [x] **Cyber Arsenal, Threat Roster & Co-op Draft:** `6` cyber weapons (incl. generational-handle *Nano Seeker*), `4` enemy archetypes + *Kernel Warden* climax/endless boss, Q10 magnet data shards, shared Team XP + isolated `deriveSeed` upgrade draft (`1P` instant pause `<dialog>` / `2–4P` non-blocking `1`/`2`/`3` HUD strip), Snapshot v2 (`NSS2`), and headless endless `Int32` soak tests
-- [ ] **Neon Polish, Procedural Audio & Chrome CDP Gate:** Procedural sprite atlas & particle juice, zero-asset procedural Web Audio synth (`14`-voice cap), responsive mobile touch HUD, and real-Chrome CDP verification wired into root `npm run test:browser`
+- [x] **Neon Polish, Procedural Audio & Chrome CDP Gate:** 12-slot procedural cyber-neon sprite atlas & `ParticleContainer` pools (`dynamicProperties: { position: true }`, DPR-2 clamp, `releaseGlobalResources: true`), System Rollback scanline/EMP FX, trauma-squared camera shake, priority-budgeted FX ring, `14`-voice zero-asset procedural Web Audio cyber synth (`M` mute), responsive `844×390 @3x` landscape-mobile touch HUD + "One More Run" `.nswm` cyber scorecard verifier, and real-Chrome WebGPU CDP gate wired into root `npm run test:browser`

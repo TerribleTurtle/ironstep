@@ -47,6 +47,7 @@ import {
   ENEMY_KIND_NULL_MITE,
   ENEMY_SPECIAL_TUNING,
   ENEMY_TUNING_BY_KIND,
+  FX_KIND_BOSS_SPAWN,
   FX_KIND_DASH,
   INPUT_DOWN,
   INPUT_LEFT,
@@ -577,13 +578,24 @@ export class NullSwarmSim
       state.climaxBossSpawned = true;
       state.nextBossClockTicks =
         (CLIMAX_BOSS_SPAWN_TICKS + ENDLESS_BOSS_INTERVAL_TICKS) | 0;
-      spawnEnemyAroundSquad(
+      const bossIdx = spawnEnemyAroundSquad(
         state,
         centroidX,
         centroidY,
         state.surgeWave,
         ENEMY_KIND_KERNEL_WARDEN,
       );
+      if (bossIdx !== -1) {
+        pushTickFx(
+          state,
+          FX_KIND_BOSS_SPAWN,
+          state.enemyPosX[bossIdx] ?? centroidX,
+          state.enemyPosY[bossIdx] ?? centroidY,
+          0,
+          0,
+          state.surgeWave,
+        );
+      }
     } else if (
       hasAlive &&
       state.endlessMode &&
@@ -593,13 +605,24 @@ export class NullSwarmSim
       captureRestorePoint(state, true);
       state.nextBossClockTicks =
         (state.waveClockTicks + ENDLESS_BOSS_INTERVAL_TICKS) | 0;
-      spawnEnemyAroundSquad(
+      const bossIdx = spawnEnemyAroundSquad(
         state,
         centroidX,
         centroidY,
         state.surgeWave,
         ENEMY_KIND_KERNEL_WARDEN,
       );
+      if (bossIdx !== -1) {
+        pushTickFx(
+          state,
+          FX_KIND_BOSS_SPAWN,
+          state.enemyPosX[bossIdx] ?? centroidX,
+          state.enemyPosY[bossIdx] ?? centroidY,
+          0,
+          0,
+          state.surgeWave,
+        );
+      }
     }
 
     if (hasAlive && state.waveClockTicks >= state.nextSpawnTick) {

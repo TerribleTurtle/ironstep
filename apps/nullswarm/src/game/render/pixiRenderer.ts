@@ -3,16 +3,10 @@ import {
   CanvasSource,
   Container,
   Graphics,
-  Particle,
-  ParticleContainer,
-  Rectangle,
   Texture,
+  TextureSource,
 } from 'pixi.js';
-import {
-  FX_STRIDE_I32,
-  Q10_SCALE,
-  UNIT_STRIDE_I32,
-} from '@terribleturtles/ironstep/sim';
+import { Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import type {
   RenderFrame,
   RendererModule,
@@ -23,21 +17,11 @@ import {
   DEFAULT_MAX_ENEMIES,
   DEFAULT_MAX_PICKUPS,
   DEFAULT_MAX_PROJECTILES,
-  ENEMY_KIND_FIREWALL_HULK,
-  ENEMY_KIND_GLITCH_DASHER,
   ENEMY_KIND_KERNEL_WARDEN,
-  ENEMY_KIND_LEECH_DRONE,
-  FX_KIND_ARC,
-  FX_KIND_BEAM,
-  FX_KIND_BOMB_BLAST,
-  FX_KIND_BOSS_SLAM,
-  FX_KIND_BOSS_TELEGRAPH,
-  FX_KIND_REBOOT_EMP,
-  PICKUP_KIND_MED_PATCH,
-  PICKUP_KIND_REBOOT_CELL,
-  PROJ_KIND_ENEMY_BOLT,
-  PROJ_KIND_LOGIC_BOMB,
-  PROJ_KIND_NANO_SEEKER,
+  MAX_ORBIT_BLADES,
+  MAX_PLAYER_COUNT,
+  PICKUP_KIND_COUNT,
+  PROJ_KIND_COUNT,
   RENDER_ENTITY_ENEMY,
   RENDER_ENTITY_ORBIT_BLADE,
   RENDER_ENTITY_PICKUP,
@@ -56,114 +40,68 @@ import type {
   NullSwarmHudTelemetry,
   NullSwarmWorldDelta,
 } from '../sim/config.ts';
-import { NULLSWARM_THEME, OFF_SCREEN_COORD, TILE_PX } from './theme.ts';
+import {
+  createNeonAtlasTextures,
+  createPreallocatedParticlePool,
+  createProceduralNeonAtlasCanvas,
+} from './atlas.ts';
+import type { PooledParticleLayer } from './atlas.ts';
+import { NullSwarmFxOverlay } from './fxOverlay.ts';
+import {
+  ATLAS_SLOT,
+  JUICE_THEME,
+  MAX_RENDER_DPR,
+  NEON_ATLAS_THEME,
+  NON_BOSS_ENEMY_KINDS,
+  NULLSWARM_THEME,
+  OFF_SCREEN_COORD,
+  TILE_PX,
+} from './theme.ts';
 
-interface RingEffect {
-  xPx: number;
-  yPx: number;
-  maxRadiusPx: number;
-  color: number;
-  ageFrames: number;
-  maxFrames: number;
-}
-
-interface LineEffect {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-  width: number;
-  color: number;
-  ageFrames: number;
-  maxFrames: number;
-}
-
-interface BossTelegraphFrame {
-  xPx: number;
-  yPx: number;
-  radiusPx: number;
-  progress: number;
-}
-
-function createCircleTexture(
-  sizePx: number,
-  fillStyle: string,
-  strokeStyle: string,
-): Texture {
-  const canvas = document.createElement('canvas');
-  canvas.width = sizePx;
-  canvas.height = sizePx;
-  const ctx = canvas.getContext('2d');
-  if (ctx !== null) {
-    const half = sizePx / 2;
-    ctx.beginPath();
-    ctx.arc(half, half, half - 2, 0, Math.PI * 2);
-    ctx.fillStyle = fillStyle;
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = strokeStyle;
-    ctx.stroke();
+function readPrefersReducedMotion(): boolean {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.matchMedia !== 'function'
+  ) {
+    return false;
   }
-  const source = new CanvasSource({ resource: canvas });
-  return new Texture({ source });
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-function createDiamondTexture(sizePx: number, fillStyle: string): Texture {
-  const canvas = document.createElement('canvas');
-  canvas.width = sizePx;
-  canvas.height = sizePx;
-  const ctx = canvas.getContext('2d');
-  if (ctx !== null) {
-    const half = sizePx / 2;
-    ctx.beginPath();
-    ctx.moveTo(half, 1);
-    ctx.lineTo(sizePx - 1, half);
-    ctx.lineTo(half, sizePx - 1);
-    ctx.lineTo(1, half);
-    ctx.closePath();
-    ctx.fillStyle = fillStyle;
-    ctx.fill();
+function readPersistedShakeEnabled(): boolean {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+      const val = window.localStorage.getItem(JUICE_THEME.shakeStorageKey);
+      if (val === '0') return false;
+      if (val === '1') return true;
+    }
+  } catch {
+    // Ignore storage access errors in sandboxed iframes
   }
-  const source = new CanvasSource({ resource: canvas });
-  return new Texture({ source });
+  return true;
 }
 
-function resolveEnemyTint(kind: number, slowed: boolean): number {
-  if (slowed) return NULLSWARM_THEME.enemySlowedHex;
-  switch (kind) {
-    case ENEMY_KIND_FIREWALL_HULK:
-      return NULLSWARM_THEME.enemyHulkHex;
-    case ENEMY_KIND_GLITCH_DASHER:
-      return NULLSWARM_THEME.enemyDasherHex;
-    case ENEMY_KIND_LEECH_DRONE:
-      return NULLSWARM_THEME.enemyLeechHex;
-    default:
-      return NULLSWARM_THEME.enemyMiteHex;
+function writePersistedShakeEnabled(enabled: boolean): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+      window.localStorage.setItem(JUICE_THEME.shakeStorageKey, enabled ? '1' : '0');
+    }
+  } catch {
+    // Ignore storage access errors
   }
 }
 
-function resolveProjectileTint(kind: number): number {
-  switch (kind) {
-    case PROJ_KIND_LOGIC_BOMB:
-      return NULLSWARM_THEME.logicBombHex;
-    case PROJ_KIND_NANO_SEEKER:
-      return NULLSWARM_THEME.nanoSeekerHex;
-    case PROJ_KIND_ENEMY_BOLT:
-      return NULLSWARM_THEME.enemyBoltHex;
-    default:
-      return NULLSWARM_THEME.pulseShardHex;
+function parkUnusedParticles(layer: PooledParticleLayer, usedCount: number): void {
+  const pool = layer.pool;
+  for (let i = usedCount; i < layer.prevCount; i++) {
+    const p = pool[i];
+    if (p !== undefined) {
+      p.x = OFF_SCREEN_COORD;
+      p.y = OFF_SCREEN_COORD;
+    }
   }
-}
-
-function resolvePickupTint(kind: number): number {
-  switch (kind) {
-    case PICKUP_KIND_REBOOT_CELL:
-      return NULLSWARM_THEME.pickupRebootHex;
-    case PICKUP_KIND_MED_PATCH:
-      return NULLSWARM_THEME.pickupMedHex;
-    default:
-      return NULLSWARM_THEME.pickupShardHex;
-  }
+  layer.prevCount = usedCount;
+  layer.container.visible = usedCount > 0;
 }
 
 export class PixiNullSwarmRenderer
@@ -172,30 +110,29 @@ export class PixiNullSwarmRenderer
   private readonly hostEl: HTMLElement;
   private readonly app: Application;
   private readonly initPromise: Promise<void>;
+  private readonly fxOverlayController = new NullSwarmFxOverlay();
+  private readonly slowMarkerCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 2);
+  private readonly telegraphMarkerCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 2);
+
   private resizeObserver: ResizeObserver | null = null;
   private ready = false;
   private disposed = false;
+  private backendLabel = 'INIT';
 
   private worldContainer: Container | null = null;
-  private pickupContainer: ParticleContainer<Particle> | null = null;
-  private enemyContainer: ParticleContainer<Particle> | null = null;
-  private projectileContainer: ParticleContainer<Particle> | null = null;
-  private pickupParticles: Particle[] = [];
-  private enemyParticles: Particle[] = [];
-  private projectileParticles: Particle[] = [];
+  private atlasSource: TextureSource | null = null;
+  private atlasTextures: readonly Texture[] = [];
+  private enemyLayers: readonly PooledParticleLayer[] = [];
+  private projectileLayers: readonly PooledParticleLayer[] = [];
+  private pickupLayers: readonly PooledParticleLayer[] = [];
+  private bladeLayer: PooledParticleLayer | null = null;
   private runnerOverlay: Graphics | null = null;
-  private fxOverlay: Graphics | null = null;
-  private pickupTexture: Texture | null = null;
-  private enemyTexture: Texture | null = null;
-  private projectileTexture: Texture | null = null;
+  private fxGraphics: Graphics | null = null;
+  private screenOverlay: Graphics | null = null;
 
-  private prevPickupCount = 0;
-  private prevEnemyCount = 0;
-  private prevProjectileCount = 0;
-  private lastFxTick = -1;
-  private readonly activeRings: RingEffect[] = [];
-  private readonly activeLines: LineEffect[] = [];
-  private activeBossTelegraph: BossTelegraphFrame | null = null;
+  private readonly enemyCounts = new Int32Array(NON_BOSS_ENEMY_KINDS.length);
+  private readonly projectileCounts = new Int32Array(PROJ_KIND_COUNT);
+  private readonly pickupCounts = new Int32Array(PICKUP_KIND_COUNT);
 
   private arenaWidthTiles: number = ARENA_WIDTH;
   private arenaHeightTiles: number = ARENA_HEIGHT;
@@ -204,6 +141,7 @@ export class PixiNullSwarmRenderer
   public constructor(hostEl: HTMLElement) {
     this.hostEl = hostEl;
     this.app = new Application();
+    this.fxOverlayController.setShakeEnabled(readPersistedShakeEnabled());
     this.initPromise = this.setup();
   }
 
@@ -211,17 +149,46 @@ export class PixiNullSwarmRenderer
     this.cameraFocusSlot = slot >= 1 && slot <= 4 ? slot : 1;
   }
 
+  public isShakeEnabled(): boolean {
+    return this.fxOverlayController.isShakeEnabled();
+  }
+
+  public setShakeEnabled(enabled: boolean): void {
+    this.fxOverlayController.setShakeEnabled(enabled);
+    writePersistedShakeEnabled(enabled);
+  }
+
+  public toggleShake(): boolean {
+    const next = !this.isShakeEnabled();
+    this.setShakeEnabled(next);
+    return next;
+  }
+
+  public getBackendLabel(): string {
+    return this.backendLabel;
+  }
+
+  public resetVisualEffects(): void {
+    this.fxOverlayController.reset(this.fxGraphics, this.screenOverlay);
+  }
+
   public async whenReady(): Promise<void> {
     await this.initPromise;
   }
 
   private async setup(): Promise<void> {
+    const rawDpr =
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio)
+        ? window.devicePixelRatio
+        : 1;
+    const clampedDpr = Math.max(1, Math.min(MAX_RENDER_DPR, rawDpr));
+
     await this.app.init({
       preference: 'webgpu',
       background: NULLSWARM_THEME.bgHex,
       antialias: true,
       autoDensity: true,
-      resolution: window.devicePixelRatio || 1,
+      resolution: clampedDpr,
       resizeTo: this.hostEl,
       autoStart: false,
       eventFeatures: {
@@ -237,9 +204,21 @@ export class PixiNullSwarmRenderer
       return;
     }
 
+    const rType = this.app.renderer.type;
+    this.backendLabel =
+      rType === 2 ? 'WebGPU' : rType === 1 ? 'WebGL2' : 'Canvas';
+
     this.app.stage.eventMode = 'none';
     this.app.stage.interactiveChildren = false;
-    this.hostEl.appendChild(this.app.canvas);
+
+    const canvas = this.app.canvas;
+    canvas.tabIndex = 0;
+    canvas.setAttribute('role', 'application');
+    canvas.setAttribute('aria-label', 'Null Swarm arena canvas');
+    canvas.style.touchAction = 'none';
+    canvas.style.userSelect = 'none';
+    this.hostEl.setAttribute('data-backend', this.backendLabel);
+    this.hostEl.appendChild(canvas);
 
     this.resizeObserver = new ResizeObserver(() => {
       if (!this.disposed) {
@@ -256,9 +235,8 @@ export class PixiNullSwarmRenderer
 
     const arenaPxW = this.arenaWidthTiles * TILE_PX;
     const arenaPxH = this.arenaHeightTiles * TILE_PX;
-    const arenaBounds = new Rectangle(0, 0, arenaPxW, arenaPxH);
 
-    // Static cyber grid drawn once (0 per-frame re-tessellation)
+    // Static cyber circuit grid drawn once (0 per-frame re-tessellation)
     const grid = new Graphics();
     grid.rect(0, 0, arenaPxW, arenaPxH).fill(NULLSWARM_THEME.arenaFillHex);
     for (let x = 0; x <= this.arenaWidthTiles; x++) {
@@ -272,7 +250,7 @@ export class PixiNullSwarmRenderer
           color: isMajor
             ? NULLSWARM_THEME.gridMajorHex
             : NULLSWARM_THEME.gridMinorHex,
-          alpha: isMajor ? 0.7 : 0.35,
+          alpha: isMajor ? 0.72 : 0.32,
         });
     }
     for (let y = 0; y <= this.arenaHeightTiles; y++) {
@@ -286,102 +264,133 @@ export class PixiNullSwarmRenderer
           color: isMajor
             ? NULLSWARM_THEME.gridMajorHex
             : NULLSWARM_THEME.gridMinorHex,
-          alpha: isMajor ? 0.7 : 0.35,
+          alpha: isMajor ? 0.72 : 0.32,
         });
     }
+    // Subtle circuit intersection nodes on major 8-tile landmarks
+    for (let y = 4; y < this.arenaHeightTiles; y += 8) {
+      for (let x = 4; x < this.arenaWidthTiles; x += 8) {
+        grid
+          .circle(x * TILE_PX, y * TILE_PX, 2.5)
+          .fill({ color: NULLSWARM_THEME.gridNodeHex, alpha: 0.25 });
+      }
+    }
+    grid
+      .rect(-4, -4, arenaPxW + 8, arenaPxH + 8)
+      .stroke({ width: 6, color: NULLSWARM_THEME.arenaOuterGlowHex, alpha: 0.28 });
     grid
       .rect(0, 0, arenaPxW, arenaPxH)
-      .stroke({ width: 3, color: NULLSWARM_THEME.arenaBorderHex, alpha: 0.9 });
+      .stroke({ width: 3, color: NULLSWARM_THEME.arenaBorderHex, alpha: 0.92 });
     world.addChild(grid);
 
-    // Pre-allocated ParticleContainer pool for data-shard pickups
-    const pickupTex = createDiamondTexture(10, '#ffffff');
-    this.pickupTexture = pickupTex;
-    const pickupContainer = new ParticleContainer<Particle>({
-      texture: pickupTex,
-      boundsArea: arenaBounds,
-      dynamicProperties: { position: true, color: true },
-    });
-    pickupContainer.visible = false;
-    const pickupPool: Particle[] = [];
-    for (let i = 0; i < DEFAULT_MAX_PICKUPS; i++) {
-      pickupPool.push(
-        new Particle({
-          texture: pickupTex,
-          x: OFF_SCREEN_COORD,
-          y: OFF_SCREEN_COORD,
-          anchorX: 0.5,
-          anchorY: 0.5,
-        }),
-      );
-    }
-    pickupContainer.addParticle(...pickupPool);
-    pickupContainer.update();
-    world.addChild(pickupContainer);
-    this.pickupContainer = pickupContainer;
-    this.pickupParticles = pickupPool;
+    // Build ONE procedural cyber-neon sprite atlas shared by all ParticleContainers
+    const atlasCanvas = createProceduralNeonAtlasCanvas();
+    const atlasSource = new CanvasSource({ resource: atlasCanvas });
+    const atlasTextures = createNeonAtlasTextures(atlasSource);
+    this.atlasSource = atlasSource;
+    this.atlasTextures = atlasTextures;
 
-    // Pre-allocated ParticleContainer pool for swarm enemies (white base tinted by archetype)
-    const enemyTex = createCircleTexture(18, '#ffffff', '#e2e8f0');
-    this.enemyTexture = enemyTex;
-    const enemyContainer = new ParticleContainer<Particle>({
-      texture: enemyTex,
-      boundsArea: arenaBounds,
-      dynamicProperties: { position: true, color: true },
-    });
-    enemyContainer.visible = false;
-    const enemyPool: Particle[] = [];
-    for (let i = 0; i < DEFAULT_MAX_ENEMIES; i++) {
-      enemyPool.push(
-        new Particle({
-          texture: enemyTex,
-          x: OFF_SCREEN_COORD,
-          y: OFF_SCREEN_COORD,
-          anchorX: 0.5,
-          anchorY: 0.5,
-        }),
+    // Pre-allocated ParticleContainer pools for Pickups (3 kinds, dynamicProperties: { position: true })
+    const pickupSlots = [
+      ATLAS_SLOT.pickupShard,
+      ATLAS_SLOT.pickupReboot,
+      ATLAS_SLOT.pickupMed,
+    ] as const;
+    const pickupLayers: PooledParticleLayer[] = [];
+    for (let k = 0; k < PICKUP_KIND_COUNT; k++) {
+      const tex = atlasTextures[pickupSlots[k] ?? ATLAS_SLOT.pickupShard];
+      if (tex === undefined) continue;
+      const cap = k === 0 ? DEFAULT_MAX_PICKUPS : 64;
+      const layer = createPreallocatedParticlePool(
+        tex,
+        cap,
+        arenaPxW,
+        arenaPxH,
+        k === 0
+          ? NEON_ATLAS_THEME.pickupParticleScale
+          : NEON_ATLAS_THEME.pickupParticleScale * 1.25,
       );
+      world.addChild(layer.container);
+      pickupLayers.push(layer);
     }
-    enemyContainer.addParticle(...enemyPool);
-    enemyContainer.update();
-    world.addChild(enemyContainer);
-    this.enemyContainer = enemyContainer;
-    this.enemyParticles = enemyPool;
+    this.pickupLayers = pickupLayers;
 
-    // Pre-allocated ParticleContainer pool for projectiles
-    const projTex = createDiamondTexture(12, '#ffffff');
-    this.projectileTexture = projTex;
-    const projContainer = new ParticleContainer<Particle>({
-      texture: projTex,
-      boundsArea: arenaBounds,
-      dynamicProperties: { position: true, color: true },
-    });
-    projContainer.visible = false;
-    const projPool: Particle[] = [];
-    for (let i = 0; i < DEFAULT_MAX_PROJECTILES; i++) {
-      projPool.push(
-        new Particle({
-          texture: projTex,
-          x: OFF_SCREEN_COORD,
-          y: OFF_SCREEN_COORD,
-          anchorX: 0.5,
-          anchorY: 0.5,
-        }),
+    // Pre-allocated ParticleContainer pools for 4 non-boss enemy archetypes
+    const enemyConfigs = [
+      { slot: ATLAS_SLOT.enemyMite, scale: NEON_ATLAS_THEME.enemyParticleScale },
+      { slot: ATLAS_SLOT.enemyHulk, scale: NEON_ATLAS_THEME.hulkParticleScale },
+      { slot: ATLAS_SLOT.enemyDasher, scale: NEON_ATLAS_THEME.dasherParticleScale },
+      { slot: ATLAS_SLOT.enemyLeech, scale: NEON_ATLAS_THEME.leechParticleScale },
+    ] as const;
+    const enemyLayers: PooledParticleLayer[] = [];
+    for (let k = 0; k < enemyConfigs.length; k++) {
+      const cfg = enemyConfigs[k];
+      if (cfg === undefined) continue;
+      const tex = atlasTextures[cfg.slot];
+      if (tex === undefined) continue;
+      const layer = createPreallocatedParticlePool(
+        tex,
+        DEFAULT_MAX_ENEMIES,
+        arenaPxW,
+        arenaPxH,
+        cfg.scale,
       );
+      world.addChild(layer.container);
+      enemyLayers.push(layer);
     }
-    projContainer.addParticle(...projPool);
-    projContainer.update();
-    world.addChild(projContainer);
-    this.projectileContainer = projContainer;
-    this.projectileParticles = projPool;
+    this.enemyLayers = enemyLayers;
+
+    // Pre-allocated ParticleContainer pools for 4 projectile kinds
+    const projConfigs = [
+      { slot: ATLAS_SLOT.projPulse, scale: NEON_ATLAS_THEME.projParticleScale },
+      { slot: ATLAS_SLOT.projBomb, scale: NEON_ATLAS_THEME.bombParticleScale },
+      { slot: ATLAS_SLOT.projSeeker, scale: NEON_ATLAS_THEME.projParticleScale * 1.15 },
+      { slot: ATLAS_SLOT.projEnemyBolt, scale: NEON_ATLAS_THEME.projParticleScale },
+    ] as const;
+    const projectileLayers: PooledParticleLayer[] = [];
+    for (let k = 0; k < PROJ_KIND_COUNT; k++) {
+      const cfg = projConfigs[k];
+      if (cfg === undefined) continue;
+      const tex = atlasTextures[cfg.slot];
+      if (tex === undefined) continue;
+      const layer = createPreallocatedParticlePool(
+        tex,
+        DEFAULT_MAX_PROJECTILES,
+        arenaPxW,
+        arenaPxH,
+        cfg.scale,
+      );
+      world.addChild(layer.container);
+      projectileLayers.push(layer);
+    }
+    this.projectileLayers = projectileLayers;
+
+    // Pre-allocated ParticleContainer pool for Orbiting Blades
+    const bladeTex = atlasTextures[ATLAS_SLOT.orbitBlade];
+    if (bladeTex !== undefined) {
+      const bladeLayer = createPreallocatedParticlePool(
+        bladeTex,
+        MAX_PLAYER_COUNT * MAX_ORBIT_BLADES,
+        arenaPxW,
+        arenaPxH,
+        NEON_ATLAS_THEME.bladeParticleScale,
+      );
+      world.addChild(bladeLayer.container);
+      this.bladeLayer = bladeLayer;
+    }
 
     const runnerOverlay = new Graphics();
     world.addChild(runnerOverlay);
     this.runnerOverlay = runnerOverlay;
 
-    const fxOverlay = new Graphics();
-    world.addChild(fxOverlay);
-    this.fxOverlay = fxOverlay;
+    const fxGraphics = new Graphics();
+    world.addChild(fxGraphics);
+    this.fxGraphics = fxGraphics;
+
+    // Screen-space overlay (danger vignette + System Rollback scanlines) unaffected by world shake
+    const screenOverlay = new Graphics();
+    this.app.stage.addChild(screenOverlay);
+    this.screenOverlay = screenOverlay;
 
     this.ready = true;
     this.app.render();
@@ -395,30 +404,34 @@ export class PixiNullSwarmRenderer
       return;
     }
     const world = this.worldContainer;
-    const pickupContainer = this.pickupContainer;
-    const enemyContainer = this.enemyContainer;
-    const projContainer = this.projectileContainer;
     const runnerOverlay = this.runnerOverlay;
-    const fxOverlay = this.fxOverlay;
+    const fxGraphics = this.fxGraphics;
+    const screenOverlay = this.screenOverlay;
     if (
       world === null ||
-      pickupContainer === null ||
-      enemyContainer === null ||
-      projContainer === null ||
       runnerOverlay === null ||
-      fxOverlay === null
+      fxGraphics === null ||
+      screenOverlay === null
     ) {
       return;
     }
+
+    const nowMs =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const prefersReducedMotion = readPrefersReducedMotion();
 
     const clampedAlpha = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     const scaleToPx = TILE_PX / Q10_SCALE;
     const words = new Int32Array(frame.unitBuf);
     const activeCount = frame.meta.activeUnits;
 
-    let pickupIdx = 0;
-    let enemyIdx = 0;
-    let projIdx = 0;
+    this.enemyCounts.fill(0);
+    this.projectileCounts.fill(0);
+    this.pickupCounts.fill(0);
+    let bladeCount = 0;
+    let slowMarkerCount = 0;
+    let telegraphMarkerCount = 0;
+
     let camX = (this.arenaWidthTiles * TILE_PX) / 2;
     let camY = (this.arenaHeightTiles * TILE_PX) / 2;
     let foundFocus = false;
@@ -462,41 +475,63 @@ export class PixiNullSwarmRenderer
 
         if (hasShield) {
           runnerOverlay
-            .circle(xPx, yPx, 20)
-            .stroke({ width: 2.5, color: NULLSWARM_THEME.rebootShieldHex, alpha: 0.9 });
+            .circle(xPx, yPx, 22)
+            .fill({ color: NULLSWARM_THEME.rebootShieldHex, alpha: 0.14 })
+            .stroke({
+              width: 2.5,
+              color: NULLSWARM_THEME.rebootShieldHex,
+              alpha: 0.92,
+            });
         }
 
-        const r = 11;
+        if (isDashing) {
+          runnerOverlay
+            .circle(xPx, yPx, 17)
+            .stroke({ width: 2, color: NULLSWARM_THEME.runnerDashHex, alpha: 0.7 });
+        }
+
+        const r = 12;
         runnerOverlay
           .poly([xPx, yPx - r, xPx + r, yPx, xPx, yPx + r, xPx - r, yPx], true)
           .fill(baseColor)
-          .stroke({ width: 2, color: 0xffffff, alpha: isDead ? 0.25 : 0.85 });
+          .stroke({ width: 2.2, color: 0xffffff, alpha: isDead ? 0.25 : 0.92 });
+        if (!isDead) {
+          runnerOverlay
+            .circle(xPx, yPx, 4)
+            .fill({ color: 0xffffff, alpha: 0.9 });
+        }
 
         const hp = hpWord & 0xffff;
         const maxHp = Math.max(1, (hpWord >>> 16) & 0xffff);
         const ratio = Math.max(0, Math.min(1, hp / maxHp));
-        const barW = 28;
+        const barW = 30;
         const barH = 4;
         const barX = xPx - barW / 2;
-        const barY = yPx - 20;
+        const barY = yPx - 22;
         runnerOverlay.rect(barX, barY, barW, barH).fill(NULLSWARM_THEME.hpBackHex);
         if (ratio > 0) {
           runnerOverlay
             .rect(barX, barY, barW * ratio, barH)
-            .fill(ratio > 0.3 ? NULLSWARM_THEME.hpFillHex : NULLSWARM_THEME.hpLowHex);
+            .fill(
+              ratio > 0.3
+                ? NULLSWARM_THEME.hpFillHex
+                : NULLSWARM_THEME.hpLowHex,
+            );
         }
       } else if (entityType === RENDER_ENTITY_ENEMY) {
         const slowed = (kindAndFlags & RENDER_FLAG_SLOWED) !== 0;
         const telegraph = (kindAndFlags & RENDER_FLAG_TELEGRAPH) !== 0;
 
         if (subKind === ENEMY_KIND_KERNEL_WARDEN) {
-          // Render Kernel Warden boss as distinct large cyber octagon chassis + HP bar
-          const r = 24;
+          const r = 25;
           const fill = telegraph
-            ? 0xfef08a
+            ? NULLSWARM_THEME.enemyTelegraphHex
             : slowed
               ? NULLSWARM_THEME.enemySlowedHex
               : NULLSWARM_THEME.enemyWardenHex;
+          runnerOverlay
+            .circle(xPx, yPx, r + 6)
+            .fill({ color: fill, alpha: 0.16 });
           runnerOverlay
             .poly(
               [
@@ -513,212 +548,137 @@ export class PixiNullSwarmRenderer
             )
             .fill(fill)
             .stroke({ width: 3, color: 0xffffff, alpha: 0.95 });
+          runnerOverlay
+            .circle(xPx, yPx, 8)
+            .fill({ color: 0x0f172a, alpha: 0.85 })
+            .stroke({ width: 2, color: 0xfef08a, alpha: 0.9 });
 
           const hp = hpWord & 0xffff;
           const maxHp = Math.max(1, (hpWord >>> 16) & 0xffff);
           const ratio = Math.max(0, Math.min(1, hp / maxHp));
-          const barW = 54;
+          const barW = 58;
           const barH = 6;
           runnerOverlay
-            .rect(xPx - barW / 2, yPx - 34, barW, barH)
+            .rect(xPx - barW / 2, yPx - 36, barW, barH)
             .fill(NULLSWARM_THEME.hpBackHex);
           if (ratio > 0) {
             runnerOverlay
-              .rect(xPx - barW / 2, yPx - 34, barW * ratio, barH)
+              .rect(xPx - barW / 2, yPx - 36, barW * ratio, barH)
               .fill(NULLSWARM_THEME.enemyWardenHex);
           }
         } else {
-          const p = this.enemyParticles[enemyIdx];
+          const layerIdx =
+            subKind >= 0 && subKind < this.enemyLayers.length ? subKind : 0;
+          const layer = this.enemyLayers[layerIdx];
+          const idx = this.enemyCounts[layerIdx] ?? 0;
+          const p = layer?.pool[idx];
           if (p !== undefined) {
             p.x = xPx;
             p.y = yPx;
-            p.tint = telegraph ? 0xfef08a : resolveEnemyTint(subKind, slowed);
-            enemyIdx++;
+            this.enemyCounts[layerIdx] = idx + 1;
+          }
+          if (slowed && slowMarkerCount < DEFAULT_MAX_ENEMIES) {
+            this.slowMarkerCoords[slowMarkerCount * 2] = xPx;
+            this.slowMarkerCoords[slowMarkerCount * 2 + 1] = yPx;
+            slowMarkerCount++;
+          }
+          if (telegraph && telegraphMarkerCount < DEFAULT_MAX_ENEMIES) {
+            this.telegraphMarkerCoords[telegraphMarkerCount * 2] = xPx;
+            this.telegraphMarkerCoords[telegraphMarkerCount * 2 + 1] = yPx;
+            telegraphMarkerCount++;
           }
         }
       } else if (entityType === RENDER_ENTITY_PROJECTILE) {
-        const p = this.projectileParticles[projIdx];
+        const layerIdx =
+          subKind >= 0 && subKind < this.projectileLayers.length ? subKind : 0;
+        const layer = this.projectileLayers[layerIdx];
+        const idx = this.projectileCounts[layerIdx] ?? 0;
+        const p = layer?.pool[idx];
         if (p !== undefined) {
           p.x = xPx;
           p.y = yPx;
-          p.tint = resolveProjectileTint(subKind);
-          projIdx++;
+          this.projectileCounts[layerIdx] = idx + 1;
         }
       } else if (entityType === RENDER_ENTITY_PICKUP) {
-        const p = this.pickupParticles[pickupIdx];
+        const layerIdx =
+          subKind >= 0 && subKind < this.pickupLayers.length ? subKind : 0;
+        const layer = this.pickupLayers[layerIdx];
+        const idx = this.pickupCounts[layerIdx] ?? 0;
+        const p = layer?.pool[idx];
         if (p !== undefined) {
           p.x = xPx;
           p.y = yPx;
-          p.tint = resolvePickupTint(subKind);
-          pickupIdx++;
+          this.pickupCounts[layerIdx] = idx + 1;
         }
       } else if (entityType === RENDER_ENTITY_ORBIT_BLADE) {
-        const r = 7;
-        runnerOverlay
-          .poly([xPx, yPx - r, xPx + r, yPx, xPx, yPx + r, xPx - r, yPx], true)
-          .fill(NULLSWARM_THEME.orbitBladeHex)
-          .stroke({ width: 1.5, color: 0xffffff, alpha: 0.9 });
-      }
-    }
-
-    // Park unused pooled particles off-screen (0 add/remove allocations)
-    for (let i = pickupIdx; i < this.prevPickupCount; i++) {
-      const p = this.pickupParticles[i];
-      if (p !== undefined) {
-        p.x = OFF_SCREEN_COORD;
-        p.y = OFF_SCREEN_COORD;
-      }
-    }
-    this.prevPickupCount = pickupIdx;
-    pickupContainer.visible = pickupIdx > 0;
-
-    for (let i = enemyIdx; i < this.prevEnemyCount; i++) {
-      const p = this.enemyParticles[i];
-      if (p !== undefined) {
-        p.x = OFF_SCREEN_COORD;
-        p.y = OFF_SCREEN_COORD;
-      }
-    }
-    this.prevEnemyCount = enemyIdx;
-    enemyContainer.visible = enemyIdx > 0;
-
-    for (let i = projIdx; i < this.prevProjectileCount; i++) {
-      const p = this.projectileParticles[i];
-      if (p !== undefined) {
-        p.x = OFF_SCREEN_COORD;
-        p.y = OFF_SCREEN_COORD;
-      }
-    }
-    this.prevProjectileCount = projIdx;
-    projContainer.visible = projIdx > 0;
-
-    // Collect combat & boss FX once per unique sim tick
-    if (frame.meta.tick !== this.lastFxTick) {
-      this.lastFxTick = frame.meta.tick;
-      this.activeBossTelegraph = null;
-      const fx = frame.meta.fxEvents;
-      if (fx !== null && fx !== undefined) {
-        const fxCount = Math.trunc(fx.length / FX_STRIDE_I32);
-        for (let i = 0; i < fxCount; i++) {
-          const base = i * FX_STRIDE_I32;
-          const kind = fx[base] ?? 0;
-          if (kind === FX_KIND_REBOOT_EMP) {
-            this.activeRings.push({
-              xPx: (fx[base + 1] ?? 0) * scaleToPx,
-              yPx: (fx[base + 2] ?? 0) * scaleToPx,
-              maxRadiusPx: (fx[base + 3] ?? 0) * scaleToPx,
-              color: NULLSWARM_THEME.empWaveHex,
-              ageFrames: 0,
-              maxFrames: 24,
-            });
-          } else if (kind === FX_KIND_BOMB_BLAST) {
-            this.activeRings.push({
-              xPx: (fx[base + 1] ?? 0) * scaleToPx,
-              yPx: (fx[base + 2] ?? 0) * scaleToPx,
-              maxRadiusPx: (fx[base + 3] ?? 0) * scaleToPx,
-              color: NULLSWARM_THEME.logicBombHex,
-              ageFrames: 0,
-              maxFrames: 16,
-            });
-          } else if (kind === FX_KIND_BOSS_SLAM) {
-            this.activeRings.push({
-              xPx: (fx[base + 1] ?? 0) * scaleToPx,
-              yPx: (fx[base + 2] ?? 0) * scaleToPx,
-              maxRadiusPx: (fx[base + 3] ?? 0) * scaleToPx,
-              color: NULLSWARM_THEME.bossTelegraphHex,
-              ageFrames: 0,
-              maxFrames: 20,
-            });
-          } else if (kind === FX_KIND_ARC) {
-            this.activeLines.push({
-              x1: (fx[base + 1] ?? 0) * scaleToPx,
-              y1: (fx[base + 2] ?? 0) * scaleToPx,
-              x2: (fx[base + 3] ?? 0) * scaleToPx,
-              y2: (fx[base + 4] ?? 0) * scaleToPx,
-              width: 2.5,
-              color: NULLSWARM_THEME.arcBoltHex,
-              ageFrames: 0,
-              maxFrames: 10,
-            });
-          } else if (kind === FX_KIND_BEAM) {
-            this.activeLines.push({
-              x1: (fx[base + 1] ?? 0) * scaleToPx,
-              y1: (fx[base + 2] ?? 0) * scaleToPx,
-              x2: (fx[base + 3] ?? 0) * scaleToPx,
-              y2: (fx[base + 4] ?? 0) * scaleToPx,
-              width: Math.max(4, (fx[base + 5] ?? 760) * scaleToPx * 0.7),
-              color: NULLSWARM_THEME.nullBeamHex,
-              ageFrames: 0,
-              maxFrames: 12,
-            });
-          } else if (kind === FX_KIND_BOSS_TELEGRAPH) {
-            const rem = fx[base + 4] ?? 0;
-            const total = Math.max(1, fx[base + 5] ?? 45);
-            this.activeBossTelegraph = {
-              xPx: (fx[base + 1] ?? 0) * scaleToPx,
-              yPx: (fx[base + 2] ?? 0) * scaleToPx,
-              radiusPx: (fx[base + 3] ?? 0) * scaleToPx,
-              progress: Math.max(0, Math.min(1, 1 - rem / total)),
-            };
-          }
+        const p = this.bladeLayer?.pool[bladeCount];
+        if (p !== undefined) {
+          p.x = xPx;
+          p.y = yPx;
+          bladeCount++;
         }
       }
     }
 
-    fxOverlay.clear();
-
-    if (this.activeBossTelegraph !== null) {
-      const t = this.activeBossTelegraph;
-      fxOverlay
-        .circle(t.xPx, t.yPx, t.radiusPx)
-        .stroke({ width: 2.5, color: NULLSWARM_THEME.bossTelegraphHex, alpha: 0.75 });
-      fxOverlay
-        .circle(t.xPx, t.yPx, Math.max(8, t.radiusPx * t.progress))
-        .fill({ color: NULLSWARM_THEME.bossTelegraphHex, alpha: 0.18 });
-    }
-
-    for (let i = this.activeRings.length - 1; i >= 0; i--) {
-      const ring = this.activeRings[i];
-      if (ring === undefined) continue;
-      ring.ageFrames++;
-      if (ring.ageFrames > ring.maxFrames) {
-        this.activeRings.splice(i, 1);
-        continue;
+    // Park unused pooled particles off-screen and hide empty containers
+    for (let k = 0; k < this.pickupLayers.length; k++) {
+      const layer = this.pickupLayers[k];
+      if (layer !== undefined) {
+        parkUnusedParticles(layer, this.pickupCounts[k] ?? 0);
       }
-      const progress = ring.ageFrames / ring.maxFrames;
-      const radius = Math.max(12, ring.maxRadiusPx * progress);
-      fxOverlay
-        .circle(ring.xPx, ring.yPx, radius)
-        .stroke({
-          width: 4 * (1 - progress) + 1,
-          color: ring.color,
-          alpha: 1 - progress,
-        });
     }
-
-    for (let i = this.activeLines.length - 1; i >= 0; i--) {
-      const line = this.activeLines[i];
-      if (line === undefined) continue;
-      line.ageFrames++;
-      if (line.ageFrames > line.maxFrames) {
-        this.activeLines.splice(i, 1);
-        continue;
+    for (let k = 0; k < this.enemyLayers.length; k++) {
+      const layer = this.enemyLayers[k];
+      if (layer !== undefined) {
+        parkUnusedParticles(layer, this.enemyCounts[k] ?? 0);
       }
-      const alphaLine = 1 - line.ageFrames / line.maxFrames;
-      fxOverlay
-        .moveTo(line.x1, line.y1)
-        .lineTo(line.x2, line.y2)
-        .stroke({
-          width: Math.max(1.5, line.width * alphaLine),
-          color: line.color,
-          alpha: alphaLine,
-        });
+    }
+    for (let k = 0; k < this.projectileLayers.length; k++) {
+      const layer = this.projectileLayers[k];
+      if (layer !== undefined) {
+        parkUnusedParticles(layer, this.projectileCounts[k] ?? 0);
+      }
+    }
+    if (this.bladeLayer !== null) {
+      parkUnusedParticles(this.bladeLayer, bladeCount);
     }
 
-    // Center camera smoothly on focus runner using logical app.screen dimensions
+    // Ingest tick FX once per unique tick, decay trauma, and render world + screen juice
+    this.fxOverlayController.syncTickAndIngest(
+      frame.meta.tick,
+      frame.meta.fxEvents,
+      nowMs,
+      prefersReducedMotion,
+    );
+    this.fxOverlayController.decayTrauma(nowMs);
+    this.fxOverlayController.renderFx(
+      fxGraphics,
+      nowMs,
+      this.slowMarkerCoords,
+      slowMarkerCount,
+      this.telegraphMarkerCoords,
+      telegraphMarkerCount,
+    );
+
     const screenW = this.app.screen.width;
     const screenH = this.app.screen.height;
-    world.position.set(screenW / 2 - camX, screenH / 2 - camY);
+    const shake = this.fxOverlayController.computeShakeOffset(
+      nowMs,
+      prefersReducedMotion,
+    );
+
+    world.position.set(
+      screenW / 2 - camX + shake.dx,
+      screenH / 2 - camY + shake.dy,
+    );
+
+    this.fxOverlayController.renderScreenOverlay(
+      screenOverlay,
+      nowMs,
+      screenW,
+      screenH,
+      prefersReducedMotion,
+    );
 
     this.app.render();
   }
@@ -726,12 +686,12 @@ export class PixiNullSwarmRenderer
   private destroyApp(): void {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this.pickupTexture?.destroy(true);
-    this.pickupTexture = null;
-    this.enemyTexture?.destroy(true);
-    this.enemyTexture = null;
-    this.projectileTexture?.destroy(true);
-    this.projectileTexture = null;
+    for (const tex of this.atlasTextures) {
+      tex.destroy(false);
+    }
+    this.atlasTextures = [];
+    this.atlasSource?.destroy();
+    this.atlasSource = null;
     this.app.destroy(
       { removeView: true, releaseGlobalResources: true },
       { children: true, texture: true, textureSource: true },
@@ -749,3 +709,13 @@ export class PixiNullSwarmRenderer
     });
   }
 }
+
+export {
+  allocateFxRingSlot,
+  computeTraumaShakeOffset,
+} from './fxOverlay.ts';
+export {
+  createNeonAtlasTextures,
+  createPreallocatedParticlePool,
+  createProceduralNeonAtlasCanvas,
+};

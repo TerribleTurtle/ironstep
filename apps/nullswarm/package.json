@@ -16,6 +16,7 @@
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "lint": "eslint .",
     "test": "npm --prefix ../.. test",
+    "test:browser": "node scripts/verify-browser.mjs",
     "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm --prefix ../.. run test:only && npm run build:vite"
   },
   "dependencies": {

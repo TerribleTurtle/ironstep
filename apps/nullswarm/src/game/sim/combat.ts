@@ -39,6 +39,9 @@ import {
   FX_KIND_HIT,
   FX_KIND_KILL,
   FX_KIND_LEVEL_UP,
+  FX_KIND_PICKUP,
+  FX_KIND_PULSE_FIRE,
+  FX_KIND_RUNNER_HIT,
   LOGIC_BOMB_TUNING,
   MATCH_STATUS_VICTORY,
   MAX_ORBIT_BLADES,
@@ -706,6 +709,7 @@ export function stepRunnerWeapons(state: NullSwarmState): boolean {
         }
         state.runnerWeaponCooldowns[wBase + WEAPON_PULSE_SHARD] = cd;
         state.runnerWeaponCooldown[p] = cd;
+        pushTickFx(state, FX_KIND_PULSE_FIRE, rx, ry, tx, ty, p + 1);
       }
     }
 
@@ -1257,7 +1261,7 @@ export function stepProjectiles(state: NullSwarmState): boolean {
             const dmg = state.projDamage[i] ?? 1;
             state.runnerHp[p] = Math.max(0, ((state.runnerHp[p] ?? 0) - dmg) | 0);
             state.runnerInvulnTicks[p] = RUNNER_TUNING.hitInvulnTicks;
-            pushTickFx(state, FX_KIND_HIT, rx, ry, nx, ny, dmg);
+            pushTickFx(state, FX_KIND_RUNNER_HIT, rx, ry, nx, ny, dmg);
           }
           break;
         }
@@ -1520,7 +1524,7 @@ export function stepEnemies(state: NullSwarmState): void {
             if (distSq(prx - ex, pry - ey) <= slamRadiusSq) {
               runnerHp[p] = Math.max(0, ((runnerHp[p] ?? 0) - slamDmg) | 0);
               state.runnerInvulnTicks[p] = RUNNER_TUNING.hitInvulnTicks;
-              pushTickFx(state, FX_KIND_HIT, prx, pry, ex, ey, slamDmg);
+              pushTickFx(state, FX_KIND_RUNNER_HIT, prx, pry, ex, ey, slamDmg);
             }
           }
 
@@ -1601,7 +1605,7 @@ export function stepEnemies(state: NullSwarmState): void {
       const curHp = runnerHp[targetP] ?? 0;
       runnerHp[targetP] = Math.max(0, (curHp - dmg) | 0);
       state.runnerInvulnTicks[targetP] = RUNNER_TUNING.hitInvulnTicks;
-      pushTickFx(state, FX_KIND_HIT, rx, ry, nx, ny, dmg);
+      pushTickFx(state, FX_KIND_RUNNER_HIT, rx, ry, nx, ny, dmg);
     }
   }
 }
@@ -1657,6 +1661,7 @@ export function stepPickups(state: NullSwarmState): void {
       const kind = state.pickupKind[i] ?? PICKUP_KIND_DATA_SHARD;
       const value = state.pickupValue[i] ?? 1;
       swapRemovePickup(state, i);
+      pushTickFx(state, FX_KIND_PICKUP, px, py, rx, ry, kind);
 
       if (kind === PICKUP_KIND_DATA_SHARD) {
         const magLvl =

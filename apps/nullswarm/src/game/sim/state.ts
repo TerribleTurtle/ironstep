@@ -20,6 +20,7 @@ import {
   ENEMY_FLAG_REVERTED,
   ENEMY_KIND_NULL_MITE,
   ENEMY_TUNING_BY_KIND,
+  FX_CRITICAL_RESERVED_SLOTS,
   FX_KIND_REBOOT_EMP,
   MATCH_STATUS_ACTIVE,
   MAX_PLAYER_COUNT,
@@ -34,6 +35,7 @@ import {
   RESTORE_TOTAL_SLOT_COUNT,
   WEAPON_COUNT,
   computeEnemyMaxHp,
+  isCriticalFxKind,
 } from './config.ts';
 import type { MatchStatus, NullSwarmConfig } from './config.ts';
 
@@ -396,7 +398,10 @@ export function pushTickFx(
   dstY: number,
   paramWord: number,
 ): void {
-  if (state.fxCount >= MAX_TICK_FX_EVENTS) {
+  const cap = isCriticalFxKind(kind)
+    ? MAX_TICK_FX_EVENTS
+    : MAX_TICK_FX_EVENTS - FX_CRITICAL_RESERVED_SLOTS;
+  if (state.fxCount >= cap) {
     return;
   }
   const base = state.fxCount * FX_STRIDE_I32;

@@ -9,12 +9,22 @@ import type {
   NullSwarmDraftOfferHud,
   NullSwarmHudTelemetry,
 } from '../game/sim/config.ts';
+import { MatchScorecardDialog } from './MatchScorecardDialog.ts';
+import { TouchControls } from './TouchControls.ts';
 
 export interface NullSwarmHudCallbacks {
   readonly onReboot: () => void;
+  readonly onDash: () => void;
+  readonly onTouchMoveMask: (moveMask: number) => void;
   readonly onTogglePause: () => void;
+  readonly onToggleMute: () => void;
+  readonly onToggleShake: () => void;
+  readonly onOpenScorecard: () => void;
+  readonly onResumeFromScorecard: () => void;
+  readonly onRetrySameSeed: () => void;
   readonly onRestartSolo: () => void;
   readonly onExportReplay: () => void;
+  readonly onVerifyReplayBytes: (bytes: Uint8Array, filename: string) => void;
   readonly onJoinRoom: (roomId: string, playerCount: number) => void;
   readonly onLeaveRoom: () => void;
   readonly onRewindSafeSpot: (tick: number) => void;
@@ -26,6 +36,21 @@ function formatClock(ticks: number): string {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function setBtnLabelWithKbd(
+  btn: HTMLButtonElement,
+  label: string,
+  kbdHint?: string,
+): void {
+  btn.replaceChildren();
+  btn.append(document.createTextNode(label));
+  if (kbdHint !== undefined && kbdHint.length > 0) {
+    const kbd = document.createElement('kbd');
+    kbd.className = 'ns-kbd';
+    kbd.textContent = kbdHint;
+    btn.append(document.createTextNode(' '), kbd);
+  }
 }
 
 function createDraftCardButtons(
@@ -79,7 +104,13 @@ function renderDraftCards(
 export class NullSwarmHud {
   public readonly rootEl: HTMLDivElement;
   public readonly stageEl: HTMLDivElement;
+  public readonly scorecardDialog: MatchScorecardDialog;
+  public readonly touchControls: TouchControls;
+
+  private readonly topbarEl: HTMLElement;
+  private readonly portraitNudgeEl: HTMLDivElement;
   private readonly coopDetailsEl: HTMLDetailsElement;
+  private readonly roomInputEl: HTMLInputElement;
   private readonly clockEl: HTMLSpanElement;
   private readonly surgeEl: HTMLSpanElement;
   private readonly hpEl: HTMLSpanElement;
@@ -89,15 +120,14 @@ export class NullSwarmHud {
   private readonly arsenalEl: HTMLSpanElement;
   private readonly rebootBtn: HTMLButtonElement;
   private readonly pauseBtn: HTMLButtonElement;
+  private readonly muteBtn: HTMLButtonElement;
+  private readonly shakeBtn: HTMLButtonElement;
   private readonly statusLiveEl: HTMLSpanElement;
   private readonly roomInfoEl: HTMLSpanElement;
   private readonly safeSpotBtn: HTMLButtonElement;
   private readonly bossBarEl: HTMLDivElement;
   private readonly bossLabelEl: HTMLSpanElement;
   private readonly bossProgressEl: HTMLProgressElement;
-  private readonly bannerEl: HTMLDivElement;
-  private readonly bannerTextEl: HTMLSpanElement;
-  private readonly bannerActionBtn: HTMLButtonElement;
   private readonly soloDraftDialogEl: HTMLDialogElement;
   private readonly soloDraftTitleEl: HTMLHeadingElement;
   private readonly soloDraftButtons: readonly HTMLButtonElement[];
@@ -107,6 +137,8 @@ export class NullSwarmHud {
 
   private latestSafeSpotTick: number | null = null;
   private lastDraftSignature = '';
+  private lastPauseLabel = '';
+  private lastRebootLabel = '';
 
   public constructor(
     mountEl: HTMLElement,
@@ -122,24 +154,50 @@ export class NullSwarmHud {
     const hud = document.createElement('div');
     hud.className = 'ns-hud';
 
+    // Portrait orientation nudge (mobile portrait only; dismissible)
+    const portraitNudge = document.createElement('div');
+    portraitNudge.className = 'ns-portrait-nudge';
+    portraitNudge.setAttribute('data-dismissed', 'false');
+    portraitNudge.setAttribute('role', 'status');
+    const nudgeText = document.createElement('span');
+    nudgeText.textContent = 'Rotate to landscape for full arena view & dual-thumb controls.';
+    const nudgeDismiss = document.createElement('button');
+    nudgeDismiss.type = 'button';
+    nudgeDismiss.className = 'ns-btn';
+    nudgeDismiss.textContent = 'Dismiss';
+    nudgeDismiss.addEventListener('click', () => {
+      portraitNudge.setAttribute('data-dismissed', 'true');
+    });
+    portraitNudge.append(nudgeText, nudgeDismiss);
+    hud.appendChild(portraitNudge);
+    this.portraitNudgeEl = portraitNudge;
+
     // Semantic header topbar
     const topbar = document.createElement('header');
     topbar.className = 'ns-topbar';
+    topbar.setAttribute('data-match-state', 'live');
 
     const title = document.createElement('h1');
     title.className = 'ns-brand';
+    title.setAttribute('translate', 'no');
     title.textContent = 'Null Swarm';
     topbar.appendChild(title);
 
     const stats = document.createElement('div');
     stats.className = 'ns-stats';
 
-    const makeStat = (label: string, initial: string): HTMLSpanElement => {
+    const makeStat = (
+      label: string,
+      initial: string,
+      extraClass = '',
+    ): HTMLSpanElement => {
       const wrap = document.createElement('span');
+      wrap.className = extraClass ? `ns-stat ${extraClass}` : 'ns-stat';
       const lbl = document.createElement('span');
       lbl.className = 'ns-stat-label';
       lbl.textContent = label;
       const val = document.createElement('span');
+      val.className = 'ns-stat-value';
       val.textContent = initial;
       wrap.append(lbl, val);
       stats.appendChild(wrap);
@@ -151,7 +209,7 @@ export class NullSwarmHud {
     this.hpEl = makeStat('HP', '100/100');
     this.killsEl = makeStat('KILLS', '0');
     this.levelEl = makeStat('LVL', '1');
-    this.arsenalEl = makeStat('MODS', 'PULSE 1');
+    this.arsenalEl = makeStat('MODS', 'PULSE 1', 'ns-stat-arsenal');
 
     const xpWrap = document.createElement('span');
     xpWrap.className = 'ns-xp-wrap';
@@ -176,34 +234,58 @@ export class NullSwarmHud {
     const rebootBtn = document.createElement('button');
     rebootBtn.type = 'button';
     rebootBtn.className = 'ns-btn ns-btn-reboot';
-    rebootBtn.textContent = 'System Reboot [R] (2)';
+    setBtnLabelWithKbd(rebootBtn, 'Reboot (2)', 'R');
     rebootBtn.addEventListener('click', () => callbacks.onReboot());
     this.rebootBtn = rebootBtn;
 
     const pauseBtn = document.createElement('button');
     pauseBtn.type = 'button';
-    pauseBtn.className = 'ns-btn';
-    pauseBtn.textContent = 'Pause [Space]';
+    pauseBtn.className = 'ns-btn ns-btn-pause';
+    setBtnLabelWithKbd(pauseBtn, 'Pause', 'Space');
     pauseBtn.addEventListener('click', () => callbacks.onTogglePause());
     this.pauseBtn = pauseBtn;
 
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'ns-btn ns-btn-mute';
+    muteBtn.setAttribute('aria-pressed', 'false');
+    setBtnLabelWithKbd(muteBtn, 'Mute', 'M');
+    muteBtn.addEventListener('click', () => callbacks.onToggleMute());
+    this.muteBtn = muteBtn;
+
+    const shakeBtn = document.createElement('button');
+    shakeBtn.type = 'button';
+    shakeBtn.className = 'ns-btn ns-btn-shake';
+    shakeBtn.setAttribute('aria-pressed', 'true');
+    shakeBtn.textContent = 'Shake';
+    shakeBtn.addEventListener('click', () => callbacks.onToggleShake());
+    this.shakeBtn = shakeBtn;
+
+    const scorecardBtn = document.createElement('button');
+    scorecardBtn.type = 'button';
+    scorecardBtn.className = 'ns-btn ns-btn-scorecard';
+    scorecardBtn.textContent = 'Scorecard / .nswm';
+    scorecardBtn.addEventListener('click', () => callbacks.onOpenScorecard());
+
     const restartBtn = document.createElement('button');
     restartBtn.type = 'button';
-    restartBtn.className = 'ns-btn';
-    restartBtn.textContent = 'New Solo Run';
+    restartBtn.className = 'ns-btn ns-btn-restart';
+    restartBtn.textContent = 'New Run';
     restartBtn.addEventListener('click', () => callbacks.onRestartSolo());
 
-    const exportBtn = document.createElement('button');
-    exportBtn.type = 'button';
-    exportBtn.className = 'ns-btn';
-    exportBtn.textContent = 'Export .nswm';
-    exportBtn.addEventListener('click', () => callbacks.onExportReplay());
-
-    actions.append(rebootBtn, pauseBtn, restartBtn, exportBtn);
+    actions.append(
+      rebootBtn,
+      pauseBtn,
+      muteBtn,
+      shakeBtn,
+      scorecardBtn,
+      restartBtn,
+    );
     topbar.appendChild(actions);
     hud.appendChild(topbar);
+    this.topbarEl = topbar;
 
-    // Middle area: boss bar, collapsible Co-op Room panel, non-blocking co-op draft strip & end banner
+    // Middle area: boss bar, collapsible Co-op Relay panel, non-blocking co-op draft strip
     const mid = document.createElement('div');
     mid.className = 'ns-mid';
 
@@ -243,6 +325,7 @@ export class NullSwarmHud {
     roomInput.value = 'null-alpha-01';
     roomInput.maxLength = 32;
     roomInput.required = true;
+    this.roomInputEl = roomInput;
 
     const playersLabel = document.createElement('label');
     playersLabel.htmlFor = 'ns-player-count';
@@ -321,41 +404,28 @@ export class NullSwarmHud {
     this.coopDraftHeaderEl = coopHeader;
     this.coopDraftButtons = coopButtons;
 
-    const banner = document.createElement('div');
-    banner.className = 'ns-banner';
-    banner.hidden = true;
-    banner.setAttribute('role', 'status');
-    banner.setAttribute('aria-live', 'polite');
-
-    const bannerText = document.createElement('span');
-    this.bannerTextEl = bannerText;
-
-    const bannerAction = document.createElement('button');
-    bannerAction.type = 'button';
-    bannerAction.className = 'ns-btn ns-btn-reboot';
-    bannerAction.addEventListener('click', () => callbacks.onReboot());
-    this.bannerActionBtn = bannerAction;
-
-    const bannerRestart = document.createElement('button');
-    bannerRestart.type = 'button';
-    bannerRestart.className = 'ns-btn';
-    bannerRestart.textContent = 'New Solo Run';
-    bannerRestart.addEventListener('click', () => callbacks.onRestartSolo());
-
-    banner.append(bannerText, bannerAction, bannerRestart);
-    mid.appendChild(banner);
-    this.bannerEl = banner;
     hud.appendChild(mid);
 
-    // Semantic footer bottom bar
+    // Virtual Touch Controls (mobile coarse/no-hover)
+    const touchControls = new TouchControls({
+      onMoveMaskChange: callbacks.onTouchMoveMask,
+      onDash: callbacks.onDash,
+      onReboot: callbacks.onReboot,
+    });
+    hud.appendChild(touchControls.rootEl);
+    this.touchControls = touchControls;
+
+    // Semantic footer bottom bar (hidden on coarse short-landscape mobile)
     const bottom = document.createElement('footer');
     bottom.className = 'ns-bottombar';
 
     const controlsHint = document.createElement('span');
+    controlsHint.className = 'ns-controls-hint';
     controlsHint.textContent =
-      'WASD / Arrows: Move · Shift: Dash · 1/2/3: Draft Mod · R: Smart System Rollback · Space: Pause';
+      'WASD / Arrows: Move · Shift: Dash · 1/2/3: Draft Mod · R: Smart System Rollback · M: Mute · Space: Pause';
 
     const roomInfo = document.createElement('span');
+    roomInfo.className = 'ns-room-info';
     roomInfo.textContent = '1P Solo · 30 Hz';
     this.roomInfoEl = roomInfo;
 
@@ -367,7 +437,7 @@ export class NullSwarmHud {
     bottom.append(controlsHint, roomInfo, statusLive);
     hud.appendChild(bottom);
 
-    // Native <dialog> for 1P Solo Instant Draft Pause (Modern Web Guidance modal pattern)
+    // Native <dialog> for 1P Solo Instant Draft Pause
     const soloDialog = document.createElement('dialog');
     soloDialog.className = 'ns-draft-dialog';
     soloDialog.setAttribute('aria-labelledby', 'ns-solo-draft-title');
@@ -376,7 +446,7 @@ export class NullSwarmHud {
       evt.preventDefault();
     });
 
-    const soloTitle = document.createElement('h1');
+    const soloTitle = document.createElement('h2');
     soloTitle.id = 'ns-solo-draft-title';
     soloTitle.className = 'ns-draft-dialog-title';
     soloTitle.textContent = 'LEVEL UP · Choose Cyber-Mod [1 / 2 / 3]';
@@ -393,11 +463,42 @@ export class NullSwarmHud {
     this.soloDraftTitleEl = soloTitle;
     this.soloDraftButtons = soloButtons;
 
-    shell.append(hud, soloDialog);
+    // Native <dialog> for "One More Run" Cyber Scorecard + .nswm Export/Import
+    const scorecardDialog = new MatchScorecardDialog({
+      onReboot: callbacks.onReboot,
+      onRetrySameSeed: callbacks.onRetrySameSeed,
+      onNewSeed: callbacks.onRestartSolo,
+      onResume: callbacks.onResumeFromScorecard,
+      onExportReplay: callbacks.onExportReplay,
+      onVerifyReplayBytes: callbacks.onVerifyReplayBytes,
+    });
+    this.scorecardDialog = scorecardDialog;
+
+    shell.append(hud, soloDialog, scorecardDialog.rootEl);
     mountEl.replaceChildren(shell);
 
     this.rootEl = shell;
     this.stageEl = stage;
+  }
+
+  public setDefaultRoomId(roomId: string): void {
+    this.roomInputEl.value = roomId;
+  }
+
+  public setAudioMutePressed(muted: boolean): void {
+    this.muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+  }
+
+  public setShakePressed(enabled: boolean): void {
+    this.shakeBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+  }
+
+  public isAnyModalOpen(): boolean {
+    return this.soloDraftDialogEl.open || this.scorecardDialog.isOpen();
+  }
+
+  public isSoloDraftOpen(): boolean {
+    return this.soloDraftDialogEl.open;
   }
 
   public closeCoopPanelIfOpen(): boolean {
@@ -412,20 +513,32 @@ export class NullSwarmHud {
     this.statusLiveEl.textContent = message;
   }
 
+  public getPortraitNudgeElement(): HTMLDivElement {
+    return this.portraitNudgeEl;
+  }
+
   public update(
     hud: NullSwarmHudTelemetry | undefined,
     paused: boolean,
     localSlot: number,
     roomState: NullSwarmRoomState | null,
+    seed: number,
   ): void {
-    this.pauseBtn.textContent = paused ? 'Resume [Space]' : 'Pause [Space]';
+    const nextPauseLabel = paused ? 'Resume' : 'Pause';
+    if (nextPauseLabel !== this.lastPauseLabel) {
+      this.lastPauseLabel = nextPauseLabel;
+      setBtnLabelWithKbd(this.pauseBtn, nextPauseLabel, 'Space');
+    }
+
     const isCoop = roomState !== null && roomState.phase === 'connected';
+    this.topbarEl.setAttribute('data-match-state', paused ? 'paused' : 'live');
 
     if (hud !== undefined) {
       this.clockEl.textContent = formatClock(hud.waveClockTicks);
       this.surgeEl.textContent = hud.endlessMode
         ? `${hud.surgeWave} (ENDLESS)`
         : String(hud.surgeWave);
+
       const localRunner =
         hud.runners.find((r) => r.slot === localSlot) ?? hud.runners[0];
       if (localRunner !== undefined) {
@@ -440,12 +553,14 @@ export class NullSwarmHud {
         }
         this.arsenalEl.textContent = owned.length > 0 ? owned.join(' · ') : 'PULSE 1';
 
-        // Update 1P modal draft dialog vs 2-4P non-blocking HUD draft strip
         const hasPending =
           localRunner.pendingDrafts > 0 && localRunner.draftOffers.length === 3;
         const soloModalMode =
-          hasPending && !isCoop && hud.runners.length === 1;
-        const coopStripMode = hasPending && !soloModalMode;
+          hasPending &&
+          !isCoop &&
+          hud.runners.length === 1 &&
+          !this.scorecardDialog.isOpen();
+        const coopStripMode = hasPending && !soloModalMode && !this.scorecardDialog.isOpen();
 
         const sig = hasPending
           ? `${soloModalMode ? 'S' : 'C'}:${localRunner.pendingDrafts}:${localRunner.draftOffers.map((o) => `${o.cardId}-${o.currentLevel}`).join(',')}`
@@ -483,6 +598,13 @@ export class NullSwarmHud {
             this.lastDraftSignature = '';
           }
         }
+
+        const isVictory = hud.matchStatus === MATCH_STATUS_VICTORY;
+        this.touchControls.updateState(
+          localRunner.dashCooldownTicks,
+          hud.rebootCharges,
+          isVictory,
+        );
       }
 
       this.killsEl.textContent = String(hud.totalKills);
@@ -506,31 +628,35 @@ export class NullSwarmHud {
 
       const isVictory = hud.matchStatus === MATCH_STATUS_VICTORY;
       const isDefeat = hud.matchStatus === MATCH_STATUS_DEFEAT;
+      if (isVictory) {
+        this.topbarEl.setAttribute('data-match-state', 'victory');
+      } else if (isDefeat) {
+        this.topbarEl.setAttribute('data-match-state', 'defeat');
+      }
 
-      this.rebootBtn.textContent = isVictory
-        ? 'Continue Endless [R]'
-        : `System Reboot [R] (${hud.rebootCharges})`;
+      const nextRebootLabel = isVictory
+        ? 'Continue Endless'
+        : `Reboot (${hud.rebootCharges})`;
+      if (nextRebootLabel !== this.lastRebootLabel) {
+        this.lastRebootLabel = nextRebootLabel;
+        setBtnLabelWithKbd(this.rebootBtn, nextRebootLabel, 'R');
+      }
       this.rebootBtn.disabled = !isVictory && hud.rebootCharges <= 0;
 
-      if (isDefeat) {
-        this.bannerEl.hidden = false;
-        this.bannerTextEl.textContent =
-          hud.rebootCharges > 0
-            ? `SQUAD DOWN · Trigger Smart System Rollback to restore arena while keeping Lvl ${hud.teamLevel} & upgrades!`
-            : `RUN ENDED · ${hud.totalKills} kills · Lvl ${hud.teamLevel}`;
-        this.bannerActionBtn.hidden = hud.rebootCharges <= 0;
-        this.bannerActionBtn.textContent = `System Reboot [R] (${hud.rebootCharges})`;
-      } else if (isVictory) {
-        this.bannerEl.hidden = false;
-        this.bannerTextEl.textContent = `CLIMAX CLEARED · ${hud.totalKills} kills · ${hud.bossDefeatedCount} boss · Lvl ${hud.teamLevel}`;
-        this.bannerActionBtn.hidden = false;
-        this.bannerActionBtn.textContent = 'Continue Endless [R]';
-      } else {
-        this.bannerEl.hidden = true;
-      }
+      // Sync native Cyber Scorecard <dialog> automatically on Victory / Defeat
+      this.scorecardDialog.sync({
+        hud,
+        localSlot,
+        seed,
+        isCoop,
+      });
     }
 
-    if (roomState !== null && roomState.phase === 'connected' && roomState.roomId !== null) {
+    if (
+      roomState !== null &&
+      roomState.phase === 'connected' &&
+      roomState.roomId !== null
+    ) {
       this.roomInfoEl.textContent = `Room ${roomState.roomId} · P${roomState.slot} (${roomState.connectedPlayerCount}/${roomState.config.playerCount})`;
       const latestSafeSpot =
         roomState.latestSafeSpots[roomState.latestSafeSpots.length - 1];

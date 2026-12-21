@@ -24,7 +24,7 @@
     "lint": "eslint .",
     "test:only": "vitest run",
     "test": "npm run build:engine && npm run test:only",
-    "test:browser": "npm run test:browser -w apps/pylonfall",
+    "test:browser": "npm run test:browser -w apps/pylonfall && npm run test:browser -w apps/nullswarm",
     "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run test:only && npm run build:vite -w apps/pylonfall && npm run build:vite -w apps/nullswarm"
   },
   "devDependencies": {

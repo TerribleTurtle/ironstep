@@ -127,7 +127,44 @@ export const FX_KIND_BOMB_BLAST = 7 as const;
 export const FX_KIND_BOSS_TELEGRAPH = 8 as const;
 export const FX_KIND_BOSS_SLAM = 9 as const;
 export const FX_KIND_LEVEL_UP = 10 as const;
+export const FX_KIND_RUNNER_HIT = 11 as const;
+export const FX_KIND_PICKUP = 12 as const;
+export const FX_KIND_PULSE_FIRE = 13 as const;
+export const FX_KIND_BOSS_SPAWN = 14 as const;
+
+export const FX_KIND_IDS = [
+  FX_KIND_HIT,
+  FX_KIND_KILL,
+  FX_KIND_DASH,
+  FX_KIND_REBOOT_EMP,
+  FX_KIND_ARC,
+  FX_KIND_BEAM,
+  FX_KIND_BOMB_BLAST,
+  FX_KIND_BOSS_TELEGRAPH,
+  FX_KIND_BOSS_SLAM,
+  FX_KIND_LEVEL_UP,
+  FX_KIND_RUNNER_HIT,
+  FX_KIND_PICKUP,
+  FX_KIND_PULSE_FIRE,
+  FX_KIND_BOSS_SPAWN,
+] as const;
+
+export type FxKindId = (typeof FX_KIND_IDS)[number];
+
 export const MAX_TICK_FX_EVENTS = 96 as const;
+/** Headroom slots strictly reserved for critical FX so swarm floods never starve alerts. */
+export const FX_CRITICAL_RESERVED_SLOTS = 16 as const;
+
+export function isCriticalFxKind(kind: number): boolean {
+  return (
+    kind === FX_KIND_REBOOT_EMP ||
+    kind === FX_KIND_BOSS_TELEGRAPH ||
+    kind === FX_KIND_BOSS_SLAM ||
+    kind === FX_KIND_BOSS_SPAWN ||
+    kind === FX_KIND_LEVEL_UP ||
+    kind === FX_KIND_RUNNER_HIT
+  );
+}
 
 /** Cyber Weapon IDs (6 data-driven cyber weapons). */
 export const WEAPON_PULSE_SHARD = 0 as const;
