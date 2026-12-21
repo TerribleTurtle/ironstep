@@ -9,6 +9,8 @@ import {
   TextureSource,
   TilingSprite,
 } from 'pixi.js';
+import { createViewportLifecycle } from '@terribleturtles/ironstep/runtime';
+import type { ViewportLifecycleHandle } from '@terribleturtles/ironstep/runtime';
 import { Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import type {
   RenderFrame,
@@ -74,6 +76,7 @@ import {
   OFF_SCREEN_COORD,
   TILE_PX,
   applyThemePackCssVars,
+  computeResponsiveCameraZoom,
 } from './theme.ts';
 import type { NullSwarmThemePack } from './theme.ts';
 
@@ -143,7 +146,10 @@ export class PixiNullSwarmRenderer
   private readonly pillarRectScratch = new Int32Array(4);
 
   private themePack: NullSwarmThemePack = DEEP_SPACE_VAULT_THEME;
-  private resizeObserver: ResizeObserver | null = null;
+  private viewportLifecycle: ViewportLifecycleHandle | null = null;
+  private activeCameraZoom: number = CAMERA_ZOOM;
+  private lastZoomScreenW = 0;
+  private lastZoomScreenH = 0;
   private reducedMotionQuery: MediaQueryList | null = null;
   private reducedMotionListener: ((ev: MediaQueryListEvent) => void) | null = null;
   private prefersReducedMotion = false;
@@ -249,6 +255,10 @@ export class PixiNullSwarmRenderer
     return this.backendLabel;
   }
 
+  public getActiveCameraZoom(): number {
+    return this.activeCameraZoom;
+  }
+
   public resetVisualEffects(): void {
     this.fxOverlayController.reset(this.fxGraphics, this.screenOverlay);
     this.hasCameraInit = false;
@@ -311,15 +321,25 @@ export class PixiNullSwarmRenderer
     this.hostEl.setAttribute('data-backend', this.backendLabel);
     this.hostEl.appendChild(canvas);
 
-    this.resizeObserver = new ResizeObserver(() => {
-      if (!this.disposed) {
-        this.app.queueResize();
-        this.stageDirty = true;
-      }
+    this.viewportLifecycle = createViewportLifecycle({
+      element: this.hostEl,
+      onResize: () => {
+        this.handleViewportResize();
+      },
+      onOrientationSettle: () => {
+        this.handleViewportResize();
+      },
     });
-    this.resizeObserver.observe(this.hostEl);
 
     // Infinite scrolling metallic deck-plate floor (screen-space TilingSprite)
+    const initialZoom = computeResponsiveCameraZoom(
+      this.app.screen.width,
+      this.app.screen.height,
+    );
+    this.activeCameraZoom = initialZoom;
+    this.lastZoomScreenW = this.app.screen.width;
+    this.lastZoomScreenH = this.app.screen.height;
+
     const floorCanvas = createProceduralFloorTileCanvas(this.themePack);
     const floorTex = new Texture({ source: new CanvasSource({ resource: floorCanvas }) });
     this.floorTexture = floorTex;
@@ -328,7 +348,7 @@ export class PixiNullSwarmRenderer
       width: Math.max(1, this.app.screen.width),
       height: Math.max(1, this.app.screen.height),
     });
-    floorSprite.tileScale.set(CAMERA_ZOOM);
+    floorSprite.tileScale.set(initialZoom);
     floorSprite.eventMode = 'none';
     this.app.stage.addChild(floorSprite);
     this.floorSprite = floorSprite;
@@ -336,7 +356,7 @@ export class PixiNullSwarmRenderer
     const world = new Container();
     world.eventMode = 'none';
     world.interactiveChildren = false;
-    world.scale.set(CAMERA_ZOOM);
+    world.scale.set(initialZoom);
     this.app.stage.addChild(world);
     this.worldContainer = world;
 
@@ -1046,13 +1066,15 @@ export class PixiNullSwarmRenderer
 
     const screenW = this.app.screen.width;
     const screenH = this.app.screen.height;
+    this.syncCameraZoomForScreen(screenW, screenH);
+    const activeZoom = this.activeCameraZoom;
     const shake = this.fxOverlayController.computeShakeOffset(
       nowMs,
       prefersReducedMotion,
     );
 
-    const worldX = screenW / 2 - this.smoothCamX * CAMERA_ZOOM + shake.dx;
-    const worldY = screenH / 2 - this.smoothCamY * CAMERA_ZOOM + shake.dy;
+    const worldX = screenW / 2 - this.smoothCamX * activeZoom + shake.dx;
+    const worldY = screenH / 2 - this.smoothCamY * activeZoom + shake.dy;
     world.position.set(worldX, worldY);
 
     if (this.floorSprite !== null) {
@@ -1077,11 +1099,32 @@ export class PixiNullSwarmRenderer
     this.app.render();
   }
 
+  private handleViewportResize(): void {
+    if (this.disposed) return;
+    this.app.resize();
+    this.syncCameraZoomForScreen(this.app.screen.width, this.app.screen.height);
+    this.stageDirty = true;
+  }
+
+  private syncCameraZoomForScreen(screenW: number, screenH: number): void {
+    if (screenW === this.lastZoomScreenW && screenH === this.lastZoomScreenH) {
+      return;
+    }
+    this.lastZoomScreenW = screenW;
+    this.lastZoomScreenH = screenH;
+    const nextZoom = computeResponsiveCameraZoom(screenW, screenH);
+    if (nextZoom !== this.activeCameraZoom) {
+      this.activeCameraZoom = nextZoom;
+      this.worldContainer?.scale.set(nextZoom);
+      this.floorSprite?.tileScale.set(nextZoom);
+    }
+  }
+
   private destroyApp(): void {
     if (this.appDestroyed) return;
     this.appDestroyed = true;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
+    this.viewportLifecycle?.dispose();
+    this.viewportLifecycle = null;
     if (this.reducedMotionQuery !== null && this.reducedMotionListener !== null) {
       this.reducedMotionQuery.removeEventListener('change', this.reducedMotionListener);
       this.reducedMotionQuery = null;

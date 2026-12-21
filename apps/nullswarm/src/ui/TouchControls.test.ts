@@ -1,3 +1,9 @@
+import {
+  beginVirtualStick,
+  createVirtualStickState,
+  endVirtualStick,
+  updateVirtualStick,
+} from '@terribleturtles/ironstep/runtime';
 import { describe, expect, it } from 'vitest';
 import {
   INPUT_DOWN,
@@ -58,6 +64,32 @@ describe('TouchControls 8-way virtual stick quantization', () => {
     expect(combineMoveMasks(0, INPUT_DOWN, INPUT_UP)).toBe(INPUT_DOWN);
     expect(combineMoveMasks(0, 0, INPUT_RIGHT | INPUT_UP)).toBe(INPUT_RIGHT | INPUT_UP);
     expect(combineMoveMasks(0, 0, 0)).toBe(0);
+  });
+
+  it('tracks floating leash-follow virtual stick origin and resets cleanly on release', () => {
+    const cfg = {
+      mode: 'floating' as const,
+      maxRadiusPx: 36,
+      deadzonePx: TOUCH_STICK_DEADZONE_PX,
+      leashFollow: true,
+    };
+    const bounds = { minX: 36, minY: 36, maxX: 184, maxY: 144 };
+    let state = createVirtualStickState();
+    state = beginVirtualStick(state, 5, 70, 90, cfg, bounds);
+    expect(state.active).toBe(true);
+    expect(state.originX).toBe(70);
+    expect(state.originY).toBe(90);
+    expect(state.mask4).toBe(0);
+
+    // Drag beyond 36px leash pulls origin smoothly and maps to INPUT_RIGHT
+    state = updateVirtualStick(state, 5, 150, 90, cfg, bounds);
+    expect(state.originX).toBeCloseTo(114, 5);
+    expect(state.knobX).toBeCloseTo(36, 5);
+    expect(state.mask4).toBe(INPUT_RIGHT);
+
+    state = endVirtualStick(state, 5);
+    expect(state.active).toBe(false);
+    expect(state.mask4).toBe(0);
   });
 });
 

@@ -168,7 +168,6 @@ export class NullSwarmHud {
 
   private readonly callbacks: NullSwarmHudCallbacks;
   private readonly topbarEl: HTMLElement;
-  private readonly portraitNudgeEl: HTMLDivElement;
   private readonly xpProgressEl: HTMLProgressElement;
   private readonly clockEl: HTMLSpanElement;
   private readonly subMetaEl: HTMLSpanElement;
@@ -269,24 +268,6 @@ export class NullSwarmHud {
     xpEdgeWrap.append(xpLabel, xpProgress);
     hud.appendChild(xpEdgeWrap);
     this.xpProgressEl = xpProgress;
-
-    // Portrait orientation nudge (mobile portrait only; dismissible)
-    const portraitNudge = document.createElement('div');
-    portraitNudge.className = 'ns-portrait-nudge';
-    portraitNudge.setAttribute('data-dismissed', 'false');
-    portraitNudge.setAttribute('role', 'status');
-    const nudgeText = document.createElement('span');
-    nudgeText.textContent = 'Rotate to landscape for full arena view & dual-thumb controls.';
-    const nudgeDismiss = document.createElement('button');
-    nudgeDismiss.type = 'button';
-    nudgeDismiss.className = 'ns-btn';
-    nudgeDismiss.textContent = 'Dismiss';
-    nudgeDismiss.addEventListener('click', () => {
-      portraitNudge.setAttribute('data-dismissed', 'true');
-    });
-    portraitNudge.append(nudgeText, nudgeDismiss);
-    hud.appendChild(portraitNudge);
-    this.portraitNudgeEl = portraitNudge;
 
     // Full-bleed Survivor Top HUD (top-left loadout grid · centered clock · top-right kills/level + gear)
     const topbar = document.createElement('header');
@@ -1072,6 +1053,7 @@ export class NullSwarmHud {
     this.stageCancelBtn.hidden = isInitialBoot;
     this.stageDeployBtn.textContent = isInitialBoot ? 'Deploy Run' : 'Launch Sector';
     if (!this.stagePickerDialogEl.open) {
+      this.touchControls.reset();
       this.stagePickerDialogEl.returnValue = '';
       this.stagePickerDialogEl.showModal();
       this.stageDeployBtn.focus();
@@ -1094,6 +1076,7 @@ export class NullSwarmHud {
       this.coopDetailsEl.open = true;
     }
     if (!this.pauseDialogEl.open) {
+      this.touchControls.reset();
       this.pauseDialogEl.returnValue = '';
       this.pauseDialogEl.showModal();
       this.pauseResumeBtn.focus();
@@ -1158,6 +1141,7 @@ export class NullSwarmHud {
     this.crateDetailEl.textContent = reveal.detail;
 
     if (!this.crateDialogEl.open) {
+      this.touchControls.reset();
       this.crateDialogEl.returnValue = '';
       this.crateDialogEl.showModal();
       this.crateContinueBtn.focus();
@@ -1259,10 +1243,6 @@ export class NullSwarmHud {
       this.toastEl.hidden = true;
       this.toastTimerId = null;
     }, 3200);
-  }
-
-  public getPortraitNudgeElement(): HTMLDivElement {
-    return this.portraitNudgeEl;
   }
 
   public dispose(): void {
@@ -1402,6 +1382,7 @@ export class NullSwarmHud {
             );
           }
           if (!this.soloDraftDialogEl.open) {
+            this.touchControls.reset();
             this.soloDraftDialogEl.showModal();
           }
         } else {

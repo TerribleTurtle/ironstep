@@ -418,6 +418,18 @@ export class NullSwarmSoundEngine {
   }
 
   /**
+   * Synchronize tick & match status silently on non-live frames (`seek` / `catchup` / `init`)
+   * so audio stays silent on rewinds while immediately resuming on the next live tick.
+   */
+  public syncWatermark(tick: number, matchStatus: MatchStatus): void {
+    if (this.disposed) {
+      return;
+    }
+    this.lastProcessedTick = tick;
+    this.lastMatchStatus = matchStatus;
+  }
+
+  /**
    * Process one Worker render-frame's transient FX & match status under strict
    * forward-only gating (`tick === lastProcessedTick + 1`).
    */

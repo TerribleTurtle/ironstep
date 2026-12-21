@@ -19,10 +19,10 @@
  *      - 2P RoomDO connection via Pause/Gear Co-op panel, 1 B input-delta movement sync,
  *        non-blocking 1/2/3 Co-op Draft strip (0 combat freeze), Smart System Rollback across tabs,
  *        and disconnect Safe-Spot
- *   3. Landscape Mobile (844x390 @3x):
- *      - DPR-2 backing buffer clamp (1688x780), coarse/no-hover & short-landscape CSS, hidden .ns-kbd,
- *        dismissible portrait nudge (390x844), virtual thumbstick + Dash/Reboot touch controls,
- *        solo visibilitychange auto-pause, and unclipped 100dvh Scorecard modal
+ *   3. Mobile Landscape (844x390 @3x) + Portrait (390x844 @3x):
+ *      - DPR-2 backing buffer clamp (1688x780 / 780x1688), coarse/no-hover & short-landscape CSS, hidden .ns-kbd,
+ *        no portrait nudge (first-class portrait play), floating leash-follow stick + Dash/Reboot touch controls,
+ *        16px coarse inputs, 3-column landscape draft layout, solo visibilitychange auto-pause, and 100dvh Scorecard modal
  *
  * Usage:
  *   npm run test:browser -w apps/nullswarm
@@ -964,6 +964,9 @@ async function runMobileLandscapeScenario(cdp, url) {
         const dashBtn = document.querySelector('.ns-touch-btn-dash');
         const rebootBtn = document.querySelector('.ns-touch-btn-reboot');
         const nudge = document.querySelector('.ns-portrait-nudge');
+        const coarseInput = document.querySelector('.ns-input');
+        const coarseSelect = document.querySelector('.ns-select');
+        const htmlStyle = getComputedStyle(document.documentElement);
         return {
           dpr: window.devicePixelRatio,
           canvasPixelW: canvas instanceof HTMLCanvasElement ? canvas.width : 0,
@@ -972,6 +975,7 @@ async function runMobileLandscapeScenario(cdp, url) {
           canvasCssH: Math.round(cRect.height),
           canvasTouchAction: cStyle?.touchAction ?? '',
           canvasUserSelect: cStyle?.userSelect ?? '',
+          overscrollBehavior: htmlStyle.overscrollBehavior ?? '',
           coarseMatch: window.matchMedia('(pointer: coarse) and (hover: none)').matches,
           shortLandscapeMatch: window.matchMedia('(max-height: 500px) and (orientation: landscape)').matches,
           kbdDisplay: kbdEl ? getComputedStyle(kbdEl).display : '',
@@ -979,7 +983,9 @@ async function runMobileLandscapeScenario(cdp, url) {
           stickRect: stick ? stick.getBoundingClientRect().toJSON() : null,
           dashRect: dashBtn ? dashBtn.getBoundingClientRect().toJSON() : null,
           rebootRect: rebootBtn ? rebootBtn.getBoundingClientRect().toJSON() : null,
-          nudgeHeight: nudge ? Math.round(nudge.getBoundingClientRect().height) : 0,
+          hasPortraitNudge: nudge !== null,
+          inputFontPx: coarseInput ? Number.parseFloat(getComputedStyle(coarseInput).fontSize) : 0,
+          selectFontPx: coarseSelect ? Number.parseFloat(getComputedStyle(coarseSelect).fontSize) : 0,
         };
       })()`,
     );
@@ -1001,8 +1007,14 @@ async function runMobileLandscapeScenario(cdp, url) {
       `Expected .ns-kbd hidden on coarse/no-hover mobile, got display="${metrics.kbdDisplay}"`,
     );
     check(
-      metrics.canvasTouchAction === 'none' && metrics.canvasUserSelect === 'none',
-      `Expected canvas touch-action:none & user-select:none, got touch="${metrics.canvasTouchAction}" select="${metrics.canvasUserSelect}"`,
+      metrics.canvasTouchAction === 'none' &&
+        metrics.canvasUserSelect === 'none' &&
+        metrics.overscrollBehavior === 'none',
+      `Expected canvas touch-action:none, user-select:none & html overscroll-behavior:none, got touch="${metrics.canvasTouchAction}" select="${metrics.canvasUserSelect}" overscroll="${metrics.overscrollBehavior}"`,
+    );
+    check(
+      metrics.inputFontPx >= 16 && metrics.selectFontPx >= 16,
+      `Expected >=16px coarse inputs/selects to prevent iOS focus zoom, got input=${metrics.inputFontPx} select=${metrics.selectFontPx}`,
     );
     check(
       metrics.topBarHeight > 0 && metrics.topBarHeight <= 60,
@@ -1010,70 +1022,115 @@ async function runMobileLandscapeScenario(cdp, url) {
     );
     check(
       metrics.stickRect !== null &&
-        metrics.stickRect.width >= 96 &&
+        metrics.stickRect.width >= 120 &&
         metrics.dashRect !== null &&
         metrics.dashRect.height >= 44 &&
         metrics.rebootRect !== null &&
         metrics.rebootRect.height >= 44,
-      `Expected visible touch stick & >=44px Dash/Reboot touch buttons, got stick=${JSON.stringify(metrics.stickRect)} dash=${JSON.stringify(metrics.dashRect)} reboot=${JSON.stringify(metrics.rebootRect)}`,
+      `Expected visible floating touch stick & >=44px Dash/Reboot touch buttons, got stick=${JSON.stringify(metrics.stickRect)} dash=${JSON.stringify(metrics.dashRect)} reboot=${JSON.stringify(metrics.rebootRect)}`,
     );
     check(
-      metrics.nudgeHeight === 0,
-      `Expected portrait nudge hidden in landscape, got height=${metrics.nudgeHeight}`,
+      !metrics.hasPortraitNudge,
+      'Expected .ns-portrait-nudge dropped in favor of first-class portrait play',
     );
 
-    // Rotate to Portrait (390x844) -> verify portrait nudge visible -> dismiss -> rotate back
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: height,
-      height: width,
-      deviceScaleFactor: dpr,
-      mobile: true,
-      screenOrientation: { type: 'portraitPrimary', angle: 0 },
-    });
-    await waitFrames(cdp, 6);
-    const portraitNudge = await evalJs(
+    // Verify 3-column horizontal short-landscape draft modal fit (zero vertical overflow in 844x390)
+    const landscapeDraftLayout = await evalJs(
       cdp,
       `(() => {
-        const el = document.querySelector('.ns-portrait-nudge');
-        return { h: el ? Math.round(el.getBoundingClientRect().height) : 0, dismissed: el?.getAttribute('data-dismissed') ?? '' };
+        const d = document.querySelector('dialog.ns-draft-dialog');
+        if (!(d instanceof HTMLDialogElement)) return null;
+        const cards = Array.from(d.querySelectorAll('.ns-draft-cards-modal .ns-draft-card'));
+        const prevHidden = cards.map((c) => c.hidden);
+        const prevText = cards.map((c) => c.textContent ?? '');
+        const prevTransition = d.style.transition;
+        d.style.transition = 'none';
+        cards.forEach((c, idx) => {
+          c.hidden = false;
+          if (!c.textContent) c.textContent = '[' + (idx + 1) + '] Sample Mod · Lv1 -> Lv2';
+        });
+        try {
+          if (!d.open) d.showModal();
+          const dr = d.getBoundingClientRect();
+          const rects = cards.map((c) => c.getBoundingClientRect());
+          const sameRow =
+            rects.length === 3 &&
+            Math.abs(rects[0].top - rects[1].top) <= 6 &&
+            Math.abs(rects[1].top - rects[2].top) <= 6 &&
+            rects[0].left < rects[1].left &&
+            rects[1].left < rects[2].left;
+          return {
+            top: dr.top,
+            bottom: dr.bottom,
+            left: dr.left,
+            right: dr.right,
+            sameRow,
+            cardCount: rects.length,
+          };
+        } finally {
+          if (d.open) d.close();
+          cards.forEach((c, idx) => {
+            c.hidden = prevHidden[idx] ?? false;
+            if (!prevText[idx]) c.textContent = '';
+          });
+          d.style.transition = prevTransition;
+        }
       })()`,
     );
     check(
-      portraitNudge.h > 0 && portraitNudge.dismissed === 'false',
-      `Expected portrait nudge visible at 390x844, got ${JSON.stringify(portraitNudge)}`,
-    );
-    await clickButtonByPrefix(cdp, 'Dismiss', '.ns-portrait-nudge');
-    await waitFrames(cdp, 3);
-    const dismissedNudge = await evalJs(
-      cdp,
-      `(() => {
-        const el = document.querySelector('.ns-portrait-nudge');
-        return { h: el ? Math.round(el.getBoundingClientRect().height) : 0, dismissed: el?.getAttribute('data-dismissed') ?? '' };
-      })()`,
-    );
-    check(
-      dismissedNudge.h === 0 && dismissedNudge.dismissed === 'true',
-      `Expected portrait nudge dismissed cleanly, got ${JSON.stringify(dismissedNudge)}`,
+      landscapeDraftLayout !== null &&
+        landscapeDraftLayout.sameRow &&
+        landscapeDraftLayout.top >= 0 &&
+        landscapeDraftLayout.bottom <= height + 1 &&
+        landscapeDraftLayout.left >= 0 &&
+        landscapeDraftLayout.right <= width + 1,
+      `Expected 3-column horizontal draft cards unclipped inside 844x390, got ${JSON.stringify(landscapeDraftLayout)}`,
     );
 
-    // Rotate back to 844x390 landscape
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width,
-      height,
-      deviceScaleFactor: dpr,
-      mobile: true,
-      screenOrientation: { type: 'landscapePrimary', angle: 90 },
-    });
-    await waitFrames(cdp, 6);
-
-    // Exercise real touch drag on virtual thumbstick + tap on DASH & REBOOT buttons
+    // Exercise floating leash-follow virtual stick drag + tap on DASH & REBOOT in landscape
     if (metrics.stickRect && metrics.dashRect && metrics.rebootRect) {
-      const sx = metrics.stickRect.left + metrics.stickRect.width * 0.5;
-      const sy = metrics.stickRect.top + metrics.stickRect.height * 0.5;
+      const sx = metrics.stickRect.left + Math.min(48, metrics.stickRect.width * 0.35);
+      const sy = metrics.stickRect.top + metrics.stickRect.height * 0.55;
       await dispatchTouch(cdp, 'touchStart', [{ id: 1, x: sx, y: sy }]);
-      await dispatchTouch(cdp, 'touchMove', [{ id: 1, x: sx + 32, y: sy }]);
+      await waitFrames(cdp, 2);
+      const stickAtDown = await evalJs(
+        cdp,
+        `(() => {
+          const pad = document.querySelector('.ns-touch-stick');
+          const ring = document.querySelector('.ns-touch-stick-ring');
+          const rr = ring ? ring.getBoundingClientRect() : null;
+          return {
+            active: pad?.getAttribute('data-active') ?? '',
+            ringCenterX: rr ? rr.left + rr.width * 0.5 : 0,
+            ringCenterY: rr ? rr.top + rr.height * 0.5 : 0,
+          };
+        })()`,
+      );
+      await dispatchTouch(cdp, 'touchMove', [{ id: 1, x: sx + 74, y: sy }]);
       await sleep(160);
+      const stickAtLeash = await evalJs(
+        cdp,
+        `(() => {
+          const ring = document.querySelector('.ns-touch-stick-ring');
+          const rr = ring ? ring.getBoundingClientRect() : null;
+          return {
+            ringCenterX: rr ? rr.left + rr.width * 0.5 : 0,
+          };
+        })()`,
+      );
       await dispatchTouch(cdp, 'touchEnd', []);
+      await waitFrames(cdp, 2);
+      const stickAtUp = await evalJs(
+        cdp,
+        `document.querySelector('.ns-touch-stick')?.getAttribute('data-active') ?? ''`,
+      );
+      check(
+        stickAtDown.active === 'true' &&
+          Math.abs(stickAtDown.ringCenterX - sx) <= 22 &&
+          stickAtLeash.ringCenterX > stickAtDown.ringCenterX + 12 &&
+          stickAtUp === 'false',
+        `Expected floating leash-follow stick to anchor on down, follow beyond 36px leash, and reset on up (down=${JSON.stringify(stickAtDown)}, leash=${JSON.stringify(stickAtLeash)}, up="${stickAtUp}")`,
+      );
 
       const dx = metrics.dashRect.left + metrics.dashRect.width * 0.5;
       const dy = metrics.dashRect.top + metrics.dashRect.height * 0.5;
@@ -1097,6 +1154,85 @@ async function runMobileLandscapeScenario(cdp, url) {
         `Expected touch REBOOT button to trigger Smart System Rollback (2 -> 1), got charges=${(await readHud(cdp)).rebootCharges}`,
       );
     }
+
+    // Rotate to Portrait (390x844) -> verify first-class portrait playability (zero nudge, zero overflow, floating stick + Dash/Reboot)
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: height,
+      height: width,
+      deviceScaleFactor: dpr,
+      mobile: true,
+      screenOrientation: { type: 'portraitPrimary', angle: 0 },
+    });
+    await evalJs(cdp, `window.dispatchEvent(new Event('orientationchange'));`);
+    await waitFrames(cdp, 8);
+    const portraitMetrics = await evalJs(
+      cdp,
+      `(() => {
+        const canvas = document.querySelector('.ns-stage canvas');
+        const cRect = canvas ? canvas.getBoundingClientRect() : { width: 0, height: 0 };
+        const stick = document.querySelector('.ns-touch-stick');
+        const dashBtn = document.querySelector('.ns-touch-btn-dash');
+        const rebootBtn = document.querySelector('.ns-touch-btn-reboot');
+        return {
+          canvasCssW: Math.round(cRect.width),
+          canvasCssH: Math.round(cRect.height),
+          canvasPixelW: canvas instanceof HTMLCanvasElement ? canvas.width : 0,
+          canvasPixelH: canvas instanceof HTMLCanvasElement ? canvas.height : 0,
+          overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+          stickRect: stick ? stick.getBoundingClientRect().toJSON() : null,
+          dashRect: dashBtn ? dashBtn.getBoundingClientRect().toJSON() : null,
+          rebootRect: rebootBtn ? rebootBtn.getBoundingClientRect().toJSON() : null,
+        };
+      })()`,
+    );
+    check(
+      portraitMetrics.canvasCssW === height &&
+        portraitMetrics.canvasCssH === width &&
+        portraitMetrics.canvasPixelW === height * 2 &&
+        portraitMetrics.canvasPixelH === width * 2 &&
+        !portraitMetrics.overflowX,
+      `Expected clean 390x844 portrait backing buffer (${height * 2}x${width * 2}) with 0 horizontal overflow, got ${JSON.stringify(portraitMetrics)}`,
+    );
+    check(
+      portraitMetrics.stickRect !== null &&
+        portraitMetrics.stickRect.width >= 140 &&
+        portraitMetrics.stickRect.bottom <= width + 1 &&
+        portraitMetrics.dashRect !== null &&
+        portraitMetrics.dashRect.height >= 44 &&
+        portraitMetrics.dashRect.right <= height + 1 &&
+        portraitMetrics.rebootRect !== null &&
+        portraitMetrics.rebootRect.height >= 44 &&
+        portraitMetrics.rebootRect.right <= height + 1 &&
+        portraitMetrics.stickRect.right <= portraitMetrics.dashRect.left + 2,
+      `Expected non-overlapping portrait floating stick + >=44px Dash/Reboot inside 390x844, got ${JSON.stringify(portraitMetrics)}`,
+    );
+    if (portraitMetrics.stickRect && portraitMetrics.dashRect) {
+      const psx = portraitMetrics.stickRect.left + portraitMetrics.stickRect.width * 0.45;
+      const psy = portraitMetrics.stickRect.top + portraitMetrics.stickRect.height * 0.55;
+      await dispatchTouch(cdp, 'touchStart', [{ id: 11, x: psx, y: psy }]);
+      await dispatchTouch(cdp, 'touchMove', [{ id: 11, x: psx, y: psy - 48 }]);
+      await sleep(120);
+      const portraitActive = await evalJs(
+        cdp,
+        `document.querySelector('.ns-touch-stick')?.getAttribute('data-active') ?? ''`,
+      );
+      await dispatchTouch(cdp, 'touchEnd', []);
+      check(
+        portraitActive === 'true',
+        `Expected portrait floating stick drag to activate cleanly at 390x844, got data-active="${portraitActive}"`,
+      );
+    }
+
+    // Rotate back to 844x390 landscape for visibilitychange & scorecard checks
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: dpr,
+      mobile: true,
+      screenOrientation: { type: 'landscapePrimary', angle: 90 },
+    });
+    await evalJs(cdp, `window.dispatchEvent(new Event('orientationchange'));`);
+    await waitFrames(cdp, 8);
 
     // Verify solo visibilitychange auto-pause opens Pause Menu & Resume unpauses cleanly
     await evalJs(
@@ -1162,7 +1298,7 @@ async function runMobileLandscapeScenario(cdp, url) {
   }
 
   return {
-    name: 'Landscape Mobile (844x390 @3x DPR-2 clamp, touch stick/Dash/Reboot, portrait nudge & 100dvh scorecard)',
+    name: 'Mobile Landscape (844x390) + Portrait (390x844 @3x DPR-2 clamp, floating stick, 3-col draft & 100dvh scorecard)',
     backend,
     failures,
   };
