@@ -1,4 +1,4 @@
-import { globSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { globSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ESLint } from 'eslint';
@@ -1104,6 +1104,328 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
           violations.push(`${relative(REPO_ROOT, file)} references ${label}`);
         }
       }
+    }
+
+    expect(violations).toEqual([]);
+  });
+});
+
+const API_SURFACE_PATH = join(ENGINE_PKG_ROOT, 'api-surface.txt');
+const ENGINE_README_PATH = join(ENGINE_PKG_ROOT, 'README.md');
+
+const CLIENT_SUBPATHS = ['./sim', './spatial', './protocol', './runtime', './net'] as const;
+const CLOUDFLARE_SUBPATHS = ['./cloudflare'] as const;
+
+const API_TYPE_FORMAT_FLAGS =
+  ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.InTypeAlias;
+
+function normalizeTypeString(raw: string): string {
+  return raw
+    .replace(/import\("[^"]+"\)\./g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function loadEngineProgram(tsconfigFile: 'tsconfig.client.json' | 'tsconfig.cloudflare.json'): ts.Program {
+  const configPath = join(ENGINE_PKG_ROOT, tsconfigFile);
+  const readResult = ts.readConfigFile(configPath, (path) => ts.sys.readFile(path));
+  if (readResult.error !== undefined) {
+    throw new Error(
+      `Failed to read ${tsconfigFile}: ${ts.flattenDiagnosticMessageText(readResult.error.messageText, '\n')}`,
+    );
+  }
+  const parsed = ts.parseJsonConfigFileContent(readResult.config, ts.sys, ENGINE_PKG_ROOT);
+  if (parsed.errors.length > 0) {
+    const msgs = parsed.errors
+      .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'))
+      .join('; ');
+    throw new Error(`Failed to parse ${tsconfigFile}: ${msgs}`);
+  }
+  return ts.createProgram({
+    rootNames: parsed.fileNames,
+    options: parsed.options,
+  });
+}
+
+function isNonPublicDeclaration(decl: ts.Declaration | undefined): boolean {
+  if (decl === undefined) {
+    return false;
+  }
+  const mods = ts.getCombinedModifierFlags(decl);
+  return (mods & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0;
+}
+
+function formatTypeParams(decl: ts.Declaration | undefined): string {
+  if (
+    decl !== undefined &&
+    (ts.isInterfaceDeclaration(decl) ||
+      ts.isClassDeclaration(decl) ||
+      ts.isTypeAliasDeclaration(decl)) &&
+    decl.typeParameters !== undefined &&
+    decl.typeParameters.length > 0
+  ) {
+    return `<${decl.typeParameters.map((tp) => tp.getText()).join(', ')}>`;
+  }
+  return '';
+}
+
+function formatMemberList(
+  checker: ts.TypeChecker,
+  type: ts.Type,
+  anchor: ts.Node,
+  skipNonPublic: boolean,
+): string {
+  const members: string[] = [];
+  const props = [...type.getProperties()].sort((a, b) => a.getName().localeCompare(b.getName()));
+  for (const prop of props) {
+    const propDecl = prop.valueDeclaration ?? prop.declarations?.[0];
+    if (skipNonPublic && isNonPublicDeclaration(propDecl)) {
+      continue;
+    }
+    const optional = (prop.flags & ts.SymbolFlags.Optional) !== 0 ? '?' : '';
+    const propType = checker.getTypeOfSymbolAtLocation(prop, propDecl ?? anchor);
+    const propTypeStr = normalizeTypeString(
+      checker.typeToString(propType, propDecl ?? anchor, API_TYPE_FORMAT_FLAGS),
+    );
+    members.push(`${prop.getName()}${optional}: ${propTypeStr}`);
+  }
+  return `{ ${members.join('; ')} }`;
+}
+
+function describeExportedSymbol(
+  checker: ts.TypeChecker,
+  sym: ts.Symbol,
+  sourceFile: ts.SourceFile,
+): string {
+  const name = sym.getName();
+  const target = (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym;
+  const decl = target.valueDeclaration ?? target.declarations?.[0];
+  const anchor: ts.Node = decl ?? sourceFile;
+  const typeParams = formatTypeParams(decl);
+
+  if ((target.flags & ts.SymbolFlags.Class) !== 0) {
+    const ctorType = checker.getTypeOfSymbolAtLocation(target, anchor);
+    const ctors = ctorType
+      .getConstructSignatures()
+      .map((sig) => normalizeTypeString(checker.signatureToString(sig, anchor, API_TYPE_FORMAT_FLAGS)));
+    const instanceMembers = formatMemberList(
+      checker,
+      checker.getDeclaredTypeOfSymbol(target),
+      anchor,
+      true,
+    );
+    const ctorPart = ctors.length > 0 ? `new ${ctors.join(' | ')} -> ` : '';
+    return `class ${name}${typeParams}: ${ctorPart}${instanceMembers}`;
+  }
+
+  if ((target.flags & ts.SymbolFlags.Interface) !== 0) {
+    const members = formatMemberList(
+      checker,
+      checker.getDeclaredTypeOfSymbol(target),
+      anchor,
+      false,
+    );
+    return `interface ${name}${typeParams}: ${members}`;
+  }
+
+  if ((target.flags & ts.SymbolFlags.TypeAlias) !== 0) {
+    const aliased = checker.getDeclaredTypeOfSymbol(target);
+    const typeStr = normalizeTypeString(
+      checker.typeToString(aliased, anchor, API_TYPE_FORMAT_FLAGS),
+    );
+    return `type ${name}${typeParams} = ${typeStr}`;
+  }
+
+  if ((target.flags & ts.SymbolFlags.Enum) !== 0) {
+    const enumType = checker.getTypeOfSymbolAtLocation(target, anchor);
+    const typeStr = normalizeTypeString(
+      checker.typeToString(enumType, anchor, API_TYPE_FORMAT_FLAGS),
+    );
+    return `enum ${name}: ${typeStr}`;
+  }
+
+  if ((target.flags & ts.SymbolFlags.Function) !== 0) {
+    const fnType = checker.getTypeOfSymbolAtLocation(target, anchor);
+    const typeStr = normalizeTypeString(
+      checker.typeToString(fnType, anchor, API_TYPE_FORMAT_FLAGS),
+    );
+    return `function ${name}: ${typeStr}`;
+  }
+
+  const valType = checker.getTypeOfSymbolAtLocation(target, anchor);
+  const typeStr = normalizeTypeString(
+    checker.typeToString(valType, anchor, API_TYPE_FORMAT_FLAGS),
+  );
+  return `const ${name}: ${typeStr}`;
+}
+
+function collectSubpathApiLines(program: ts.Program, subpath: string): string[] {
+  const relDir = subpath.replace(/^\.\//, '');
+  const entryPath = join(ENGINE_SRC_ROOT, relDir, 'index.ts');
+  const sourceFile = program.getSourceFile(entryPath);
+  if (sourceFile === undefined) {
+    throw new Error(`Missing TypeScript source file for subpath ${subpath}: ${entryPath}`);
+  }
+  const checker = program.getTypeChecker();
+  const moduleSymbol = checker.getSymbolAtLocation(sourceFile);
+  if (moduleSymbol === undefined) {
+    throw new Error(`Unable to resolve module symbol for subpath ${subpath}`);
+  }
+  const exportsList = [...checker.getExportsOfModule(moduleSymbol)].sort((a, b) =>
+    a.getName().localeCompare(b.getName()),
+  );
+  const lines = [`## ${ENGINE_PKG}/${relDir}`];
+  for (const sym of exportsList) {
+    lines.push(describeExportedSymbol(checker, sym, sourceFile));
+  }
+  return lines;
+}
+
+function buildEngineApiSurfaceSnapshot(): string {
+  const clientProgram = loadEngineProgram('tsconfig.client.json');
+  const cloudflareProgram = loadEngineProgram('tsconfig.cloudflare.json');
+
+  const sections: string[] = [
+    '# @terribleturtles/ironstep Public API Surface',
+    '# Regenerate intentionally with: UPDATE_API_SURFACE=1 npx vitest run --config vitest.unit.config.ts packages/engine/src/boundary.test.ts',
+  ];
+
+  for (const subpath of CLIENT_SUBPATHS) {
+    sections.push('', ...collectSubpathApiLines(clientProgram, subpath));
+  }
+  for (const subpath of CLOUDFLARE_SUBPATHS) {
+    sections.push('', ...collectSubpathApiLines(cloudflareProgram, subpath));
+  }
+
+  return `${sections.join('\n')}\n`;
+}
+
+const FORBIDDEN_ENGINE_GENRE_TERMS: ReadonlySet<string> = new Set([
+  'pylon',
+  'pylonfall',
+  'nullswarm',
+  'swarm',
+  'tower',
+  'turret',
+  'creep',
+  'minion',
+  'boss',
+  'lane',
+  'gold',
+  'mana',
+  'dungeon',
+  'enemy',
+  'enemies',
+  'projectile',
+  'damage',
+  'health',
+  'building',
+  'buildings',
+  'blueprint',
+]);
+
+/**
+ * Tight allowlist for pre-existing legacy identifiers in packages/engine/.
+ * Never add new entries here; rename legacy symbols when making a breaking engine release.
+ */
+const LEGACY_GENRE_TERM_ALLOWLIST: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['packages/engine/src/protocol/types.ts', new Set(['pendingBlueprintTtlTicks'])],
+  ['packages/engine/src/spatial/flowField.ts', new Set(['COST_BUILDING'])],
+  ['packages/engine/src/spatial/index.ts', new Set(['COST_BUILDING'])],
+]);
+
+function splitCamelAndCaseTokens(rawWord: string): string[] {
+  return rawWord
+    .split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/)
+    .map((part) => part.toLowerCase())
+    .filter((part) => part.length > 0);
+}
+
+function findGenreTermViolations(
+  relPath: string,
+  content: string,
+  allowlist: ReadonlyMap<string, ReadonlySet<string>> = LEGACY_GENRE_TERM_ALLOWLIST,
+): string[] {
+  const normalizedRel = relPath.replace(/\\/g, '/');
+  const allowedWords = allowlist.get(normalizedRel);
+  const violations: string[] = [];
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    const rawWords = line.split(/[^A-Za-z0-9_]+/).filter((w) => w.length > 0);
+    for (const rawWord of rawWords) {
+      if (allowedWords?.has(rawWord) === true) {
+        continue;
+      }
+      const subParts = rawWord.split('_').filter((p) => p.length > 0);
+      for (const subPart of subParts) {
+        for (const token of splitCamelAndCaseTokens(subPart)) {
+          if (FORBIDDEN_ENGINE_GENRE_TERMS.has(token)) {
+            violations.push(`${normalizedRel}:${i + 1} contains forbidden genre term "${token}" in "${rawWord}"`);
+          }
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
+describe('engine public API surface & genre-agnostic terminology guardrails', () => {
+  it('locks the 6-subpath @terribleturtles/ironstep public API surface against packages/engine/api-surface.txt', () => {
+    const actual = buildEngineApiSurfaceSnapshot();
+    expect(actual).not.toMatch(/import\("/);
+    expect(actual).not.toContain('C:\\');
+    expect(actual).not.toContain('C:/');
+
+    if (process.env.UPDATE_API_SURFACE === '1') {
+      writeFileSync(API_SURFACE_PATH, actual, 'utf8');
+    }
+
+    const expected = readFileSync(API_SURFACE_PATH, 'utf8').replace(/\r\n/g, '\n');
+    expect(actual).toBe(expected);
+  });
+
+  it('catches camelCase, snake_case, and prose genre leaks while honoring exact legacy allowlist entries', () => {
+    const sample = [
+      'export const pylonCount = 3;',
+      'export class TowerManager {}',
+      'export const COST_BUILDING = 24;',
+      '// quarter-wave sine LUT',
+      '// spawn creep wave in nullswarm',
+    ].join('\n');
+
+    const unallowed = findGenreTermViolations('packages/engine/src/sim/example.ts', sample);
+    expect(unallowed).toEqual([
+      'packages/engine/src/sim/example.ts:1 contains forbidden genre term "pylon" in "pylonCount"',
+      'packages/engine/src/sim/example.ts:2 contains forbidden genre term "tower" in "TowerManager"',
+      'packages/engine/src/sim/example.ts:3 contains forbidden genre term "building" in "COST_BUILDING"',
+      'packages/engine/src/sim/example.ts:5 contains forbidden genre term "creep" in "creep"',
+      'packages/engine/src/sim/example.ts:5 contains forbidden genre term "nullswarm" in "nullswarm"',
+    ]);
+
+    const allowlisted = findGenreTermViolations(
+      'packages/engine/src/spatial/flowField.ts',
+      'export const COST_BUILDING = 24;\nexport const extraBuilding = 1;\n',
+    );
+    expect(allowlisted).toEqual([
+      'packages/engine/src/spatial/flowField.ts:2 contains forbidden genre term "building" in "extraBuilding"',
+    ]);
+  });
+
+  it('forbids game-specific and genre-specific terminology in packages/engine/src/** and packages/engine/README.md', () => {
+    const engineFiles = collectProductionTsFiles(ENGINE_SRC_ROOT);
+    expect(engineFiles.length).toBeGreaterThan(0);
+
+    const targets = [...engineFiles, ENGINE_README_PATH];
+    const violations: string[] = [];
+
+    for (const file of targets) {
+      const rel = relative(REPO_ROOT, file);
+      const content = readFileSync(file, 'utf8');
+      violations.push(...findGenreTermViolations(rel, content));
     }
 
     expect(violations).toEqual([]);
