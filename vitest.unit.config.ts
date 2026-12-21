@@ -32,6 +32,7 @@ export default defineConfig({
       '**/dist/**',
       'packages/engine/src/cloudflare/**',
     ],
+    fileParallelism: process.env.CI !== 'true',
     testTimeout: 15_000,
   },
 });
