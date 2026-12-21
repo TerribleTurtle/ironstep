@@ -181,8 +181,14 @@ describe('touchGesture runtime primitives', () => {
     expect(session.gestureState.phase).toBe('idle');
     expect(session.gestureState.hadMultiTouch).toBe(false);
 
-    // Next fresh single-finger tap recovers cleanly (no zombie touch IDs!)
+    // Fresh single-finger tap recovers cleanly (no zombie touch IDs!)
     expect(session.onPointerDown(12, 80, 90, 'suppress_on_slop')).toEqual({ kind: 'none' });
+    // Trailing/untracked pointerend from an evicted or HUD pointer must NOT corrupt active 1-finger tap
+    expect(session.onPointerEnd(11, 300, 120, { isCancel: true })).toEqual({ kind: 'none' });
+    expect(session.onPointerEnd(999, 0, 0)).toEqual({ kind: 'none' });
+    expect(session.activeCount).toBe(1);
+    expect(session.gestureState.phase).toBe('pending_tap');
+    expect(session.gestureState.hadMultiTouch).toBe(false);
     expect(session.onPointerEnd(12, 82, 91)).toEqual({
       kind: 'tap_commit',
       startX: 80,

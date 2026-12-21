@@ -459,7 +459,7 @@ export class TouchPointerSession {
     options: TouchPointerEndOptions = {},
   ): TouchGestureAction {
     const removed = this.removePointer(pointerId);
-    if (!removed && this.count === 0 && this.gesture.phase === 'idle') {
+    if (!removed) {
       return { kind: 'none' };
     }
     if (this.count < 2) {

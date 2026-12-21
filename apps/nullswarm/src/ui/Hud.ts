@@ -1468,12 +1468,16 @@ export class NullSwarmHud {
       this.pauseRebootBtn.disabled = rebootDisabled;
 
       // Sync native Cyber Scorecard <dialog> automatically on Victory / Defeat
+      const scorecardWasOpen = this.scorecardDialog.isOpen();
       this.scorecardDialog.sync({
         hud,
         localSlot,
         seed,
         isCoop,
       });
+      if (!scorecardWasOpen && this.scorecardDialog.isOpen()) {
+        this.touchControls.reset();
+      }
     }
 
     if (

@@ -328,7 +328,7 @@ function resolveHapticPattern(
 ): number | number[] {
   const raw = typeof cue === 'string' ? DEFAULT_HAPTIC_PATTERNS[cue] : cue;
   if (typeof raw === 'number') {
-    return Math.max(0, Math.round(raw));
+    return Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
   }
   const copy: number[] = [];
   for (let i = 0; i < raw.length; i++) {

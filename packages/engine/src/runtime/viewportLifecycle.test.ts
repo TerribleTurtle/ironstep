@@ -227,5 +227,10 @@ describe('viewportLifecycle runtime primitives', () => {
     haptics.setEnabled(true);
     expect(haptics.trigger(15)).toBe(true);
     expect(calls[2]).toBe(15);
+
+    // Non-finite scalar patterns clamp safely to 0
+    nowMs += 100;
+    expect(haptics.trigger(Number.NaN)).toBe(true);
+    expect(calls[3]).toBe(0);
   });
 });

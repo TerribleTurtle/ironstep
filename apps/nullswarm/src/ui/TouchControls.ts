@@ -226,10 +226,10 @@ export class TouchControls {
 
   public reset(): void {
     const activeId = this.stickState.pointerId;
+    this.stickState = endVirtualStick(this.stickState);
     if (activeId !== null) {
       tryReleasePointerCapture(this.stickPadEl, activeId);
     }
-    this.stickState = endVirtualStick(this.stickState);
     this.syncStickVisuals();
     if (this.lastMoveMask !== 0) {
       this.lastMoveMask = 0;
