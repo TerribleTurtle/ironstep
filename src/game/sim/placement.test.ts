@@ -27,6 +27,7 @@ import { formatWaveBurstForecast, isWaveBurstTelegraphed } from './hudFormat.ts'
 import {
   evaluateBuildingPlacement,
   formatPlacementFeedback,
+  projectPowerNetworkWithBlueprints,
   validateBuildingPlacement,
 } from './placement.ts';
 import { rebuildTopology } from './state.ts';
@@ -460,5 +461,219 @@ describe('Wave 2.2b shared placement oracle & portalPaths telemetry', () => {
         'IN 0:15 · NORTH · 32 Swarmers',
       );
     }
+  });
+
+  it('projects chained ghost relay blueprints and queued removals for paused placement previews', () => {
+    const config: SwarmSimConfig = {
+      ...STANDARD_CONFIG,
+      startingCredits: PLACEMENT_TEST_FIXTURES.highCredits,
+      waveDirectorEnabled: false,
+    };
+    const sim = createSwarmSim();
+    sim.init(PLACEMENT_TEST_FIXTURES.seed, config);
+    const st = sim.getState();
+    const cx = st.coreTileX;
+    const cy = st.coreTileY;
+    const coreCell = cy * st.width + cx;
+    const coreRange = PLACEMENT_TEST_FIXTURES.coreRelayRange;
+    const step = PLACEMENT_TEST_FIXTURES.pylonRelayRange;
+
+    // Clear a long horizontal strip east of Core for a 2-pylon ghost chain + turret
+    for (let dx = 2; dx <= coreRange + step * 2 + 2; dx++) {
+      const cell = cy * st.width + (cx + dx);
+      st.tiles[cell] = TILE_OPEN;
+      st.buildings[cell] = BUILDING_NONE;
+    }
+    // Cliff tile within Core range to confirm invalid ghost relays are ignored
+    const cliffX = cx + 3;
+    const cliffY = cy + 2;
+    st.tiles[cliffY * st.width + cliffX] = TILE_CLIFF;
+    st.buildings[cliffY * st.width + cliffX] = BUILDING_NONE;
+    rebuildTopology(st);
+
+    const pylonAX = cx + coreRange;
+    const pylonBX = pylonAX + step;
+    const turretX = pylonBX + step;
+    const pylonACell = cy * st.width + pylonAX;
+    const pylonBCell = cy * st.width + pylonBX;
+
+    const projected = projectPowerNetworkWithBlueprints(
+      st.tiles,
+      st.buildings,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      [
+        { tileX: pylonAX, tileY: cy, tool: 'place', buildingId: BUILDING_PYLON },
+        { tileX: pylonBX, tileY: cy, tool: 'place', buildingId: BUILDING_PYLON },
+        { tileX: cliffX, tileY: cliffY, tool: 'place', buildingId: BUILDING_PYLON },
+      ],
+    );
+
+    expect(projected.buildingPowerState[pylonACell]).toBe(POWER_STATE_POWERED);
+    expect(projected.buildingPowerState[pylonBCell]).toBe(POWER_STATE_POWERED);
+    expect(projected.buildings[cliffY * st.width + cliffX]).toBe(BUILDING_NONE);
+    expect(Array.from(projected.powerLinks)).toEqual([
+      coreCell,
+      pylonACell,
+      pylonACell,
+      pylonBCell,
+    ]);
+
+    // Hovering a turret at dist = 3*relayRange sees the inbound preview link from Ghost Pylon B
+    const turretEval = evaluateBuildingPlacement(
+      st.tiles,
+      st.buildings,
+      st.buildingPowerState,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      st.credits,
+      st.config,
+      turretX,
+      cy,
+      BUILDING_TURRET_PULSE,
+      projected,
+    );
+    expect(turretEval.valid).toBe(true);
+    expect(turretEval.willBePowered).toBe(true);
+    expect(turretEval.previewLinks).toEqual([
+      {
+        fromX: pylonBX,
+        fromY: cy,
+        toX: turretX,
+        toY: cy,
+        direction: 'inbound',
+      },
+    ]);
+
+    // Hovering directly over Ghost Pylon A never self-links or pulls phantom inbound
+    // power backwards from downstream Ghost Pylon B (which depends on Ghost Pylon A)
+    const selfEval = evaluateBuildingPlacement(
+      st.tiles,
+      st.buildings,
+      st.buildingPowerState,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      st.credits,
+      st.config,
+      pylonAX,
+      cy,
+      BUILDING_PYLON,
+      projected,
+    );
+    expect(selfEval.previewLinks).toEqual([
+      { fromX: cx, fromY: cy, toX: pylonAX, toY: cy, direction: 'inbound' },
+      { fromX: pylonAX, fromY: cy, toX: pylonBX, toY: cy, direction: 'outbound' },
+    ]);
+
+    // Hovering a non-relaying Turret to replace Ghost Pylon A shows only Core -> A
+    // and never a phantom inbound feed from downstream Ghost Pylon B
+    const replaceWithTurretEval = evaluateBuildingPlacement(
+      st.tiles,
+      st.buildings,
+      st.buildingPowerState,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      st.credits,
+      st.config,
+      pylonAX,
+      cy,
+      BUILDING_TURRET_PULSE,
+      projected,
+    );
+    expect(replaceWithTurretEval.valid).toBe(true);
+    expect(replaceWithTurretEval.willBePowered).toBe(true);
+    expect(replaceWithTurretEval.previewLinks).toEqual([
+      { fromX: cx, fromY: cy, toX: pylonAX, toY: cy, direction: 'inbound' },
+    ]);
+
+    // Outbound wake-up preview includes unpowered ghost turrets
+    const ghostTurretX = cx + coreRange + 4;
+    const unpoweredGhostOverlay = projectPowerNetworkWithBlueprints(
+      st.tiles,
+      st.buildings,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      [
+        {
+          tileX: ghostTurretX,
+          tileY: cy,
+          tool: 'place',
+          buildingId: BUILDING_TURRET_PULSE,
+        },
+      ],
+    );
+    expect(unpoweredGhostOverlay.buildingPowerState[cy * st.width + ghostTurretX]).toBe(
+      POWER_STATE_UNPOWERED,
+    );
+    const bridgePylonEval = evaluateBuildingPlacement(
+      st.tiles,
+      st.buildings,
+      st.buildingPowerState,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      st.credits,
+      st.config,
+      pylonAX,
+      cy,
+      BUILDING_PYLON,
+      unpoweredGhostOverlay,
+    );
+    expect(bridgePylonEval.previewLinks).toEqual([
+      { fromX: cx, fromY: cy, toX: pylonAX, toY: cy, direction: 'inbound' },
+      { fromX: pylonAX, fromY: cy, toX: ghostTurretX, toY: cy, direction: 'outbound' },
+    ]);
+
+    // Queued removal of a live Pylon disconnects its dependent turret in placement previews
+    sim.step(1, [
+      createPlaceBuildingCmd(1, 1, PLACEMENT_TEST_FIXTURES.playerId, pylonAX, cy, BUILDING_PYLON),
+    ]);
+    expect(st.buildingPowerState[pylonACell]).toBe(POWER_STATE_POWERED);
+    const removedOverlay = projectPowerNetworkWithBlueprints(
+      st.tiles,
+      st.buildings,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      [{ tileX: pylonAX, tileY: cy, tool: 'remove', buildingId: BUILDING_WALL }],
+    );
+    expect(removedOverlay.buildings[pylonACell]).toBe(BUILDING_NONE);
+    const disconnectedEval = evaluateBuildingPlacement(
+      st.tiles,
+      st.buildings,
+      st.buildingPowerState,
+      st.width,
+      st.height,
+      cx,
+      cy,
+      st.coreHp,
+      st.credits,
+      st.config,
+      ghostTurretX,
+      cy,
+      BUILDING_TURRET_PULSE,
+      removedOverlay,
+    );
+    expect(disconnectedEval.willBePowered).toBe(false);
+    expect(disconnectedEval.previewLinks).toEqual([]);
   });
 });

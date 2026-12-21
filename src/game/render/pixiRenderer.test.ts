@@ -1,4 +1,4 @@
-import { Sprite, Texture, TextureSource } from 'pixi.js';
+import { Graphics, Sprite, Texture, TextureSource } from 'pixi.js';
 import { describe, expect, it } from 'vitest';
 import {
   clientToTile,
@@ -64,7 +64,7 @@ import {
   stepKeyboardReticleTile,
   syncResizedDynamicTexture,
 } from './pixiRenderer.ts';
-import { BUILDING_SHAPE_RECTS } from './proceduralBakers.ts';
+import { BUILDING_SHAPE_RECTS, drawPowerLinksGraphics } from './proceduralBakers.ts';
 import { resolvePortalFrontMask } from './telegraphOverlay.ts';
 import {
   BUILDING_THEMES,
@@ -1303,5 +1303,41 @@ describe('Theme registry & throttled building canvas upload guard', () => {
 
     // Keyboard reticle color is centralized in CURSOR_THEME
     expect(CURSOR_THEME.keyboardReticleColor).toBe(0xf8fafc);
+  });
+
+  it('draws power links only for the hovered focusCell and stays empty when idle or disconnected', () => {
+    const g = new Graphics();
+    const width = 20;
+    const core = 10 * width + 10;
+    const pylon = 10 * width + 14;
+    const turret = 10 * width + 18;
+    const unconnected = 2 * width + 2;
+    const links = new Int32Array([core, pylon, pylon, turret]);
+
+    // Idle (focusCell = -1) draws nothing
+    expect(drawPowerLinksGraphics(g, width, links, -1)).toBe(false);
+    expect(g.bounds.isPositive).toBe(false);
+
+    // Unconnected cell draws nothing
+    expect(drawPowerLinksGraphics(g, width, links, unconnected)).toBe(false);
+    expect(g.bounds.isPositive).toBe(false);
+
+    // Hovering a leaf turret draws only its direct pylon -> turret span (4 tiles wide)
+    expect(drawPowerLinksGraphics(g, width, links, turret)).toBe(true);
+    const turretSpanPx = g.bounds.maxX - g.bounds.minX;
+    expect(turretSpanPx).toBeGreaterThan(3 * TILE_PX);
+    expect(turretSpanPx).toBeLessThan(5 * TILE_PX);
+
+    // Hovering a relay pylon draws both inbound and outbound spans (8 tiles wide)
+    expect(drawPowerLinksGraphics(g, width, links, pylon)).toBe(true);
+    const pylonSpanPx = g.bounds.maxX - g.bounds.minX;
+    expect(pylonSpanPx).toBeGreaterThan(7 * TILE_PX);
+    expect(pylonSpanPx).toBeLessThan(9 * TILE_PX);
+
+    // Clearing back to idle empties geometry again
+    expect(drawPowerLinksGraphics(g, width, links, -1)).toBe(false);
+    expect(g.bounds.isPositive).toBe(false);
+
+    g.destroy();
   });
 });

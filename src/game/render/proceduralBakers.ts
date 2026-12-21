@@ -756,27 +756,40 @@ export function bakeBuildingsCanvas(
   return true;
 }
 
+/**
+ * Draws only the active power-link segments directly incident to `focusCell`.
+ * Passing `focusCell < 0` clears the overlay so the map stays clutter-free when idle.
+ */
 export function drawPowerLinksGraphics(
   g: Graphics,
   width: number,
   powerLinks: Int32Array,
-): void {
+  focusCell: number = -1,
+): boolean {
   g.clear();
   const pairLen = powerLinks.length;
-  if (pairLen < 2 || width <= 0) {
-    return;
+  if (pairLen < 2 || width <= 0 || focusCell < 0) {
+    return false;
   }
 
   const halfTile = TILE_PX * 0.5;
+  let drewAny = false;
   for (let i = 0; i + 1 < pairLen; i += 2) {
-    const fromCell = powerLinks[i] ?? 0;
-    const toCell = powerLinks[i + 1] ?? 0;
+    const fromCell = powerLinks[i] ?? -1;
+    const toCell = powerLinks[i + 1] ?? -1;
+    if (fromCell !== focusCell && toCell !== focusCell) {
+      continue;
+    }
     const fx = (fromCell % width) * TILE_PX + halfTile;
     const fy = Math.trunc(fromCell / width) * TILE_PX + halfTile;
     const tx = (toCell % width) * TILE_PX + halfTile;
     const ty = Math.trunc(toCell / width) * TILE_PX + halfTile;
     g.moveTo(fx, fy);
     g.lineTo(tx, ty);
+    drewAny = true;
+  }
+  if (!drewAny) {
+    return false;
   }
   g.stroke({
     width: POWER_OVERLAY_THEME.linkWidth,
@@ -785,13 +798,22 @@ export function drawPowerLinksGraphics(
   });
 
   for (let i = 0; i + 1 < pairLen; i += 2) {
-    const toCell = powerLinks[i + 1] ?? 0;
-    const tx = (toCell % width) * TILE_PX + halfTile;
-    const ty = Math.trunc(toCell / width) * TILE_PX + halfTile;
-    g.circle(tx, ty, POWER_OVERLAY_THEME.nodeDotRadius);
+    const fromCell = powerLinks[i] ?? -1;
+    const toCell = powerLinks[i + 1] ?? -1;
+    if (fromCell !== focusCell && toCell !== focusCell) {
+      continue;
+    }
+    const otherCell = fromCell === focusCell ? toCell : fromCell;
+    const ox = (otherCell % width) * TILE_PX + halfTile;
+    const oy = Math.trunc(otherCell / width) * TILE_PX + halfTile;
+    g.circle(ox, oy, POWER_OVERLAY_THEME.nodeDotRadius);
   }
+  const focusX = (focusCell % width) * TILE_PX + halfTile;
+  const focusY = Math.trunc(focusCell / width) * TILE_PX + halfTile;
+  g.circle(focusX, focusY, POWER_OVERLAY_THEME.nodeDotRadius);
   g.fill({
     color: POWER_OVERLAY_THEME.nodeDotColor,
     alpha: POWER_OVERLAY_THEME.nodeDotAlpha,
   });
+  return true;
 }

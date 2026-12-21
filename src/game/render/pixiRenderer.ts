@@ -50,8 +50,14 @@ import type {
 } from '../sim/config.ts';
 import { inspectMapTile } from '../sim/inspect.ts';
 import type { TileInspection } from '../sim/inspect.ts';
-import { evaluateBuildingPlacement } from '../sim/placement.ts';
-import type { PlacementEvaluation } from '../sim/placement.ts';
+import {
+  evaluateBuildingPlacement,
+  projectPowerNetworkWithBlueprints,
+} from '../sim/placement.ts';
+import type {
+  PlacementEvaluation,
+  ProjectedPowerNetwork,
+} from '../sim/placement.ts';
 import {
   clientToTile as projectClientToTile,
   computeSafeCenterCamera,
@@ -382,6 +388,11 @@ export class PixiSwarmRenderer
   private latestBuildingMaxHp: Uint16Array | null = null;
   private latestBuildingPowerState: Uint8Array | null = null;
   private latestBuildingCapacitor: Uint16Array | null = null;
+  private latestPowerLinks: Int32Array = new Int32Array(0);
+  private projectedPowerNetwork: ProjectedPowerNetwork | null = null;
+  private powerLinksVersion = 0;
+  private lastPowerLinksRenderKey = '';
+  private powerLinksHasGeometry = false;
   private latestCoreHp: number = STANDARD_CONFIG.coreMaxHp;
   private latestCoreMaxHp: number = STANDARD_CONFIG.coreMaxHp;
   private coreBarDirty = true;
@@ -647,6 +658,7 @@ export class PixiSwarmRenderer
       blueprints,
       this.simConfig,
     );
+    this.refreshProjectedPowerNetwork();
     this.pendingBlueprintsHasGeometry = drawPendingBlueprintsOverlay(
       this.pendingBlueprintsGraphics,
       this.pendingBlueprints,
@@ -760,6 +772,14 @@ export class PixiSwarmRenderer
     this.lastBuildingsUploadMs = -1;
     this.lastTerrainVersion = -1;
     this.latestBuildingPowerState = null;
+    this.latestPowerLinks = new Int32Array(0);
+    this.projectedPowerNetwork = null;
+    this.powerLinksVersion++;
+    this.lastPowerLinksRenderKey = '';
+    if (this.powerLinksHasGeometry) {
+      this.powerLinksGraphics.clear();
+      this.powerLinksHasGeometry = false;
+    }
     this.starterOreCoords = new Int32Array(0);
     this.latestPortalCoords = new Int32Array(0);
     this.latestPortalFrontMask = new Uint8Array(0);
@@ -949,10 +969,16 @@ export class PixiSwarmRenderer
         meta.hud.coreHp !== this.latestCoreHp ||
         meta.hud.coreMaxHp !== this.latestCoreMaxHp
       ) {
+        const coreAliveChanged =
+          (this.latestCoreHp > 0) !== (meta.hud.coreHp > 0);
         this.latestCoreHp = meta.hud.coreHp;
         this.latestCoreMaxHp = meta.hud.coreMaxHp;
         this.coreBarDirty = true;
         coreHpChanged = true;
+        if (coreAliveChanged && this.pendingBlueprints.length > 0) {
+          this.refreshProjectedPowerNetwork();
+          cursorNeedsRedraw = true;
+        }
       }
       this.latestWave = meta.hud.wave;
       this.latestNextBurstIndex = meta.hud.nextBurstIndex;
@@ -1305,6 +1331,8 @@ export class PixiSwarmRenderer
     this.latestBuildingMaxHp = delta.buildingMaxHp;
     this.latestBuildingPowerState = delta.buildingPowerState;
     this.latestBuildingCapacitor = delta.buildingCapacitor;
+    this.latestPowerLinks = delta.powerLinks;
+    this.powerLinksVersion++;
     if (
       delta.coreHp !== this.latestCoreHp ||
       delta.coreMaxHp !== this.latestCoreMaxHp
@@ -1312,6 +1340,11 @@ export class PixiSwarmRenderer
       this.latestCoreHp = delta.coreHp;
       this.latestCoreMaxHp = delta.coreMaxHp;
       this.coreBarDirty = true;
+    }
+    if (this.pendingBlueprints.length > 0) {
+      this.refreshProjectedPowerNetwork();
+    } else if (this.projectedPowerNetwork !== null) {
+      this.projectedPowerNetwork = null;
     }
     this.latestPortalCoords = delta.portalCoords;
     if (delta.portalFrontMask !== undefined) {
@@ -1360,8 +1393,88 @@ export class PixiSwarmRenderer
     ) {
       this.buildingsSource.update();
     }
-    drawPowerLinksGraphics(this.powerLinksGraphics, delta.width, delta.powerLinks);
     this.lastBuildingsUploadMs = nowMs;
+  }
+
+  private refreshProjectedPowerNetwork(): void {
+    this.powerLinksVersion++;
+    if (
+      this.pendingBlueprints.length === 0 ||
+      this.latestTiles === null ||
+      this.latestBuildings === null
+    ) {
+      this.projectedPowerNetwork = null;
+      return;
+    }
+    this.projectedPowerNetwork = projectPowerNetworkWithBlueprints(
+      this.latestTiles,
+      this.latestBuildings,
+      this.mapWidth,
+      this.mapHeight,
+      this.mapWidth >> 1,
+      this.mapHeight >> 1,
+      this.latestCoreHp,
+      this.pendingBlueprints,
+    );
+  }
+
+  private resolvePowerLinkFocusCell(
+    hoverTileX: number,
+    hoverTileY: number,
+    buildings: Uint8Array,
+  ): number {
+    if (
+      hoverTileX < 0 ||
+      hoverTileY < 0 ||
+      hoverTileX >= this.mapWidth ||
+      hoverTileY >= this.mapHeight
+    ) {
+      return -1;
+    }
+    const cell = hoverTileY * this.mapWidth + hoverTileX;
+    const bld = buildings[cell] ?? BUILDING_NONE;
+    if (bld === BUILDING_NONE) {
+      return -1;
+    }
+    if (getBuildingDef(bld).isPowerSource) {
+      const coreX = this.mapWidth >> 1;
+      const coreY = this.mapHeight >> 1;
+      return coreY * this.mapWidth + coreX;
+    }
+    return cell;
+  }
+
+  private redrawPowerLinks(suppressForPreview: boolean): void {
+    const projected = this.projectedPowerNetwork;
+    const powerLinks =
+      projected !== null ? projected.powerLinks : this.latestPowerLinks;
+    const buildings =
+      projected !== null ? projected.buildings : this.latestBuildings;
+    const focusCell =
+      suppressForPreview || buildings === null || powerLinks.length < 2
+        ? -1
+        : this.resolvePowerLinkFocusCell(
+            this.hoverTileX,
+            this.hoverTileY,
+            buildings,
+          );
+    const key =
+      focusCell < 0
+        ? ''
+        : `${this.powerLinksVersion}|${this.mapWidth}|${focusCell}`;
+    if (
+      key === this.lastPowerLinksRenderKey &&
+      (focusCell >= 0 || !this.powerLinksHasGeometry)
+    ) {
+      return;
+    }
+    this.lastPowerLinksRenderKey = key;
+    this.powerLinksHasGeometry = drawPowerLinksGraphics(
+      this.powerLinksGraphics,
+      this.mapWidth,
+      powerLinks,
+      focusCell,
+    );
   }
 
   private renderCoreHpBar(): void {
@@ -1403,6 +1516,7 @@ export class PixiSwarmRenderer
       tx,
       ty,
       buildingId,
+      this.projectedPowerNetwork ?? undefined,
     );
   }
 
@@ -1519,6 +1633,9 @@ export class PixiSwarmRenderer
             this.selectedBuildingId,
           )
         : null;
+    const hasPreviewLinks =
+      evaluation !== null && evaluation.previewLinks.length > 0;
+    this.redrawPowerLinks(hasPreviewLinks);
 
     const result = drawHoverCursorOverlay(this.cursorGraphics, {
       mapWidth: this.mapWidth,
