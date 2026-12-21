@@ -6,6 +6,8 @@ import type {
   StateDigest,
 } from '../sim/types.ts';
 
+export type WorkerFrameKind = 'live' | 'seek' | 'catchup';
+
 export interface WorkerTelemetry {
   readonly sessionId: number;
   readonly tick: number;
@@ -149,6 +151,7 @@ export type WorkerToHostMessage<
       readonly meta: PackedFrameMeta<TWorldDelta, THud>;
       readonly unitBuf: ArrayBuffer;
       readonly telemetry: WorkerTelemetry;
+      readonly frameKind: WorkerFrameKind;
     }
   | {
       readonly type: 'status';

@@ -14,6 +14,7 @@ import type {
 import type {
   HostToWorkerMessage,
   RemoteTickEntry,
+  WorkerFrameKind,
   WorkerTelemetry,
   WorkerToHostMessage,
   WorkerTransport,
@@ -23,6 +24,7 @@ export type {
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
+  WorkerFrameKind,
   WorkerTelemetry,
   WorkerToHostMessage,
   WorkerTransport,
@@ -106,6 +108,7 @@ export class WorkerRuntime<
   private lastPackedWorldVersion = -1;
   private lastPackedTerrainVersion = -1;
   private pendingFrameFlush = false;
+  private pendingFrameKind: WorkerFrameKind = 'seek';
 
   private timerHandle: RuntimeTimerHandle | null = null;
   private loopAnchorMs = 0;
@@ -217,14 +220,16 @@ export class WorkerRuntime<
 
         case 'remoteTick':
           if (!this.isActiveSession(message.sessionId)) return;
-          this.handleRemoteTicks(message.branchId, [
-            { tick: message.tick, commands: message.commands },
-          ]);
+          this.handleRemoteTicks(
+            message.branchId,
+            [{ tick: message.tick, commands: message.commands }],
+            'live',
+          );
           return;
 
         case 'remoteCatchup':
           if (!this.isActiveSession(message.sessionId)) return;
-          this.handleRemoteTicks(message.branchId, message.ticks);
+          this.handleRemoteTicks(message.branchId, message.ticks, 'catchup');
           return;
 
         case 'remoteBranch':
@@ -306,7 +311,7 @@ export class WorkerRuntime<
     this.allocateBufferPool();
 
     this.initialized = true;
-    this.emitFrame();
+    this.emitFrame('seek');
     this.syncLocalLoop();
   }
 
@@ -377,7 +382,7 @@ export class WorkerRuntime<
     }
 
     this.initialized = true;
-    this.emitFrame();
+    this.emitFrame('catchup');
     this.syncLocalLoop();
   }
 
@@ -394,6 +399,7 @@ export class WorkerRuntime<
     this.lastPackedWorldVersion = -1;
     this.lastPackedTerrainVersion = -1;
     this.pendingFrameFlush = false;
+    this.pendingFrameKind = 'seek';
   }
 
   private allocateBufferPool(): void {
@@ -510,12 +516,13 @@ export class WorkerRuntime<
     this.paused = true;
     this.clearTimer();
     this.advanceSingleTick();
-    this.emitFrame();
+    this.emitFrame('live');
   }
 
   private handleRemoteTicks(
     branchId: number,
     entries: readonly RemoteTickEntry<TCmd>[],
+    requestedKind: WorkerFrameKind,
   ): void {
     if (!this.timeline.isCurrentBranch(branchId)) {
       return;
@@ -524,13 +531,16 @@ export class WorkerRuntime<
       return;
     }
 
+    const wasPreviewing = this.currentTick < this.maxRecordedTick;
     const t0 = this.scheduler.now();
     const advanced = this.advanceRemoteTickEntries(branchId, entries);
 
     if (advanced > 0) {
       const elapsed = Math.max(0, this.scheduler.now() - t0);
       this.recordSimTiming(elapsed / advanced);
-      this.emitFrame();
+      const resolvedKind: WorkerFrameKind =
+        requestedKind === 'live' && advanced === 1 && !wasPreviewing ? 'live' : 'catchup';
+      this.emitFrame(resolvedKind);
     }
   }
 
@@ -635,7 +645,7 @@ export class WorkerRuntime<
     }
     this.syncLocalLoop();
     this.lastPackedWorldVersion = -1;
-    this.emitFrame();
+    this.emitFrame('seek');
   }
 
   private handleBranch(rawTargetTick: number, pause: boolean): void {
@@ -669,7 +679,7 @@ export class WorkerRuntime<
     }
     this.syncLocalLoop();
     this.lastPackedWorldVersion = -1;
-    this.emitFrame();
+    this.emitFrame('seek');
   }
 
   private handleExportState(requestId: number, includeCommands: boolean): void {
@@ -712,7 +722,7 @@ export class WorkerRuntime<
       this.freeBuffers.push(buf);
     }
     if (this.pendingFrameFlush) {
-      this.emitFrame();
+      this.emitFrame(this.pendingFrameKind);
     }
   }
 
@@ -833,7 +843,7 @@ export class WorkerRuntime<
     }
 
     if (steps > 0) {
-      this.emitFrame();
+      this.emitFrame('live');
     }
 
     if (!this.disposed && !this.paused && this.clockMode === 'local') {
@@ -859,7 +869,7 @@ export class WorkerRuntime<
     return null;
   }
 
-  private emitFrame(): boolean {
+  private emitFrame(frameKind: WorkerFrameKind): boolean {
     let unitBuf: ArrayBuffer;
     let transfer: Transferable[] | undefined;
 
@@ -872,6 +882,7 @@ export class WorkerRuntime<
       if (pooled === null) {
         this.droppedFrameCount = (this.droppedFrameCount + 1) >>> 0;
         this.pendingFrameFlush = true;
+        this.pendingFrameKind = frameKind;
         this.emitStatus();
         return false;
       }
@@ -903,6 +914,7 @@ export class WorkerRuntime<
       meta,
       unitBuf,
       telemetry: this.getTelemetry(),
+      frameKind,
     };
     if (transfer !== undefined) {
       this.transport.postMessage(message, transfer);

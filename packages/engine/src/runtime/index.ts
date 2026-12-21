@@ -2,6 +2,7 @@ export type {
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
+  WorkerFrameKind,
   WorkerTelemetry,
   WorkerToHostMessage,
   WorkerTransport,
@@ -32,3 +33,84 @@ export type {
   RuntimeTimerHandle,
   WorkerRuntimeOptions,
 } from './workerRuntime.ts';
+
+export {
+  CARDINAL_BIT_DOWN,
+  CARDINAL_BIT_LEFT,
+  CARDINAL_BIT_RIGHT,
+  CARDINAL_BIT_UP,
+  CARDINAL_MASK_ALL,
+  DEFAULT_CARDINAL_MASK_BITS,
+  DEFAULT_STICK_DEADZONE_PX,
+  DEFAULT_STICK_MAX_RADIUS_PX,
+  beginVirtualStick,
+  combineHeldMasks,
+  createVirtualStickState,
+  endVirtualStick,
+  quantizeStickVector,
+  updateVirtualStick,
+} from './virtualStick.ts';
+export type {
+  CardinalMaskBits,
+  VirtualStickBounds,
+  VirtualStickConfig,
+  VirtualStickDirection8,
+  VirtualStickMode,
+  VirtualStickQuantization,
+  VirtualStickState,
+} from './virtualStick.ts';
+
+export {
+  DEFAULT_TAP_SLOP_PX,
+  TouchPointerSession,
+  computePinchStepInto,
+  createTouchGestureState,
+  isPrimaryPointerButton,
+  reduceTouchDown,
+  reduceTouchEnd,
+  reduceTouchMove,
+  tryReleasePointerCapture,
+  trySetPointerCapture,
+} from './touchGesture.ts';
+export type {
+  MutablePinchDelta,
+  PinchStepResult,
+  PointerButtonEventLike,
+  PointerCaptureTargetLike,
+  SingleFingerDragPolicy,
+  TouchDownInput,
+  TouchEndInput,
+  TouchGestureAction,
+  TouchGesturePhase,
+  TouchGestureState,
+  TouchMoveInput,
+  TouchPointerEndOptions,
+  TouchPointerMoveResult,
+} from './touchGesture.ts';
+
+export {
+  COMPACT_SHORT_AXIS_MAX_PX,
+  COMPACT_WIDTH_MAX_PX,
+  DEFAULT_HAPTIC_COOLDOWN_MS,
+  DEFAULT_HAPTIC_PATTERNS,
+  HapticController,
+  REGULAR_WIDTH_MAX_PX,
+  SHORT_LANDSCAPE_MAX_HEIGHT_PX,
+  classifyViewportPosture,
+  createViewportLifecycle,
+} from './viewportLifecycle.ts';
+export type {
+  EventTargetLike,
+  HapticControllerOptions,
+  HapticCueIntensity,
+  HapticPattern,
+  ResizeObserverFactory,
+  ResizeObserverInstanceLike,
+  ViewportDocumentLike,
+  ViewportLifecycleHandle,
+  ViewportLifecycleOptions,
+  ViewportOrientation,
+  ViewportPosture,
+  ViewportSizeClass,
+  ViewportWindowLike,
+} from './viewportLifecycle.ts';
