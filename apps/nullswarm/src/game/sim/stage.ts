@@ -336,6 +336,12 @@ export function isInsideStageBounds(
   }
   const cx = (x >> Q10_SHIFT) >> CHUNK_SHIFT;
   const cy = (y >> Q10_SHIFT) >> CHUNK_SHIFT;
+  if (layout === STAGE_LAYOUT_CORRIDOR_H && (cx === 0 || cx === -1)) {
+    return true;
+  }
+  if (layout === STAGE_LAYOUT_CORRIDOR_V && (cy === 0 || cy === -1)) {
+    return true;
+  }
   const pCx = layout === STAGE_LAYOUT_CORRIDOR_V ? 0 : cx;
   const pCy = layout === STAGE_LAYOUT_CORRIDOR_H ? 0 : cy;
   if (getStageChunkPillar(seed, layout, pCx, pCy, PILLAR_RECT_SCRATCH, 0)) {
