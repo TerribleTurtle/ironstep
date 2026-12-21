@@ -1,8 +1,8 @@
 import {
   extractWsSessionToken,
   isValidRoomId,
-  parseJoinRoomRequest,
-} from '../src/game/net/protocol.ts';
+} from '../src/engine/protocol/index.ts';
+import { parseJoinRoomRequest } from '../src/game/net/protocol.ts';
 import {
   isValidChallengeId,
   resolveChallengeDefinition,

@@ -60,6 +60,8 @@ import type {
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
+  TaggedClientWsFrame,
+  TaggedServerWsFrame,
 } from './types.ts';
 
 const ROLE_CODE_HOST = 1 as const;
@@ -485,10 +487,10 @@ export function createWsFrameCodecs<
       return out;
     },
 
-    decodeClientWsFrame(
+    decodeClientWsFrameTagged(
       bytes: Uint8Array,
       config?: TConfig,
-    ): CoreClientWsFrame<TCmd, TMatchStatus> | TCustomC2S {
+    ): TaggedClientWsFrame<TCmd, TMatchStatus, TCustomC2S> {
       if (bytes.byteLength < 1) {
         throw new RangeError('Empty client binary frame');
       }
@@ -503,7 +505,7 @@ export function createWsFrameCodecs<
             );
           }
           const packet = deps.decodeCommandPacket(bytes.subarray(1), config);
-          return { type: 'commands', packet };
+          return { kind: 'core', frame: { type: 'commands', packet } };
         }
         case WS_C2S_HEARTBEAT: {
           if (bytes.byteLength !== 34) {
@@ -511,19 +513,22 @@ export function createWsFrameCodecs<
           }
           const matchStatus = assertMatchStatus(bytes[1] ?? 0);
           return {
-            type: 'heartbeat',
-            branchId: view.getUint32(2, true),
-            tick: view.getUint32(6, true),
-            matchStatus,
-            hashes: {
-              root: view.getUint32(10, true),
-              slots: [
-                view.getUint32(14, true),
-                view.getUint32(18, true),
-                view.getUint32(22, true),
-                view.getUint32(26, true),
-                view.getUint32(30, true),
-              ],
+            kind: 'core',
+            frame: {
+              type: 'heartbeat',
+              branchId: view.getUint32(2, true),
+              tick: view.getUint32(6, true),
+              matchStatus,
+              hashes: {
+                root: view.getUint32(10, true),
+                slots: [
+                  view.getUint32(14, true),
+                  view.getUint32(18, true),
+                  view.getUint32(22, true),
+                  view.getUint32(26, true),
+                  view.getUint32(30, true),
+                ],
+              },
             },
           };
         }
@@ -537,11 +542,14 @@ export function createWsFrameCodecs<
             );
           }
           return {
-            type: 'snapshotUpload',
-            branchId: view.getUint32(1, true),
-            tick: view.getUint32(5, true),
-            rootHash: view.getUint32(9, true),
-            stateBlob: bytes.slice(13),
+            kind: 'core',
+            frame: {
+              type: 'snapshotUpload',
+              branchId: view.getUint32(1, true),
+              tick: view.getUint32(5, true),
+              rootHash: view.getUint32(9, true),
+              stateBlob: bytes.slice(13),
+            },
           };
         }
         case WS_C2S_PAUSE: {
@@ -553,9 +561,12 @@ export function createWsFrameCodecs<
             throw new RangeError(`Invalid pause flag: ${rawFlag}`);
           }
           return {
-            type: 'pause',
-            branchId: view.getUint32(2, true),
-            paused: rawFlag === 1,
+            kind: 'core',
+            frame: {
+              type: 'pause',
+              branchId: view.getUint32(2, true),
+              paused: rawFlag === 1,
+            },
           };
         }
         case WS_C2S_REWIND_VOTE: {
@@ -573,11 +584,14 @@ export function createWsFrameCodecs<
           const branchId = view.getUint32(2, true);
           const targetTick = view.getUint32(6, true);
           return {
-            type: 'rewindVote',
-            branchId,
-            targetTick,
-            ...(pause !== undefined ? { pause } : {}),
-            ...(reason !== undefined ? { reason } : {}),
+            kind: 'core',
+            frame: {
+              type: 'rewindVote',
+              branchId,
+              targetTick,
+              ...(pause !== undefined ? { pause } : {}),
+              ...(reason !== undefined ? { reason } : {}),
+            },
           };
         }
         case WS_C2S_REWIND_CANCEL: {
@@ -587,8 +601,11 @@ export function createWsFrameCodecs<
             );
           }
           return {
-            type: 'rewindCancel',
-            branchId: view.getUint32(1, true),
+            kind: 'core',
+            frame: {
+              type: 'rewindCancel',
+              branchId: view.getUint32(1, true),
+            },
           };
         }
         case WS_C2S_DISMISS_SAFE_SPOT: {
@@ -598,16 +615,19 @@ export function createWsFrameCodecs<
             );
           }
           return {
-            type: 'dismissSafeSpot',
-            branchId: view.getUint32(1, true),
-            safeSpotId: view.getUint32(5, true),
+            kind: 'core',
+            frame: {
+              type: 'dismissSafeSpot',
+              branchId: view.getUint32(1, true),
+              safeSpotId: view.getUint32(5, true),
+            },
           };
         }
         default: {
           if (deps.decodeCustomClientFrame !== undefined) {
             const custom = deps.decodeCustomClientFrame(tag, bytes, config);
             if (custom !== null) {
-              return custom;
+              return { kind: 'custom', opcode: tag, frame: custom };
             }
           }
           throw new RangeError(
@@ -615,6 +635,14 @@ export function createWsFrameCodecs<
           );
         }
       }
+    },
+
+    decodeClientWsFrame(
+      bytes: Uint8Array,
+      config?: TConfig,
+    ): CoreClientWsFrame<TCmd, TMatchStatus> | TCustomC2S {
+      const tagged = this.decodeClientWsFrameTagged(bytes, config);
+      return tagged.frame;
     },
 
     encodeServerTickFrame(
@@ -751,10 +779,10 @@ export function createWsFrameCodecs<
       return out;
     },
 
-    decodeServerWsFrame(
+    decodeServerWsFrameTagged(
       bytes: Uint8Array,
       config?: TConfig,
-    ): CoreServerWsFrame<TConfig, TCmd, TSlotLabel, TMatchStatus> | TCustomS2C {
+    ): TaggedServerWsFrame<TConfig, TCmd, TSlotLabel, TMatchStatus, TCustomS2C> {
       if (bytes.byteLength < 1) {
         throw new RangeError('Empty server binary frame');
       }
@@ -771,10 +799,13 @@ export function createWsFrameCodecs<
             config,
           );
           return {
-            type: 'tick',
-            branchId: branchRes.value,
-            tick: tickRes.value,
-            commands,
+            kind: 'core',
+            frame: {
+              type: 'tick',
+              branchId: branchRes.value,
+              tick: tickRes.value,
+              commands,
+            },
           };
         }
         case WS_S2C_WELCOME: {
@@ -815,18 +846,21 @@ export function createWsFrameCodecs<
             bytes.subarray(23, 23 + configByteLen),
           );
           return {
-            type: 'welcome',
-            slot,
-            role,
-            paused: rawPaused === 1,
-            ...(pausedBySlot > 0 ? { pausedBySlot } : {}),
-            matchStatus,
-            connectedMask: bytes[5] ?? 0,
-            uploaderSlot: bytes[6] ?? 0,
-            seed: view.getUint32(9, true),
-            branchId: view.getUint32(13, true),
-            currentTick: view.getUint32(17, true),
-            config: decodedConfig,
+            kind: 'core',
+            frame: {
+              type: 'welcome',
+              slot,
+              role,
+              paused: rawPaused === 1,
+              ...(pausedBySlot > 0 ? { pausedBySlot } : {}),
+              matchStatus,
+              connectedMask: bytes[5] ?? 0,
+              uploaderSlot: bytes[6] ?? 0,
+              seed: view.getUint32(9, true),
+              branchId: view.getUint32(13, true),
+              currentTick: view.getUint32(17, true),
+              config: decodedConfig,
+            },
           };
         }
         case WS_S2C_PAUSE_STATE: {
@@ -840,12 +874,15 @@ export function createWsFrameCodecs<
             throw new RangeError(`Invalid pauseState paused flag: ${rawPaused}`);
           }
           return {
-            type: 'pauseState',
-            paused: rawPaused === 1,
-            matchStatus: assertMatchStatus(bytes[2] ?? 0),
-            actorSlot: bytes[3] ?? 0,
-            branchId: view.getUint32(4, true),
-            currentTick: view.getUint32(8, true),
+            kind: 'core',
+            frame: {
+              type: 'pauseState',
+              paused: rawPaused === 1,
+              matchStatus: assertMatchStatus(bytes[2] ?? 0),
+              actorSlot: bytes[3] ?? 0,
+              branchId: view.getUint32(4, true),
+              currentTick: view.getUint32(8, true),
+            },
           };
         }
         case WS_S2C_REWIND_PROPOSAL: {
@@ -875,16 +912,19 @@ export function createWsFrameCodecs<
           const cancelled = (rawFlags & REWIND_PROPOSAL_FLAG_CANCELLED) !== 0;
           const declinedMask = hasDeclined ? (bytes[13] ?? 0) : 0;
           return {
-            type: 'rewindProposal',
-            proposerSlot: bytes[1] ?? 0,
-            votesRequired: bytes[2] ?? 0,
-            votedMask: bytes[3] ?? 0,
-            ...(declinedMask !== 0 ? { declinedMask } : {}),
-            ...(pause !== undefined ? { pause } : {}),
-            ...(reason !== undefined ? { reason } : {}),
-            ...(cancelled ? { cancelled: true } : {}),
-            branchId: view.getUint32(5, true),
-            targetTick: view.getUint32(9, true),
+            kind: 'core',
+            frame: {
+              type: 'rewindProposal',
+              proposerSlot: bytes[1] ?? 0,
+              votesRequired: bytes[2] ?? 0,
+              votedMask: bytes[3] ?? 0,
+              ...(declinedMask !== 0 ? { declinedMask } : {}),
+              ...(pause !== undefined ? { pause } : {}),
+              ...(reason !== undefined ? { reason } : {}),
+              ...(cancelled ? { cancelled: true } : {}),
+              branchId: view.getUint32(5, true),
+              targetTick: view.getUint32(9, true),
+            },
           };
         }
         case WS_S2C_REMOTE_BRANCH: {
@@ -898,11 +938,14 @@ export function createWsFrameCodecs<
             throw new RangeError(`Invalid remoteBranch paused flag: ${rawPaused}`);
           }
           return {
-            type: 'remoteBranch',
-            paused: rawPaused === 1,
-            actorSlot: bytes[2] ?? 0,
-            branchId: view.getUint32(4, true),
-            targetTick: view.getUint32(8, true),
+            kind: 'core',
+            frame: {
+              type: 'remoteBranch',
+              paused: rawPaused === 1,
+              actorSlot: bytes[2] ?? 0,
+              branchId: view.getUint32(4, true),
+              targetTick: view.getUint32(8, true),
+            },
           };
         }
         case WS_S2C_PEER_ROSTER: {
@@ -912,12 +955,15 @@ export function createWsFrameCodecs<
             );
           }
           return {
-            type: 'peerRoster',
-            connectedMask: bytes[1] ?? 0,
-            uploaderSlot: bytes[2] ?? 0,
-            playerCount: bytes[3] ?? 0,
-            branchId: view.getUint32(4, true),
-            currentTick: view.getUint32(8, true),
+            kind: 'core',
+            frame: {
+              type: 'peerRoster',
+              connectedMask: bytes[1] ?? 0,
+              uploaderSlot: bytes[2] ?? 0,
+              playerCount: bytes[3] ?? 0,
+              branchId: view.getUint32(4, true),
+              currentTick: view.getUint32(8, true),
+            },
           };
         }
         case WS_S2C_SAFE_SPOT: {
@@ -925,11 +971,14 @@ export function createWsFrameCodecs<
             throw new RangeError(`Invalid safeSpot frame length: ${bytes.byteLength}`);
           }
           return {
-            type: 'safeSpot',
-            disconnectedSlot: bytes[1] ?? 0,
-            safeSpotId: view.getUint32(4, true),
-            branchId: view.getUint32(8, true),
-            tick: view.getUint32(12, true),
+            kind: 'core',
+            frame: {
+              type: 'safeSpot',
+              disconnectedSlot: bytes[1] ?? 0,
+              safeSpotId: view.getUint32(4, true),
+              branchId: view.getUint32(8, true),
+              tick: view.getUint32(12, true),
+            },
           };
         }
         case WS_S2C_DESYNC_ALERT: {
@@ -939,14 +988,17 @@ export function createWsFrameCodecs<
             );
           }
           return {
-            type: 'desyncAlert',
-            slotA: bytes[1] ?? 0,
-            slotB: bytes[2] ?? 0,
-            subsystem: decodeSubsystemSlotCode(bytes[3] ?? 0, deps.digestSlotLabels),
-            branchId: view.getUint32(4, true),
-            tick: view.getUint32(8, true),
-            hashA: view.getUint32(12, true),
-            hashB: view.getUint32(16, true),
+            kind: 'core',
+            frame: {
+              type: 'desyncAlert',
+              slotA: bytes[1] ?? 0,
+              slotB: bytes[2] ?? 0,
+              subsystem: decodeSubsystemSlotCode(bytes[3] ?? 0, deps.digestSlotLabels),
+              branchId: view.getUint32(4, true),
+              tick: view.getUint32(8, true),
+              hashA: view.getUint32(12, true),
+              hashB: view.getUint32(16, true),
+            },
           };
         }
         case WS_S2C_ERROR: {
@@ -957,9 +1009,12 @@ export function createWsFrameCodecs<
             throw new RangeError(`Invalid error frame length: ${bytes.byteLength}`);
           }
           return {
-            type: 'error',
-            errorCode: bytes[1] ?? 0,
-            message: UTF8_DECODER.decode(bytes.subarray(2)),
+            kind: 'core',
+            frame: {
+              type: 'error',
+              errorCode: bytes[1] ?? 0,
+              message: UTF8_DECODER.decode(bytes.subarray(2)),
+            },
           };
         }
         case WS_S2C_HASH_CHECK: {
@@ -967,9 +1022,12 @@ export function createWsFrameCodecs<
             throw new RangeError(`Invalid hashCheck frame length: ${bytes.byteLength}`);
           }
           return {
-            type: 'hashCheck',
-            branchId: view.getUint32(1, true),
-            tick: view.getUint32(5, true),
+            kind: 'core',
+            frame: {
+              type: 'hashCheck',
+              branchId: view.getUint32(1, true),
+              tick: view.getUint32(5, true),
+            },
           };
         }
         case WS_S2C_PLAYER_DIRECTORY: {
@@ -1000,11 +1058,14 @@ export function createWsFrameCodecs<
             );
           }
           return {
-            type: 'playerDirectory',
-            branchId,
-            playerCount,
-            spectatorCount,
-            players,
+            kind: 'core',
+            frame: {
+              type: 'playerDirectory',
+              branchId,
+              playerCount,
+              spectatorCount,
+              players,
+            },
           };
         }
         case WS_S2C_PENDING_COMMANDS: {
@@ -1015,10 +1076,13 @@ export function createWsFrameCodecs<
           }
           const packet = deps.decodeCommandPacket(bytes.subarray(1), config);
           return {
-            type: 'pendingCommands',
-            branchId: packet.branchId,
-            tick: packet.tick,
-            commands: packet.commands,
+            kind: 'core',
+            frame: {
+              type: 'pendingCommands',
+              branchId: packet.branchId,
+              tick: packet.tick,
+              commands: packet.commands,
+            },
           };
         }
         case WS_S2C_SAFE_SPOT_DISMISSED: {
@@ -1028,9 +1092,12 @@ export function createWsFrameCodecs<
             );
           }
           return {
-            type: 'safeSpotDismissed',
-            branchId: view.getUint32(1, true),
-            safeSpotId: view.getUint32(5, true),
+            kind: 'core',
+            frame: {
+              type: 'safeSpotDismissed',
+              branchId: view.getUint32(1, true),
+              safeSpotId: view.getUint32(5, true),
+            },
           };
         }
         case WS_S2C_ROOM_RESET: {
@@ -1060,19 +1127,22 @@ export function createWsFrameCodecs<
             throw new RangeError(`Non-zero roomReset reserved byte: ${reserved}`);
           }
           return {
-            type: 'roomReset',
-            actorSlot,
-            paused: rawPaused === 1,
-            seed: view.getUint32(4, true),
-            branchId: view.getUint32(8, true),
-            config: deps.decodeConfig(bytes.subarray(14, 14 + configByteLen)),
+            kind: 'core',
+            frame: {
+              type: 'roomReset',
+              actorSlot,
+              paused: rawPaused === 1,
+              seed: view.getUint32(4, true),
+              branchId: view.getUint32(8, true),
+              config: deps.decodeConfig(bytes.subarray(14, 14 + configByteLen)),
+            },
           };
         }
         default: {
           if (deps.decodeCustomServerFrame !== undefined) {
             const custom = deps.decodeCustomServerFrame(tag, bytes, config);
             if (custom !== null) {
-              return custom;
+              return { kind: 'custom', opcode: tag, frame: custom };
             }
           }
           throw new RangeError(
@@ -1080,6 +1150,14 @@ export function createWsFrameCodecs<
           );
         }
       }
+    },
+
+    decodeServerWsFrame(
+      bytes: Uint8Array,
+      config?: TConfig,
+    ): CoreServerWsFrame<TConfig, TCmd, TSlotLabel, TMatchStatus> | TCustomS2C {
+      const tagged = this.decodeServerWsFrameTagged(bytes, config);
+      return tagged.frame;
     },
   };
 }

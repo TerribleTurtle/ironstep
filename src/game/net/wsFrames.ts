@@ -1,56 +1,27 @@
+import { createLockstepProtocolCodec } from '../../engine/protocol/index.ts';
+import type { LockstepProtocolCodec } from '../../engine/protocol/index.ts';
 import {
   SWARM_CONFIG_BYTE_LENGTH,
   decodeCommandPacket,
   decodeTickCommands,
-  decodeVarintU32,
   encodeCommandPacket,
   encodeTickCommands,
-  encodeVarintU32,
   readSwarmConfigLE,
   writeSwarmConfigLE,
 } from '../sim/codec.ts';
 import type { SwarmCommandPacket } from '../sim/codec.ts';
-import { MAX_PLAYER_COUNT } from '../sim/config.ts';
-import type { SwarmCommand, SwarmSimConfig } from '../sim/config.ts';
+import { MAX_PLAYER_COUNT, SWARM_DIGEST_SLOT_LABELS } from '../sim/config.ts';
+import type { MatchStatus, SwarmCommand, SwarmSimConfig } from '../sim/config.ts';
 import {
-  NET_TUNING,
-  UTF8_DECODER,
-  UTF8_ENCODER,
-  WS_C2S_COMMANDS,
+  CATCHUP_BUNDLE_MAGIC,
   WS_C2S_CONTINUE_SANDBOX,
   WS_C2S_CURSOR,
-  WS_C2S_DISMISS_SAFE_SPOT,
-  WS_C2S_HEARTBEAT,
   WS_C2S_HOST_RESET,
-  WS_C2S_PAUSE,
-  WS_C2S_REWIND_CANCEL,
-  WS_C2S_REWIND_VOTE,
-  WS_C2S_SNAPSHOT_UPLOAD,
-  WS_S2C_DESYNC_ALERT,
-  WS_S2C_ERROR,
-  WS_S2C_HASH_CHECK,
-  WS_S2C_PAUSE_STATE,
+  WS_KEEPALIVE_PING,
+  WS_KEEPALIVE_PONG,
   WS_S2C_PEER_CURSOR,
-  WS_S2C_PEER_ROSTER,
-  WS_S2C_PENDING_COMMANDS,
-  WS_S2C_PLAYER_DIRECTORY,
-  WS_S2C_REMOTE_BRANCH,
-  WS_S2C_REWIND_PROPOSAL,
-  WS_S2C_ROOM_RESET,
-  WS_S2C_SAFE_SPOT,
-  WS_S2C_SAFE_SPOT_DISMISSED,
-  WS_S2C_TICK,
-  WS_S2C_WELCOME,
-  assertByteRange,
-  assertU32,
-  decodeMatchStatusChecked,
-  decodePauseFlagCode,
-  decodeRewindReasonCode,
-  encodePauseFlagCode,
-  encodePlayerDirectoryRecords,
-  encodeRewindReasonCode,
-  readPlayerDirectoryRecords,
-  writePlayerDirectoryRecords,
+  WS_SUBPROTOCOL_V1,
+  isValidSwarmMatchStatus,
 } from './protocolTypes.ts';
 import type {
   ClientCursorPayload,
@@ -58,10 +29,10 @@ import type {
   ClientHostResetPayload,
   ClientSnapshotUploadPayload,
   ClientWsFrame,
-  DesyncSubsystemName,
   PeerCursorTool,
+  PylonCustomClientWsFrame,
+  PylonCustomServerWsFrame,
   RewindProposalReason,
-  RoomRole,
   ServerDesyncAlertPayload,
   ServerPauseStatePayload,
   ServerPeerCursorPayload,
@@ -75,15 +46,8 @@ import type {
   ServerSafeSpotPayload,
   ServerWelcomePayload,
   ServerWsFrame,
+  SwarmDigestSlotLabel,
 } from './protocolTypes.ts';
-
-const ROLE_CODE_HOST = 1 as const;
-const ROLE_CODE_GUEST = 2 as const;
-const ROLE_CODE_SPECTATOR = 3 as const;
-
-const REWIND_PROPOSAL_FLAG_CANCELLED = 0x10 as const;
-const REWIND_PROPOSAL_FLAG_HAS_DECLINED = 0x20 as const;
-const REWIND_PROPOSAL_RESERVED_MASK = 0xc0 as const;
 
 const CURSOR_TOOL_INSPECT = 0 as const;
 const CURSOR_TOOL_PLACE = 1 as const;
@@ -91,63 +55,21 @@ const CURSOR_TOOL_REMOVE = 2 as const;
 const MIN_CURSOR_COORD = -1 as const;
 const MAX_CURSOR_COORD = 4096 as const;
 
-const DESYNC_SUBSYSTEM_BY_CODE: readonly DesyncSubsystemName[] = [
-  'root',
-  'units',
-  'buildings',
-  'economy',
-  'rng',
-  'flow',
-  'root',
-];
-
-function encodeRoleCode(role: RoomRole): number {
-  switch (role) {
-    case 'host':
-      return ROLE_CODE_HOST;
-    case 'guest':
-      return ROLE_CODE_GUEST;
-    case 'spectator':
-      return ROLE_CODE_SPECTATOR;
+function assertU32Local(value: number, label: string): void {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new RangeError(`Invalid ${label}: ${value}`);
   }
 }
 
-function decodeRoleCode(code: number): RoomRole {
-  switch (code) {
-    case ROLE_CODE_HOST:
-      return 'host';
-    case ROLE_CODE_GUEST:
-      return 'guest';
-    case ROLE_CODE_SPECTATOR:
-      return 'spectator';
-    default:
-      throw new RangeError(`Invalid wire role code: ${code}`);
+function assertByteRangeLocal(
+  value: number,
+  min: number,
+  max: number,
+  label: string,
+): void {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`Invalid ${label}: ${value}`);
   }
-}
-
-function encodeSubsystemCode(subsystem: DesyncSubsystemName): number {
-  switch (subsystem) {
-    case 'units':
-      return 1;
-    case 'buildings':
-      return 2;
-    case 'economy':
-      return 3;
-    case 'rng':
-      return 4;
-    case 'flow':
-      return 5;
-    case 'root':
-      return 6;
-  }
-}
-
-function decodeSubsystemCode(code: number): DesyncSubsystemName {
-  const name = DESYNC_SUBSYSTEM_BY_CODE[code];
-  if (code < 1 || code > 6 || name === undefined) {
-    throw new RangeError(`Invalid desync subsystem code: ${code}`);
-  }
-  return name;
 }
 
 function encodeCursorToolCode(tool: PeerCursorTool): number {
@@ -184,253 +106,12 @@ function assertCursorCoord(value: number, label: string): void {
   }
 }
 
-// --- Client -> Server Binary Frame Encoders & Decoder ---
-
-export function encodeClientCommandsFrame(
-  packet: SwarmCommandPacket,
-  config?: SwarmSimConfig,
-): Uint8Array {
-  const payload = encodeCommandPacket(packet, config);
-  if (payload.byteLength + 1 > NET_TUNING.maxCommandPacketBytes) {
-    throw new RangeError(
-      `Command packet (${payload.byteLength + 1} B) exceeds maxCommandPacketBytes`,
-    );
-  }
-  const out = new Uint8Array(1 + payload.byteLength);
-  out[0] = WS_C2S_COMMANDS;
-  out.set(payload, 1);
-  return out;
-}
-
-export function encodeClientHeartbeatFrame(hb: ClientHeartbeatPayload): Uint8Array {
-  assertU32(hb.branchId, 'heartbeat.branchId');
-  assertU32(hb.tick, 'heartbeat.tick');
-  decodeMatchStatusChecked(hb.matchStatus);
-
-  const out = new Uint8Array(34);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_HEARTBEAT;
-  out[1] = hb.matchStatus & 0xff;
-  view.setUint32(2, hb.branchId >>> 0, true);
-  view.setUint32(6, hb.tick >>> 0, true);
-  view.setUint32(10, hb.hashes.root >>> 0, true);
-  view.setUint32(14, hb.hashes.slots[0] >>> 0, true);
-  view.setUint32(18, hb.hashes.slots[1] >>> 0, true);
-  view.setUint32(22, hb.hashes.slots[2] >>> 0, true);
-  view.setUint32(26, hb.hashes.slots[3] >>> 0, true);
-  view.setUint32(30, hb.hashes.slots[4] >>> 0, true);
-  return out;
-}
-
-export function encodeClientSnapshotUploadFrame(
-  upload: ClientSnapshotUploadPayload,
-): Uint8Array {
-  assertU32(upload.branchId, 'snapshotUpload.branchId');
-  assertU32(upload.tick, 'snapshotUpload.tick');
-  assertU32(upload.rootHash, 'snapshotUpload.rootHash');
-  if (
-    upload.stateBlob.byteLength === 0 ||
-    upload.stateBlob.byteLength > NET_TUNING.maxSnapshotBytes
-  ) {
-    throw new RangeError(
-      `Invalid snapshotUpload byteLength: ${upload.stateBlob.byteLength}`,
-    );
-  }
-
-  const out = new Uint8Array(13 + upload.stateBlob.byteLength);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_SNAPSHOT_UPLOAD;
-  view.setUint32(1, upload.branchId >>> 0, true);
-  view.setUint32(5, upload.tick >>> 0, true);
-  view.setUint32(9, upload.rootHash >>> 0, true);
-  out.set(upload.stateBlob, 13);
-  return out;
-}
-
-export function encodeClientPauseFrame(branchId: number, paused: boolean): Uint8Array {
-  assertU32(branchId, 'pause.branchId');
-  const out = new Uint8Array(6);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_PAUSE;
-  out[1] = paused ? 1 : 0;
-  view.setUint32(2, branchId >>> 0, true);
-  return out;
-}
-
-export function encodeClientRewindVoteFrame(
-  branchId: number,
-  targetTick: number,
-  pause?: boolean,
-  reason?: RewindProposalReason,
-): Uint8Array {
-  assertU32(branchId, 'rewindVote.branchId');
-  assertU32(targetTick, 'rewindVote.targetTick');
-  const out = new Uint8Array(10);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_REWIND_VOTE;
-  out[1] =
-    (encodePauseFlagCode(pause) & 0x03) |
-    ((encodeRewindReasonCode(reason) & 0x03) << 2);
-  view.setUint32(2, branchId >>> 0, true);
-  view.setUint32(6, targetTick >>> 0, true);
-  return out;
-}
-
-export function encodeClientContinueSandboxFrame(branchId: number): Uint8Array {
-  assertU32(branchId, 'continueSandbox.branchId');
-  const out = new Uint8Array(5);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_CONTINUE_SANDBOX;
-  view.setUint32(1, branchId >>> 0, true);
-  return out;
-}
-
-export function encodeClientRewindCancelFrame(branchId: number): Uint8Array {
-  assertU32(branchId, 'rewindCancel.branchId');
-  const out = new Uint8Array(5);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_REWIND_CANCEL;
-  view.setUint32(1, branchId >>> 0, true);
-  return out;
-}
-
-export function encodeClientDismissSafeSpotFrame(
-  branchId: number,
-  safeSpotId: number,
-): Uint8Array {
-  assertU32(branchId, 'dismissSafeSpot.branchId');
-  assertU32(safeSpotId, 'dismissSafeSpot.safeSpotId');
-  const out = new Uint8Array(9);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_DISMISS_SAFE_SPOT;
-  view.setUint32(1, branchId >>> 0, true);
-  view.setUint32(5, safeSpotId >>> 0, true);
-  return out;
-}
-
-export function encodeClientHostResetFrame(
-  payload: ClientHostResetPayload,
-): Uint8Array {
-  assertByteRange(payload.presetId, 0, 255, 'hostReset.presetId');
-  assertByteRange(payload.mapLayoutId, 0, 255, 'hostReset.mapLayoutId');
-  assertU32(payload.seed, 'hostReset.seed');
-  const out = new Uint8Array(8);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_HOST_RESET;
-  out[1] = payload.presetId & 0xff;
-  out[2] = payload.mapLayoutId & 0xff;
-  out[3] = payload.paused ? 1 : 0;
-  view.setUint32(4, payload.seed >>> 0, true);
-  return out;
-}
-
-export function encodeClientCursorFrame(payload: ClientCursorPayload): Uint8Array {
-  assertByteRange(payload.buildingId, 0, 255, 'cursor.buildingId');
-  assertCursorCoord(payload.tileX, 'cursor.tileX');
-  assertCursorCoord(payload.tileY, 'cursor.tileY');
-  const out = new Uint8Array(7);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_CURSOR;
-  out[1] = encodeCursorToolCode(payload.tool);
-  out[2] = payload.buildingId & 0xff;
-  view.setInt16(3, payload.tileX, true);
-  view.setInt16(5, payload.tileY, true);
-  return out;
-}
-
-export function decodeClientWsFrame(
+function decodePylonCustomClientFrame(
+  opcode: number,
   bytes: Uint8Array,
-  config?: SwarmSimConfig,
-): ClientWsFrame {
-  if (bytes.byteLength < 1) {
-    throw new RangeError('Empty client WebSocket binary frame');
-  }
-  const tag = bytes[0] ?? 0;
+): PylonCustomClientWsFrame | null {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-
-  switch (tag) {
-    case WS_C2S_COMMANDS: {
-      if (bytes.byteLength > NET_TUNING.maxCommandPacketBytes) {
-        throw new RangeError(
-          `Client command frame (${bytes.byteLength} B) exceeds maxCommandPacketBytes`,
-        );
-      }
-      const packet = decodeCommandPacket(bytes.subarray(1), config);
-      return { type: 'commands', packet };
-    }
-    case WS_C2S_HEARTBEAT: {
-      if (bytes.byteLength !== 34) {
-        throw new RangeError(`Invalid heartbeat frame length: ${bytes.byteLength}`);
-      }
-      const matchStatus = decodeMatchStatusChecked(bytes[1] ?? 0);
-      return {
-        type: 'heartbeat',
-        branchId: view.getUint32(2, true),
-        tick: view.getUint32(6, true),
-        matchStatus,
-        hashes: {
-          root: view.getUint32(10, true),
-          slots: [
-            view.getUint32(14, true),
-            view.getUint32(18, true),
-            view.getUint32(22, true),
-            view.getUint32(26, true),
-            view.getUint32(30, true),
-          ],
-        },
-      };
-    }
-    case WS_C2S_SNAPSHOT_UPLOAD: {
-      if (
-        bytes.byteLength <= 13 ||
-        bytes.byteLength - 13 > NET_TUNING.maxSnapshotBytes
-      ) {
-        throw new RangeError(
-          `Invalid snapshotUpload frame length: ${bytes.byteLength}`,
-        );
-      }
-      return {
-        type: 'snapshotUpload',
-        branchId: view.getUint32(1, true),
-        tick: view.getUint32(5, true),
-        rootHash: view.getUint32(9, true),
-        stateBlob: bytes.slice(13),
-      };
-    }
-    case WS_C2S_PAUSE: {
-      if (bytes.byteLength !== 6) {
-        throw new RangeError(`Invalid pause frame length: ${bytes.byteLength}`);
-      }
-      const rawFlag = bytes[1] ?? 0;
-      if (rawFlag !== 0 && rawFlag !== 1) {
-        throw new RangeError(`Invalid pause flag: ${rawFlag}`);
-      }
-      return {
-        type: 'pause',
-        branchId: view.getUint32(2, true),
-        paused: rawFlag === 1,
-      };
-    }
-    case WS_C2S_REWIND_VOTE: {
-      if (bytes.byteLength !== 10) {
-        throw new RangeError(`Invalid rewindVote frame length: ${bytes.byteLength}`);
-      }
-      const rawFlags = bytes[1] ?? 0;
-      if ((rawFlags & 0xf0) !== 0) {
-        throw new RangeError(`Non-zero reserved bits in rewindVote flags: ${rawFlags}`);
-      }
-      const pause = decodePauseFlagCode(rawFlags & 0x03, 'rewindVote');
-      const reason = decodeRewindReasonCode((rawFlags >>> 2) & 0x03, 'rewindVote');
-      const branchId = view.getUint32(2, true);
-      const targetTick = view.getUint32(6, true);
-      return {
-        type: 'rewindVote',
-        branchId,
-        targetTick,
-        ...(pause !== undefined ? { pause } : {}),
-        ...(reason !== undefined ? { reason } : {}),
-      };
-    }
+  switch (opcode) {
     case WS_C2S_CONTINUE_SANDBOX: {
       if (bytes.byteLength !== 5) {
         throw new RangeError(
@@ -440,27 +121,6 @@ export function decodeClientWsFrame(
       return {
         type: 'continueSandbox',
         branchId: view.getUint32(1, true),
-      };
-    }
-    case WS_C2S_REWIND_CANCEL: {
-      if (bytes.byteLength !== 5) {
-        throw new RangeError(`Invalid rewindCancel frame length: ${bytes.byteLength}`);
-      }
-      return {
-        type: 'rewindCancel',
-        branchId: view.getUint32(1, true),
-      };
-    }
-    case WS_C2S_DISMISS_SAFE_SPOT: {
-      if (bytes.byteLength !== 9) {
-        throw new RangeError(
-          `Invalid dismissSafeSpot frame length: ${bytes.byteLength}`,
-        );
-      }
-      return {
-        type: 'dismissSafeSpot',
-        branchId: view.getUint32(1, true),
-        safeSpotId: view.getUint32(5, true),
       };
     }
     case WS_C2S_HOST_RESET: {
@@ -498,32 +158,175 @@ export function decodeClientWsFrame(
       };
     }
     default:
-      throw new RangeError(`Unknown client WebSocket frame opcode: 0x${tag.toString(16)}`);
+      return null;
   }
 }
 
-// --- Server -> Client Binary Frame Encoders & Decoder ---
+function decodePylonCustomServerFrame(
+  opcode: number,
+  bytes: Uint8Array,
+): PylonCustomServerWsFrame | null {
+  if (opcode !== WS_S2C_PEER_CURSOR) {
+    return null;
+  }
+  if (bytes.byteLength !== 8) {
+    throw new RangeError(`Invalid peerCursor frame length: ${bytes.byteLength}`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const slot = bytes[1] ?? 0;
+  assertByteRangeLocal(slot, 1, MAX_PLAYER_COUNT, 'peerCursor.slot');
+  const tool = decodeCursorToolCode(bytes[2] ?? 0);
+  const buildingId = bytes[3] ?? 0;
+  const tileX = view.getInt16(4, true);
+  const tileY = view.getInt16(6, true);
+  assertCursorCoord(tileX, 'peerCursor.tileX');
+  assertCursorCoord(tileY, 'peerCursor.tileY');
+  return {
+    type: 'peerCursor',
+    slot,
+    tool,
+    buildingId,
+    tileX,
+    tileY,
+  };
+}
 
-function encodeServerTickFrameFromBlob(
-  branchId: number,
-  tick: number,
-  commandsBlob: Uint8Array,
+export const PYLON_PROTOCOL_CODEC: LockstepProtocolCodec<
+  SwarmSimConfig,
+  SwarmCommand,
+  SwarmDigestSlotLabel,
+  MatchStatus,
+  PylonCustomClientWsFrame,
+  PylonCustomServerWsFrame
+> = createLockstepProtocolCodec<
+  SwarmSimConfig,
+  SwarmCommand,
+  SwarmDigestSlotLabel,
+  MatchStatus,
+  PylonCustomClientWsFrame,
+  PylonCustomServerWsFrame
+>({
+  maxPlayers: MAX_PLAYER_COUNT,
+  wsSubprotocol: WS_SUBPROTOCOL_V1,
+  keepalivePing: WS_KEEPALIVE_PING,
+  keepalivePong: WS_KEEPALIVE_PONG,
+  catchupMagic: CATCHUP_BUNDLE_MAGIC,
+  digestSlotLabels: SWARM_DIGEST_SLOT_LABELS,
+  isValidMatchStatus: isValidSwarmMatchStatus,
+  encodeConfig: (config) => writeSwarmConfigLE(config),
+  decodeConfig: (bytes) => {
+    if (bytes.byteLength !== SWARM_CONFIG_BYTE_LENGTH) {
+      throw new RangeError(
+        `Invalid SwarmSimConfig wire byteLength: expected ${SWARM_CONFIG_BYTE_LENGTH}, got ${bytes.byteLength}`,
+      );
+    }
+    return readSwarmConfigLE(bytes, 0);
+  },
+  encodeCommandPacket,
+  decodeCommandPacket,
+  encodeTickCommands,
+  decodeTickCommands,
+  decodeCustomClientFrame: (opcode, bytes) =>
+    decodePylonCustomClientFrame(opcode, bytes),
+  decodeCustomServerFrame: (opcode, bytes) =>
+    decodePylonCustomServerFrame(opcode, bytes),
+});
+
+// --- Client -> Server Binary Frame Encoders & Decoder ---
+
+export function encodeClientCommandsFrame(
+  packet: SwarmCommandPacket,
+  config?: SwarmSimConfig,
 ): Uint8Array {
-  const branchVarint = encodeVarintU32(branchId);
-  const tickVarint = encodeVarintU32(tick);
-  const out = new Uint8Array(
-    1 + branchVarint.byteLength + tickVarint.byteLength + commandsBlob.byteLength,
+  return PYLON_PROTOCOL_CODEC.encodeClientCommandsFrame(packet, config);
+}
+
+export function encodeClientHeartbeatFrame(hb: ClientHeartbeatPayload): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientHeartbeatFrame(hb);
+}
+
+export function encodeClientSnapshotUploadFrame(
+  upload: ClientSnapshotUploadPayload,
+): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientSnapshotUploadFrame(upload);
+}
+
+export function encodeClientPauseFrame(branchId: number, paused: boolean): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientPauseFrame(branchId, paused);
+}
+
+export function encodeClientRewindVoteFrame(
+  branchId: number,
+  targetTick: number,
+  pause?: boolean,
+  reason?: RewindProposalReason,
+): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientRewindVoteFrame(
+    branchId,
+    targetTick,
+    pause,
+    reason,
   );
-  let off = 0;
-  out[off] = WS_S2C_TICK;
-  off += 1;
-  out.set(branchVarint, off);
-  off += branchVarint.byteLength;
-  out.set(tickVarint, off);
-  off += tickVarint.byteLength;
-  out.set(commandsBlob, off);
+}
+
+export function encodeClientContinueSandboxFrame(branchId: number): Uint8Array {
+  assertU32Local(branchId, 'continueSandbox.branchId');
+  const out = new Uint8Array(5);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_CONTINUE_SANDBOX;
+  view.setUint32(1, branchId >>> 0, true);
   return out;
 }
+
+export function encodeClientRewindCancelFrame(branchId: number): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientRewindCancelFrame(branchId);
+}
+
+export function encodeClientDismissSafeSpotFrame(
+  branchId: number,
+  safeSpotId: number,
+): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientDismissSafeSpotFrame(branchId, safeSpotId);
+}
+
+export function encodeClientHostResetFrame(
+  payload: ClientHostResetPayload,
+): Uint8Array {
+  assertByteRangeLocal(payload.presetId, 0, 255, 'hostReset.presetId');
+  assertByteRangeLocal(payload.mapLayoutId, 0, 255, 'hostReset.mapLayoutId');
+  assertU32Local(payload.seed, 'hostReset.seed');
+  const out = new Uint8Array(8);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_HOST_RESET;
+  out[1] = payload.presetId & 0xff;
+  out[2] = payload.mapLayoutId & 0xff;
+  out[3] = payload.paused ? 1 : 0;
+  view.setUint32(4, payload.seed >>> 0, true);
+  return out;
+}
+
+export function encodeClientCursorFrame(payload: ClientCursorPayload): Uint8Array {
+  assertByteRangeLocal(payload.buildingId, 0, 255, 'cursor.buildingId');
+  assertCursorCoord(payload.tileX, 'cursor.tileX');
+  assertCursorCoord(payload.tileY, 'cursor.tileY');
+  const out = new Uint8Array(7);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_CURSOR;
+  out[1] = encodeCursorToolCode(payload.tool);
+  out[2] = payload.buildingId & 0xff;
+  view.setInt16(3, payload.tileX, true);
+  view.setInt16(5, payload.tileY, true);
+  return out;
+}
+
+export function decodeClientWsFrame(
+  bytes: Uint8Array,
+  config?: SwarmSimConfig,
+): ClientWsFrame {
+  return PYLON_PROTOCOL_CODEC.decodeClientWsFrame(bytes, config);
+}
+
+// --- Server -> Client Binary Frame Encoders & Decoder ---
 
 export function encodeServerTickFrame(
   branchId: number,
@@ -531,238 +334,76 @@ export function encodeServerTickFrame(
   commands: readonly SwarmCommand[],
   config?: SwarmSimConfig,
 ): { readonly frame: Uint8Array; readonly commandsBlob: Uint8Array } {
-  const commandsBlob =
-    commands.length === 0
-      ? new Uint8Array([0])
-      : encodeTickCommands(commands, config);
-  return {
-    frame: encodeServerTickFrameFromBlob(branchId, tick, commandsBlob),
-    commandsBlob,
-  };
+  return PYLON_PROTOCOL_CODEC.encodeServerTickFrame(branchId, tick, commands, config);
 }
 
 export function encodeServerWelcomeFrame(welcome: ServerWelcomePayload): Uint8Array {
-  assertU32(welcome.seed, 'welcome.seed');
-  assertU32(welcome.branchId, 'welcome.branchId');
-  assertU32(welcome.currentTick, 'welcome.currentTick');
-  decodeMatchStatusChecked(welcome.matchStatus);
-  const pausedBySlot = welcome.pausedBySlot ?? 0;
-  assertByteRange(pausedBySlot, 0, MAX_PLAYER_COUNT, 'welcome.pausedBySlot');
-
-  const out = new Uint8Array(21 + SWARM_CONFIG_BYTE_LENGTH);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_WELCOME;
-  out[1] = welcome.slot & 0xff;
-  out[2] = encodeRoleCode(welcome.role);
-  out[3] = welcome.paused ? 1 : 0;
-  out[4] = welcome.matchStatus & 0xff;
-  out[5] = welcome.connectedMask & 0xff;
-  out[6] = welcome.uploaderSlot & 0xff;
-  out[7] = pausedBySlot & 0xff;
-  out[8] = 0;
-  view.setUint32(9, welcome.seed >>> 0, true);
-  view.setUint32(13, welcome.branchId >>> 0, true);
-  view.setUint32(17, welcome.currentTick >>> 0, true);
-  writeSwarmConfigLE(welcome.config, out, 21);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerWelcomeFrame(welcome);
 }
 
 export function encodeServerPauseStateFrame(
   payload: ServerPauseStatePayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'pauseState.branchId');
-  assertU32(payload.currentTick, 'pauseState.currentTick');
-  decodeMatchStatusChecked(payload.matchStatus);
-
-  const out = new Uint8Array(12);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_PAUSE_STATE;
-  out[1] = payload.paused ? 1 : 0;
-  out[2] = payload.matchStatus & 0xff;
-  out[3] = payload.actorSlot & 0xff;
-  view.setUint32(4, payload.branchId >>> 0, true);
-  view.setUint32(8, payload.currentTick >>> 0, true);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerPauseStateFrame(payload);
 }
 
 export function encodeServerRewindProposalFrame(
   payload: ServerRewindProposalPayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'rewindProposal.branchId');
-  assertU32(payload.targetTick, 'rewindProposal.targetTick');
-  const declinedMask = (payload.declinedMask ?? 0) & 0xff;
-  const hasDeclined = declinedMask !== 0;
-
-  const out = new Uint8Array(hasDeclined ? 14 : 13);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_REWIND_PROPOSAL;
-  out[1] = payload.proposerSlot & 0xff;
-  out[2] = payload.votesRequired & 0xff;
-  out[3] = payload.votedMask & 0xff;
-  out[4] =
-    (encodePauseFlagCode(payload.pause) & 0x03) |
-    ((encodeRewindReasonCode(payload.reason) & 0x03) << 2) |
-    (payload.cancelled === true ? REWIND_PROPOSAL_FLAG_CANCELLED : 0) |
-    (hasDeclined ? REWIND_PROPOSAL_FLAG_HAS_DECLINED : 0);
-  view.setUint32(5, payload.branchId >>> 0, true);
-  view.setUint32(9, payload.targetTick >>> 0, true);
-  if (hasDeclined) {
-    out[13] = declinedMask;
-  }
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerRewindProposalFrame(payload);
 }
 
 export function encodeServerRemoteBranchFrame(
   payload: ServerRemoteBranchPayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'remoteBranch.branchId');
-  assertU32(payload.targetTick, 'remoteBranch.targetTick');
-
-  const out = new Uint8Array(12);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_REMOTE_BRANCH;
-  out[1] = payload.paused ? 1 : 0;
-  out[2] = payload.actorSlot & 0xff;
-  out[3] = 0;
-  view.setUint32(4, payload.branchId >>> 0, true);
-  view.setUint32(8, payload.targetTick >>> 0, true);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerRemoteBranchFrame(payload);
 }
 
 export function encodeServerPeerRosterFrame(
   payload: ServerPeerRosterPayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'peerRoster.branchId');
-  assertU32(payload.currentTick, 'peerRoster.currentTick');
-
-  const out = new Uint8Array(12);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_PEER_ROSTER;
-  out[1] = payload.connectedMask & 0xff;
-  out[2] = payload.uploaderSlot & 0xff;
-  out[3] = payload.playerCount & 0xff;
-  view.setUint32(4, payload.branchId >>> 0, true);
-  view.setUint32(8, payload.currentTick >>> 0, true);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerPeerRosterFrame(payload);
 }
 
 export function encodeServerSafeSpotFrame(payload: ServerSafeSpotPayload): Uint8Array {
-  assertU32(payload.safeSpotId, 'safeSpot.safeSpotId');
-  assertU32(payload.branchId, 'safeSpot.branchId');
-  assertU32(payload.tick, 'safeSpot.tick');
-
-  const out = new Uint8Array(16);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_SAFE_SPOT;
-  out[1] = payload.disconnectedSlot & 0xff;
-  out[2] = 0;
-  out[3] = 0;
-  view.setUint32(4, payload.safeSpotId >>> 0, true);
-  view.setUint32(8, payload.branchId >>> 0, true);
-  view.setUint32(12, payload.tick >>> 0, true);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerSafeSpotFrame(payload);
 }
 
 export function encodeServerDesyncAlertFrame(
   payload: ServerDesyncAlertPayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'desyncAlert.branchId');
-  assertU32(payload.tick, 'desyncAlert.tick');
-  assertU32(payload.hashA, 'desyncAlert.hashA');
-  assertU32(payload.hashB, 'desyncAlert.hashB');
-
-  const out = new Uint8Array(20);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_DESYNC_ALERT;
-  out[1] = payload.slotA & 0xff;
-  out[2] = payload.slotB & 0xff;
-  out[3] = encodeSubsystemCode(payload.subsystem);
-  view.setUint32(4, payload.branchId >>> 0, true);
-  view.setUint32(8, payload.tick >>> 0, true);
-  view.setUint32(12, payload.hashA >>> 0, true);
-  view.setUint32(16, payload.hashB >>> 0, true);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerDesyncAlertFrame(payload);
 }
 
 export function encodeServerErrorFrame(errorCode: number, message: string): Uint8Array {
-  const msgBytes = UTF8_ENCODER.encode(message).subarray(
-    0,
-    NET_TUNING.maxErrorMessageBytes,
-  );
-  const out = new Uint8Array(2 + msgBytes.byteLength);
-  out[0] = WS_S2C_ERROR;
-  out[1] = errorCode & 0xff;
-  out.set(msgBytes, 2);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerErrorFrame(errorCode, message);
 }
 
 export function encodeServerHashCheckFrame(
   branchId: number,
   tick: number,
 ): Uint8Array {
-  assertU32(branchId, 'hashCheck.branchId');
-  assertU32(tick, 'hashCheck.tick');
-  const out = new Uint8Array(9);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_HASH_CHECK;
-  view.setUint32(1, branchId >>> 0, true);
-  view.setUint32(5, tick >>> 0, true);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerHashCheckFrame(branchId, tick);
 }
 
 export function encodeServerPlayerDirectoryFrame(
   payload: ServerPlayerDirectoryPayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'playerDirectory.branchId');
-  assertByteRange(payload.playerCount, 1, MAX_PLAYER_COUNT, 'playerDirectory.playerCount');
-  assertByteRange(payload.spectatorCount, 0, 255, 'playerDirectory.spectatorCount');
-  const { encodedNames, byteLength } = encodePlayerDirectoryRecords(payload.players);
-
-  const out = new Uint8Array(8 + byteLength);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_PLAYER_DIRECTORY;
-  out[1] = payload.playerCount & 0xff;
-  out[2] = payload.spectatorCount & 0xff;
-  out[3] = payload.players.length & 0xff;
-  view.setUint32(4, payload.branchId >>> 0, true);
-  writePlayerDirectoryRecords(out, 8, payload.players, encodedNames);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerPlayerDirectoryFrame(payload);
 }
 
 export function encodeServerPendingCommandsFrame(
   payload: ServerPendingCommandsPayload,
   config?: SwarmSimConfig,
 ): Uint8Array {
-  assertU32(payload.branchId, 'pendingCommands.branchId');
-  assertU32(payload.tick, 'pendingCommands.tick');
-  const targetTick = payload.tick >>> 0;
-  const normalized = payload.commands.map((cmd) =>
-    cmd.tick === targetTick ? cmd : { ...cmd, tick: targetTick },
-  );
-  const packetBytes = encodeCommandPacket(
-    {
-      branchId: payload.branchId,
-      tick: targetTick,
-      commands: normalized,
-    },
-    config,
-  );
-  if (packetBytes.byteLength + 1 > NET_TUNING.maxCommandPacketBytes) {
-    throw new RangeError(
-      `Pending commands frame (${packetBytes.byteLength + 1} B) exceeds maxCommandPacketBytes`,
-    );
-  }
-  const out = new Uint8Array(1 + packetBytes.byteLength);
-  out[0] = WS_S2C_PENDING_COMMANDS;
-  out.set(packetBytes, 1);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerPendingCommandsFrame(payload, config);
 }
 
 export function encodeServerPeerCursorFrame(
   payload: ServerPeerCursorPayload,
 ): Uint8Array {
-  assertByteRange(payload.slot, 1, MAX_PLAYER_COUNT, 'peerCursor.slot');
-  assertByteRange(payload.buildingId, 0, 255, 'peerCursor.buildingId');
+  assertByteRangeLocal(payload.slot, 1, MAX_PLAYER_COUNT, 'peerCursor.slot');
+  assertByteRangeLocal(payload.buildingId, 0, 255, 'peerCursor.buildingId');
   assertCursorCoord(payload.tileX, 'peerCursor.tileX');
   assertCursorCoord(payload.tileY, 'peerCursor.tileY');
   const out = new Uint8Array(8);
@@ -779,325 +420,18 @@ export function encodeServerPeerCursorFrame(
 export function encodeServerSafeSpotDismissedFrame(
   payload: ServerSafeSpotDismissedPayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'safeSpotDismissed.branchId');
-  assertU32(payload.safeSpotId, 'safeSpotDismissed.safeSpotId');
-  const out = new Uint8Array(9);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_SAFE_SPOT_DISMISSED;
-  view.setUint32(1, payload.branchId >>> 0, true);
-  view.setUint32(5, payload.safeSpotId >>> 0, true);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerSafeSpotDismissedFrame(payload);
 }
 
 export function encodeServerRoomResetFrame(
   payload: ServerRoomResetPayload,
 ): Uint8Array {
-  assertByteRange(payload.actorSlot, 0, MAX_PLAYER_COUNT, 'roomReset.actorSlot');
-  assertU32(payload.seed, 'roomReset.seed');
-  assertU32(payload.branchId, 'roomReset.branchId');
-  const out = new Uint8Array(12 + SWARM_CONFIG_BYTE_LENGTH);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_ROOM_RESET;
-  out[1] = payload.actorSlot & 0xff;
-  out[2] = payload.paused ? 1 : 0;
-  out[3] = 0;
-  view.setUint32(4, payload.seed >>> 0, true);
-  view.setUint32(8, payload.branchId >>> 0, true);
-  writeSwarmConfigLE(payload.config, out, 12);
-  return out;
+  return PYLON_PROTOCOL_CODEC.encodeServerRoomResetFrame(payload);
 }
 
 export function decodeServerWsFrame(
   bytes: Uint8Array,
   config?: SwarmSimConfig,
 ): ServerWsFrame {
-  if (bytes.byteLength < 1) {
-    throw new RangeError('Empty server WebSocket binary frame');
-  }
-  const tag = bytes[0] ?? 0;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-
-  switch (tag) {
-    case WS_S2C_TICK: {
-      const branchRes = decodeVarintU32(bytes, 1);
-      const tickRes = decodeVarintU32(bytes, branchRes.nextOffset);
-      const commands = decodeTickCommands(
-        bytes.subarray(tickRes.nextOffset),
-        tickRes.value,
-        config,
-      );
-      return {
-        type: 'tick',
-        branchId: branchRes.value,
-        tick: tickRes.value,
-        commands,
-      };
-    }
-    case WS_S2C_WELCOME: {
-      const expectedLen = 21 + SWARM_CONFIG_BYTE_LENGTH;
-      if (bytes.byteLength !== expectedLen) {
-        throw new RangeError(
-          `Invalid welcome frame length: ${bytes.byteLength} (expected ${expectedLen})`,
-        );
-      }
-      const slot = bytes[1] ?? 0;
-      if (slot > MAX_PLAYER_COUNT) {
-        throw new RangeError(`Invalid welcome slot: ${slot}`);
-      }
-      const role = decodeRoleCode(bytes[2] ?? 0);
-      const rawPaused = bytes[3] ?? 0;
-      if (rawPaused !== 0 && rawPaused !== 1) {
-        throw new RangeError(`Invalid welcome paused flag: ${rawPaused}`);
-      }
-      const matchStatus = decodeMatchStatusChecked(bytes[4] ?? 0);
-      const pausedBySlot = bytes[7] ?? 0;
-      if (pausedBySlot > MAX_PLAYER_COUNT) {
-        throw new RangeError(`Invalid welcome pausedBySlot: ${pausedBySlot}`);
-      }
-      const decodedConfig = readSwarmConfigLE(bytes, 21);
-      return {
-        type: 'welcome',
-        slot,
-        role,
-        paused: rawPaused === 1,
-        ...(pausedBySlot > 0 ? { pausedBySlot } : {}),
-        matchStatus,
-        connectedMask: bytes[5] ?? 0,
-        uploaderSlot: bytes[6] ?? 0,
-        seed: view.getUint32(9, true),
-        branchId: view.getUint32(13, true),
-        currentTick: view.getUint32(17, true),
-        config: decodedConfig,
-      };
-    }
-    case WS_S2C_PAUSE_STATE: {
-      if (bytes.byteLength !== 12) {
-        throw new RangeError(`Invalid pauseState frame length: ${bytes.byteLength}`);
-      }
-      const rawPaused = bytes[1] ?? 0;
-      if (rawPaused !== 0 && rawPaused !== 1) {
-        throw new RangeError(`Invalid pauseState paused flag: ${rawPaused}`);
-      }
-      return {
-        type: 'pauseState',
-        paused: rawPaused === 1,
-        matchStatus: decodeMatchStatusChecked(bytes[2] ?? 0),
-        actorSlot: bytes[3] ?? 0,
-        branchId: view.getUint32(4, true),
-        currentTick: view.getUint32(8, true),
-      };
-    }
-    case WS_S2C_REWIND_PROPOSAL: {
-      if (bytes.byteLength < 13 || bytes.byteLength > 14) {
-        throw new RangeError(
-          `Invalid rewindProposal frame length: ${bytes.byteLength}`,
-        );
-      }
-      const rawFlags = bytes[4] ?? 0;
-      if ((rawFlags & REWIND_PROPOSAL_RESERVED_MASK) !== 0) {
-        throw new RangeError(
-          `Non-zero reserved bits in rewindProposal flags: ${rawFlags}`,
-        );
-      }
-      const hasDeclined = (rawFlags & REWIND_PROPOSAL_FLAG_HAS_DECLINED) !== 0;
-      const expectedLen = hasDeclined ? 14 : 13;
-      if (bytes.byteLength !== expectedLen) {
-        throw new RangeError(
-          `Invalid rewindProposal frame length: ${bytes.byteLength} (expected ${expectedLen})`,
-        );
-      }
-      const pause = decodePauseFlagCode(rawFlags & 0x03, 'rewindProposal');
-      const reason = decodeRewindReasonCode((rawFlags >>> 2) & 0x03, 'rewindProposal');
-      const cancelled = (rawFlags & REWIND_PROPOSAL_FLAG_CANCELLED) !== 0;
-      const declinedMask = hasDeclined ? (bytes[13] ?? 0) : 0;
-      return {
-        type: 'rewindProposal',
-        proposerSlot: bytes[1] ?? 0,
-        votesRequired: bytes[2] ?? 0,
-        votedMask: bytes[3] ?? 0,
-        ...(declinedMask !== 0 ? { declinedMask } : {}),
-        ...(pause !== undefined ? { pause } : {}),
-        ...(reason !== undefined ? { reason } : {}),
-        ...(cancelled ? { cancelled: true } : {}),
-        branchId: view.getUint32(5, true),
-        targetTick: view.getUint32(9, true),
-      };
-    }
-    case WS_S2C_REMOTE_BRANCH: {
-      if (bytes.byteLength !== 12) {
-        throw new RangeError(`Invalid remoteBranch frame length: ${bytes.byteLength}`);
-      }
-      const rawPaused = bytes[1] ?? 0;
-      if (rawPaused !== 0 && rawPaused !== 1) {
-        throw new RangeError(`Invalid remoteBranch paused flag: ${rawPaused}`);
-      }
-      return {
-        type: 'remoteBranch',
-        paused: rawPaused === 1,
-        actorSlot: bytes[2] ?? 0,
-        branchId: view.getUint32(4, true),
-        targetTick: view.getUint32(8, true),
-      };
-    }
-    case WS_S2C_PEER_ROSTER: {
-      if (bytes.byteLength !== 12) {
-        throw new RangeError(`Invalid peerRoster frame length: ${bytes.byteLength}`);
-      }
-      return {
-        type: 'peerRoster',
-        connectedMask: bytes[1] ?? 0,
-        uploaderSlot: bytes[2] ?? 0,
-        playerCount: bytes[3] ?? 0,
-        branchId: view.getUint32(4, true),
-        currentTick: view.getUint32(8, true),
-      };
-    }
-    case WS_S2C_SAFE_SPOT: {
-      if (bytes.byteLength !== 16) {
-        throw new RangeError(`Invalid safeSpot frame length: ${bytes.byteLength}`);
-      }
-      return {
-        type: 'safeSpot',
-        disconnectedSlot: bytes[1] ?? 0,
-        safeSpotId: view.getUint32(4, true),
-        branchId: view.getUint32(8, true),
-        tick: view.getUint32(12, true),
-      };
-    }
-    case WS_S2C_DESYNC_ALERT: {
-      if (bytes.byteLength !== 20) {
-        throw new RangeError(`Invalid desyncAlert frame length: ${bytes.byteLength}`);
-      }
-      return {
-        type: 'desyncAlert',
-        slotA: bytes[1] ?? 0,
-        slotB: bytes[2] ?? 0,
-        subsystem: decodeSubsystemCode(bytes[3] ?? 0),
-        branchId: view.getUint32(4, true),
-        tick: view.getUint32(8, true),
-        hashA: view.getUint32(12, true),
-        hashB: view.getUint32(16, true),
-      };
-    }
-    case WS_S2C_ERROR: {
-      if (bytes.byteLength < 2 || bytes.byteLength > 2 + NET_TUNING.maxErrorMessageBytes) {
-        throw new RangeError(`Invalid error frame length: ${bytes.byteLength}`);
-      }
-      return {
-        type: 'error',
-        errorCode: bytes[1] ?? 0,
-        message: UTF8_DECODER.decode(bytes.subarray(2)),
-      };
-    }
-    case WS_S2C_HASH_CHECK: {
-      if (bytes.byteLength !== 9) {
-        throw new RangeError(`Invalid hashCheck frame length: ${bytes.byteLength}`);
-      }
-      return {
-        type: 'hashCheck',
-        branchId: view.getUint32(1, true),
-        tick: view.getUint32(5, true),
-      };
-    }
-    case WS_S2C_PLAYER_DIRECTORY: {
-      if (bytes.byteLength < 8) {
-        throw new RangeError(
-          `Invalid playerDirectory frame length: ${bytes.byteLength}`,
-        );
-      }
-      const playerCount = bytes[1] ?? 0;
-      assertByteRange(playerCount, 1, MAX_PLAYER_COUNT, 'playerDirectory.playerCount');
-      const spectatorCount = bytes[2] ?? 0;
-      const entryCount = bytes[3] ?? 0;
-      const branchId = view.getUint32(4, true);
-      const { players, nextOffset } = readPlayerDirectoryRecords(bytes, 8, entryCount);
-      if (nextOffset !== bytes.byteLength) {
-        throw new RangeError(
-          `playerDirectory frame has ${bytes.byteLength - nextOffset} trailing byte(s)`,
-        );
-      }
-      return {
-        type: 'playerDirectory',
-        branchId,
-        playerCount,
-        spectatorCount,
-        players,
-      };
-    }
-    case WS_S2C_PENDING_COMMANDS: {
-      if (bytes.byteLength > NET_TUNING.maxCommandPacketBytes) {
-        throw new RangeError(
-          `Server pendingCommands frame (${bytes.byteLength} B) exceeds maxCommandPacketBytes`,
-        );
-      }
-      const packet = decodeCommandPacket(bytes.subarray(1), config);
-      return {
-        type: 'pendingCommands',
-        branchId: packet.branchId,
-        tick: packet.tick,
-        commands: packet.commands,
-      };
-    }
-    case WS_S2C_PEER_CURSOR: {
-      if (bytes.byteLength !== 8) {
-        throw new RangeError(`Invalid peerCursor frame length: ${bytes.byteLength}`);
-      }
-      const slot = bytes[1] ?? 0;
-      assertByteRange(slot, 1, MAX_PLAYER_COUNT, 'peerCursor.slot');
-      const tool = decodeCursorToolCode(bytes[2] ?? 0);
-      const buildingId = bytes[3] ?? 0;
-      const tileX = view.getInt16(4, true);
-      const tileY = view.getInt16(6, true);
-      assertCursorCoord(tileX, 'peerCursor.tileX');
-      assertCursorCoord(tileY, 'peerCursor.tileY');
-      return {
-        type: 'peerCursor',
-        slot,
-        tool,
-        buildingId,
-        tileX,
-        tileY,
-      };
-    }
-    case WS_S2C_SAFE_SPOT_DISMISSED: {
-      if (bytes.byteLength !== 9) {
-        throw new RangeError(
-          `Invalid safeSpotDismissed frame length: ${bytes.byteLength}`,
-        );
-      }
-      return {
-        type: 'safeSpotDismissed',
-        branchId: view.getUint32(1, true),
-        safeSpotId: view.getUint32(5, true),
-      };
-    }
-    case WS_S2C_ROOM_RESET: {
-      const expectedLen = 12 + SWARM_CONFIG_BYTE_LENGTH;
-      if (bytes.byteLength !== expectedLen) {
-        throw new RangeError(
-          `Invalid roomReset frame length: ${bytes.byteLength} (expected ${expectedLen})`,
-        );
-      }
-      const actorSlot = bytes[1] ?? 0;
-      assertByteRange(actorSlot, 0, MAX_PLAYER_COUNT, 'roomReset.actorSlot');
-      const rawPaused = bytes[2] ?? 0;
-      if (rawPaused !== 0 && rawPaused !== 1) {
-        throw new RangeError(`Invalid roomReset paused flag: ${rawPaused}`);
-      }
-      const reserved = bytes[3] ?? 0;
-      if (reserved !== 0) {
-        throw new RangeError(`Non-zero roomReset reserved byte: ${reserved}`);
-      }
-      return {
-        type: 'roomReset',
-        actorSlot,
-        paused: rawPaused === 1,
-        seed: view.getUint32(4, true),
-        branchId: view.getUint32(8, true),
-        config: readSwarmConfigLE(bytes, 12),
-      };
-    }
-    default:
-      throw new RangeError(`Unknown server WebSocket frame opcode: 0x${tag.toString(16)}`);
-  }
+  return PYLON_PROTOCOL_CODEC.decodeServerWsFrame(bytes, config);
 }

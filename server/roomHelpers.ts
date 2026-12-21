@@ -1,11 +1,3 @@
-import type { StateDigest } from '../src/engine/sim/types.ts';
-import {
-  HEX_TOKEN_RE,
-  NET_TUNING,
-  bytesToHex,
-  isPlainRecord,
-} from '../src/game/net/protocol.ts';
-import type { RoomRole } from '../src/game/net/protocol.ts';
 import { encodeTickCommands } from '../src/game/sim/codec.ts';
 import {
   BUILDING_DEF_BY_ID,
@@ -32,109 +24,93 @@ import type {
   SwarmCommand,
   SwarmSimConfig,
 } from '../src/game/sim/config.ts';
+import {
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
+  ROOM_ERR_TAG_CAPACITY_LIMITED,
+  ROOM_ERR_TAG_FULL,
+  ROOM_ERR_TAG_NOT_INITIALIZED,
+  ROOM_ERR_TAG_RATE_LIMITED,
+  computeMajorityVotesRequired,
+  computePeerConsensusTarget,
+  createRoomCapacityLimitedError,
+  createRoomFullError,
+  createRoomNotInitializedError,
+  createRoomRateLimitedError,
+  createSyntheticRootHashes,
+  decodeStoredPauseCode,
+  decodeStoredRole,
+  encodeBoundedPendingCommandsBlob as encodeEngineBoundedPendingCommandsBlob,
+  encodeStoredPauseCode,
+  extractBearerToken,
+  generateSeedU32,
+  generateSessionTokenHex,
+  hashClientIp as hashEngineClientIp,
+  isActivePlayerAttachment,
+  isSendableCloseCode,
+  maskToSlotSet,
+  normalizeClientIpForRateLimit,
+  parseRoomRpcError,
+  parseSocketAttachment,
+  resolvePausedBySlot,
+  sha256TokenBytes,
+  slotSetToMask,
+  timingSafeEqualBytes,
+} from './engine/roomHelpers.ts';
+import type {
+  ParsedRoomRpcError,
+  RoomRpcErrorCode,
+  SocketAttachment,
+} from './engine/roomHelpers.ts';
 
-const UTF8_ENCODER = new TextEncoder();
+export {
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
+  ROOM_ERR_TAG_CAPACITY_LIMITED,
+  ROOM_ERR_TAG_FULL,
+  ROOM_ERR_TAG_NOT_INITIALIZED,
+  ROOM_ERR_TAG_RATE_LIMITED,
+  computeMajorityVotesRequired,
+  computePeerConsensusTarget,
+  createRoomCapacityLimitedError,
+  createRoomFullError,
+  createRoomNotInitializedError,
+  createRoomRateLimitedError,
+  createSyntheticRootHashes,
+  decodeStoredPauseCode,
+  decodeStoredRole,
+  encodeStoredPauseCode,
+  extractBearerToken,
+  generateSeedU32,
+  generateSessionTokenHex,
+  isActivePlayerAttachment,
+  isSendableCloseCode,
+  maskToSlotSet,
+  normalizeClientIpForRateLimit,
+  parseRoomRpcError,
+  parseSocketAttachment,
+  resolvePausedBySlot,
+  sha256TokenBytes,
+  slotSetToMask,
+  timingSafeEqualBytes,
+};
+export type { ParsedRoomRpcError, RoomRpcErrorCode, SocketAttachment };
 
-export const ROOM_ERR_TAG_FULL = '[ROOM_FULL]' as const;
-export const ROOM_ERR_TAG_NOT_INITIALIZED = '[ROOM_NOT_INITIALIZED]' as const;
-export const ROOM_ERR_TAG_RATE_LIMITED = '[ROOM_RATE_LIMITED]' as const;
-export const ROOM_ERR_TAG_CAPACITY_LIMITED = '[ROOM_CAPACITY_LIMITED]' as const;
+export const PYLON_IP_HASH_SALT_PREFIX = 'pylonfall-ip:' as const;
 
-export type RoomRpcErrorCode =
-  | 'ROOM_FULL'
-  | 'ROOM_NOT_INITIALIZED'
-  | 'ROOM_RATE_LIMITED'
-  | 'ROOM_CAPACITY_LIMITED'
-  | 'BAD_REQUEST';
-
-export interface ParsedRoomRpcError {
-  readonly code: RoomRpcErrorCode;
-  readonly status: 400 | 404 | 409 | 429 | 503;
-  readonly message: string;
+export function hashClientIp(clientIp: string): Promise<string> {
+  return hashEngineClientIp(clientIp, PYLON_IP_HASH_SALT_PREFIX);
 }
-
-export function createRoomFullError(roomId: string, playerCount: number): Error {
-  return new Error(
-    `${ROOM_ERR_TAG_FULL} Room "${roomId}" is full (${playerCount}/${playerCount} player slots claimed)`,
-  );
-}
-
-export function createRoomNotInitializedError(
-  detail = 'RoomDO has not been initialized',
-): Error {
-  return new Error(`${ROOM_ERR_TAG_NOT_INITIALIZED} ${detail}`);
-}
-
-export function createRoomRateLimitedError(
-  detail = 'Daily new-room limit reached for your network; you can still join existing rooms.',
-): Error {
-  return new Error(`${ROOM_ERR_TAG_RATE_LIMITED} ${detail}`);
-}
-
-export function createRoomCapacityLimitedError(
-  detail = 'Server daily capacity reached for new rooms; active rooms and reconnects remain available.',
-): Error {
-  return new Error(`${ROOM_ERR_TAG_CAPACITY_LIMITED} ${detail}`);
-}
-
-/**
- * Decode DO RPC error prefix tags (`[ROOM_FULL]`, `[ROOM_NOT_INITIALIZED]`,
- * `[ROOM_RATE_LIMITED]`, `[ROOM_CAPACITY_LIMITED]`) across Cloudflare's
- * structured-clone RPC boundary and strip the internal tag prefix before
- * returning user-facing HTTP `{ error }` payloads.
- */
-export function parseRoomRpcError(err: unknown): ParsedRoomRpcError {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.startsWith(ROOM_ERR_TAG_FULL)) {
-    return {
-      code: 'ROOM_FULL',
-      status: 409,
-      message: raw.slice(ROOM_ERR_TAG_FULL.length).trimStart(),
-    };
-  }
-  if (raw.startsWith(ROOM_ERR_TAG_NOT_INITIALIZED)) {
-    return {
-      code: 'ROOM_NOT_INITIALIZED',
-      status: 404,
-      message: raw.slice(ROOM_ERR_TAG_NOT_INITIALIZED.length).trimStart(),
-    };
-  }
-  if (raw.startsWith(ROOM_ERR_TAG_RATE_LIMITED)) {
-    return {
-      code: 'ROOM_RATE_LIMITED',
-      status: 429,
-      message: raw.slice(ROOM_ERR_TAG_RATE_LIMITED.length).trimStart(),
-    };
-  }
-  if (raw.startsWith(ROOM_ERR_TAG_CAPACITY_LIMITED)) {
-    return {
-      code: 'ROOM_CAPACITY_LIMITED',
-      status: 503,
-      message: raw.slice(ROOM_ERR_TAG_CAPACITY_LIMITED.length).trimStart(),
-    };
-  }
-  return {
-    code: 'BAD_REQUEST',
-    status: 400,
-    message: raw,
-  };
-}
-
-export const MAX_PENDING_COMMANDS_BLOB_BYTES =
-  NET_TUNING.maxCommandPacketBytes - 16;
 
 export function encodeBoundedPendingCommandsBlob(
   commands: readonly SwarmCommand[],
   config: SwarmSimConfig,
   maxBytes: number = MAX_PENDING_COMMANDS_BLOB_BYTES,
 ): Uint8Array {
-  const blob = encodeTickCommands(commands, config);
-  if (blob.byteLength > maxBytes) {
-    throw new RangeError(
-      `Pending tick commands (${blob.byteLength} B) exceed max byte budget (${maxBytes} B)`,
-    );
-  }
-  return blob;
+  return encodeEngineBoundedPendingCommandsBlob(
+    commands,
+    config,
+    (cmds, cfg) => encodeTickCommands(cmds, cfg),
+    maxBytes,
+  );
 }
 
 export function assertValidIngressCommand(
@@ -262,231 +238,8 @@ export function buildRoomSimConfig(
   return config;
 }
 
-export function computeMajorityVotesRequired(connectedPlayers: number): number {
-  return Math.floor(Math.max(1, connectedPlayers) / 2) + 1;
-}
-
-export function computePeerConsensusTarget(connectedPlayers: number): number {
-  return Math.min(2, Math.max(1, connectedPlayers));
-}
-
-export function resolvePausedBySlot(paused: boolean, slot: number): number {
-  return paused && slot >= 1 && slot <= MAX_PLAYER_COUNT ? slot : 0;
-}
-
-export function createSyntheticRootHashes(rootHash: number): StateDigest {
-  const h = rootHash >>> 0;
-  return {
-    root: h,
-    slots: [h, h, h, h, h],
-  };
-}
-
-export interface SocketAttachment {
-  readonly slot: number;
-  readonly playerUid: string;
-  readonly role: RoomRole;
-}
-
-export function parseSocketAttachment(raw: unknown): SocketAttachment | null {
-  if (!isPlainRecord(raw)) {
-    return null;
-  }
-  const slot = raw['slot'];
-  const playerUid = raw['playerUid'];
-  const role = raw['role'];
-  if (
-    typeof slot !== 'number' ||
-    !Number.isInteger(slot) ||
-    slot < 0 ||
-    slot > MAX_PLAYER_COUNT ||
-    typeof playerUid !== 'string' ||
-    playerUid.length === 0 ||
-    (role !== 'host' && role !== 'guest' && role !== 'spectator')
-  ) {
-    return null;
-  }
-  return { slot, playerUid, role };
-}
-
-export function isActivePlayerAttachment(
-  attachment: SocketAttachment,
-  playerCount: number,
-): boolean {
-  return (
-    attachment.slot >= 1 &&
-    attachment.slot <= playerCount &&
-    attachment.role !== 'spectator'
-  );
-}
-
-export function decodeStoredRole(raw: string): RoomRole {
-  if (raw === 'host') return 'host';
-  if (raw === 'guest') return 'guest';
-  return 'spectator';
-}
-
 export function decodeStoredMatchStatus(raw: number): MatchStatus {
   if (raw === MATCH_STATUS_VICTORY) return MATCH_STATUS_VICTORY;
   if (raw === MATCH_STATUS_DEFEAT) return MATCH_STATUS_DEFEAT;
   return MATCH_STATUS_ACTIVE;
-}
-
-export function slotSetToMask(slots: ReadonlySet<number>): number {
-  let mask = 0;
-  for (const s of slots) {
-    if (s >= 1 && s <= MAX_PLAYER_COUNT) {
-      mask |= 1 << (s - 1);
-    }
-  }
-  return mask;
-}
-
-export function maskToSlotSet(mask: number): Set<number> {
-  const out = new Set<number>();
-  for (let slot = 1; slot <= MAX_PLAYER_COUNT; slot++) {
-    if ((mask & (1 << (slot - 1))) !== 0) {
-      out.add(slot);
-    }
-  }
-  return out;
-}
-
-export function encodeStoredPauseCode(pause: boolean | undefined): number {
-  if (pause === undefined) return 2;
-  return pause ? 1 : 0;
-}
-
-export function decodeStoredPauseCode(code: number): boolean | undefined {
-  if (code === 1) return true;
-  if (code === 0) return false;
-  return undefined;
-}
-
-export function generateSessionTokenHex(): string {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return bytesToHex(bytes);
-}
-
-export function generateSeedU32(): number {
-  const words = new Uint32Array(1);
-  crypto.getRandomValues(words);
-  const candidate = (words[0] ?? 1337) >>> 0;
-  return candidate !== 0 ? candidate : 1337;
-}
-
-export async function sha256TokenBytes(sessionToken: string): Promise<Uint8Array> {
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    UTF8_ENCODER.encode(sessionToken.toLowerCase()),
-  );
-  return new Uint8Array(digest);
-}
-
-/**
- * Normalize client IPs for rate-limiting and daily quota buckets:
- * - IPv6 addresses are normalized to their canonical `/64` prefix so a host
- *   cannot rotate lower 64-bit interface IDs to bypass per-IP limits.
- * - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) normalizes to `a.b.c.d`.
- */
-export function normalizeClientIpForRateLimit(rawIp: string): string {
-  let clean = rawIp.trim().toLowerCase();
-  if (clean.startsWith('[') && clean.endsWith(']')) {
-    clean = clean.slice(1, -1);
-  }
-  const zoneIdx = clean.indexOf('%');
-  if (zoneIdx !== -1) {
-    clean = clean.slice(0, zoneIdx);
-  }
-  if (!clean.includes(':')) {
-    return clean;
-  }
-
-  const ipv4MappedMatch = /^(?:::(?:ffff:)?|(?:0{1,4}:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(
-    clean,
-  );
-  if (ipv4MappedMatch !== null && ipv4MappedMatch[1] !== undefined) {
-    return ipv4MappedMatch[1];
-  }
-
-  const doubleColonParts = clean.split('::');
-  if (doubleColonParts.length > 2) {
-    return clean;
-  }
-  const left =
-    doubleColonParts[0] !== undefined && doubleColonParts[0].length > 0
-      ? doubleColonParts[0].split(':')
-      : [];
-  const right =
-    doubleColonParts.length === 2 &&
-    doubleColonParts[1] !== undefined &&
-    doubleColonParts[1].length > 0
-      ? doubleColonParts[1].split(':')
-      : [];
-
-  let groups: string[];
-  if (doubleColonParts.length === 2) {
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) {
-      return clean;
-    }
-    groups = [...left, ...Array<string>(missing).fill('0'), ...right];
-  } else {
-    if (left.length !== 8) {
-      return clean;
-    }
-    groups = left;
-  }
-
-  const padded: string[] = [];
-  for (let i = 0; i < 4; i++) {
-    const g = groups[i];
-    if (g === undefined || !/^[0-9a-f]{1,4}$/.test(g)) {
-      return clean;
-    }
-    padded.push(g.padStart(4, '0'));
-  }
-  return `${padded[0]}:${padded[1]}:${padded[2]}:${padded[3]}::/64`;
-}
-
-/**
- * Hash a normalized client IP into a 32-char hex digest (128-bit prefix) so `QuotaDO`
- * tracks per-network daily room limits without storing raw IP PII in SQLite.
- */
-export async function hashClientIp(clientIp: string): Promise<string> {
-  const normalized = normalizeClientIpForRateLimit(clientIp);
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    UTF8_ENCODER.encode(`pylonfall-ip:${normalized}`),
-  );
-  return bytesToHex(new Uint8Array(digest, 0, 16));
-}
-
-export function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) {
-    return false;
-  }
-  return crypto.subtle.timingSafeEqual(a, b);
-}
-
-export function extractBearerToken(authHeader: string | null): string | null {
-  if (authHeader === null) return null;
-  const trimmed = authHeader.trim();
-  if (!trimmed.toLowerCase().startsWith('bearer ')) {
-    return null;
-  }
-  const token = trimmed.slice(7).trim().toLowerCase();
-  return HEX_TOKEN_RE.test(token) ? token : null;
-}
-
-export function isSendableCloseCode(code: number): boolean {
-  return (
-    code >= 1000 &&
-    code < 5000 &&
-    code !== 1004 &&
-    code !== 1005 &&
-    code !== 1006 &&
-    code !== 1015
-  );
 }

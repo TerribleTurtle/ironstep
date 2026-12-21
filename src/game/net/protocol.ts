@@ -69,6 +69,8 @@ export type {
   JoinRoomRequest,
   JoinRoomResponse,
   PeerCursorTool,
+  PylonCustomClientWsFrame,
+  PylonCustomServerWsFrame,
   RewindProposalReason,
   RoomBugBundle,
   RoomCatchupBundle,
@@ -92,9 +94,11 @@ export type {
   ServerSafeSpotPayload,
   ServerWelcomePayload,
   ServerWsFrame,
+  SwarmDigestSlotLabel,
 } from './protocolTypes.ts';
 
 export {
+  PYLON_PROTOCOL_CODEC,
   decodeClientWsFrame,
   decodeServerWsFrame,
   encodeClientCommandsFrame,

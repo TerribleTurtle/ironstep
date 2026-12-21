@@ -19,6 +19,7 @@ import {
   extractWsSessionToken,
   isValidRoomId,
   parseBaseJoinRoomRequest,
+  parseRoomBugBundle,
   resolveLockstepTickIntervals,
 } from './index.ts';
 
@@ -290,5 +291,27 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
     expect(() => ARENA_PROTOCOL.decodeServerWsFrame(new Uint8Array([0xfe]))).toThrow(
       RangeError,
     );
+
+    // 1-arg standalone parseRoomBugBundle defaults to DEFAULT_DIGEST_SLOT_LABELS ('slot0'..'slot4')
+    const defaultBug = parseRoomBugBundle({
+      roomId: 'arena-room_1',
+      simVersion: '1.0.0',
+      seed: 123,
+      configHex: 'aabb',
+      branchId: 0,
+      currentTick: 50,
+      replayStreamHex: '00',
+      desync: {
+        branchId: 0,
+        tick: 50,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'slot2',
+        hashesA: { root: 9, slots: [1, 2, 3, 4, 5] },
+        hashesB: { root: 8, slots: [1, 2, 99, 4, 5] },
+      },
+      safeSpots: [],
+    });
+    expect(defaultBug.desync?.subsystem).toBe('slot2');
   });
 });

@@ -164,12 +164,17 @@ function matchSubsystemLabel<TSlotLabel extends string>(
   return null;
 }
 
-export function parseRoomBugBundle<
-  TSlotLabel extends string = DefaultDigestSlotLabel,
->(
+export function parseRoomBugBundle(
   raw: unknown,
-  slotLabels?: DigestSlotLabelsTuple<TSlotLabel>,
-): RoomBugBundle<TSlotLabel> {
+): RoomBugBundle<DefaultDigestSlotLabel>;
+export function parseRoomBugBundle<TSlotLabel extends string>(
+  raw: unknown,
+  slotLabels: DigestSlotLabelsTuple<TSlotLabel>,
+): RoomBugBundle<TSlotLabel>;
+export function parseRoomBugBundle(
+  raw: unknown,
+  slotLabels: DigestSlotLabelsTuple<string> = DEFAULT_DIGEST_SLOT_LABELS,
+): RoomBugBundle<string> {
   if (!isPlainRecord(raw)) {
     throw new TypeError('Invalid RoomBugBundle response');
   }
@@ -183,9 +188,9 @@ export function parseRoomBugBundle<
   const replayStreamHex =
     typeof raw['replayStreamHex'] === 'string' ? raw['replayStreamHex'] : '';
 
-  let desync: RoomDesyncRecord<TSlotLabel> | null = null;
+  let desync: RoomDesyncRecord<string> | null = null;
   const rawDesync = raw['desync'];
-  if (isPlainRecord(rawDesync) && slotLabels !== undefined) {
+  if (isPlainRecord(rawDesync)) {
     const matchedSub = matchSubsystemLabel(rawDesync['subsystem'], slotLabels);
     const parsedA = parseStateDigestField(rawDesync['hashesA'], slotLabels);
     const parsedB = parseStateDigestField(rawDesync['hashesB'], slotLabels);
@@ -199,23 +204,6 @@ export function parseRoomBugBundle<
         slotA: typeof rawDesync['slotA'] === 'number' ? rawDesync['slotA'] : 0,
         slotB: typeof rawDesync['slotB'] === 'number' ? rawDesync['slotB'] : 0,
         subsystem: matchedSub,
-        hashesA: parsedA,
-        hashesB: parsedB,
-      };
-    }
-  } else if (isPlainRecord(rawDesync) && rawDesync['subsystem'] === 'root') {
-    const parsedA = parseStateDigestField(rawDesync['hashesA']);
-    const parsedB = parseStateDigestField(rawDesync['hashesB']);
-    if (parsedA !== null && parsedB !== null) {
-      desync = {
-        branchId:
-          typeof rawDesync['branchId'] === 'number'
-            ? rawDesync['branchId'] >>> 0
-            : 0,
-        tick: typeof rawDesync['tick'] === 'number' ? rawDesync['tick'] >>> 0 : 0,
-        slotA: typeof rawDesync['slotA'] === 'number' ? rawDesync['slotA'] : 0,
-        slotB: typeof rawDesync['slotB'] === 'number' ? rawDesync['slotB'] : 0,
-        subsystem: 'root',
         hashesA: parsedA,
         hashesB: parsedB,
       };

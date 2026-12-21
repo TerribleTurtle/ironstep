@@ -167,6 +167,21 @@ export type CoreClientWsFrame<
       readonly safeSpotId: number;
     };
 
+export type TaggedClientWsFrame<
+  TCmd extends BaseSimCommand,
+  TMatchStatus extends number = number,
+  TCustomC2S = never,
+> =
+  | {
+      readonly kind: 'core';
+      readonly frame: CoreClientWsFrame<TCmd, TMatchStatus>;
+    }
+  | {
+      readonly kind: 'custom';
+      readonly opcode: number;
+      readonly frame: TCustomC2S;
+    };
+
 export interface RoomPlayerProfile {
   readonly slot: number;
   readonly role: 'host' | 'guest';
@@ -326,6 +341,23 @@ export type CoreServerWsFrame<
   | ({
       readonly type: 'roomReset';
     } & ServerRoomResetPayload<TConfig>);
+
+export type TaggedServerWsFrame<
+  TConfig,
+  TCmd extends BaseSimCommand,
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+  TMatchStatus extends number = number,
+  TCustomS2C = never,
+> =
+  | {
+      readonly kind: 'core';
+      readonly frame: CoreServerWsFrame<TConfig, TCmd, TSlotLabel, TMatchStatus>;
+    }
+  | {
+      readonly kind: 'custom';
+      readonly opcode: number;
+      readonly frame: TCustomS2C;
+    };
 
 export interface RoomSafeSpotRecord {
   readonly id: number;

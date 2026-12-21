@@ -1,4 +1,4 @@
-import { bytesToHex } from '../src/game/net/protocol.ts';
+import { bytesToHex } from '../src/engine/protocol/index.ts';
 import {
   CURRENT_HEADLESS_SIM_BUNDLE,
   SIM_VERSION,

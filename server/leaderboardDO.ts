@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import {
   MAX_DISPLAY_NAME_LEN,
   sanitizeDisplayName,
-} from '../src/game/net/protocol.ts';
+} from '../src/engine/protocol/index.ts';
 import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,

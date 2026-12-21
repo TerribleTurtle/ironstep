@@ -107,6 +107,8 @@ import type {
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
+  TaggedClientWsFrame,
+  TaggedServerWsFrame,
 } from './types.ts';
 import {
   createWsFrameCodecs,
@@ -245,6 +247,8 @@ export type {
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
+  TaggedClientWsFrame,
+  TaggedServerWsFrame,
 };
 
 export interface LockstepProtocolCodecSpec<
@@ -312,6 +316,10 @@ export interface LockstepProtocolCodec<
   ): Uint8Array;
   encodeClientRewindCancelFrame(branchId: number): Uint8Array;
   encodeClientDismissSafeSpotFrame(branchId: number, safeSpotId: number): Uint8Array;
+  decodeClientWsFrameTagged(
+    bytes: Uint8Array,
+    config?: TConfig,
+  ): TaggedClientWsFrame<TCmd, TMatchStatus, TCustomC2S>;
   decodeClientWsFrame(
     bytes: Uint8Array,
     config?: TConfig,
@@ -346,6 +354,10 @@ export interface LockstepProtocolCodec<
     payload: ServerSafeSpotDismissedPayload,
   ): Uint8Array;
   encodeServerRoomResetFrame(payload: ServerRoomResetPayload<TConfig>): Uint8Array;
+  decodeServerWsFrameTagged(
+    bytes: Uint8Array,
+    config?: TConfig,
+  ): TaggedServerWsFrame<TConfig, TCmd, TSlotLabel, TMatchStatus, TCustomS2C>;
   decodeServerWsFrame(
     bytes: Uint8Array,
     config?: TConfig,
@@ -503,6 +515,7 @@ export function createLockstepProtocolCodec<
     encodeClientRewindVoteFrame,
     encodeClientRewindCancelFrame,
     encodeClientDismissSafeSpotFrame,
+    decodeClientWsFrameTagged: wsCodecs.decodeClientWsFrameTagged,
     decodeClientWsFrame: wsCodecs.decodeClientWsFrame,
     encodeServerTickFrame: wsCodecs.encodeServerTickFrame,
     encodeServerWelcomeFrame: wsCodecs.encodeServerWelcomeFrame,
@@ -520,6 +533,7 @@ export function createLockstepProtocolCodec<
     encodeServerPendingCommandsFrame: wsCodecs.encodeServerPendingCommandsFrame,
     encodeServerSafeSpotDismissedFrame,
     encodeServerRoomResetFrame: wsCodecs.encodeServerRoomResetFrame,
+    decodeServerWsFrameTagged: wsCodecs.decodeServerWsFrameTagged,
     decodeServerWsFrame: wsCodecs.decodeServerWsFrame,
     encodeCatchupBundle: catchupCodecs.encodeCatchupBundle,
     decodeCatchupBundle: catchupCodecs.decodeCatchupBundle,

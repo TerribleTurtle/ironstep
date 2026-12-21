@@ -20,10 +20,11 @@ const SIM_FORBIDDEN_MATH_PROPS = [
 ].map((property) => ({
   object: 'Math',
   property,
-  message: 'Deterministic sim modules must use src/engine/sim/fixed.ts or seeded PRNG instead of floating-point Math helpers.',
+  message:
+    'Deterministic sim modules must use src/engine/sim/fixed.ts or seeded PRNG instead of floating-point Math helpers.',
 }));
 
-const SIM_FORBIDDEN_BROWSER_GLOBALS = [
+const HEADLESS_FORBIDDEN_BROWSER_GLOBALS = [
   'window',
   'document',
   'localStorage',
@@ -34,29 +35,35 @@ const SIM_FORBIDDEN_BROWSER_GLOBALS = [
   'BroadcastChannel',
 ];
 
-const SIM_FORBIDDEN_GLOBAL_PROPS = ['globalThis', 'self'].flatMap((object) =>
-  SIM_FORBIDDEN_BROWSER_GLOBALS.map((property) => ({
+const HEADLESS_FORBIDDEN_GLOBAL_PROPS = ['globalThis', 'self'].flatMap((object) =>
+  HEADLESS_FORBIDDEN_BROWSER_GLOBALS.map((property) => ({
     object,
     property,
-    message: `Deterministic sim modules must remain pure and headless (never access ${object}.${property}).`,
+    message: `Headless modules must remain free of browser/network globals (never access ${object}.${property}).`,
   })),
 );
 
-const CLIENT_SERVER_RESTRICTED_PATTERN = {
-  regex: '(?:^|/)server(?:/|$)',
-  message: 'Client src/ modules must never import from server/.',
-};
+const CLIENT_SERVER_RESTRICTED_PATTERNS = [
+  {
+    regex: '(?:^|/)server(?:/|$)',
+    message: 'Client src/ modules must never import from server/.',
+  },
+  {
+    group: ['cloudflare:workers', 'cloudflare:*'],
+    message: 'Client src/ modules must never import cloudflare:* runtime modules.',
+  },
+];
 
 const SERVER_HEADLESS_RESTRICTED_PATTERNS = [
   {
     group: ['pixi.js', 'pixi.js/**'],
     message:
-      'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
+      'Cloudflare Worker and Durable Object modules must remain headless and never import PixiJS, audio, or browser UI modules.',
   },
   {
     regex: '(?:^|/)(?:game/render|game/audio|ui)(?:/|$)|(?:^|/)main(?:\\.[^/]+)?$',
     message:
-      'Cloudflare Worker and RoomDO modules must remain headless and never import PixiJS, audio, or browser UI modules.',
+      'Cloudflare Worker and Durable Object modules must remain headless and never import PixiJS, audio, or browser UI modules.',
   },
 ];
 
@@ -68,18 +75,42 @@ const SERVER_PROD_RESTRICTED_PATTERNS = [
       'Production server modules must never import browser Worker runtime modules from src/engine/runtime/.',
   },
   {
+    regex: '(?:^|/)engine/net(?:/|$)',
+    message:
+      'Production server modules must never import browser-only networking modules from src/engine/net/.',
+  },
+  {
     regex: '(?:^|/)game/worker(?:\\.[^/]+)?$',
     message:
       'Production server modules must never import the browser Worker entrypoint src/game/worker.ts.',
   },
   {
-    regex: '(?:^|/)game/net/(?:roomClient|browserSocket|tabTokenLease)(?:\\.[^/]+)?$',
+    regex:
+      '(?:^|/)game/net/(?:roomClient|browserSocket|tabTokenLease|jitterBuffer|roomOverlays)(?:\\.[^/]+)?$',
     message:
-      'Production server modules must never import browser-only net clients (roomClient, browserSocket, tabTokenLease).',
+      'Production server modules must never import browser-only net clients (roomClient, browserSocket, tabTokenLease, jitterBuffer, roomOverlays).',
+  },
+];
+
+const SERVER_ENGINE_RESTRICTED_PATTERNS = [
+  ...SERVER_PROD_RESTRICTED_PATTERNS,
+  {
+    regex: '(?:^|/)game(?:/|$)',
+    message: 'server/engine/ must remain genre-agnostic and never import from src/game/.',
+  },
+  {
+    regex: '(?:^|/)engine/spatial(?:/|$)',
+    message: 'server/engine/ must remain map-free and never import from src/engine/spatial/.',
+  },
+  {
+    regex: '^\\.\\./(?!\\.\\./src/engine/(?:sim|protocol)(?:/|$))',
+    message:
+      'server/engine/ may only import cloudflare:workers, sibling ./ modules, and src/engine/{sim,protocol}/ (never app-level server/*.ts).',
   },
 ];
 
 const ENGINE_RESTRICTED_IMPORT_PATTERNS = [
+  ...CLIENT_SERVER_RESTRICTED_PATTERNS,
   {
     regex: '(?:^|/)game(?:/|$)',
     message: 'src/engine/ must never import from src/game/.',
@@ -93,10 +124,6 @@ const ENGINE_RESTRICTED_IMPORT_PATTERNS = [
     message: 'src/engine/ must never import src/main.ts.',
   },
   {
-    regex: '(?:^|/)server(?:/|$)',
-    message: 'src/engine/ must never import from server/.',
-  },
-  {
     group: ['pixi.js', 'pixi.js/**'],
     message: 'src/engine/ must remain renderer-agnostic and never import pixi.js.',
   },
@@ -104,12 +131,9 @@ const ENGINE_RESTRICTED_IMPORT_PATTERNS = [
 
 const PURE_SIM_RUNTIME_RESTRICTED_PATTERNS = [
   {
-    regex: '(?:^|/)runtime(?:/|$)',
-    message: 'Pure sim modules must never import runtime/Worker plumbing from src/engine/runtime/.',
-  },
-  {
-    regex: '(?:^|/)net(?:/|$)',
-    message: 'Pure sim modules must never import networking modules from src/game/net/.',
+    regex: '(?:^|/)(?:runtime|net|protocol)(?:/|$)',
+    message:
+      'Pure sim and spatial modules must never import runtime, protocol, or net modules.',
   },
   {
     regex: '(?:^|/)worker(?:\\.[^/]+)?$',
@@ -166,7 +190,7 @@ export default tseslint.config(
       'no-restricted-imports': [
         'error',
         {
-          patterns: [CLIENT_SERVER_RESTRICTED_PATTERN],
+          patterns: [...CLIENT_SERVER_RESTRICTED_PATTERNS],
         },
       ],
     },
@@ -184,7 +208,27 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/engine/sim/**/*.ts', 'src/engine/spatial/**/*.ts'],
+    files: ['src/engine/sim/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
+            ...PURE_SIM_RUNTIME_RESTRICTED_PATTERNS,
+            {
+              regex: '(?:^|/)spatial(?:/|$)',
+              message:
+                'Core src/engine/sim/ must stay map-free and never import optional src/engine/spatial/.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/engine/spatial/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -199,6 +243,76 @@ export default tseslint.config(
     },
   },
   {
+    files: ['src/engine/protocol/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
+            {
+              regex: '(?:^|/)(?:net|runtime|spatial)(?:/|$)',
+              message:
+                'Headless src/engine/protocol/ may only import from src/engine/sim/ and sibling protocol modules.',
+            },
+          ],
+        },
+      ],
+      'no-restricted-globals': [
+        'error',
+        ...HEADLESS_FORBIDDEN_BROWSER_GLOBALS.map((name) => ({
+          name,
+          message: `Headless src/engine/protocol/ modules must never reference browser/network global ${name}.`,
+        })),
+      ],
+      'no-restricted-properties': ['error', ...HEADLESS_FORBIDDEN_GLOBAL_PROPS],
+    },
+  },
+  {
+    files: ['src/engine/net/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
+            {
+              regex: '(?:^|/)(?:runtime|spatial)(?:/|$)',
+              message:
+                'src/engine/net/ may only import from src/engine/{sim,protocol}/ and sibling net modules.',
+            },
+            {
+              regex: '(?:^|/)archiveEntry(?:\\.[^/]+)?$',
+              message:
+                'Browser net modules must never import archived headless sim entrypoints.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['src/engine/runtime/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
+            {
+              regex: '(?:^|/)(?:net|protocol|spatial)(?:/|$)',
+              message:
+                'src/engine/runtime/ may only import from src/engine/sim/ and sibling runtime modules.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ['src/game/sim/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
@@ -206,6 +320,7 @@ export default tseslint.config(
         'error',
         {
           patterns: [
+            ...CLIENT_SERVER_RESTRICTED_PATTERNS,
             {
               group: ['pixi.js', 'pixi.js/**'],
               message:
@@ -236,7 +351,7 @@ export default tseslint.config(
         'error',
         {
           patterns: [
-            CLIENT_SERVER_RESTRICTED_PATTERN,
+            ...CLIENT_SERVER_RESTRICTED_PATTERNS,
             {
               regex: '(?:^|/)archiveEntry(?:\\.[^/]+)?$',
               message:
@@ -257,7 +372,7 @@ export default tseslint.config(
     rules: {
       'no-restricted-globals': [
         'error',
-        ...SIM_FORBIDDEN_BROWSER_GLOBALS.map((name) => ({
+        ...HEADLESS_FORBIDDEN_BROWSER_GLOBALS.map((name) => ({
           name,
           message: `Deterministic sim modules must remain pure and headless (never reference browser global ${name}).`,
         })),
@@ -265,7 +380,7 @@ export default tseslint.config(
       'no-restricted-properties': [
         'error',
         ...SIM_FORBIDDEN_MATH_PROPS,
-        ...SIM_FORBIDDEN_GLOBAL_PROPS,
+        ...HEADLESS_FORBIDDEN_GLOBAL_PROPS,
         {
           object: 'Date',
           property: 'now',
@@ -279,12 +394,14 @@ export default tseslint.config(
         {
           object: 'JSON',
           property: 'stringify',
-          message: 'Deterministic sim state must use binary serialization, never JSON.stringify().',
+          message:
+            'Deterministic sim state must use binary serialization, never JSON.stringify().',
         },
         {
           object: 'JSON',
           property: 'parse',
-          message: 'Deterministic sim state must use binary deserialization, never JSON.parse().',
+          message:
+            'Deterministic sim state must use binary deserialization, never JSON.parse().',
         },
       ],
       'no-restricted-syntax': [
@@ -320,6 +437,18 @@ export default tseslint.config(
         'error',
         {
           patterns: [...SERVER_PROD_RESTRICTED_PATTERNS],
+        },
+      ],
+    },
+  },
+  {
+    files: ['server/engine/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [...SERVER_ENGINE_RESTRICTED_PATTERNS],
         },
       ],
     },
