@@ -7,7 +7,7 @@ Engine-first TypeScript workspace monorepo housing **[`@terribleturtles/ironstep
 ```text
 .github/
 └── workflows/
-    └── ci-deploy.yml # Secret-free PR/push verify + 11/11 Chrome CDP gate & serialized main production deploy
+    └── ci-deploy.yml # Secret-free parallel PR/push verify + 9/9 Chrome CDP gate & serialized main production deploy
 packages/
 └── engine/           # @terribleturtles/ironstep (MIT, "files": ["dist"], zero root barrel)
     └── src/
@@ -15,12 +15,13 @@ packages/
         │               # generational u32 entityHandle, 1 B InputDeltaTracker, floor-pinned Timeline & ReplayCodec
         ├── spatial/    # Optional deterministic octile FlowField & 0-GC SpatialGrid (/sim only)
         ├── protocol/   # Headless binary WS & Catchup v3 framing (u16 configByteLength, custom opcodes)
-        ├── runtime/    # Web Worker host/runtime & 3-buffer Transferable render bridge (/sim only)
+        ├── runtime/    # Web Worker host/runtime, 3-buffer Transferable render bridge, frameKind/onLiveTick guard,
+        │               # headless virtual stick, touch gesture/capture, viewport lifecycle & haptics (/sim only)
         ├── net/        # Browser LockstepClient, browserSocket, TabTokenLease, TickJitterBuffer
         └── cloudflare/ # Hibernating SQLite LockstepRoomDO (GameLockstepAdapter), QuotaDO (0 setAlarm())
                         # & reusable /api/rooms/* edge router + security guards (roomEdgeRouter, 0 ambient Env)
 scripts/
-├── browser/              # Shared zero-dep Chrome CDP & PNG pixel-sampling harness (parameterized per app)
+├── browser/              # Shared zero-dep Chrome CDP, ~150 ms jitter emulation & PNG pixel-sampling harness
 └── verify-live-smoke.mjs # Post-deploy HTTPS security, CSP, CSRF, R2 sim archive & 0-.js.map smoke verifier
 apps/
 ├── pylonfall/        # 20 Hz Co-op Swarm Defense game consuming @terribleturtles/ironstep/* by package name
@@ -33,7 +34,7 @@ apps/
     ├── cloudflare.config.ts     # cf 1.0 Worker + isolated SQLite RoomDO & QuotaDO (40k/day, rate limits '2001'/'2002')
     ├── vite.config.ts           # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
     ├── vitest.workers.config.ts # Isolated workerd Vitest project (workers:nullswarm) wired into root vitest.config.ts
-    ├── scripts/                 # Real-Chrome CDP verification wrapper (DPR 1.0/1.5/2.0, 2P co-op, audio, mobile touch)
+    ├── scripts/                 # Real-Chrome CDP verification wrapper (DPR 1.0/2.0, 2P co-op stage sync & ~150 ms jitter, audio, portrait + landscape touch)
     ├── server/                  # Null Swarm Worker router (roomEdgeRouter), RoomDO adapter (30 Hz), & QuotaDO
     └── src/                     # Pure 30 Hz NullSwarmSim, PixiJS v8 neon atlas/juice, 14-voice Web Audio synth & touch HUD
 ```
@@ -60,7 +61,7 @@ npm run build:sim:freeze:r2            # write-once R2 sim archive freeze (requi
 npm run build:sim:check-r2             # read-only SHA-256 verification against live Cloudflare R2
 npm run build:cf                       # Pylon Fall cf 1.0 Worker + Static Assets + sim archive (Null Swarm: npm run build:cf -w apps/nullswarm)
 npm run deploy:dry-run                 # zero-mutation Pylon Fall deploy preview (Null Swarm: npm run deploy:dry-run -w apps/nullswarm)
-npm run test:browser                   # real-Chrome CDP WebGPU pixel-truth checks across BOTH Pylon Fall (6 scenarios) & Null Swarm (5 scenarios)
+npm run test:browser                   # real-Chrome CDP WebGPU pixel-truth checks across BOTH Pylon Fall (5 scenarios) & Null Swarm (4 scenarios)
 npm run verify:live                    # post-deploy HTTPS headers, CSP, CSRF, R2 sim archive & 0-.js.map smoke gate
 ```
 
@@ -68,7 +69,7 @@ npm run verify:live                    # post-deploy HTTPS headers, CSP, CSRF, R
 
 GitHub Actions (`https://github.com/TerribleTurtle/ironstep`, `permissions: { contents: read }`, Node `22` on `ubuntu-latest`) separates untrusted PR verification from serialized production cutovers:
 
-- **`verify` (`pull_request`, `push` to `main`, `workflow_dispatch`; `0` secrets):** runs `npm ci`, `npm run verify`, `npm pack --dry-run -w packages/engine`, `npm run test:browser` (`11/11` headless-Chrome scenarios using Linux CI SwiftShader WebGL2 & `--mute-audio` flags), `npm run build:sim:freeze:dry-run`, and per-app `npx cf build` + fail-closed `0`-`*.map` static-asset check + `npx cf deploy --prebuilt --dry-run` (`0` `.cloudflare/output` artifact uploads so `'hidden'` server Worker sourcemaps never leak).
+- **`verify` (`pull_request`, `push` to `main`, `workflow_dispatch`; `0` secrets):** runs 3 parallel secret-free jobs (`verify-unit` for `npm run verify`, `npm pack --dry-run -w packages/engine`, `npm run build:sim:freeze:dry-run`, and per-app `npx cf build` + fail-closed `0`-`*.map` check + `npx cf deploy --prebuilt --dry-run`; `verify-browser-pylonfall` for Pylon Fall's `5` Chrome CDP scenarios; and `verify-browser-nullswarm` for Null Swarm's `4` Chrome CDP scenarios using Linux CI SwiftShader WebGL2 & `--mute-audio` flags), rolled up by the lightweight `verify` aggregator (`"Verify, Browser CDP & Dry-Run Deploy"`, `0` `.cloudflare/output` artifact uploads so `'hidden'` server Worker sourcemaps never leak).
 - **`deploy` (`push` to `main` only, `production` Environment, `concurrency: cloudflare-production`):** freezes immutable `sim/v0.4.0.js` into `pylonfall-sim-archive` R2 (`build:sim:freeze:r2` + `build:sim:check-r2`) **before** deploying `apps/pylonfall` (**https://pylonfall.terribleturtles.dev**) and `apps/nullswarm` (**https://nullswarm.terribleturtles.dev**), followed by `npm run verify:live`. `main` branch protection requires `"Verify, Browser CDP & Dry-Run Deploy"` (`strict: true`).
 
 ## Six-Subpath Engine Boundaries
@@ -79,8 +80,8 @@ GitHub Actions (`https://github.com/TerribleTurtle/ironstep`, `permissions: { co
 
 ## Showcase Games & Roadmap
 
-- **[Pylon Fall](apps/pylonfall/README.md)** (`apps/pylonfall` · live at **https://pylonfall.terribleturtles.dev**): `20 Hz` `1–8` player co-op swarm-defense game with sculpted `80×80`–`192×192` canyon flow fields, BFS Relay Pylon power networks, shared paused blueprints, compact `SWMR` binary replays, and immutable R2 headless sim archives (`40,000`/day `QuotaDO` cap).
-- **[Null Swarm](apps/nullswarm/README.md)** (`apps/nullswarm` · live at **https://nullswarm.terribleturtles.dev**): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta lockstep streams, `6` cyber weapons (with generational `(slot, gen)` `u32` handles), `4` enemy archetypes + *Kernel Warden* boss, Q10 magnet shards, isolated `deriveSeed` drafts (`1P` instant pause / `2–4P` non-blocking `1`/`2`/`3` strip), Snapshot v2 (`NSS2`), `Int32`-clamped endless scaling, isolated `RoomDO`/`QuotaDO` (`40,000`/day cap), cheat-proof **Smart System Rollback** (`< 96 KB` `SystemRestoreRing` with scanline/EMP FX and `1.5 s` Reboot Shield keeping XP/upgrades), procedural PixiJS v8 neon sprite atlas & trauma-squared shake, `14`-voice zero-asset Web Audio synth, responsive `844×390 @3x` mobile touch HUD + `.nswm` cyber scorecard verifier, and real-Chrome WebGPU CDP verification.
+- **[Pylon Fall](apps/pylonfall/README.md)** (`apps/pylonfall` · live at **https://pylonfall.terribleturtles.dev**): `20 Hz` `1–8` player co-op swarm-defense game with sculpted `80×80`–`192×192` canyon flow fields, BFS Relay Pylon power networks, shared paused blueprints, compact `SWMR` binary replays, immutable R2 headless sim archives (`40,000`/day `QuotaDO` cap), one-click Copy Run Summary, beginner balance sweeps, and `~150 ms` jitter co-op browser checks.
+- **[Null Swarm](apps/nullswarm/README.md)** (`apps/nullswarm` · live at **https://nullswarm.terribleturtles.dev**): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta lockstep streams, host-selected co-op stage layouts, `6` cyber weapons (with generational `(slot, gen)` `u32` handles), `4` enemy archetypes + *Kernel Warden* boss, Q10 magnet shards, isolated `deriveSeed` drafts (`1P` instant pause / `2–4P` non-blocking `1`/`2`/`3` strip), Snapshot v2 (`NSS2`), `Int32`-clamped endless scaling, isolated `RoomDO`/`QuotaDO` (`40,000`/day cap), cheat-proof **Smart System Rollback** (`< 96 KB` `SystemRestoreRing` with scanline/EMP FX and `1.5 s` Reboot Shield keeping XP/upgrades), procedural PixiJS v8 neon sprite atlas & trauma-squared shake, `14`-voice zero-asset Web Audio synth, first-class portrait and landscape mobile touch play (floating leash-follow stick), one-click Copy Run Summary + `.nswm` cyber scorecard verifier, beginner balance sweeps, and real-Chrome WebGPU CDP verification (including `~150 ms` jitter co-op).
 - **Post-Showcase Engine Tracks:** Opt-in speculative rollback & local forced-rollback sync-test driver, optional WebRTC P2P DataChannel transport, self-hosted Node/Bun (`/node`) WebSocket + SQLite room adapter, public starter kit + determinism ESLint preset, and companion `no_std`/`wasm32` Rust simulation core.
 
 ## Documentation
