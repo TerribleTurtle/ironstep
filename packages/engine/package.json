@@ -1,0 +1,64 @@
+{
+  "name": "@terribleturtles/ironstep",
+  "version": "0.1.0",
+  "description": "Deterministic fixed-point lockstep simulation, binary protocol, Web Worker render bridge, and Cloudflare Durable Object multiplayer engine.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    "./sim": {
+      "@terribleturtles/source": "./src/sim/index.ts",
+      "types": "./dist/sim/index.d.ts",
+      "default": "./dist/sim/index.js"
+    },
+    "./spatial": {
+      "@terribleturtles/source": "./src/spatial/index.ts",
+      "types": "./dist/spatial/index.d.ts",
+      "default": "./dist/spatial/index.js"
+    },
+    "./protocol": {
+      "@terribleturtles/source": "./src/protocol/index.ts",
+      "types": "./dist/protocol/index.d.ts",
+      "default": "./dist/protocol/index.js"
+    },
+    "./runtime": {
+      "@terribleturtles/source": "./src/runtime/index.ts",
+      "types": "./dist/runtime/index.d.ts",
+      "default": "./dist/runtime/index.js"
+    },
+    "./net": {
+      "@terribleturtles/source": "./src/net/index.ts",
+      "types": "./dist/net/index.d.ts",
+      "default": "./dist/net/index.js"
+    },
+    "./cloudflare": {
+      "@terribleturtles/source": "./src/cloudflare/index.ts",
+      "types": "./dist/cloudflare/index.d.ts",
+      "default": "./dist/cloudflare/index.js"
+    }
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "build:cloudflare": "tsc -p tsconfig.cloudflare.json",
+    "build:client": "tsc -p tsconfig.client.json",
+    "build": "npm run clean && npm run build:cloudflare && npm run build:client",
+    "typecheck": "tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.cloudflare.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run build"
+  },
+  "peerDependencies": {
+    "@cloudflare/workers-types": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@cloudflare/workers-types": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261216.1",
+    "typescript": "^6.0.3"
+  }
+}

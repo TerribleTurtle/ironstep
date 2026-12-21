@@ -2,6 +2,8 @@ import js from '@eslint/js';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
+const ENGINE_PKG = '@terribleturtles/ironstep';
+
 const SIM_FORBIDDEN_MATH_PROPS = [
   'random',
   'sin',
@@ -21,7 +23,7 @@ const SIM_FORBIDDEN_MATH_PROPS = [
   object: 'Math',
   property,
   message:
-    'Deterministic sim modules must use src/engine/sim/fixed.ts or seeded PRNG instead of floating-point Math helpers.',
+    'Deterministic sim modules must use @terribleturtles/ironstep/sim fixed-point or seeded PRNG helpers instead of floating-point Math.',
 }));
 
 const HEADLESS_FORBIDDEN_BROWSER_GLOBALS = [
@@ -43,18 +45,46 @@ const HEADLESS_FORBIDDEN_GLOBAL_PROPS = ['globalThis', 'self'].flatMap((object) 
   })),
 );
 
+const NO_ROOT_ENGINE_BARREL_PATTERN = {
+  regex: `^${ENGINE_PKG}$`,
+  message: `${ENGINE_PKG} has no root barrel; import an explicit subpath (/sim, /spatial, /protocol, /runtime, /net, or /cloudflare).`,
+};
+
+const NO_RELATIVE_ENGINE_ESCAPE_PATTERN = {
+  regex: '(?:^|/)packages/engine(?:/|$)',
+  message: `Workspace apps must import ${ENGINE_PKG}/<subpath> by package name (never via relative paths into packages/engine/).`,
+};
+
 const CLIENT_SERVER_RESTRICTED_PATTERNS = [
+  NO_ROOT_ENGINE_BARREL_PATTERN,
   {
     regex: '(?:^|/)server(?:/|$)',
     message: 'Client src/ modules must never import from server/.',
   },
   {
-    group: ['cloudflare:workers', 'cloudflare:*'],
-    message: 'Client src/ modules must never import cloudflare:* runtime modules.',
+    group: [
+      'cloudflare:workers',
+      'cloudflare:*',
+      `${ENGINE_PKG}/cloudflare`,
+      `${ENGINE_PKG}/cloudflare/**`,
+    ],
+    message:
+      'Client and non-Cloudflare engine modules must never import cloudflare:* or /cloudflare Durable Object modules.',
+  },
+  {
+    regex: '(?:^|/)cloudflare(?:/|$)',
+    message:
+      'Client and non-Cloudflare engine modules must never import /cloudflare Durable Object modules.',
   },
 ];
 
+const APP_CLIENT_RESTRICTED_PATTERNS = [
+  ...CLIENT_SERVER_RESTRICTED_PATTERNS,
+  NO_RELATIVE_ENGINE_ESCAPE_PATTERN,
+];
+
 const SERVER_HEADLESS_RESTRICTED_PATTERNS = [
+  NO_ROOT_ENGINE_BARREL_PATTERN,
   {
     group: ['pixi.js', 'pixi.js/**'],
     message:
@@ -70,14 +100,24 @@ const SERVER_HEADLESS_RESTRICTED_PATTERNS = [
 const SERVER_PROD_RESTRICTED_PATTERNS = [
   ...SERVER_HEADLESS_RESTRICTED_PATTERNS,
   {
+    group: [
+      `${ENGINE_PKG}/runtime`,
+      `${ENGINE_PKG}/runtime/**`,
+      `${ENGINE_PKG}/net`,
+      `${ENGINE_PKG}/net/**`,
+    ],
+    message:
+      'Production server modules must never import browser Worker /runtime or browser-only /net subpaths.',
+  },
+  {
     regex: '(?:^|/)engine/runtime(?:/|$)',
     message:
-      'Production server modules must never import browser Worker runtime modules from src/engine/runtime/.',
+      'Production server modules must never import browser Worker runtime modules.',
   },
   {
     regex: '(?:^|/)engine/net(?:/|$)',
     message:
-      'Production server modules must never import browser-only networking modules from src/engine/net/.',
+      'Production server modules must never import browser-only networking modules.',
   },
   {
     regex: '(?:^|/)game/worker(?:\\.[^/]+)?$',
@@ -92,48 +132,59 @@ const SERVER_PROD_RESTRICTED_PATTERNS = [
   },
 ];
 
+const APP_SERVER_PROD_RESTRICTED_PATTERNS = [
+  ...SERVER_PROD_RESTRICTED_PATTERNS,
+  NO_RELATIVE_ENGINE_ESCAPE_PATTERN,
+];
+
 const SERVER_ENGINE_RESTRICTED_PATTERNS = [
   ...SERVER_PROD_RESTRICTED_PATTERNS,
   {
-    regex: '(?:^|/)game(?:/|$)',
-    message: 'server/engine/ must remain genre-agnostic and never import from src/game/.',
-  },
-  {
-    regex: '(?:^|/)engine/spatial(?:/|$)',
-    message: 'server/engine/ must remain map-free and never import from src/engine/spatial/.',
-  },
-  {
-    regex: '^\\.\\./(?!\\.\\./src/engine/(?:sim|protocol)(?:/|$))',
+    regex: '(?:^|/)(?:apps|game)(?:/|$)',
     message:
-      'server/engine/ may only import cloudflare:workers, sibling ./ modules, and src/engine/{sim,protocol}/ (never app-level server/*.ts).',
+      'packages/engine/src/cloudflare/ must remain genre-agnostic and never import from apps/ or game/.',
+  },
+  {
+    regex: '(?:^|/)(?:spatial|runtime|net)(?:/|$)',
+    message:
+      'packages/engine/src/cloudflare/ must remain map-free and headless (only cloudflare:workers, ./ siblings, and ../sim or ../protocol).',
+  },
+  {
+    regex: '^\\.\\./(?!(?:sim|protocol)(?:/|$))',
+    message:
+      'packages/engine/src/cloudflare/ may only import cloudflare:workers, sibling ./ modules, and ../sim/ or ../protocol/.',
   },
 ];
 
 const ENGINE_RESTRICTED_IMPORT_PATTERNS = [
   ...CLIENT_SERVER_RESTRICTED_PATTERNS,
   {
+    regex: '(?:^|/)apps(?:/|$)',
+    message: 'packages/engine/ must never import from apps/.',
+  },
+  {
     regex: '(?:^|/)game(?:/|$)',
-    message: 'src/engine/ must never import from src/game/.',
+    message: 'packages/engine/ must never import from game/.',
   },
   {
     regex: '(?:^|/)ui(?:/|$)',
-    message: 'src/engine/ must never import from src/ui/.',
+    message: 'packages/engine/ must never import from ui/.',
   },
   {
     regex: '(?:^|/)main(?:\\.[^/]+)?$',
-    message: 'src/engine/ must never import src/main.ts.',
+    message: 'packages/engine/ must never import main.ts.',
   },
   {
     group: ['pixi.js', 'pixi.js/**'],
-    message: 'src/engine/ must remain renderer-agnostic and never import pixi.js.',
+    message: 'packages/engine/ must remain renderer-agnostic and never import pixi.js.',
   },
 ];
 
 const PURE_SIM_RUNTIME_RESTRICTED_PATTERNS = [
   {
-    regex: '(?:^|/)(?:runtime|net|protocol)(?:/|$)',
+    regex: '(?:^|/)(?:runtime|net|protocol|cloudflare)(?:/|$)',
     message:
-      'Pure sim and spatial modules must never import runtime, protocol, or net modules.',
+      'Pure sim and spatial modules must never import runtime, protocol, net, or cloudflare modules.',
   },
   {
     regex: '(?:^|/)worker(?:\\.[^/]+)?$',
@@ -144,19 +195,17 @@ const PURE_SIM_RUNTIME_RESTRICTED_PATTERNS = [
 export default tseslint.config(
   {
     ignores: [
-      'dist/**',
-      'node_modules/**',
-      'coverage/**',
-      '.cloudflare/**',
-      '.cf/**',
-      '.wrangler/**',
-      '.agents/**',
+      '**/dist/**',
+      '**/node_modules/**',
+      '**/coverage/**',
+      '**/.*/**',
     ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ['scripts/**/*.mjs'],
+    name: 'boundary/workspace-scripts',
+    files: ['apps/*/scripts/**/*.mjs'],
     languageOptions: {
       globals: {
         ...globals.node,
@@ -164,6 +213,7 @@ export default tseslint.config(
     },
   },
   {
+    name: 'boundary/typescript-strict',
     files: ['**/*.ts'],
     languageOptions: {
       globals: {
@@ -184,19 +234,27 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/**/*.ts'],
+    name: 'boundary/apps-client-src',
+    files: ['apps/*/src/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
         {
-          patterns: [...CLIENT_SERVER_RESTRICTED_PATTERNS],
+          patterns: [...APP_CLIENT_RESTRICTED_PATTERNS],
         },
       ],
     },
   },
   {
-    files: ['src/engine/**/*.ts'],
+    name: 'boundary/engine-non-cloudflare',
+    files: [
+      'packages/engine/src/sim/**/*.ts',
+      'packages/engine/src/spatial/**/*.ts',
+      'packages/engine/src/protocol/**/*.ts',
+      'packages/engine/src/net/**/*.ts',
+      'packages/engine/src/runtime/**/*.ts',
+    ],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -208,7 +266,8 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/engine/sim/**/*.ts'],
+    name: 'boundary/engine-sim',
+    files: ['packages/engine/src/sim/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -220,7 +279,7 @@ export default tseslint.config(
             {
               regex: '(?:^|/)spatial(?:/|$)',
               message:
-                'Core src/engine/sim/ must stay map-free and never import optional src/engine/spatial/.',
+                'Core packages/engine/src/sim/ must stay map-free and never import optional /spatial.',
             },
           ],
         },
@@ -228,7 +287,8 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/engine/spatial/**/*.ts'],
+    name: 'boundary/engine-spatial',
+    files: ['packages/engine/src/spatial/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -243,7 +303,8 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/engine/protocol/**/*.ts'],
+    name: 'boundary/engine-protocol',
+    files: ['packages/engine/src/protocol/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -252,9 +313,9 @@ export default tseslint.config(
           patterns: [
             ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
             {
-              regex: '(?:^|/)(?:net|runtime|spatial)(?:/|$)',
+              regex: '(?:^|/)(?:net|runtime|spatial|cloudflare)(?:/|$)',
               message:
-                'Headless src/engine/protocol/ may only import from src/engine/sim/ and sibling protocol modules.',
+                'Headless packages/engine/src/protocol/ may only import from ../sim/ and sibling protocol modules.',
             },
           ],
         },
@@ -263,14 +324,15 @@ export default tseslint.config(
         'error',
         ...HEADLESS_FORBIDDEN_BROWSER_GLOBALS.map((name) => ({
           name,
-          message: `Headless src/engine/protocol/ modules must never reference browser/network global ${name}.`,
+          message: `Headless packages/engine/src/protocol/ modules must never reference browser/network global ${name}.`,
         })),
       ],
       'no-restricted-properties': ['error', ...HEADLESS_FORBIDDEN_GLOBAL_PROPS],
     },
   },
   {
-    files: ['src/engine/net/**/*.ts'],
+    name: 'boundary/engine-net',
+    files: ['packages/engine/src/net/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -279,9 +341,9 @@ export default tseslint.config(
           patterns: [
             ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
             {
-              regex: '(?:^|/)(?:runtime|spatial)(?:/|$)',
+              regex: '(?:^|/)(?:runtime|spatial|cloudflare)(?:/|$)',
               message:
-                'src/engine/net/ may only import from src/engine/{sim,protocol}/ and sibling net modules.',
+                'packages/engine/src/net/ may only import from ../sim/, ../protocol/, and sibling net modules.',
             },
             {
               regex: '(?:^|/)archiveEntry(?:\\.[^/]+)?$',
@@ -294,7 +356,8 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/engine/runtime/**/*.ts'],
+    name: 'boundary/engine-runtime',
+    files: ['packages/engine/src/runtime/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
@@ -303,9 +366,9 @@ export default tseslint.config(
           patterns: [
             ...ENGINE_RESTRICTED_IMPORT_PATTERNS,
             {
-              regex: '(?:^|/)(?:net|protocol|spatial)(?:/|$)',
+              regex: '(?:^|/)(?:net|protocol|spatial|cloudflare)(?:/|$)',
               message:
-                'src/engine/runtime/ may only import from src/engine/sim/ and sibling runtime modules.',
+                'packages/engine/src/runtime/ may only import from ../sim/ and sibling runtime modules.',
             },
           ],
         },
@@ -313,23 +376,24 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/game/sim/**/*.ts'],
+    name: 'boundary/apps-game-sim',
+    files: ['apps/*/src/game/sim/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
         {
           patterns: [
-            ...CLIENT_SERVER_RESTRICTED_PATTERNS,
+            ...APP_CLIENT_RESTRICTED_PATTERNS,
             {
               group: ['pixi.js', 'pixi.js/**'],
               message:
-                'src/game/sim/ must stay headless and pure (never import pixi.js, render, audio, ui, main, or server modules).',
+                'apps/*/src/game/sim/ must stay headless and pure (never import pixi.js, render, audio, ui, main, or server modules).',
             },
             {
               regex: '(?:^|/)(?:render|audio|ui|server)(?:/|$)|(?:^|/)main(?:\\.[^/]+)?$',
               message:
-                'src/game/sim/ must stay headless and pure (never import pixi.js, render, audio, ui, main, or server modules).',
+                'apps/*/src/game/sim/ must stay headless and pure (never import pixi.js, render, audio, ui, main, or server modules).',
             },
             ...PURE_SIM_RUNTIME_RESTRICTED_PATTERNS,
           ],
@@ -338,12 +402,13 @@ export default tseslint.config(
     },
   },
   {
+    name: 'boundary/apps-client-no-archive',
     files: [
-      'src/main.ts',
-      'src/ui/**/*.ts',
-      'src/game/render/**/*.ts',
-      'src/game/audio/**/*.ts',
-      'src/game/net/**/*.ts',
+      'apps/*/src/main.ts',
+      'apps/*/src/ui/**/*.ts',
+      'apps/*/src/game/render/**/*.ts',
+      'apps/*/src/game/audio/**/*.ts',
+      'apps/*/src/game/net/**/*.ts',
     ],
     ignores: ['**/*.test.ts'],
     rules: {
@@ -351,7 +416,7 @@ export default tseslint.config(
         'error',
         {
           patterns: [
-            ...CLIENT_SERVER_RESTRICTED_PATTERNS,
+            ...APP_CLIENT_RESTRICTED_PATTERNS,
             {
               regex: '(?:^|/)archiveEntry(?:\\.[^/]+)?$',
               message:
@@ -363,10 +428,11 @@ export default tseslint.config(
     },
   },
   {
+    name: 'boundary/pure-sim-determinism',
     files: [
-      'src/engine/sim/**/*.ts',
-      'src/engine/spatial/**/*.ts',
-      'src/game/sim/**/*.ts',
+      'packages/engine/src/sim/**/*.ts',
+      'packages/engine/src/spatial/**/*.ts',
+      'apps/*/src/game/sim/**/*.ts',
     ],
     ignores: ['**/*.test.ts'],
     rules: {
@@ -414,7 +480,12 @@ export default tseslint.config(
     },
   },
   {
-    files: ['server/**/*.ts', 'cloudflare.config.ts'],
+    name: 'boundary/server-headless',
+    files: [
+      'packages/engine/src/cloudflare/**/*.ts',
+      'apps/*/server/**/*.ts',
+      'apps/*/cloudflare.config.ts',
+    ],
     languageOptions: {
       globals: {
         ...globals.serviceworker,
@@ -430,19 +501,21 @@ export default tseslint.config(
     },
   },
   {
-    files: ['server/**/*.ts', 'cloudflare.config.ts'],
+    name: 'boundary/apps-server-prod',
+    files: ['apps/*/server/**/*.ts', 'apps/*/cloudflare.config.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
         {
-          patterns: [...SERVER_PROD_RESTRICTED_PATTERNS],
+          patterns: [...APP_SERVER_PROD_RESTRICTED_PATTERNS],
         },
       ],
     },
   },
   {
-    files: ['server/engine/**/*.ts'],
+    name: 'boundary/engine-cloudflare',
+    files: ['packages/engine/src/cloudflare/**/*.ts'],
     ignores: ['**/*.test.ts'],
     rules: {
       'no-restricted-imports': [

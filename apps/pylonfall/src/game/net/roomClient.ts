@@ -1,0 +1,398 @@
+import { LockstepClient } from '@terribleturtles/ironstep/net';
+import type {
+  ClientDiagnosticBugBundle as EngineClientDiagnosticBugBundle,
+  ExportedLockstepReplay,
+  LockstepClientAdapter,
+  LockstepClientState,
+  LockstepSimExportView,
+  LockstepSimHost,
+  LockstepSimTelemetryView,
+  RoomConnectionPhase,
+} from '@terribleturtles/ironstep/net';
+import type { StateDigest } from '@terribleturtles/ironstep/sim';
+import { SWMR_REPLAY_CODEC } from '../sim/codec.ts';
+import {
+  MATCH_STATUS_ACTIVE,
+  PRESET_STANDARD,
+  SIM_TICK_HZ,
+  SIM_VERSION,
+  createPlaceBuildingCmd,
+  createRemoveBuildingCmd,
+  getPresetConfig,
+} from '../sim/config.ts';
+import type {
+  MatchStatus,
+  PlaceableBuildingId,
+  SwarmCommand,
+  SwarmSimConfig,
+} from '../sim/config.ts';
+import { exportSwmrReplayFromState } from '../sim/replay.ts';
+import type {
+  OpenRoomSocketFn,
+  RoomFetchFn,
+  RoomSocketConnection,
+  RoomSocketHandlers,
+} from './browserSocket.ts';
+import type {
+  BlueprintToolMode,
+  PendingBlueprint,
+  PlacementFlashEvent,
+  TeammateCursorState,
+} from './overlayTypes.ts';
+import {
+  PYLON_PROTOCOL_CODEC,
+  encodeClientContinueSandboxFrame,
+  encodeClientCursorFrame,
+  encodeClientHostResetFrame,
+} from './protocol.ts';
+import type {
+  ClientHostResetPayload,
+  JoinRoomRequest,
+  PeerCursorTool,
+  PylonCustomServerWsFrame,
+  RewindProposalReason,
+  SwarmDigestSlotLabel,
+} from './protocol.ts';
+import { RoomOverlays } from './roomOverlays.ts';
+import {
+  TAB_SESSION_CHANNEL_NAME,
+  TAB_SESSION_MESSAGE_PREFIX,
+} from './tabTokenLease.ts';
+import type {
+  CreateTabChannelFn,
+  TabBroadcastChannel,
+} from './tabTokenLease.ts';
+
+export type {
+  BlueprintToolMode,
+  PendingBlueprint,
+  PlacementFlashEvent,
+  TeammateCursorState,
+} from './overlayTypes.ts';
+export type {
+  OpenRoomSocketFn,
+  RoomFetchFn,
+  RoomSocketConnection,
+  RoomSocketHandlers,
+};
+export type {
+  CreateTabChannelFn,
+  TabBroadcastChannel,
+};
+export type { RoomConnectionPhase };
+
+export type RoomSimTelemetryView = LockstepSimTelemetryView;
+export type RoomSimExportView = LockstepSimExportView<SwarmCommand>;
+export type RoomSimHost = LockstepSimHost<SwarmSimConfig, SwarmCommand>;
+export type RoomClientState = LockstepClientState<
+  SwarmSimConfig,
+  SwarmDigestSlotLabel,
+  MatchStatus
+>;
+export type ClientDiagnosticBugBundle =
+  EngineClientDiagnosticBugBundle<SwarmDigestSlotLabel>;
+export type ExportedRoomSwmrReplay = ExportedLockstepReplay;
+
+export interface RoomClientOptions {
+  readonly baseOrigin?: string;
+  readonly fetchFn?: RoomFetchFn;
+  readonly openSocketFn?: OpenRoomSocketFn;
+  readonly jitterBufferTicks?: number;
+  readonly tickHz?: number;
+  readonly heartbeatIntervalTicks?: number;
+  readonly snapshotUploadIntervalTicks?: number;
+  readonly autoUploadSnapshots?: boolean;
+  readonly readStoredToken?: (roomId: string) => string | null;
+  readonly writeStoredToken?: (roomId: string, token: string) => void;
+  readonly createTabChannel?: CreateTabChannelFn;
+  readonly tabProbeTimeoutMs?: number;
+  readonly cursorThrottleMs?: number;
+  readonly onStateChange?: (state: RoomClientState) => void;
+  readonly onPendingBlueprintsChange?: (
+    blueprints: readonly PendingBlueprint[],
+  ) => void;
+  readonly onTeammateCursorsChange?: (
+    cursors: readonly TeammateCursorState[],
+  ) => void;
+  readonly onPlacementFlashes?: (
+    flashes: readonly PlacementFlashEvent[],
+  ) => void;
+  readonly onSessionConfig?: (seed: number, config: SwarmSimConfig) => void;
+  readonly onError?: (message: string) => void;
+}
+
+const PYLON_CLIENT_ADAPTER: LockstepClientAdapter<
+  SwarmSimConfig,
+  SwarmCommand,
+  SwarmDigestSlotLabel,
+  MatchStatus,
+  PylonCustomServerWsFrame
+> = {
+  protocol: PYLON_PROTOCOL_CODEC,
+  activeMatchStatus: MATCH_STATUS_ACTIVE,
+  clientName: 'RoomClient',
+  simVersion: SIM_VERSION,
+  defaultTickHz: SIM_TICK_HZ,
+  tabChannelName: TAB_SESSION_CHANNEL_NAME,
+  tabMessagePrefix: TAB_SESSION_MESSAGE_PREFIX,
+  replayCodec: SWMR_REPLAY_CODEC,
+  createDefaultConfig: () => getPresetConfig(PRESET_STANDARD),
+  exportReplayFromLocalState: (exported) => exportSwmrReplayFromState(exported),
+};
+
+/**
+ * Pylon Fall multiplayer room facade binding generic `LockstepClient` (`src/engine/net/`)
+ * to render-only `RoomOverlays` (pending blueprint ghosts, teammate tile cursors, and
+ * placement flashes) plus Pylon Fall's custom sandbox-continue, host-reset, and `.swmr` exports.
+ */
+export class RoomClient {
+  private readonly client: LockstepClient<
+    SwarmSimConfig,
+    SwarmCommand,
+    JoinRoomRequest,
+    SwarmDigestSlotLabel,
+    MatchStatus,
+    PylonCustomServerWsFrame
+  >;
+  private readonly overlays: RoomOverlays;
+
+  public constructor(host: RoomSimHost, options: RoomClientOptions = {}) {
+    this.overlays = new RoomOverlays({
+      cursorThrottleMs: options.cursorThrottleMs,
+      resolvePlayerName: (slot) => this.client.resolvePlayerName(slot),
+      dispatchCursorFrame: (payload) =>
+        this.client.sendCustomPlayerFrame(encodeClientCursorFrame(payload)),
+      onPendingBlueprintsChange: options.onPendingBlueprintsChange,
+      onTeammateCursorsChange: options.onTeammateCursorsChange,
+      onPlacementFlashes: options.onPlacementFlashes,
+    });
+
+    this.client = new LockstepClient<
+      SwarmSimConfig,
+      SwarmCommand,
+      JoinRoomRequest,
+      SwarmDigestSlotLabel,
+      MatchStatus,
+      PylonCustomServerWsFrame
+    >(host, PYLON_CLIENT_ADAPTER, {
+      baseOrigin: options.baseOrigin,
+      fetchFn: options.fetchFn,
+      openSocketFn: options.openSocketFn,
+      jitterBufferTicks: options.jitterBufferTicks,
+      tickHz: options.tickHz,
+      heartbeatIntervalTicks: options.heartbeatIntervalTicks,
+      snapshotUploadIntervalTicks: options.snapshotUploadIntervalTicks,
+      autoUploadSnapshots: options.autoUploadSnapshots,
+      readStoredToken: options.readStoredToken,
+      writeStoredToken: options.writeStoredToken,
+      createTabChannel: options.createTabChannel,
+      tabProbeTimeoutMs: options.tabProbeTimeoutMs,
+      onStateChange: options.onStateChange,
+      onSessionConfig: options.onSessionConfig,
+      onError: options.onError,
+      onDrainedTickCommands: (commands) => {
+        this.overlays.handleDrainedTickCommands(commands);
+      },
+      onSimFrameApplied: (appliedTick) => {
+        this.overlays.pruneExpiredBlueprints(appliedTick);
+      },
+      onAuthoritativePausedCommands: (commands, appliedTick) => {
+        this.overlays.applyAuthoritativePausedCommands(commands, appliedTick);
+      },
+      onPauseTransition: (paused, appliedTick) => {
+        if (!paused) {
+          this.overlays.promotePausedBlueprintsForLiveDrain(appliedTick);
+        }
+      },
+      onPlayerDirectoryUpdated: () => {
+        this.overlays.refreshDisplayNames();
+      },
+      onClearOverlays: (scope) => {
+        if (scope === 'blueprints_only') {
+          this.overlays.clearPendingBlueprints();
+        } else if (scope === 'hydration') {
+          this.overlays.clearPendingBlueprints();
+          this.overlays.clearTeammateCursors();
+        } else {
+          this.overlays.clearAll();
+        }
+      },
+      onCustomServerFrame: (frame, state) => {
+        if (frame.type === 'peerCursor') {
+          this.overlays.applyPeerCursor(
+            frame,
+            state.slot,
+            state.config.width,
+            state.config.height,
+          );
+        }
+      },
+    });
+  }
+
+  public isConnected(): boolean {
+    return this.client.isConnected();
+  }
+
+  public isActiveOrConnecting(): boolean {
+    return this.client.isActiveOrConnecting();
+  }
+
+  public getSessionToken(): string | null {
+    return this.client.getSessionToken();
+  }
+
+  public getPendingBlueprints(): readonly PendingBlueprint[] {
+    return this.overlays.getPendingBlueprints();
+  }
+
+  public getTeammateCursors(): readonly TeammateCursorState[] {
+    return this.overlays.getTeammateCursors();
+  }
+
+  public resolvePlayerName(slot: number): string {
+    return this.client.resolvePlayerName(slot);
+  }
+
+  public getState(): RoomClientState {
+    return this.client.getState();
+  }
+
+  public connect(
+    rawRoomId: string,
+    joinOptions: JoinRoomRequest = {},
+  ): Promise<RoomClientState> {
+    return this.client.connect(rawRoomId, joinOptions);
+  }
+
+  public disconnect(): void {
+    this.client.disconnect();
+  }
+
+  public dispose(): void {
+    this.client.dispose();
+  }
+
+  public notifySimFrame(
+    sessionId: number,
+    tick: number,
+    branchId: number,
+    hashes: StateDigest,
+    matchStatus: MatchStatus,
+  ): void {
+    this.client.notifySimFrame(sessionId, tick, branchId, hashes, matchStatus);
+  }
+
+  public notifySimError(message: string): boolean {
+    return this.client.notifySimError(message);
+  }
+
+  public sendTileAction(
+    tool: BlueprintToolMode,
+    tileX: number,
+    tileY: number,
+    buildingId: PlaceableBuildingId,
+  ): boolean {
+    if (!this.client.hasActivePlayerSocket()) {
+      return false;
+    }
+
+    const slot = this.client.getSlot();
+    const cmd =
+      tool === 'place'
+        ? createPlaceBuildingCmd(0, 0, slot, tileX, tileY, buildingId)
+        : createRemoveBuildingCmd(0, 0, slot, tileX, tileY);
+
+    this.overlays.recordLocalTileAction(
+      tool,
+      tileX,
+      tileY,
+      buildingId,
+      slot,
+      this.client.isPaused(),
+      this.client.getAppliedTick(),
+    );
+
+    return this.client.sendCommands([cmd]);
+  }
+
+  public sendCommands(commands: readonly SwarmCommand[]): boolean {
+    return this.client.sendCommands(commands);
+  }
+
+  public sendPause(paused: boolean): boolean {
+    return this.client.sendPause(paused);
+  }
+
+  public sendContinueSandbox(): boolean {
+    if (!this.client.hasActivePlayerSocket()) {
+      return false;
+    }
+    return this.client.sendCustomPlayerFrame(
+      encodeClientContinueSandboxFrame(this.client.getBranchId()),
+    );
+  }
+
+  public requestRewind(
+    targetTick: number,
+    pause?: boolean,
+    reason?: RewindProposalReason,
+  ): boolean {
+    return this.client.requestRewind(targetTick, pause, reason);
+  }
+
+  public approvePendingRewind(): boolean {
+    return this.client.approvePendingRewind();
+  }
+
+  public cancelOrDeclineRewind(): boolean {
+    return this.client.cancelOrDeclineRewind();
+  }
+
+  public dismissSafeSpot(safeSpotId: number): boolean {
+    return this.client.dismissSafeSpot(safeSpotId);
+  }
+
+  public sendHostReset(payload: ClientHostResetPayload): boolean {
+    if (!this.client.hasActiveHostSocket()) {
+      return false;
+    }
+    return this.client.sendCustomHostFrame(encodeClientHostResetFrame(payload));
+  }
+
+  /**
+   * Throttled (`~6 Hz`, tile-change only) ephemeral hover cursor relay.
+   * Gated on active player socket first so idle/disconnected clients send `0` packets.
+   */
+  public sendCursorHover(
+    tileX: number,
+    tileY: number,
+    tool: PeerCursorTool,
+    buildingId = 0,
+  ): boolean {
+    if (!this.client.hasActivePlayerSocket()) {
+      return false;
+    }
+    const cfg = this.client.getConfig();
+    return this.overlays.sendCursorHover(
+      tileX,
+      tileY,
+      tool,
+      buildingId,
+      cfg.width,
+      cfg.height,
+    );
+  }
+
+  public uploadSnapshotNow(): Promise<boolean> {
+    return this.client.uploadSnapshotNow();
+  }
+
+  public exportFullSwmrReplay(): Promise<ExportedRoomSwmrReplay> {
+    return this.client.exportFullReplay(SWMR_REPLAY_CODEC);
+  }
+
+  public exportDesyncBugBundle(): Promise<ClientDiagnosticBugBundle> {
+    return this.client.exportDesyncBugBundle();
+  }
+}

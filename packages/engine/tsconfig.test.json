@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.client.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": false,
+    "rootDir": "../..",
+    "customConditions": ["@terribleturtles/source"],
+    "types": ["vitest/globals", "node"]
+  },
+  "include": [
+    "src/sim/**/*.test.ts",
+    "src/spatial/**/*.test.ts",
+    "src/protocol/**/*.test.ts",
+    "src/runtime/**/*.test.ts",
+    "src/net/**/*.test.ts",
+    "src/boundary.test.ts",
+    "../../vitest.config.ts",
+    "../../vitest.unit.config.ts",
+    "../../vitest.workers.config.ts"
+  ],
+  "exclude": [
+    "src/cloudflare/**",
+    "dist"
+  ]
+}

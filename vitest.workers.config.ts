@@ -1,10 +1,26 @@
+import { resolve } from 'node:path';
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import { defineConfig } from 'vitest/config';
 
+export const WORKERS_TEST_INCLUDE_GLOBS = [
+  'packages/engine/src/cloudflare/**/*.test.ts',
+  'apps/pylonfall/server/**/*.test.ts',
+] as const;
+
 export default defineConfig({
+  resolve: {
+    conditions: [
+      '@terribleturtles/source',
+      'workerd',
+      'worker',
+      'module',
+      'browser',
+      'development|production',
+    ],
+  },
   plugins: [
     cloudflareTest({
-      config: true,
+      config: resolve(import.meta.dirname, 'apps/pylonfall/cloudflare.config.ts'),
       miniflare: {
         bindings: {
           ENABLE_LEADERBOARDS: true,
@@ -14,6 +30,7 @@ export default defineConfig({
   ],
   test: {
     name: 'workers',
-    include: ['server/**/*.test.ts'],
+    include: [...WORKERS_TEST_INCLUDE_GLOBS],
+    exclude: ['**/node_modules/**', '**/dist/**'],
   },
 });

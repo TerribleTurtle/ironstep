@@ -1,0 +1,25 @@
+# `@terribleturtles/ironstep`
+
+Genre-agnostic, renderer-agnostic deterministic lockstep simulation and multiplayer engine for TypeScript web games (`20–60 Hz`) and Cloudflare Workers + SQLite Durable Objects.
+
+## Subpath Exports (Zero Root Barrel)
+
+`@terribleturtles/ironstep` intentionally exposes **no root `.` barrel** so `cloudflare:workers` runtime modules never leak into browser or headless Node bundles, and DOM/Web Worker globals never leak into Cloudflare Workers.
+
+| Subpath | Runtime Target | Contents & Allowed Dependencies |
+| :--- | :--- | :--- |
+| `@terribleturtles/ironstep/sim` | Pure / Any JS | Q10 fixed-point math, `xoshiro128**` `Prng`, 24-byte `StateDigest` FNV-1a hashing, `BaseSimConfig` (`tickHz: 20..60`), `SimModule`, `Timeline`, and pure headless `ReplayCodec` (`0` dependencies) |
+| `@terribleturtles/ironstep/spatial` | Pure / Any JS | Optional deterministic octile Dijkstra `FlowField` and 0-GC counting-sort `SpatialGrid` (depends only on `/sim`) |
+| `@terribleturtles/ironstep/protocol` | Headless Client & Server | Binary WebSocket & Catchup v3 framing (`u16 configByteLength`), `tickHz`-scaled intervals, parameterized subprotocol/ping/magic/digest labels, and custom opcode hooks (depends only on `/sim`; `0` browser globals) |
+| `@terribleturtles/ironstep/runtime` | Browser & Web Worker | `WorkerRuntime`, `WorkerHost`, `startSimWorker`, and 3-buffer Transferable `ArrayBuffer` render bridge with `0`-byte no-transfer support (depends only on `/sim`) |
+| `@terribleturtles/ironstep/net` | Browser Client | `LockstepClient`, `browserSocket`, `TabTokenLease` (`BroadcastChannel`), and drift-corrected `TickJitterBuffer` (depends only on `/sim` and `/protocol`) |
+| `@terribleturtles/ironstep/cloudflare` | Cloudflare Workers | Hibernating SQLite `LockstepRoomDO` behind `GameLockstepAdapter`, daily free-tier `QuotaDO`, `roomSchema`, and `roomHelpers` (`cloudflare:workers` + `/sim` + `/protocol`; `0` ambient `Env`, `0` `setAlarm()`) |
+
+## Build & Packaging
+
+- **Dual TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`, while `tsconfig.cloudflare.json` (`ES2022` + `@cloudflare/workers-types`) compiles `/cloudflare`—both emitting `.js` and `.d.ts` via `rewriteRelativeImportExtensions` with zero sourcemaps.
+- **Scoped workspace source condition:** Monorepo apps enable `"@terribleturtles/source"` in `tsconfig.json` `customConditions` and Vite dev `resolve.conditions` for instant HMR, while production builds and external npm consumers resolve compiled `./dist/*/index.js` and `./dist/*/index.d.ts`.
+
+## License
+
+MIT

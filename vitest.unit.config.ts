@@ -1,10 +1,37 @@
+import { defaultClientConditions } from 'vite';
 import { defineConfig } from 'vitest/config';
 
+export const UNIT_TEST_INCLUDE_GLOBS = [
+  'packages/engine/src/{sim,spatial,protocol,runtime,net}/**/*.test.ts',
+  'packages/engine/src/boundary.test.ts',
+  'apps/*/src/**/*.test.ts',
+] as const;
+
 export default defineConfig({
+  resolve: {
+    conditions: ['@terribleturtles/source', ...defaultClientConditions],
+  },
+  ssr: {
+    noExternal: ['@terribleturtles/ironstep'],
+    resolve: {
+      conditions: ['@terribleturtles/source', ...defaultClientConditions],
+      externalConditions: ['@terribleturtles/source', 'node', 'module-sync'],
+    },
+  },
   test: {
     name: 'unit',
     environment: 'node',
-    include: ['src/**/*.test.ts'],
+    server: {
+      deps: {
+        inline: ['@terribleturtles/ironstep'],
+      },
+    },
+    include: [...UNIT_TEST_INCLUDE_GLOBS],
+    exclude: [
+      '**/node_modules/**',
+      '**/dist/**',
+      'packages/engine/src/cloudflare/**',
+    ],
     testTimeout: 15_000,
   },
 });

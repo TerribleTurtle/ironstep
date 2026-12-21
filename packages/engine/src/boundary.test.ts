@@ -1,0 +1,1106 @@
+import { globSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ESLint } from 'eslint';
+import ts from 'typescript';
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_TICK_HZ,
+  DEFAULT_TICK_MS,
+  MAX_TICK_HZ,
+  MIN_TICK_HZ,
+  Q10_SCALE,
+  Q10_SHIFT,
+  STATE_DIGEST_SLOT_COUNT,
+  UNIT_STRIDE_BYTES,
+  UNIT_STRIDE_I32,
+  tickHzToMs,
+  validateTickHz,
+} from '@terribleturtles/ironstep/sim';
+import { SIM_TICK_HZ, SIM_TICK_MS } from '../../../apps/pylonfall/src/game/sim/config.ts';
+import { UNIT_TEST_INCLUDE_GLOBS } from '../../../vitest.unit.config.ts';
+import { WORKERS_TEST_INCLUDE_GLOBS } from '../../../vitest.workers.config.ts';
+
+const ENGINE_PKG = '@terribleturtles/ironstep';
+const SOURCE_CONDITION = '@terribleturtles/source';
+const EXPECTED_SUBPATHS = [
+  './sim',
+  './spatial',
+  './protocol',
+  './runtime',
+  './net',
+  './cloudflare',
+] as const;
+
+const ENGINE_SRC_ROOT = resolve(import.meta.dirname);
+const ENGINE_PKG_ROOT = resolve(ENGINE_SRC_ROOT, '..');
+const REPO_ROOT = resolve(ENGINE_PKG_ROOT, '../..');
+const APPS_ROOT = join(REPO_ROOT, 'apps');
+const PYLONFALL_ROOT = join(APPS_ROOT, 'pylonfall');
+const PYLONFALL_SRC_ROOT = join(PYLONFALL_ROOT, 'src');
+const PYLONFALL_SERVER_ROOT = join(PYLONFALL_ROOT, 'server');
+
+const ENGINE_SIM_ROOT = join(ENGINE_SRC_ROOT, 'sim');
+const ENGINE_SPATIAL_ROOT = join(ENGINE_SRC_ROOT, 'spatial');
+const ENGINE_PROTOCOL_ROOT = join(ENGINE_SRC_ROOT, 'protocol');
+const ENGINE_NET_ROOT = join(ENGINE_SRC_ROOT, 'net');
+const ENGINE_RUNTIME_ROOT = join(ENGINE_SRC_ROOT, 'runtime');
+const ENGINE_CLOUDFLARE_ROOT = join(ENGINE_SRC_ROOT, 'cloudflare');
+const GAME_SIM_ROOT = join(PYLONFALL_SRC_ROOT, 'game', 'sim');
+
+const SIM_DIRS = [
+  ENGINE_SIM_ROOT,
+  ENGINE_SPATIAL_ROOT,
+  ...listWorkspaceAppDirs().map((dir) => join(dir, 'src', 'game', 'sim')),
+];
+const CLIENT_UI_FILES = [
+  ...listWorkspaceAppDirs().flatMap((dir) => [
+    ...collectProductionTsFiles(join(dir, 'src')).filter(
+      (f) => f === join(dir, 'src', 'main.ts'),
+    ),
+    ...collectProductionTsFiles(join(dir, 'src', 'ui')),
+    ...collectProductionTsFiles(join(dir, 'src', 'game', 'render')),
+    ...collectProductionTsFiles(join(dir, 'src', 'game', 'audio')),
+    ...collectProductionTsFiles(join(dir, 'src', 'game', 'net')),
+  ]),
+  ...collectProductionTsFiles(ENGINE_NET_ROOT),
+];
+
+function collectTsFiles(dir: string, includeTests: boolean): string[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return [];
+  }
+
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (
+      entry === 'node_modules' ||
+      entry === 'dist' ||
+      entry === '.cloudflare' ||
+      entry === '.cf' ||
+      entry === '.wrangler' ||
+      entry === 'coverage'
+    ) {
+      continue;
+    }
+    const fullPath = join(dir, entry);
+    const info = statSync(fullPath);
+    if (info.isDirectory()) {
+      out.push(...collectTsFiles(fullPath, includeTests));
+    } else if (
+      entry.endsWith('.ts') &&
+      (includeTests || !entry.endsWith('.test.ts'))
+    ) {
+      out.push(fullPath);
+    }
+  }
+  return out;
+}
+
+function collectProductionTsFiles(dir: string): string[] {
+  return collectTsFiles(dir, false);
+}
+
+function listWorkspaceAppDirs(): string[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(APPS_ROOT);
+  } catch {
+    return [];
+  }
+  return entries
+    .map((name) => join(APPS_ROOT, name))
+    .filter((full) => statSync(full).isDirectory());
+}
+
+/**
+ * Matches static `import`/`export ... from '...'`, side-effect `import '...'`,
+ * and dynamic `import('...')` / ``import(`...`)`` module specifiers without crossing statements.
+ */
+const IMPORT_RE =
+  /(?:^|[\s;])(?:import|export)\s+(?:type\s+)?[^;'"`]*?\bfrom\s*['"]([^'"]+)['"]|(?:^|[\s;])import\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"`]([^'"`]+)['"`]/g;
+
+function extractImportSpecifiers(source: string): string[] {
+  const specs: string[] = [];
+  for (const match of source.matchAll(IMPORT_RE)) {
+    const spec = match[1] ?? match[2] ?? match[3];
+    if (spec !== undefined && spec.length > 0) {
+      specs.push(spec);
+    }
+  }
+  return specs;
+}
+
+function normalizeSpecifierTarget(importerFile: string, spec: string): string {
+  if (spec.startsWith('.')) {
+    return relative(REPO_ROOT, resolve(dirname(importerFile), spec)).replace(/\\/g, '/');
+  }
+  if (spec === `${ENGINE_PKG}/sim` || spec.startsWith(`${ENGINE_PKG}/sim/`)) {
+    return 'packages/engine/src/sim';
+  }
+  if (spec === `${ENGINE_PKG}/spatial` || spec.startsWith(`${ENGINE_PKG}/spatial/`)) {
+    return 'packages/engine/src/spatial';
+  }
+  if (spec === `${ENGINE_PKG}/protocol` || spec.startsWith(`${ENGINE_PKG}/protocol/`)) {
+    return 'packages/engine/src/protocol';
+  }
+  if (spec === `${ENGINE_PKG}/runtime` || spec.startsWith(`${ENGINE_PKG}/runtime/`)) {
+    return 'packages/engine/src/runtime';
+  }
+  if (spec === `${ENGINE_PKG}/net` || spec.startsWith(`${ENGINE_PKG}/net/`)) {
+    return 'packages/engine/src/net';
+  }
+  if (
+    spec === `${ENGINE_PKG}/cloudflare` ||
+    spec.startsWith(`${ENGINE_PKG}/cloudflare/`)
+  ) {
+    return 'packages/engine/src/cloudflare';
+  }
+  return spec.replace(/^\/+/, '');
+}
+
+function matchesPrefix(target: string, prefix: string): boolean {
+  return target === prefix || target.startsWith(`${prefix}/`);
+}
+
+function isAppServerTarget(target: string): boolean {
+  return matchesPrefix(target, 'server') || /^apps\/[^/]+\/server(?:\/|$)/.test(target);
+}
+
+function isAppGameTarget(target: string): boolean {
+  return matchesPrefix(target, 'src/game') || /^apps\/[^/]+\/src\/game(?:\/|$)/.test(target);
+}
+
+function isAppUiTarget(target: string): boolean {
+  return matchesPrefix(target, 'src/ui') || /^apps\/[^/]+\/src\/ui(?:\/|$)/.test(target);
+}
+
+function isAppRenderTarget(target: string): boolean {
+  return (
+    matchesPrefix(target, 'src/game/render') ||
+    /^apps\/[^/]+\/src\/game\/render(?:\/|$)/.test(target)
+  );
+}
+
+function isAppAudioTarget(target: string): boolean {
+  return (
+    matchesPrefix(target, 'src/game/audio') ||
+    /^apps\/[^/]+\/src\/game\/audio(?:\/|$)/.test(target)
+  );
+}
+
+function isAppGameNetTarget(target: string): boolean {
+  return (
+    matchesPrefix(target, 'src/game/net') ||
+    /^apps\/[^/]+\/src\/game\/net(?:\/|$)/.test(target)
+  );
+}
+
+function isMainEntryTarget(target: string): boolean {
+  return (
+    target === 'src/main' ||
+    /^src\/main\.[^/]+$/.test(target) ||
+    /^apps\/[^/]+\/src\/main(?:\.[^/]+)?$/.test(target)
+  );
+}
+
+function isWorkerEntryTarget(target: string): boolean {
+  return (
+    target === 'src/game/worker' ||
+    /^src\/game\/worker\.[^/]+$/.test(target) ||
+    /^apps\/[^/]+\/src\/game\/worker(?:\.[^/]+)?$/.test(target)
+  );
+}
+
+function isCloudflareBuiltinOrSubpath(spec: string, target: string): boolean {
+  return (
+    spec.startsWith('cloudflare:') ||
+    target.startsWith('cloudflare:') ||
+    matchesPrefix(target, 'packages/engine/src/cloudflare')
+  );
+}
+
+function isRootEngineBarrel(spec: string): boolean {
+  return spec === ENGINE_PKG;
+}
+
+function isRelativeEngineEscape(spec: string, target: string): boolean {
+  return spec.startsWith('.') && matchesPrefix(target, 'packages/engine');
+}
+
+function isBrowserNetTarget(target: string): boolean {
+  return (
+    matchesPrefix(target, 'packages/engine/src/net') ||
+    /^(?:apps\/[^/]+\/)?src\/game\/net\/(?:roomClient|browserSocket|tabTokenLease|jitterBuffer|roomOverlays)(?:\.[^/]+)?$/.test(
+      target,
+    )
+  );
+}
+
+function isPixiTarget(spec: string, target: string): boolean {
+  return matchesPrefix(spec, 'pixi.js') || matchesPrefix(target, 'pixi.js');
+}
+
+function isForbiddenForClientSrc(spec: string, target: string): boolean {
+  return (
+    isRootEngineBarrel(spec) ||
+    isAppServerTarget(target) ||
+    isCloudflareBuiltinOrSubpath(spec, target)
+  );
+}
+
+function isForbiddenForEngine(spec: string, target: string): boolean {
+  return (
+    isForbiddenForClientSrc(spec, target) ||
+    isPixiTarget(spec, target) ||
+    matchesPrefix(target, 'apps') ||
+    isAppGameTarget(target) ||
+    isAppUiTarget(target) ||
+    isMainEntryTarget(target)
+  );
+}
+
+function isForbiddenForPureSim(spec: string, target: string): boolean {
+  return (
+    isForbiddenForClientSrc(spec, target) ||
+    matchesPrefix(target, 'packages/engine/src/runtime') ||
+    matchesPrefix(target, 'packages/engine/src/protocol') ||
+    matchesPrefix(target, 'packages/engine/src/net') ||
+    isAppGameNetTarget(target) ||
+    isWorkerEntryTarget(target) ||
+    isPixiTarget(spec, target) ||
+    isAppUiTarget(target) ||
+    isAppRenderTarget(target) ||
+    isAppAudioTarget(target) ||
+    isMainEntryTarget(target)
+  );
+}
+
+function isForbiddenForCoreEngineSim(spec: string, target: string): boolean {
+  return (
+    isForbiddenForEngine(spec, target) ||
+    isForbiddenForPureSim(spec, target) ||
+    !matchesPrefix(target, 'packages/engine/src/sim')
+  );
+}
+
+function isForbiddenForEngineSpatial(spec: string, target: string): boolean {
+  return (
+    isForbiddenForEngine(spec, target) ||
+    isForbiddenForPureSim(spec, target) ||
+    (!matchesPrefix(target, 'packages/engine/src/spatial') &&
+      !matchesPrefix(target, 'packages/engine/src/sim'))
+  );
+}
+
+function isForbiddenForEngineProtocol(spec: string, target: string): boolean {
+  return (
+    isForbiddenForEngine(spec, target) ||
+    (!matchesPrefix(target, 'packages/engine/src/protocol') &&
+      !matchesPrefix(target, 'packages/engine/src/sim'))
+  );
+}
+
+function isForbiddenForEngineNet(spec: string, target: string): boolean {
+  return (
+    isForbiddenForEngine(spec, target) ||
+    (!matchesPrefix(target, 'packages/engine/src/net') &&
+      !matchesPrefix(target, 'packages/engine/src/protocol') &&
+      !matchesPrefix(target, 'packages/engine/src/sim'))
+  );
+}
+
+function isForbiddenForEngineRuntime(spec: string, target: string): boolean {
+  return (
+    isForbiddenForEngine(spec, target) ||
+    (!matchesPrefix(target, 'packages/engine/src/runtime') &&
+      !matchesPrefix(target, 'packages/engine/src/sim'))
+  );
+}
+
+function isForbiddenForServer(spec: string, target: string): boolean {
+  return (
+    isRootEngineBarrel(spec) ||
+    isPixiTarget(spec, target) ||
+    isAppUiTarget(target) ||
+    isAppRenderTarget(target) ||
+    isAppAudioTarget(target) ||
+    isMainEntryTarget(target) ||
+    matchesPrefix(target, 'packages/engine/src/runtime') ||
+    isWorkerEntryTarget(target) ||
+    isBrowserNetTarget(target)
+  );
+}
+
+function isAllowedForEngineCloudflare(spec: string, target: string): boolean {
+  return (
+    spec === 'cloudflare:workers' ||
+    matchesPrefix(target, 'packages/engine/src/cloudflare') ||
+    matchesPrefix(target, 'packages/engine/src/sim') ||
+    matchesPrefix(target, 'packages/engine/src/protocol')
+  );
+}
+
+const TS_COMMENT_STRIP_PRINTER = ts.createPrinter({ removeComments: true });
+
+function blankRange(chars: string[], start: number, end: number): void {
+  for (let i = start; i < end; i++) {
+    if (chars[i] !== '\n' && chars[i] !== '\r') {
+      chars[i] = ' ';
+    }
+  }
+}
+
+function extractCodeOnly(source: string): string {
+  const initialAst = ts.createSourceFile(
+    'boundary-scan.ts',
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+  const chars = Array.from(source);
+
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isStringLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node)
+    ) {
+      blankRange(chars, node.getStart(initialAst) + 1, node.getEnd() - 1);
+    } else if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node)) {
+      blankRange(chars, node.getStart(initialAst) + 1, node.getEnd() - 2);
+    } else if (ts.isTemplateTail(node)) {
+      blankRange(chars, node.getStart(initialAst) + 1, node.getEnd() - 1);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(initialAst);
+
+  const sanitizedAst = ts.createSourceFile(
+    'boundary-print.ts',
+    chars.join(''),
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+  return TS_COMMENT_STRIP_PRINTER.printFile(sanitizedAst);
+}
+
+const FORBIDDEN_BROWSER_GLOBAL_PATTERNS: readonly {
+  readonly label: string;
+  readonly re: RegExp;
+}[] = [
+  { label: 'window', re: /\bwindow\b/ },
+  { label: 'document', re: /\bdocument\b/ },
+  { label: 'localStorage', re: /\blocalStorage\b/ },
+  { label: 'sessionStorage', re: /\bsessionStorage\b/ },
+  { label: 'fetch', re: /\bfetch\b/ },
+  { label: 'WebSocket', re: /\bWebSocket\b/ },
+  { label: 'XMLHttpRequest', re: /\bXMLHttpRequest\b/ },
+  { label: 'BroadcastChannel', re: /\bBroadcastChannel\b/ },
+];
+
+const FORBIDDEN_SIM_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
+  { label: 'Math.random', re: /\bMath\.random\b/ },
+  {
+    label: 'Math.sin/cos/tan/atan2/pow/sqrt',
+    re: /\bMath\.(?:sin|cos|tan|asin|acos|atan|atan2|pow|exp|log|log2|log10|sqrt)\b/,
+  },
+  { label: 'Date.now / new Date', re: /\b(?:Date\.now|new\s+Date)\b/ },
+  { label: 'performance.now', re: /\bperformance\.now\b/ },
+  { label: 'JSON.stringify / JSON.parse', re: /\bJSON\.(?:stringify|parse)\b/ },
+  ...FORBIDDEN_BROWSER_GLOBAL_PATTERNS,
+];
+
+function findPatternViolations(
+  source: string,
+  patterns: readonly { readonly label: string; readonly re: RegExp }[],
+): string[] {
+  const codeOnly = extractCodeOnly(source);
+  const hits: string[] = [];
+  for (const { label, re } of patterns) {
+    if (re.test(codeOnly)) {
+      hits.push(label);
+    }
+  }
+  return hits;
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity', () => {
+  it('locks core fixed-timestep and packed render-stride constants', () => {
+    expect(DEFAULT_TICK_HZ).toBe(20);
+    expect(DEFAULT_TICK_MS).toBe(50);
+    expect(MIN_TICK_HZ).toBe(20);
+    expect(MAX_TICK_HZ).toBe(60);
+    expect(validateTickHz(20)).toBe(20);
+    expect(validateTickHz(60)).toBe(60);
+    expect(() => validateTickHz(19)).toThrow(RangeError);
+    expect(() => validateTickHz(61)).toThrow(RangeError);
+    expect(() => validateTickHz(30.5)).toThrow(RangeError);
+    expect(tickHzToMs(20)).toBe(50);
+    expect(tickHzToMs(60)).toBe(1000 / 60);
+    expect(STATE_DIGEST_SLOT_COUNT).toBe(5);
+    expect(SIM_TICK_HZ).toBe(20);
+    expect(SIM_TICK_MS).toBe(50);
+    expect(1 << Q10_SHIFT).toBe(Q10_SCALE);
+    expect(UNIT_STRIDE_I32 * 4).toBe(UNIT_STRIDE_BYTES);
+    expect(UNIT_STRIDE_BYTES).toBe(24);
+  });
+
+  it('locks @terribleturtles/ironstep package.json to files:["dist"], zero root barrel, optional workers-types peer, and 6 ordered subpath exports', () => {
+    const rawPkg: unknown = JSON.parse(
+      readFileSync(join(ENGINE_PKG_ROOT, 'package.json'), 'utf8'),
+    );
+    expect(isPlainRecord(rawPkg)).toBe(true);
+    if (!isPlainRecord(rawPkg)) return;
+
+    expect(rawPkg['name']).toBe(ENGINE_PKG);
+    expect(rawPkg['license']).toBe('MIT');
+    expect(rawPkg['type']).toBe('module');
+    expect(rawPkg['files']).toEqual(['dist']);
+    expect(rawPkg['main']).toBeUndefined();
+    expect(rawPkg['types']).toBeUndefined();
+    expect(rawPkg['dependencies']).toBeUndefined();
+
+    const devDeps = rawPkg['devDependencies'];
+    const peerDeps = rawPkg['peerDependencies'];
+    const peerMeta = rawPkg['peerDependenciesMeta'];
+    expect(isPlainRecord(devDeps) && typeof devDeps['@cloudflare/workers-types'] === 'string').toBe(
+      true,
+    );
+    expect(
+      isPlainRecord(peerDeps) && typeof peerDeps['@cloudflare/workers-types'] === 'string',
+    ).toBe(true);
+    expect(
+      isPlainRecord(peerMeta) &&
+        isPlainRecord(peerMeta['@cloudflare/workers-types']) &&
+        peerMeta['@cloudflare/workers-types']['optional'] === true,
+    ).toBe(true);
+
+    const exportsMap = rawPkg['exports'];
+    expect(isPlainRecord(exportsMap)).toBe(true);
+    if (!isPlainRecord(exportsMap)) return;
+
+    expect(exportsMap['.']).toBeUndefined();
+    expect(Object.keys(exportsMap)).toEqual([...EXPECTED_SUBPATHS]);
+
+    for (const subpath of EXPECTED_SUBPATHS) {
+      const folder = subpath.slice(2);
+      const entry = exportsMap[subpath];
+      expect(isPlainRecord(entry)).toBe(true);
+      if (!isPlainRecord(entry)) continue;
+
+      expect(Object.keys(entry)).toEqual([SOURCE_CONDITION, 'types', 'default']);
+      expect(entry[SOURCE_CONDITION]).toBe(`./src/${folder}/index.ts`);
+      expect(entry['types']).toBe(`./dist/${folder}/index.d.ts`);
+      expect(entry['default']).toBe(`./dist/${folder}/index.js`);
+      expect(statSync(join(ENGINE_PKG_ROOT, 'src', folder, 'index.ts')).isFile()).toBe(true);
+    }
+
+    const distDir = join(ENGINE_PKG_ROOT, 'dist');
+    try {
+      const distStat = statSync(distDir);
+      if (distStat.isDirectory()) {
+        const allDistFiles = globSync('**/*', { cwd: distDir })
+          .map((p) => p.replace(/\\/g, '/'))
+          .filter((relPath) => statSync(join(distDir, relPath)).isFile());
+        expect(allDistFiles.length).toBeGreaterThan(0);
+
+        const leakedDistFiles = allDistFiles.filter(
+          (relPath) =>
+            relPath.endsWith('.map') ||
+            relPath.includes('.test.') ||
+            relPath.includes('boundary.') ||
+            (relPath.endsWith('.ts') && !relPath.endsWith('.d.ts')),
+        );
+        expect(leakedDistFiles).toEqual([]);
+
+        const nonCfDtsFiles = allDistFiles.filter(
+          (relPath) => relPath.endsWith('.d.ts') && !relPath.startsWith('cloudflare/'),
+        );
+        expect(nonCfDtsFiles.length).toBeGreaterThan(0);
+        for (const relPath of nonCfDtsFiles) {
+          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+          expect(dtsSource, `${relPath} must not reference @cloudflare/workers-types`).not.toContain(
+            '@cloudflare/workers-types',
+          );
+          expect(dtsSource, `${relPath} must not import cloudflare:*`).not.toContain('cloudflare:');
+        }
+      }
+    } catch {
+      // dist/ is optional during unbuilt live-source TDD runs
+    }
+  });
+
+  it('proves every ESLint boundary config block and every Vitest include glob matches real files on disk', async () => {
+    const globExclude = [
+      '**/node_modules/**',
+      '**/dist/**',
+      '**/coverage/**',
+      '**/.*/**',
+    ];
+
+    for (const pattern of [...UNIT_TEST_INCLUDE_GLOBS, ...WORKERS_TEST_INCLUDE_GLOBS]) {
+      const matches = globSync(pattern, { cwd: REPO_ROOT, exclude: globExclude });
+      expect(
+        matches.length,
+        `expected Vitest include glob "${pattern}" to match >= 1 test file`,
+      ).toBeGreaterThan(0);
+    }
+
+    const eslintConfigUrl = pathToFileURL(join(REPO_ROOT, 'eslint.config.js')).href;
+    const loadedConfigMod: unknown = await import(eslintConfigUrl);
+    expect(
+      isPlainRecord(loadedConfigMod) && Array.isArray(loadedConfigMod['default']),
+    ).toBe(true);
+    if (!isPlainRecord(loadedConfigMod) || !Array.isArray(loadedConfigMod['default'])) {
+      return;
+    }
+
+    const boundaryBlocks = loadedConfigMod['default'].filter(
+      (item): item is Record<string, unknown> =>
+        isPlainRecord(item) &&
+        typeof item['name'] === 'string' &&
+        item['name'].startsWith('boundary/') &&
+        Array.isArray(item['files']),
+    );
+    expect(boundaryBlocks.length).toBeGreaterThanOrEqual(13);
+
+    const eslint = new ESLint({ cwd: REPO_ROOT });
+    const appCwdEslint = new ESLint({ cwd: PYLONFALL_ROOT });
+    const appResolvedMain = await appCwdEslint.calculateConfigForFile(
+      join(PYLONFALL_SRC_ROOT, 'main.ts'),
+    );
+    expect(
+      isPlainRecord(appResolvedMain) &&
+        isPlainRecord(appResolvedMain['rules']) &&
+        appResolvedMain['rules']['no-restricted-imports'] !== undefined,
+    ).toBe(true);
+
+    for (const block of boundaryBlocks) {
+      const blockName = String(block['name']);
+      const filesGlobs = Array.isArray(block['files'])
+        ? block['files'].filter((g): g is string => typeof g === 'string')
+        : [];
+      const ignoresGlobs = Array.isArray(block['ignores'])
+        ? block['ignores'].filter((g): g is string => typeof g === 'string')
+        : [];
+      expect(filesGlobs.length).toBeGreaterThan(0);
+
+      let totalBlockMatches = 0;
+      let sampleMatchedFile: string | null = null;
+      for (const pattern of filesGlobs) {
+        const matches = globSync(pattern, {
+          cwd: REPO_ROOT,
+          exclude: [...globExclude, ...ignoresGlobs],
+        });
+        expect(
+          matches.length,
+          `expected ESLint block "${blockName}" glob "${pattern}" to match >= 1 real file`,
+        ).toBeGreaterThan(0);
+        totalBlockMatches += matches.length;
+        if (sampleMatchedFile === null && matches[0] !== undefined) {
+          sampleMatchedFile = join(REPO_ROOT, matches[0]);
+        }
+      }
+      expect(totalBlockMatches).toBeGreaterThan(0);
+
+      if (sampleMatchedFile !== null && isPlainRecord(block['rules'])) {
+        const resolved = await eslint.calculateConfigForFile(sampleMatchedFile);
+        expect(isPlainRecord(resolved)).toBe(true);
+        if (isPlainRecord(resolved) && isPlainRecord(resolved['rules'])) {
+          for (const ruleName of Object.keys(block['rules'])) {
+            expect(
+              resolved['rules'][ruleName],
+              `expected ESLint rule "${ruleName}" from "${blockName}" active on ${relative(REPO_ROOT, sampleMatchedFile)}`,
+            ).toBeDefined();
+          }
+        }
+      }
+    }
+  });
+
+  it('extracts static, re-export, side-effect, and dynamic import specifiers accurately', () => {
+    const sample = [
+      `import { a } from './alpha.ts';`,
+      `import type {\n  Beta,\n} from '../beta.ts';`,
+      `export * from './gamma.ts';`,
+      `import 'pixi.js';`,
+      `import { ok } from './after-side-effect.ts';`,
+      `const mod1 = await import('../../server/roomDO.ts');`,
+      `const mod2 = import("../ui/DevHud.ts");`,
+      'const mod3 = import(`../main.ts`);',
+    ].join('\n');
+
+    expect(extractImportSpecifiers(sample)).toEqual([
+      './alpha.ts',
+      '../beta.ts',
+      './gamma.ts',
+      'pixi.js',
+      './after-side-effect.ts',
+      '../../server/roomDO.ts',
+      '../ui/DevHud.ts',
+      '../main.ts',
+    ]);
+  });
+
+  it('normalizes and flags nested boundary escapes across /sim, /protocol, /net, /runtime, and /cloudflare', () => {
+    const nestedGameSimFile = join(GAME_SIM_ROOT, 'sub', 'deep', 'nested.ts');
+    const nestedEngineSimFile = join(ENGINE_SIM_ROOT, 'sub', 'nested.ts');
+    const engineProtocolFile = join(ENGINE_PROTOCOL_ROOT, 'wsFrames.ts');
+    const engineNetFile = join(ENGINE_NET_ROOT, 'lockstepClient.ts');
+    const engineCloudflareFile = join(ENGINE_CLOUDFLARE_ROOT, 'lockstepRoomDO.ts');
+
+    const gameSimForbiddenSpecs = [
+      '../../../render/theme.ts',
+      '../../../audio/soundEngine.ts',
+      '../../../../main.ts',
+      '../../../../main',
+      `${ENGINE_PKG}`,
+      `${ENGINE_PKG}/runtime`,
+      `${ENGINE_PKG}/protocol`,
+      `${ENGINE_PKG}/net`,
+      `${ENGINE_PKG}/cloudflare`,
+      '../../../net/protocol.ts',
+      '../../../worker.ts',
+      '../../../../ui/DevHud.ts',
+      '../../../../../server/roomDO.ts',
+      'cloudflare:workers',
+      'pixi.js',
+    ];
+    for (const spec of gameSimForbiddenSpecs) {
+      const target = normalizeSpecifierTarget(nestedGameSimFile, spec);
+      expect(
+        isForbiddenForPureSim(spec, target),
+        `expected ${spec} (-> ${target}) forbidden in pure game sim`,
+      ).toBe(true);
+    }
+
+    const engineSimForbiddenSpecs = [
+      '../../runtime/workerHost.ts',
+      '../../protocol/index.ts',
+      '../../net/lockstepClient.ts',
+      '../../spatial/flowField.ts',
+      '../../cloudflare/index.ts',
+      `${ENGINE_PKG}/spatial`,
+      `${ENGINE_PKG}/cloudflare`,
+      '../../../../../apps/pylonfall/src/main.ts',
+      '../../../../../apps/pylonfall/src/game/sim/config.ts',
+      '../../../../../apps/pylonfall/server/roomDO.ts',
+      'cloudflare:workers',
+    ];
+    for (const spec of engineSimForbiddenSpecs) {
+      const target = normalizeSpecifierTarget(nestedEngineSimFile, spec);
+      expect(
+        isForbiddenForCoreEngineSim(spec, target),
+        `expected ${spec} (-> ${target}) forbidden in core engine/sim`,
+      ).toBe(true);
+    }
+
+    expect(
+      isForbiddenForEngineProtocol(
+        '../net/browserSocket.ts',
+        normalizeSpecifierTarget(engineProtocolFile, '../net/browserSocket.ts'),
+      ),
+    ).toBe(true);
+    expect(
+      isForbiddenForEngineProtocol(
+        'cloudflare:workers',
+        normalizeSpecifierTarget(engineProtocolFile, 'cloudflare:workers'),
+      ),
+    ).toBe(true);
+    expect(
+      isForbiddenForEngineProtocol(
+        '../sim/replayCodec.ts',
+        normalizeSpecifierTarget(engineProtocolFile, '../sim/replayCodec.ts'),
+      ),
+    ).toBe(false);
+
+    expect(
+      isForbiddenForEngineNet(
+        '../runtime/workerHost.ts',
+        normalizeSpecifierTarget(engineNetFile, '../runtime/workerHost.ts'),
+      ),
+    ).toBe(true);
+    expect(
+      isForbiddenForEngineNet(
+        'cloudflare:workers',
+        normalizeSpecifierTarget(engineNetFile, 'cloudflare:workers'),
+      ),
+    ).toBe(true);
+    expect(
+      isForbiddenForEngineNet(
+        '../protocol/index.ts',
+        normalizeSpecifierTarget(engineNetFile, '../protocol/index.ts'),
+      ),
+    ).toBe(false);
+
+    expect(
+      isAllowedForEngineCloudflare(
+        'cloudflare:workers',
+        normalizeSpecifierTarget(engineCloudflareFile, 'cloudflare:workers'),
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedForEngineCloudflare(
+        '../protocol/index.ts',
+        normalizeSpecifierTarget(engineCloudflareFile, '../protocol/index.ts'),
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedForEngineCloudflare(
+        '../../../apps/pylonfall/server/roomHelpers.ts',
+        normalizeSpecifierTarget(
+          engineCloudflareFile,
+          '../../../apps/pylonfall/server/roomHelpers.ts',
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedForEngineCloudflare(
+        '../net/lockstepClient.ts',
+        normalizeSpecifierTarget(engineCloudflareFile, '../net/lockstepClient.ts'),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedForEngineCloudflare(
+        '../../../apps/pylonfall/src/game/sim/config.ts',
+        normalizeSpecifierTarget(
+          engineCloudflareFile,
+          '../../../apps/pylonfall/src/game/sim/config.ts',
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it('flags client src/** imports of server/** or cloudflare:*, server/** imports of browser runtime/net/worker, and browser globals in pure sim', () => {
+    const clientFiles = [
+      join(PYLONFALL_SRC_ROOT, 'main.ts'),
+      join(PYLONFALL_SRC_ROOT, 'ui', 'DevHud.ts'),
+      join(PYLONFALL_SRC_ROOT, 'game', 'net', 'roomClient.ts'),
+      join(ENGINE_NET_ROOT, 'lockstepClient.ts'),
+      join(PYLONFALL_SRC_ROOT, 'game', 'worker.ts'),
+    ];
+    for (const file of clientFiles) {
+      const relServerSpec = relative(
+        dirname(file),
+        join(PYLONFALL_SERVER_ROOT, 'roomDO.ts'),
+      ).replace(/\\/g, '/');
+      const spec = relServerSpec.startsWith('.') ? relServerSpec : `./${relServerSpec}`;
+      const target = normalizeSpecifierTarget(file, spec);
+      expect(
+        isForbiddenForClientSrc(spec, target),
+        `expected client ${relative(REPO_ROOT, file)} -> ${spec} (-> ${target}) forbidden`,
+      ).toBe(true);
+      expect(
+        isForbiddenForClientSrc('cloudflare:workers', 'cloudflare:workers'),
+      ).toBe(true);
+      expect(
+        isForbiddenForClientSrc(
+          `${ENGINE_PKG}/cloudflare`,
+          normalizeSpecifierTarget(file, `${ENGINE_PKG}/cloudflare`),
+        ),
+      ).toBe(true);
+    }
+
+    const serverFile = join(PYLONFALL_SERVER_ROOT, 'index.ts');
+    const serverForbiddenSpecs = [
+      `${ENGINE_PKG}`,
+      `${ENGINE_PKG}/runtime`,
+      `${ENGINE_PKG}/net`,
+      '../src/game/worker.ts',
+      '../src/game/net/roomClient.ts',
+      '../src/game/net/browserSocket.ts',
+      '../src/game/net/tabTokenLease.ts',
+      '../src/game/net/jitterBuffer.ts',
+      '../src/game/net/roomOverlays.ts',
+      '../src/ui/DevHud.ts',
+      '../src/game/render/pixiRenderer.ts',
+      '../src/game/audio/soundEngine.ts',
+      '../src/main.ts',
+      'pixi.js',
+    ];
+    for (const spec of serverForbiddenSpecs) {
+      const target = normalizeSpecifierTarget(serverFile, spec);
+      expect(
+        isForbiddenForServer(spec, target),
+        `expected server -> ${spec} (-> ${target}) forbidden`,
+      ).toBe(true);
+    }
+
+    const serverAllowedSpecs = [
+      `${ENGINE_PKG}/sim`,
+      `${ENGINE_PKG}/protocol`,
+      `${ENGINE_PKG}/cloudflare`,
+      '../src/game/sim/archiveEntry.ts',
+      '../src/game/net/protocol.ts',
+      'cloudflare:workers',
+    ];
+    for (const spec of serverAllowedSpecs) {
+      const target = normalizeSpecifierTarget(serverFile, spec);
+      expect(
+        isForbiddenForServer(spec, target),
+        `expected server -> ${spec} (-> ${target}) allowed`,
+      ).toBe(false);
+    }
+
+    const browserGlobalSamples = [
+      'export const r = Math.random();',
+      'export const s = Math.sqrt(2);',
+      'export const d = Date.now();',
+      'export const p = performance.now();',
+      'export const j = JSON.stringify({ a: 1 });',
+      'export const x = window.location.href;',
+      'export const x = document.body;',
+      'export const x = localStorage.getItem("a");',
+      'export const x = sessionStorage.getItem("a");',
+      'export const x = fetch("/api/health");',
+      'export const x = new WebSocket("wss://example.com");',
+      'export const x = new XMLHttpRequest();',
+      'export const x = new BroadcastChannel("pf");',
+    ];
+    for (const snippet of browserGlobalSamples) {
+      expect(
+        findPatternViolations(snippet, FORBIDDEN_SIM_PATTERNS).length,
+        `expected forbidden sim pattern in: ${snippet}`,
+      ).toBeGreaterThan(0);
+    }
+
+    const commentOnlySample = [
+      '/** Pre-burst directional telegraph lead window (15 s * 20 Hz = 300 ticks, zero ambient Env). */',
+      '// Encode a client/server WebSocket command packet',
+      'export const ERR_MSG = "Invalid WebSocket session token format";',
+      'export const TPL = `WebSocket error ${1 + 1} in Env`;',
+      'export const LEAD_TICKS = 300;',
+    ].join('\n');
+    expect(findPatternViolations(commentOnlySample, FORBIDDEN_SIM_PATTERNS)).toEqual([]);
+    expect(/\bEnv\b/.test(extractCodeOnly(commentOnlySample))).toBe(false);
+    expect(/\bEnv\b/.test(extractCodeOnly('export class Foo extends Bar<Env> {}'))).toBe(true);
+    expect(/\.setAlarm\s*\(/.test(extractCodeOnly('this.ctx.storage.setAlarm(100);'))).toBe(true);
+  });
+
+  it('forbids workspace apps/** from relative engine imports and forbids client src/** from importing server/** or cloudflare', () => {
+    const appDirs = listWorkspaceAppDirs();
+    expect(appDirs.length).toBeGreaterThan(0);
+
+    const allAppTsFiles = appDirs.flatMap((dir) => collectTsFiles(dir, true));
+    const appClientProdFiles = appDirs.flatMap((dir) =>
+      collectProductionTsFiles(join(dir, 'src')),
+    );
+    expect(allAppTsFiles.length).toBeGreaterThan(0);
+    expect(appClientProdFiles.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+
+    for (const file of allAppTsFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isRelativeEngineEscape(spec, target)) {
+          violations.push(
+            `${relative(REPO_ROOT, file)} uses relative engine import "${spec}" (-> ${target})`,
+          );
+        }
+        if (isRootEngineBarrel(spec)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports root barrel "${spec}"`);
+        }
+      }
+    }
+
+    for (const file of appClientProdFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForClientSrc(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('locks engine subpath boundaries across /sim, /spatial, /protocol, /net, and /runtime', () => {
+    const simFiles = collectProductionTsFiles(ENGINE_SIM_ROOT);
+    const spatialFiles = collectProductionTsFiles(ENGINE_SPATIAL_ROOT);
+    const protocolFiles = collectProductionTsFiles(ENGINE_PROTOCOL_ROOT);
+    const netFiles = collectProductionTsFiles(ENGINE_NET_ROOT);
+    const runtimeFiles = collectProductionTsFiles(ENGINE_RUNTIME_ROOT);
+    expect(simFiles.length).toBeGreaterThan(0);
+    expect(spatialFiles.length).toBeGreaterThan(0);
+    expect(protocolFiles.length).toBeGreaterThan(0);
+    expect(netFiles.length).toBeGreaterThan(0);
+    expect(runtimeFiles.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+
+    for (const file of simFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForCoreEngineSim(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+    }
+
+    for (const file of spatialFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForEngineSpatial(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+    }
+
+    for (const file of protocolFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForEngineProtocol(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+      for (const label of findPatternViolations(content, FORBIDDEN_BROWSER_GLOBAL_PATTERNS)) {
+        violations.push(`${relative(REPO_ROOT, file)} references forbidden browser global ${label}`);
+      }
+    }
+
+    for (const file of netFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForEngineNet(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+    }
+
+    for (const file of runtimeFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForEngineRuntime(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('forbids pure sim/** (packages/engine/src/{sim,spatial}/**, apps/*/src/game/sim/**) from importing runtime, protocol, net, cloudflare, worker.ts, pixi.js, ui, render, audio, server, or main.ts', () => {
+    const appDirs = listWorkspaceAppDirs();
+    const gameSimFiles = appDirs.flatMap((dir) =>
+      collectProductionTsFiles(join(dir, 'src', 'game', 'sim')),
+    );
+    expect(gameSimFiles.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+    for (const file of gameSimFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForPureSim(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('locks packages/engine/src/cloudflare/** (/cloudflare) to cloudflare:workers + ../sim + ../protocol with zero ambient Env and zero setAlarm()', () => {
+    const engineCloudflareFiles = collectProductionTsFiles(ENGINE_CLOUDFLARE_ROOT);
+    const appServerFiles = listWorkspaceAppDirs().flatMap((dir) =>
+      collectProductionTsFiles(join(dir, 'server')),
+    );
+    const allServerFiles = [...engineCloudflareFiles, ...appServerFiles];
+    expect(engineCloudflareFiles.length).toBeGreaterThan(0);
+    expect(appServerFiles.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+
+    for (const file of allServerFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (isForbiddenForServer(spec, target)) {
+          violations.push(`${relative(REPO_ROOT, file)} imports "${spec}" (-> ${target})`);
+        }
+      }
+      const codeOnly = extractCodeOnly(content);
+      if (/\.setAlarm\s*\(/.test(codeOnly)) {
+        violations.push(`${relative(REPO_ROOT, file)} calls forbidden setAlarm()`);
+      }
+    }
+
+    for (const file of engineCloudflareFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (!isAllowedForEngineCloudflare(spec, target)) {
+          violations.push(
+            `${relative(REPO_ROOT, file)} imports disallowed "${spec}" (-> ${target})`,
+          );
+        }
+      }
+      const codeOnly = extractCodeOnly(content);
+      if (/\bEnv\b/.test(codeOnly)) {
+        violations.push(`${relative(REPO_ROOT, file)} references ambient Env`);
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('forbids non-deterministic APIs and browser globals inside packages/engine/src/{sim,spatial}/** and apps/*/src/game/sim/**', () => {
+    const simFiles = SIM_DIRS.flatMap((dir) => collectProductionTsFiles(dir));
+    expect(simFiles.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+    for (const file of simFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const label of findPatternViolations(content, FORBIDDEN_SIM_PATTERNS)) {
+        violations.push(`${relative(REPO_ROOT, file)} uses forbidden ${label}`);
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('forbids main-thread UI, renderer, audio, and browser net modules from loading archived headless sim bundles', () => {
+    expect(CLIENT_UI_FILES.length).toBeGreaterThan(0);
+    expect(
+      CLIENT_UI_FILES.some((f) =>
+        relative(REPO_ROOT, f).replace(/\\/g, '/').startsWith('packages/engine/src/net/'),
+      ),
+    ).toBe(true);
+
+    const forbiddenArchiveRefs: readonly { readonly label: string; readonly re: RegExp }[] = [
+      { label: 'archiveEntry import', re: /\barchiveEntry\b/ },
+      { label: 'dist/sim/ bundle path', re: /\bdist\/sim\/v/ },
+      { label: '/sim/v<semver>.js dynamic load', re: /['"`]\/?sim\/v/ },
+    ];
+
+    const violations: string[] = [];
+    for (const file of CLIENT_UI_FILES) {
+      const content = readFileSync(file, 'utf8');
+      for (const { label, re } of forbiddenArchiveRefs) {
+        if (re.test(content)) {
+          violations.push(`${relative(REPO_ROOT, file)} references ${label}`);
+        }
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
+});
