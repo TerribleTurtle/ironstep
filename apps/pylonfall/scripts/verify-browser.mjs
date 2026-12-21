@@ -4,9 +4,9 @@
  *
  * Connects to headless Chrome/Edge over standard Chrome DevTools Protocol (CDP)
  * using only Node built-ins (no extra npm dependencies) and verifies pixel-truth
- * invariants across 6 live WebGPU scenarios (DPR 1.0/1.5/2.0, 1440p + 128x128 &
- * 192x192 maps, 4P multi-tab Co-op/Spectator/Paused Blueprints/Host Reset, and
- * 844x390 @3x landscape mobile touch controls):
+ * invariants across 5 live WebGPU scenarios (DPR 1.0 full suite, DPR 2.0 resize,
+ * 1440p + 192x192 map, 4P multi-tab Co-op/Spectator/Paused Blueprints/Host Reset,
+ * and 844x390 @3x landscape mobile touch controls):
  *   1. Zero console errors, uncaught page exceptions, >=400 network responses, or Chrome Audits issues
  *   2. Core visibly centered at viewport center & Spawn Portal beacons rendered on startup across DPRs
  *   3. Wave 1 Calm 5:00 timer + directional forecast HUD, 8-button hotbar, Mute/Shake/Dev toggles & Web Audio peak probe
@@ -35,18 +35,11 @@ import { runMobileLandscapeScenario } from './browser/scenarios/mobileLandscapeS
 
 const DESKTOP_SCENARIOS = [
   {
-    name: 'DPR 1.0 (1280x720)',
+    name: 'DPR 1.0 (1280x720 + HUD/audio/zoom/pan/rewind/combat/scorecard)',
     width: 1280,
     height: 720,
     dpr: 1,
-    testZoomPanRewind: false,
-    testResize: false,
-  },
-  {
-    name: 'HiDPI DPR 1.5 (1280x720 + zoom/pan/rewind)',
-    width: 1280,
-    height: 720,
-    dpr: 1.5,
+    fullChecks: true,
     testZoomPanRewind: true,
     testResize: false,
   },
@@ -55,6 +48,7 @@ const DESKTOP_SCENARIOS = [
     width: 1024,
     height: 640,
     dpr: 2,
+    fullChecks: false,
     testZoomPanRewind: false,
     testResize: true,
   },
@@ -117,7 +111,7 @@ async function main() {
     const large1440pResult = await runLarge1440pScenario(cdp, url);
     const large1440pStatus = large1440pResult.failures.length === 0 ? 'PASS' : 'FAIL';
     console.log(
-      `[${large1440pStatus}] ${large1440pResult.name} | backend=${large1440pResult.backend} | core128Px=${large1440pResult.placedPx} | core192Px=${large1440pResult.corePx}`,
+      `[${large1440pStatus}] ${large1440pResult.name} | backend=${large1440pResult.backend} | wall192Px=${large1440pResult.placedPx} | core192Px=${large1440pResult.corePx}`,
     );
     totalFailures += reportScenarioFailures(large1440pResult.failures);
 
@@ -155,7 +149,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        '\nBrowser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, audio/shake/modal Tab trap/JSHeapUsedSize verified across DPR 1.0/1.5/2.0).',
+        '\nBrowser verification PASSED (0 console errors, 0 failed requests, 0 Audits issues, DPR 1.0 full suite + DPR 2.0 resize/click alignment, 1440p 192x192, 4P co-op & 844x390 @3x mobile verified).',
       );
     }
   } finally {

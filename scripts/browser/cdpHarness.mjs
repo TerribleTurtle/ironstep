@@ -105,9 +105,37 @@ export async function getFreePort() {
   });
 }
 
-export async function waitForHttp(url, timeoutMs = 15000) {
+const DEFAULT_LAUNCH_TIMEOUT_MS = process.env.CI === 'true' ? 45000 : 15000;
+
+function attachPipeDrain(child, maxChars = 4096) {
+  let stderrTail = '';
+  const append = (chunk) => {
+    stderrTail += String(chunk);
+    if (stderrTail.length > maxChars) {
+      stderrTail = stderrTail.slice(-maxChars);
+    }
+  };
+  child.stdout?.on('data', () => {
+    // Drain stdout continuously so OS pipe buffers never block child processes on Linux
+  });
+  child.stderr?.on('data', append);
+  return () => stderrTail.trim();
+}
+
+export async function waitForHttp(
+  url,
+  timeoutMs = DEFAULT_LAUNCH_TIMEOUT_MS,
+  { child = null, getStderr = null } = {},
+) {
   return await pollUntil(
     async () => {
+      if (child !== null && (child.exitCode !== null || child.signalCode !== null)) {
+        const stderr = getStderr ? getStderr() : '';
+        const suffix = stderr ? `\nstderr:\n${stderr}` : '';
+        throw new Error(
+          `Process exited before ${url} became ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)})${suffix}`,
+        );
+      }
       try {
         const res = await fetch(url);
         return res.ok ? res : null;
@@ -115,7 +143,17 @@ export async function waitForHttp(url, timeoutMs = 15000) {
         return null;
       }
     },
-    { timeoutMs, intervalMs: 120, description: url },
+    {
+      timeoutMs,
+      intervalMs: 120,
+      description: url,
+      describeFailure: getStderr
+        ? () => {
+            const stderr = getStderr();
+            return stderr ? `stderr: ${stderr}` : 'no stderr output';
+          }
+        : null,
+    },
   );
 }
 
@@ -235,7 +273,7 @@ export class CdpSession {
 export async function startViteServer({
   appRoot,
   host = '127.0.0.1',
-  timeoutMs = 15000,
+  timeoutMs = DEFAULT_LAUNCH_TIMEOUT_MS,
 } = {}) {
   if (!appRoot || typeof appRoot !== 'string') {
     throw new Error('startViteServer requires a non-empty appRoot path');
@@ -250,10 +288,11 @@ export async function startViteServer({
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
+  const getStderr = attachPipeDrain(child);
 
   const url = `http://${host}:${port}/`;
   try {
-    await waitForHttp(url, timeoutMs);
+    await waitForHttp(url, timeoutMs, { child, getStderr });
   } catch (err) {
     child.kill();
     throw err;
@@ -304,77 +343,87 @@ export async function startHeadlessChrome({
   tempPrefix = 'ironstep-cdp-',
   windowWidth = 1280,
   windowHeight = 720,
-  timeoutMs = 15000,
+  timeoutMs = DEFAULT_LAUNCH_TIMEOUT_MS,
+  maxAttempts = process.env.CI === 'true' ? 2 : 1,
 } = {}) {
   const chromeBin = findChromeBinary();
-  const debugPort = await getFreePort();
-  const userDataDir = mkdtempSync(path.join(os.tmpdir(), tempPrefix));
+  let lastError = null;
 
-  const child = spawn(
-    chromeBin,
-    buildHeadlessChromeArgs({
-      debugPort,
-      userDataDir,
-      windowWidth,
-      windowHeight,
-    }),
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  );
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const debugPort = await getFreePort();
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), tempPrefix));
 
-  // Preserve exact Windows teardown order: kill Chrome -> await exit (cleared/unref'd 3s timeout) -> remove temp dir
-  const cleanupChrome = async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise((resolve) => {
-        let exitTimer = null;
-        const onExit = () => {
-          if (exitTimer !== null) {
-            clearTimeout(exitTimer);
+    const child = spawn(
+      chromeBin,
+      buildHeadlessChromeArgs({
+        debugPort,
+        userDataDir,
+        windowWidth,
+        windowHeight,
+      }),
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const getStderr = attachPipeDrain(child);
+
+    // Preserve exact Windows teardown order: kill Chrome -> await exit (cleared/unref'd 3s timeout) -> remove temp dir
+    const cleanupChrome = async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise((resolve) => {
+          let exitTimer = null;
+          const onExit = () => {
+            if (exitTimer !== null) {
+              clearTimeout(exitTimer);
+              exitTimer = null;
+            }
+            resolve();
+          };
+          child.once('close', onExit);
+          exitTimer = setTimeout(() => {
             exitTimer = null;
-          }
-          resolve();
-        };
-        child.once('close', onExit);
-        exitTimer = setTimeout(() => {
-          exitTimer = null;
-          child.off('close', onExit);
-          resolve();
-        }, 3000);
-        exitTimer.unref();
-      });
-      child.kill();
-      await exited;
-    }
-    try {
-      await rm(userDataDir, {
-        recursive: true,
-        force: true,
-        maxRetries: 10,
-        retryDelay: 150,
-      });
-    } catch {
-      // Best-effort fallback if an OS handle outlives retries
-    }
-  };
+            child.off('close', onExit);
+            resolve();
+          }, 3000);
+          exitTimer.unref();
+        });
+        child.kill();
+        await exited;
+      }
+      try {
+        await rm(userDataDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 150,
+        });
+      } catch {
+        // Best-effort fallback if an OS handle outlives retries
+      }
+    };
 
-  let pageTarget;
-  try {
-    const listUrl = `http://127.0.0.1:${debugPort}/json/list`;
-    const res = await waitForHttp(listUrl, timeoutMs);
-    const targets = await res.json();
-    pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) ?? null;
-    if (!pageTarget) {
-      throw new Error('Failed to locate CDP page target');
+    try {
+      const listUrl = `http://127.0.0.1:${debugPort}/json/list`;
+      const res = await waitForHttp(listUrl, timeoutMs, { child, getStderr });
+      const targets = await res.json();
+      const pageTarget =
+        targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) ?? null;
+      if (!pageTarget) {
+        throw new Error('Failed to locate CDP page target');
+      }
+      return {
+        wsUrl: pageTarget.webSocketDebuggerUrl,
+        debugPort,
+        stop: cleanupChrome,
+      };
+    } catch (err) {
+      await cleanupChrome();
+      lastError = err;
+      if (attempt < maxAttempts) {
+        await sleep(500);
+      }
     }
-  } catch (err) {
-    await cleanupChrome();
-    throw err;
   }
 
-  return {
-    wsUrl: pageTarget.webSocketDebuggerUrl,
-    debugPort,
-    stop: cleanupChrome,
-  };
+  throw lastError ?? new Error('Failed to launch headless Chrome');
 }
 
 export function createCdpMonitorCollector() {
@@ -389,6 +438,9 @@ export function createCdpMonitorCollector() {
     await session.send('Network.enable');
     await session.send('Performance.enable');
     await session.send('Audits.enable');
+    await session.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
     try {
       await session.send('HeapProfiler.enable');
     } catch {

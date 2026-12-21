@@ -1,4 +1,4 @@
-import { pollUntil, sleep } from './cdpHarness.mjs';
+import { pollUntil } from './cdpHarness.mjs';
 import { decodePng } from './pixels.mjs';
 
 export function assert(condition, message) {
@@ -33,6 +33,61 @@ export async function waitFrames(cdp, count = 4) {
     cdp,
     `(async () => { for (let i = 0; i < ${count}; i++) await new Promise(r => requestAnimationFrame(r)); })()`,
   );
+}
+
+export async function waitForOverlaySettled(cdp, selector, wantOpen, timeoutMs = 4000) {
+  await pollUntil(
+    async () =>
+      await evalJs(
+        cdp,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!(el instanceof HTMLElement)) return ${!wantOpen};
+          const isTopLayer = el instanceof HTMLDialogElement || el.hasAttribute('popover');
+          let isOpen = false;
+          if (el instanceof HTMLDialogElement) {
+            isOpen = el.open;
+          } else if (el.hasAttribute('popover')) {
+            try {
+              isOpen = el.matches(':popover-open');
+            } catch {
+              isOpen = el.classList.contains(':popover-open');
+            }
+          } else if (el.hasAttribute('data-open')) {
+            isOpen = el.getAttribute('data-open') === 'true';
+          } else {
+            isOpen = !el.hidden && getComputedStyle(el).display !== 'none';
+          }
+          if (isOpen !== ${Boolean(wantOpen)}) return false;
+          const anims = typeof el.getAnimations === 'function'
+            ? el.getAnimations({ subtree: true })
+            : [];
+          if (anims.some((a) => a.playState === 'running')) return false;
+          const style = getComputedStyle(el);
+          if (${Boolean(wantOpen)}) {
+            return (
+              style.display !== 'none' &&
+              style.visibility !== 'hidden' &&
+              Number.parseFloat(style.opacity || '1') >= 0.98
+            );
+          }
+          if (isTopLayer) {
+            return style.display === 'none';
+          }
+          return (
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            Number.parseFloat(style.opacity || '0') <= 0.02
+          );
+        })()`,
+      ),
+    {
+      timeoutMs,
+      intervalMs: 25,
+      description: `overlay ${selector} wantOpen=${wantOpen}`,
+    },
+  );
+  await waitFrames(cdp, 2);
 }
 
 export async function capturePng(cdp) {
@@ -310,12 +365,25 @@ export async function holdKey(cdp, key, code, durationMs) {
     key,
     code,
   });
-  await sleep(durationMs);
-  await cdp.send('Input.dispatchKeyEvent', {
-    type: 'keyUp',
-    key,
-    code,
-  });
+  try {
+    await evalJs(
+      cdp,
+      `(async () => {
+        const deadline = performance.now() + ${Number(durationMs)};
+        let frames = 0;
+        while (frames < 2 || performance.now() < deadline) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          frames++;
+        }
+      })()`,
+    );
+  } finally {
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key,
+      code,
+    });
+  }
 }
 
 export async function dispatchTouch(cdp, type, points) {

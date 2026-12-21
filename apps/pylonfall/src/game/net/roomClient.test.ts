@@ -74,6 +74,28 @@ const CLIENT_TEST_FIXTURES = {
   sessionToken: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
 } as const;
 
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  label = 'condition',
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for [${label}]`);
+}
+
+async function flushAsyncTurns(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i++) {
+    await Promise.resolve();
+  }
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
 function createInMemoryWorkerHost(callbacks: {
   onFrame?: (
     tick: number,
@@ -456,7 +478,8 @@ describe('RoomClient integration with WorkerHost (initFromSnapshot, pushRemoteBr
       liveClientRef = liveClient;
 
       const connectPromise = liveClient.connect(CLIENT_TEST_FIXTURES.roomId);
-      await new Promise((r) => setTimeout(r, 15));
+      await waitUntil(() => instances.length === 1, 'FakeBrowserWebSocket created');
+      await flushAsyncTurns();
       const ws = instances[0];
       expect(ws).toBeDefined();
       // Socket is still CONNECTING (readyState === 0) -> /catchup has NOT been fetched yet!
@@ -498,8 +521,13 @@ describe('RoomClient integration with WorkerHost (initFromSnapshot, pushRemoteBr
       // 2nd tick primes the cushion and schedules 50ms drain; blueprint still visible before drain
       expect(liveClient.getPendingBlueprints().length).toBe(1);
 
-      // Wait ~130ms for both 50ms jitter ticks to drain cleanly
-      await new Promise((r) => setTimeout(r, 140));
+      // Wait for both 50ms jitter ticks to drain cleanly
+      await waitUntil(
+        () =>
+          liveHost.getTelemetry()?.tick === 2 &&
+          liveClient.getPendingBlueprints().length === 0,
+        '2-tick jitter drain to tick 2',
+      );
       expect(liveHost.getTelemetry()?.tick).toBe(2);
       expect(liveClient.getPendingBlueprints().length).toBe(0);
 
@@ -1280,7 +1308,10 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     expect(guestClient.sendCursorHover(11, 10, 'place', BUILDING_WALL)).toBe(true);
     expect(guestClient.sendCursorHover(12, 10, 'place', BUILDING_WALL)).toBe(true);
     expect(guestSent.filter((f) => f[0] === 0x0a).length).toBe(1);
-    await new Promise((r) => setTimeout(r, 85));
+    await waitUntil(
+      () => guestSent.filter((f) => f[0] === 0x0a).length >= 2,
+      'trailing cursor throttle flush',
+    );
     const cursorFrames = guestSent
       .filter((f) => f[0] === 0x0a)
       .map((f) => decodeClientWsFrame(f));
@@ -1328,7 +1359,12 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
 
     guestSocketBox.current?.onMessage(encodeServerTickFrame(0, 1, [cmd1], config).frame);
     guestSocketBox.current?.onMessage(encodeServerTickFrame(0, 2, [], config).frame);
-    await new Promise((r) => setTimeout(r, 140));
+    await waitUntil(
+      () =>
+        guestWired.host.getTelemetry()?.tick === 2 &&
+        guestClient.getPendingBlueprints().length === 0,
+      'guest 2-tick jitter drain to tick 2',
+    );
     expect(guestWired.host.getTelemetry()?.tick).toBe(2);
     expect(guestClient.getPendingBlueprints()).toHaveLength(0);
     expect(flashesSeen).toEqual([
@@ -1359,7 +1395,12 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
 
     guestSocketBox.current?.onMessage(encodeServerTickFrame(4, 1, [], resetConfig).frame);
     guestSocketBox.current?.onMessage(encodeServerTickFrame(4, 2, [], resetConfig).frame);
-    await new Promise((r) => setTimeout(r, 140));
+    await waitUntil(
+      () =>
+        guestWired.host.getTelemetry()?.branchId === 4 &&
+        guestWired.host.getTelemetry()?.tick === 2,
+      'post-reset branch 4 jitter drain to tick 2',
+    );
     expect(guestWired.host.getTelemetry()?.branchId).toBe(4);
     expect(guestWired.host.getTelemetry()?.tick).toBe(2);
 
@@ -1836,11 +1877,11 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
 
     // 1. Start connect('room-alpha') (epoch 1), wait until it stalls in /catchup, then supersede with connect('room-beta') (epoch 2)
     const connectAlphaPromise = client.connect('room-alpha');
-    await new Promise((r) => setTimeout(r, 35));
+    await waitUntil(() => roomACatchupBox.current !== null, 'room-alpha stalled in /catchup');
     expect(roomACatchupBox.current).not.toBeNull();
 
     const connectBetaPromise = client.connect('room-beta');
-    await new Promise((r) => setTimeout(r, 35));
+    await waitUntil(() => roomBCatchupBox.current !== null, 'room-beta stalled in /catchup');
     expect(roomBCatchupBox.current).not.toBeNull();
 
     // Buffer a live tick 1 frame on room-beta while room-beta is hydrating
@@ -1908,6 +1949,7 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     // 2. Failed hydration on current epoch must increment connectionEpoch so async close/in-flight frames
     //    never overwrite lastError, double-fire onError, or leak slot/role/cursors into phase='error'!
     const failErrors: string[] = [];
+    let asyncCloseDelivered = false;
     const failWiring = createWiredClientHost();
     const failClient = new RoomClient(failWiring.host, {
       baseOrigin: 'http://relay.local',
@@ -1970,6 +2012,7 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
                 }),
               );
               handlers.onClose(code, reason);
+              asyncCloseDelivered = true;
             });
           },
         };
@@ -1977,7 +2020,8 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     });
     failWiring.attachClient(failClient);
     await expect(failClient.connect('room-hydration-fail')).rejects.toThrow(/500/);
-    await new Promise((r) => setTimeout(r, 15));
+    await waitUntil(() => asyncCloseDelivered, 'async close microtask delivered');
+    await flushAsyncTurns();
     const failedState = failClient.getState();
     expect(failedState.phase).toBe('error');
     expect(failedState.roomId).toBe('room-hydration-fail');
@@ -2093,7 +2137,7 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     expect(rewindCatchupBox.current).not.toBeNull();
     rewindClient.disconnect();
     rewindCatchupBox.current?.(new Error('network gone after disconnect'));
-    await new Promise((r) => setTimeout(r, 20));
+    await flushAsyncTurns(12);
 
     expect(rewindClient.getState().phase).toBe('disconnected');
     expect(rewindClient.getState().lastError).toBeNull();
@@ -2290,7 +2334,7 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
     midWired.attachClient(midClient);
 
     const midConnectPromise = midClient.connect('room-mid-close');
-    await new Promise((r) => setTimeout(r, 20));
+    await waitUntil(() => delayedCatchupBox.current !== null, 'mid-close catchup pending');
     expect(delayedCatchupBox.current).not.toBeNull();
     midCatchupHandlersBox.current?.onClose(1006, '');
     const okCatchup = encodeCatchupBundle({

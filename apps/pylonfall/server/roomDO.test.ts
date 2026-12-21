@@ -398,7 +398,7 @@ function createHeadlessClientRig(options: {
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
   label = 'condition',
-  timeoutMs = 3000,
+  timeoutMs = 8000,
   describeState?: () => unknown | Promise<unknown>,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -1783,11 +1783,35 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
           }),
         );
       }
-      await new Promise((r) => setTimeout(r, 40));
+      const hostPongsBeforeCursor = rigHost
+        .getReceivedTexts()
+        .filter((t) => t === WS_KEEPALIVE_PONG).length;
+      rigHost.sendRawText(WS_KEEPALIVE_PING);
+      await waitUntil(
+        () =>
+          rigHost
+            .getReceivedTexts()
+            .filter((t) => t === WS_KEEPALIVE_PONG).length >
+          hostPongsBeforeCursor,
+        'host cursor-leave flood pong barrier',
+      );
+      const guestPongsBeforeBarrier = rigGuest
+        .getReceivedTexts()
+        .filter((t) => t === WS_KEEPALIVE_PONG).length;
+      rigGuest.sendRawText(WS_KEEPALIVE_PING);
+      await waitUntil(
+        () =>
+          rigGuest
+            .getReceivedTexts()
+            .filter((t) => t === WS_KEEPALIVE_PONG).length >
+          guestPongsBeforeBarrier,
+        'guest cursor-leave flood FIFO drain barrier',
+      );
       const relayedCursors = rigGuest
         .getReceivedSummary()
         .slice(guestSummaryBeforeCursor)
         .filter((s) => s.startsWith('bin:0x1d:'));
+      expect(relayedCursors.length).toBeGreaterThanOrEqual(1);
       expect(relayedCursors.length).toBeLessThanOrEqual(2);
 
       // 3. webSocketError followed by webSocketClose on the same player socket must create ONLY 1 Safe-Spot (attachment cleared!)

@@ -18,10 +18,10 @@ env:
   CF_SEND_TELEMETRY: "false"
 
 jobs:
-  verify:
-    name: Verify, Browser CDP & Dry-Run Deploy
+  verify-unit:
+    name: Verify Unit, Workers, Pack & CF Dry-Run
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -42,9 +42,6 @@ jobs:
 
       - name: Verify @terribleturtles/ironstep npm tarball contents
         run: npm pack --dry-run -w packages/engine
-
-      - name: Run real-Chrome CDP scenarios across Pylon Fall & Null Swarm
-        run: npm run test:browser
 
       - name: Preview immutable R2 headless sim archive freeze
         run: npm run build:sim:freeze:dry-run
@@ -82,6 +79,84 @@ jobs:
             exit 1
           fi
           npx cf deploy --prebuilt --dry-run
+
+  verify-browser-pylonfall:
+    name: Verify Browser CDP (Pylon Fall)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Build @terribleturtles/ironstep engine workspace
+        run: npm run build -w packages/engine
+
+      - name: Run real-Chrome CDP scenarios for Pylon Fall
+        run: npm run test:browser -w apps/pylonfall
+
+  verify-browser-nullswarm:
+    name: Verify Browser CDP (Null Swarm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Build @terribleturtles/ironstep engine workspace
+        run: npm run build -w packages/engine
+
+      - name: Run real-Chrome CDP scenarios for Null Swarm
+        run: npm run test:browser -w apps/nullswarm
+
+  verify:
+    name: Verify, Browser CDP & Dry-Run Deploy
+    needs:
+      - verify-unit
+      - verify-browser-pylonfall
+      - verify-browser-nullswarm
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all parallel verification jobs to succeed
+        shell: bash
+        env:
+          VERIFY_UNIT_RESULT: ${{ needs.verify-unit.result }}
+          VERIFY_BROWSER_PYLONFALL_RESULT: ${{ needs.verify-browser-pylonfall.result }}
+          VERIFY_BROWSER_NULLSWARM_RESULT: ${{ needs.verify-browser-nullswarm.result }}
+        run: |
+          set -euo pipefail
+          echo "verify-unit=${VERIFY_UNIT_RESULT}"
+          echo "verify-browser-pylonfall=${VERIFY_BROWSER_PYLONFALL_RESULT}"
+          echo "verify-browser-nullswarm=${VERIFY_BROWSER_NULLSWARM_RESULT}"
+          if [ "${VERIFY_UNIT_RESULT}" != "success" ] || \
+             [ "${VERIFY_BROWSER_PYLONFALL_RESULT}" != "success" ] || \
+             [ "${VERIFY_BROWSER_NULLSWARM_RESULT}" != "success" ]; then
+            echo "::error::One or more parallel verify jobs did not succeed."
+            exit 1
+          fi
 
   deploy:
     name: Freeze R2 Sim Archive & Deploy Cloudflare Workers

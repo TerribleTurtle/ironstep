@@ -132,6 +132,23 @@ function extractJobStepBlocks(jobBlock: string): string[] {
   return stepBlocks;
 }
 
+function extractWorkflowJobNames(yaml: string): string[] {
+  const normalized = yaml.replace(/\r\n/g, '\n');
+  const jobsMatch = /^jobs:\s*(?:#.*)?$/m.exec(normalized);
+  if (jobsMatch === null) {
+    throw new Error('Missing top-level "jobs:" block in ci-deploy.yml');
+  }
+  const afterJobs = normalized.slice(jobsMatch.index + jobsMatch[0].length);
+  const names: string[] = [];
+  for (const line of afterJobs.split('\n')) {
+    const match = /^ {2}([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+    if (match?.[1] !== undefined) {
+      names.push(match[1]);
+    }
+  }
+  return names;
+}
+
 function extractWorkflowJobBlock(yaml: string, jobName: string): string {
   const lines = yaml.replace(/\r\n/g, '\n').split('\n');
   const header = `  ${jobName}:`;
@@ -727,11 +744,20 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
     const headerBeforeJobs = extractWorkflowHeaderBeforeJobs(yaml);
     expect(headerBeforeJobs).toMatch(/^concurrency:\s*\n\s+group:\s*\$\{\{[^\n]*refs\/heads\/main[^\n]*cloudflare-production-pipeline[^\n]*\}\}\s*\n\s+cancel-in-progress:\s*\$\{\{\s*!\(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)\s*\}\}/m);
 
+    const jobNames = extractWorkflowJobNames(yaml);
+    expect(jobNames).toEqual([
+      'verify-unit',
+      'verify-browser-pylonfall',
+      'verify-browser-nullswarm',
+      'verify',
+      'deploy',
+    ]);
+
     const usesLines = yaml
       .replace(/\r\n/g, '\n')
       .split('\n')
       .filter((line) => /^\s*(?:-\s+)?uses:\s+/.test(line));
-    expect(usesLines.length).toBeGreaterThanOrEqual(4);
+    expect(usesLines.length).toBeGreaterThanOrEqual(8);
     for (const usesLine of usesLines) {
       expect(
         usesLine,
@@ -739,22 +765,111 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
       ).toMatch(/^\s*(?:-\s+)?uses:\s+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}(?:\s+#.*)?$/);
     }
 
+    const verifyUnitBlock = extractWorkflowJobBlock(yaml, 'verify-unit');
+    const verifyBrowserPylonfallBlock = extractWorkflowJobBlock(
+      yaml,
+      'verify-browser-pylonfall',
+    );
+    const verifyBrowserNullswarmBlock = extractWorkflowJobBlock(
+      yaml,
+      'verify-browser-nullswarm',
+    );
     const verifyBlock = extractWorkflowJobBlock(yaml, 'verify');
-    expect(verifyBlock).toMatch(/runs-on:\s*ubuntu-latest/);
-    expect(verifyBlock).toMatch(/node-version:\s*['"]?22['"]?/);
-    expect(verifyBlock).not.toContain('secrets.');
-    expect(verifyBlock).not.toMatch(/\bsecrets(?:\.|\[)/);
-    expect(verifyBlock).not.toMatch(/^\s+environment:/m);
-    expect(verifyBlock).toContain('npm ci');
-    expect(verifyBlock).toContain('npm run verify');
-    expect(verifyBlock).toContain('npm pack --dry-run -w packages/engine');
-    expect(verifyBlock).toContain('npm run test:browser');
-    expect(verifyBlock).toContain('npm run build:sim:freeze:dry-run');
-    expect(verifyBlock).toContain('working-directory: apps/pylonfall');
-    expect(verifyBlock).toContain('working-directory: apps/nullswarm');
-    expect(verifyBlock).toContain('.cloudflare/output/v1/workers/default/assets');
-    expect(verifyBlock).toContain('npx cf deploy --prebuilt --dry-run');
-    expect(verifyBlock).not.toMatch(/npx cf deploy --prebuilt(?!\s+--dry-run)/);
+
+    const allVerifyBlocks = [
+      verifyUnitBlock,
+      verifyBrowserPylonfallBlock,
+      verifyBrowserNullswarmBlock,
+      verifyBlock,
+    ];
+    for (const block of allVerifyBlocks) {
+      expect(block).toMatch(/runs-on:\s*ubuntu-latest/);
+      expect(block).toMatch(/^\s+timeout-minutes:\s*\d+\s*$/m);
+      expect(block).not.toContain('secrets.');
+      expect(block).not.toMatch(/\bsecrets(?:\.|\[)/);
+      expect(block).not.toContain('CLOUDFLARE_API_TOKEN');
+      expect(block).not.toContain('CLOUDFLARE_ACCOUNT_ID');
+      expect(block).not.toMatch(/^\s+environment:/m);
+      expect(block).not.toMatch(/npx cf deploy --prebuilt(?!\s+--dry-run)/);
+      expect(block).not.toContain('npm run build:sim:freeze:r2');
+    }
+
+    for (const parallelBlock of [
+      verifyUnitBlock,
+      verifyBrowserPylonfallBlock,
+      verifyBrowserNullswarmBlock,
+    ]) {
+      expect(parallelBlock).not.toMatch(/^\s+needs:/m);
+      expect(parallelBlock).toMatch(/node-version:\s*['"]?22['"]?/);
+      expect(parallelBlock).toContain('npm ci');
+    }
+
+    expect(verifyUnitBlock).toContain('npm run verify');
+    expect(verifyUnitBlock).toContain('npm pack --dry-run -w packages/engine');
+    expect(verifyUnitBlock).toContain('npm run build:sim:freeze:dry-run');
+    expect(verifyUnitBlock).toContain('working-directory: apps/pylonfall');
+    expect(verifyUnitBlock).toContain('working-directory: apps/nullswarm');
+    const verifyUnitBuildSteps = extractJobStepBlocks(verifyUnitBlock).filter(
+      (step) => step.includes('npx cf build'),
+    );
+    expect(verifyUnitBuildSteps.length).toBe(2);
+    for (const buildStep of verifyUnitBuildSteps) {
+      expect(buildStep).toContain('.cloudflare/output/v1/workers/default/assets');
+      expect(buildStep).toContain("find \"$assets_dir\" -type f -name '*.map'");
+      expect(buildStep).toContain('npx cf deploy --prebuilt --dry-run');
+      expect(buildStep).not.toMatch(/npx cf deploy --prebuilt(?!\s+--dry-run)/);
+    }
+
+    const pylonEngineBuildIdx = verifyBrowserPylonfallBlock.indexOf(
+      'npm run build -w packages/engine',
+    );
+    const pylonBrowserIdx = verifyBrowserPylonfallBlock.indexOf(
+      'npm run test:browser -w apps/pylonfall',
+    );
+    expect(pylonEngineBuildIdx).toBeGreaterThan(-1);
+    expect(pylonBrowserIdx).toBeGreaterThan(pylonEngineBuildIdx);
+
+    const nullswarmEngineBuildIdx = verifyBrowserNullswarmBlock.indexOf(
+      'npm run build -w packages/engine',
+    );
+    const nullswarmBrowserIdx = verifyBrowserNullswarmBlock.indexOf(
+      'npm run test:browser -w apps/nullswarm',
+    );
+    expect(nullswarmEngineBuildIdx).toBeGreaterThan(-1);
+    expect(nullswarmBrowserIdx).toBeGreaterThan(nullswarmEngineBuildIdx);
+
+    expect(verifyBlock).toMatch(
+      /^\s+name:\s*Verify, Browser CDP & Dry-Run Deploy\s*$/m,
+    );
+    expect(verifyBlock).toMatch(/^\s+if:\s*always\(\)\s*$/m);
+    expect(verifyBlock).toMatch(
+      /^\s+needs:\s*\n\s+-\s*verify-unit\s*\n\s+-\s*verify-browser-pylonfall\s*\n\s+-\s*verify-browser-nullswarm\s*$/m,
+    );
+    expect(verifyBlock).not.toContain('actions/checkout@');
+    expect(verifyBlock).toContain(
+      'VERIFY_UNIT_RESULT: ${{ needs.verify-unit.result }}',
+    );
+    expect(verifyBlock).toContain(
+      'VERIFY_BROWSER_PYLONFALL_RESULT: ${{ needs.verify-browser-pylonfall.result }}',
+    );
+    expect(verifyBlock).toContain(
+      'VERIFY_BROWSER_NULLSWARM_RESULT: ${{ needs.verify-browser-nullswarm.result }}',
+    );
+    const verifyAggregatorSteps = extractJobStepBlocks(verifyBlock);
+    expect(verifyAggregatorSteps.length).toBe(1);
+    const aggregatorRunIdx = verifyAggregatorSteps[0]?.indexOf('run: |') ?? -1;
+    expect(aggregatorRunIdx).toBeGreaterThan(-1);
+    const aggregatorRunScript =
+      verifyAggregatorSteps[0]?.slice(aggregatorRunIdx) ?? '';
+    expect(aggregatorRunScript).not.toContain('${{');
+    expect(aggregatorRunScript).toContain('[ "${VERIFY_UNIT_RESULT}" != "success" ]');
+    expect(aggregatorRunScript).toContain(
+      '[ "${VERIFY_BROWSER_PYLONFALL_RESULT}" != "success" ]',
+    );
+    expect(aggregatorRunScript).toContain(
+      '[ "${VERIFY_BROWSER_NULLSWARM_RESULT}" != "success" ]',
+    );
+    expect(aggregatorRunScript).toContain('exit 1');
 
     const deployBlock = extractWorkflowJobBlock(yaml, 'deploy');
     expect(deployBlock).toMatch(/needs:\s*verify\b/);
@@ -785,14 +900,20 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
     expect(deployBlock).toContain('working-directory: apps/nullswarm');
     expect(deployBlock).toContain('.cloudflare/output/v1/workers/default/assets');
 
+    let checkoutStepCount = 0;
     for (const stepBlock of [
-      ...extractJobStepBlocks(verifyBlock),
+      ...extractJobStepBlocks(verifyUnitBlock),
+      ...extractJobStepBlocks(verifyBrowserPylonfallBlock),
+      ...extractJobStepBlocks(verifyBrowserNullswarmBlock),
+      ...verifyAggregatorSteps,
       ...extractJobStepBlocks(deployBlock),
     ]) {
       if (stepBlock.includes('actions/checkout@')) {
+        checkoutStepCount++;
         expect(stepBlock).toMatch(/persist-credentials:\s*false\b/);
       }
     }
+    expect(checkoutStepCount).toBe(4);
 
     const deployStepBlocks = extractJobStepBlocks(deployBlock);
     const buildStepsInDeploy = deployStepBlocks.filter((step) =>

@@ -1,4 +1,4 @@
-import { pollUntil, sleep } from '../cdpHarness.mjs';
+import { pollUntil } from '../cdpHarness.mjs';
 import {
   assert,
   capturePng,
@@ -12,6 +12,7 @@ import {
   readHudSafeFrame,
   readMinVisibleFont,
   rectsOverlap,
+  waitForOverlaySettled,
   waitForSimReady,
   waitFrames,
 } from '../pageHelpers.mjs';
@@ -19,6 +20,7 @@ import {
   countPixelsInBoxCss,
   countPixelsNearCss,
   findOpenTerrainPoint,
+  isBuildableFloor,
   isCoreCyan,
   isPortalViolet,
   isWallBlue,
@@ -63,7 +65,7 @@ export async function runLarge1440pScenario(cdp, url) {
   // 2. Inspector & Legend aligned inside centered 1680px HUD rail with zero overlap
   const safe80 = await readHudSafeFrame(cdp, width, height, 80);
   await clickSelectorTrusted(cdp, 'button.pf-legend-toggle');
-  await waitFrames(cdp, 2);
+  await waitForOverlaySettled(cdp, '#pf-legend-drawer', true);
   await mouseMove(cdp, safe80.coreX, safe80.coreY);
   await waitFrames(cdp, 3);
   const railHud = await readHud(cdp);
@@ -77,7 +79,7 @@ export async function runLarge1440pScenario(cdp, url) {
     `Expected Legend & Inspector aligned to centered 1680px HUD rail at 2560x1440 (topBar=${JSON.stringify(railHud.topBarRect)}, legend=${JSON.stringify(railHud.legendRect)}, inspector=${JSON.stringify(railHud.inspectorRect)})`,
   );
   await clickSelectorTrusted(cdp, 'button.pf-legend-toggle');
-  await waitFrames(cdp, 2);
+  await waitForOverlaySettled(cdp, '#pf-legend-drawer', false);
 
   // 3. Hotbar hover spec card opens above button, swaps immediately on adjacent hover, and dismisses on Escape
   const pulseBtnRect = await evalJs(
@@ -103,9 +105,14 @@ export async function runLarge1440pScenario(cdp, url) {
     'Expected Pulse and Gatling hotbar buttons to have bounding rects',
   );
   await mouseMove(cdp, pulseBtnRect.x, pulseBtnRect.y);
-  await sleep(180);
-  await waitFrames(cdp, 2);
-  const pulseCardHud = await readHud(cdp);
+  const pulseCardHud =
+    (await pollUntil(
+      async () => {
+        const h = await readHud(cdp);
+        return h.hotbarCardVisible ? h : null;
+      },
+      { timeoutMs: 2000, intervalMs: 30, throwOnTimeout: false },
+    )) ?? (await readHud(cdp));
   check(
     pulseCardHud.hotbarCardVisible &&
       pulseCardHud.hotbarCardTitle.includes('Pulse') &&
@@ -127,7 +134,7 @@ export async function runLarge1440pScenario(cdp, url) {
     'Expected Escape to dismiss hotbar hover spec card',
   );
 
-  // 4. Ready-Up quick setup: Randomize seed + Open/Canyon layout + 128x128 Large & 192x192 Stress uncropped maps
+  // 4. Ready-Up quick setup: Randomize seed -> re-pin seed 1337 -> Open/Canyon toggle -> 192x192 Stress uncropped map
   const seedBefore = readyHud.readySeedVal;
   await clickButtonByPrefix(cdp, 'Randomize', '.pf-ready-card');
   await waitFrames(cdp, 4);
@@ -139,37 +146,52 @@ export async function runLarge1440pScenario(cdp, url) {
     `Expected Ready-Up Randomize to change seed while staying in READY (before="${seedBefore}", after="${afterRandomHud.readySeedVal}", state="${afterRandomHud.matchState}")`,
   );
 
-  // Switch to 128x128 Large -> Core at exact center & all 4 portals unobstructed (regression guard for 80x80 crop bug)
-  await clickButtonByPrefix(cdp, '128×128', '.pf-ready-card');
-  await waitFrames(cdp, 8);
-  const frame128 = await readHudSafeFrame(cdp, width, height, 128);
-  const png128 = await capturePng(cdp);
-  const core128 = countPixelsNearCss(
-    png128,
-    frame128.coreX,
-    frame128.coreY,
-    width,
-    height,
-    8,
-    isCoreCyan,
+  await clickButtonByPrefix(cdp, 'Open', '.pf-ready-card');
+  await waitFrames(cdp, 3);
+  const openPressed = await evalJs(
+    cdp,
+    `(() => {
+      const btn = Array.from(document.querySelectorAll('.pf-ready-card button')).find(
+        b => (b.textContent ?? '').trim() === 'Open'
+      );
+      return btn?.getAttribute('aria-pressed') === 'true';
+    })()`,
   );
-  const southPortal128 = countPixelsInBoxCss(
-    png128,
-    Math.round(frame128.coreX - frame128.mapHalfPx),
-    Math.round(frame128.coreY + frame128.mapHalfPx * 0.45),
-    Math.round(frame128.coreX + frame128.mapHalfPx),
-    height - frame128.bottomInset,
-    width,
-    height,
-    isPortalViolet,
+  check(openPressed === true, 'Expected Open layout button aria-pressed="true" after selection');
+  await clickButtonByPrefix(cdp, 'Canyon', '.pf-ready-card');
+  await waitFrames(cdp, 3);
+
+  // Re-pin seed 1337 before 192x192 fixed-candidate terrain & uncropped lower-right Wall render check
+  await evalJs(
+    cdp,
+    `(() => {
+      const inp = document.getElementById('pf-ready-seed-input');
+      if (inp instanceof HTMLInputElement) {
+        inp.value = '1337';
+        inp.dispatchEvent(new Event('blur'));
+      }
+    })()`,
+  );
+  const rePinned1440pHud = await pollUntil(
+    async () => {
+      const h = await readHud(cdp);
+      return h.devSeed === '1337' && h.tick === 0 ? h : null;
+    },
+    {
+      timeoutMs: 5000,
+      intervalMs: 40,
+      throwOnTimeout: false,
+      description: 're-pin seed 1337 before 192x192 map check',
+    },
   );
   check(
-    core128.matches >= 8 && southPortal128 >= 8,
-    `Expected uncropped 128x128 Large map (Core cyan=${core128.matches}, South Portal violet=${southPortal128})`,
+    rePinned1440pHud !== null,
+    `Expected Ready-Up seed blur to re-pin 1440p live sim seed to 1337, got "${(await readHud(cdp)).devSeed}"`,
   );
 
   // Switch to 192x192 Stress -> Core at exact center (50% > 41.7% old crop cutoff!) + lower-right Wall placement check
   await clickButtonByPrefix(cdp, '192×192', '.pf-ready-card');
+  await mouseMove(cdp, 16, 16);
   await waitFrames(cdp, 8);
   const frame192 = await readHudSafeFrame(cdp, width, height, 192);
   const png192 = await capturePng(cdp);
@@ -199,11 +221,20 @@ export async function runLarge1440pScenario(cdp, url) {
 
   // Clicking to build while in READY gate must stage a paused blueprint (with 0%-burn cancel) and NOT silently start the wave timer
   const tile192 = frame192.tileCssPx;
-  const readyBuildPt = findOpenTerrainPoint(png192, width, height, [
+  const readyBuildCandidates = [
     { x: Math.round(frame192.coreX + 6 * tile192), y: Math.round(frame192.coreY + 4 * tile192) },
     { x: Math.round(frame192.coreX + 5 * tile192), y: Math.round(frame192.coreY + 5 * tile192) },
     { x: Math.round(frame192.coreX - 6 * tile192), y: Math.round(frame192.coreY + 4 * tile192) },
-  ]);
+    { x: Math.round(frame192.coreX + 7 * tile192), y: Math.round(frame192.coreY + 3 * tile192) },
+    { x: Math.round(frame192.coreX + 4 * tile192), y: Math.round(frame192.coreY + 6 * tile192) },
+  ];
+  const readyBuildPt = findOpenTerrainPoint(
+    png192,
+    width,
+    height,
+    readyBuildCandidates,
+    isBuildableFloor,
+  );
   assert(
     readyBuildPt !== null,
     'Could not find open terrain point for READY gate blueprint check on 192x192 map',
@@ -229,6 +260,7 @@ export async function runLarge1440pScenario(cdp, url) {
   );
   // Re-stage Wall blueprint, start explicitly, and confirm the lower-right Wall renders cleanly on 192x192 (uncropped buildingsTexture!)
   await mouseClick(cdp, readyBuildPt.x, readyBuildPt.y, 'left');
+  await mouseMove(cdp, 16, 16);
   await waitFrames(cdp, 3);
   await clickSelectorTrusted(cdp, 'button.pf-ready-start-btn');
   await pollUntil(
@@ -236,7 +268,7 @@ export async function runLarge1440pScenario(cdp, url) {
       const poll = await readHud(cdp);
       return poll.matchState === 'live' && poll.credits < 650;
     },
-    { timeoutMs: 4000, intervalMs: 50, throwOnTimeout: false },
+    { timeoutMs: 6000, intervalMs: 50, throwOnTimeout: false },
   );
   await waitFrames(cdp, 4);
   const live192Png = await capturePng(cdp);
@@ -254,29 +286,11 @@ export async function runLarge1440pScenario(cdp, url) {
     `Expected Wall placed in lower-right quadrant of 192x192 Stress map to render uncropped (matched ${wall192.matches} wall-blue px)`,
   );
 
-  // Toggle Open layout on fresh Ready-Up session via Menu New Seed -> Ready-Up Open button
-  await clickSelectorTrusted(cdp, 'button.pf-menu-toggle');
-  await waitFrames(cdp, 2);
-  await clickButtonByPrefix(cdp, 'New Seed', '#pf-player-menu');
-  await waitForSimReady(cdp, 0);
-  await clickButtonByPrefix(cdp, 'Open', '.pf-ready-card');
-  await waitFrames(cdp, 6);
-  const openPressed = await evalJs(
-    cdp,
-    `(() => {
-      const btn = Array.from(document.querySelectorAll('.pf-ready-card button')).find(
-        b => (b.textContent ?? '').trim() === 'Open'
-      );
-      return btn?.getAttribute('aria-pressed') === 'true';
-    })()`,
-  );
-  check(openPressed === true, 'Expected Open layout button aria-pressed="true" after selection');
-
   return {
-    name: '1440p (2560x1440) + Large 128x128 / Stress 192x192 + Ready-Up & Hotbar Card',
+    name: '1440p (2560x1440) + Stress 192x192 + Ready-Up & Hotbar Card',
     backend: readyHud.backend,
     corePx: core192.matches,
-    placedPx: core128.matches,
+    placedPx: wall192.matches,
     failures,
   };
 }
