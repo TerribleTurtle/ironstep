@@ -1,5 +1,6 @@
 import {
   HapticController,
+  PresentationDriver,
   WorkerHost,
   isPrimaryPointerButton,
   tryReleasePointerCapture,
@@ -228,7 +229,6 @@ export function mountApp(mountEl: HTMLElement): () => void {
   let activeMousePointerId: number | null = null;
 
   let localSeq = 1;
-  let rafId = 0;
   let disposed = false;
 
   const sound = new NullSwarmSoundEngine();
@@ -920,20 +920,18 @@ export function mountApp(mountEl: HTMLElement): () => void {
     hud.openStagePicker(currentStageLayout, currentSeed, true);
   }
 
-  const renderLoop = (nowMs: number): void => {
-    if (disposed) return;
-    const frame = host.getFrontFrame();
-    if (frame !== null) {
-      renderer.render(frame, host.getInterpolationAlpha(nowMs));
-    }
-    rafId = window.requestAnimationFrame(renderLoop);
-  };
-  rafId = window.requestAnimationFrame(renderLoop);
+  const presentationDriver = new PresentationDriver({
+    source: host,
+    onRender: (frame, alpha) => {
+      renderer.render(frame, alpha);
+    },
+  });
+  presentationDriver.start();
 
   const cleanup = (): void => {
     if (disposed) return;
     disposed = true;
-    window.cancelAnimationFrame(rafId);
+    presentationDriver.dispose();
     window.removeEventListener('pointerdown', onFirstPointerUnlock);
     hud.stageEl.removeEventListener('pointerdown', onStagePointerDown);
     hud.stageEl.removeEventListener('pointermove', onStagePointerMove);

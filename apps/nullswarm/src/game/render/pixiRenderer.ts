@@ -9,7 +9,10 @@ import {
   TextureSource,
   TilingSprite,
 } from 'pixi.js';
-import { createViewportLifecycle } from '@terribleturtles/ironstep/runtime';
+import {
+  createViewportLifecycle,
+  lerpQ10ToFloat,
+} from '@terribleturtles/ironstep/runtime';
 import type { ViewportLifecycleHandle } from '@terribleturtles/ironstep/runtime';
 import { Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import type {
@@ -717,8 +720,8 @@ export class PixiNullSwarmRenderer
       const kindAndFlags = words[base + 4] ?? 0;
       const hpWord = words[base + 5] ?? 0;
 
-      const xPx = (prevX + (currX - prevX) * clampedAlpha) * scaleToPx;
-      const yPx = (prevY + (currY - prevY) * clampedAlpha) * scaleToPx;
+      const xPx = lerpQ10ToFloat(prevX, currX, clampedAlpha, TILE_PX);
+      const yPx = lerpQ10ToFloat(prevY, currY, clampedAlpha, TILE_PX);
       const entityType = kindAndFlags & RENDER_ENTITY_TYPE_MASK;
       const subKind =
         (kindAndFlags >>> RENDER_ENTITY_SLOT_SHIFT) & RENDER_ENTITY_SLOT_MASK;
