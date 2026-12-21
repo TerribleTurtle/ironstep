@@ -162,7 +162,7 @@ export interface ExportedLockstepReplay {
   readonly usedCatchupHistory: boolean;
 }
 
-export type LockstepOverlayClearScope = 'blueprints_only' | 'hydration' | 'all';
+export type LockstepOverlayClearScope = 'pending_only' | 'hydration' | 'all';
 
 export interface LockstepClientAdapter<
   TConfig extends BaseSimConfig,
@@ -1697,7 +1697,7 @@ export class LockstepClient<
       .filter((spot) => spot.tick < targetTick)
       .map((spot) => ({ ...spot, branchId: nextBranchId }));
     this.jitterBuffer.clear();
-    this.onClearOverlays?.('blueprints_only');
+    this.onClearOverlays?.('pending_only');
 
     const tel = this.host.getTelemetry();
     const canBranchLocally =

@@ -26,6 +26,11 @@ Genre-agnostic, renderer-agnostic deterministic lockstep simulation and multipla
 - **Dual TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`, while `tsconfig.cloudflare.json` (`ES2022` + `@cloudflare/workers-types`) compiles `/cloudflare`—both emitting `.js` and `.d.ts` via `rewriteRelativeImportExtensions` with zero sourcemaps.
 - **Scoped workspace source condition & fresh-checkout build:** Monorepo apps enable `"@terribleturtles/source"` in `tsconfig.json` `customConditions`, Vite dev (`client` + `worker`) `resolve.conditions`, and Vitest SSR (`ssr.noExternal` / `server.deps.inline`) for instant HMR and live-source testing. `"prepare": "npm run build"` compiles `dist/` automatically on `npm install`, while production builds (`vite build`, `cf build`, `build:sim`) and external npm consumers resolve compiled `./dist/*/index.js` and `./dist/*/index.d.ts`.
 
+## Contract & Hygiene Guardrails
+
+- **Public API surface lock (`api-surface.txt`):** `src/boundary.test.ts` snapshots every exported symbol and signature across all 6 subpaths using the TypeScript Compiler API so accidental breaking changes fail `npm run verify`. Regenerate intentionally with `UPDATE_API_SURFACE=1 npx vitest run --config vitest.unit.config.ts packages/engine/src/boundary.test.ts` (excluded from published npm tarballs).
+- **Genre-agnostic terminology gate:** `src/boundary.test.ts` scans all production source files under `src/` and this README to block game-specific or genre-specific terms from leaking into the core engine.
+
 ## License
 
 MIT

@@ -195,7 +195,7 @@ describe('Wave 2.1a building registry, Relay Pylon BFS power, capacitor drain & 
     expect(sim.getState().credits).toBe(creditsBeforeCoreRemove);
 
     // 3. Enemies breach a blocking Relay Pylon (not just walls) without inflating wallsDestroyed
-    // Seal column openX with cliffs except (openX, openY) so COST_BUILDING=24 routes through the Pylon
+    // Seal column openX with cliffs except (openX, openY) so COST_OBSTACLE=24 routes through the Pylon
     const st = sim.getState();
     for (let ty = 0; ty < config.height; ty++) {
       if (ty === openY) continue;

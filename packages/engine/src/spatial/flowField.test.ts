@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DIR8_DX, DIR8_DY, DIR8_STEP_COST, DIR_NONE } from '../sim/fixed.ts';
 import {
   CORNER_BLOCK_COST,
-  COST_BUILDING,
+  COST_OBSTACLE,
   COST_IMPASSABLE,
   COST_OPEN,
   COST_ROUGH,
@@ -26,7 +26,7 @@ const PBT_COST_PALETTE = [
   COST_OPEN,
   COST_OPEN,
   COST_ROUGH,
-  COST_BUILDING,
+  COST_OBSTACLE,
   COST_WALL,
   COST_IMPASSABLE,
 ] as const;
@@ -113,7 +113,7 @@ describe('flowField.ts breachable octile Dijkstra flow field', () => {
 
     // Building (cost 12) also blocks corner cutting, while rough terrain (cost 2) allows diagonal
     const bld = new FlowField(3, 3);
-    bld.setCost(1, 0, COST_BUILDING);
+    bld.setCost(1, 0, COST_OBSTACLE);
     bld.compute([bld.cellIndex(0, 0)]);
     expect(bld.getIntegration(1, 1)).toBe(20);
 
@@ -124,10 +124,10 @@ describe('flowField.ts breachable octile Dijkstra flow field', () => {
   });
 
   it('respects custom cornerBlockCost thresholds and validates out-of-range thresholds', () => {
-    // Raising cornerBlockCost to COST_WALL allows diagonal cornering past COST_BUILDING while blocking COST_WALL
+    // Raising cornerBlockCost to COST_WALL allows diagonal cornering past COST_OBSTACLE while blocking COST_WALL
     const wallOnly = new FlowField(3, 3, COST_WALL);
     expect(wallOnly.cornerBlockCost).toBe(COST_WALL);
-    wallOnly.setCost(1, 0, COST_BUILDING);
+    wallOnly.setCost(1, 0, COST_OBSTACLE);
     wallOnly.compute([wallOnly.cellIndex(0, 0)]);
     expect(wallOnly.getIntegration(1, 1)).toBe(14);
     expect(wallOnly.getDirection(1, 1)).toBe(7); // NW diagonal directly to (0,0)
@@ -196,8 +196,8 @@ describe('flowField.ts breachable octile Dijkstra flow field', () => {
     }
     a.setCost(7, 7, COST_IMPASSABLE);
     b.setCost(7, 7, COST_IMPASSABLE);
-    a.setCost(4, 9, COST_BUILDING);
-    b.setCost(4, 9, COST_BUILDING);
+    a.setCost(4, 9, COST_OBSTACLE);
+    b.setCost(4, 9, COST_OBSTACLE);
     a.setCost(11, 5, COST_ROUGH);
     b.setCost(11, 5, COST_ROUGH);
 

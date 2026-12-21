@@ -35,7 +35,7 @@ export type DigestSubsystemName<TSlotLabel extends string = DefaultDigestSlotLab
 
 export const NET_TUNING = {
   jitterBufferTicks: 2,
-  pendingBlueprintTtlTicks: 18,
+  pendingOverlayTtlTicks: 18,
   heartbeatIntervalTicks: 40,
   snapshotUploadIntervalTicks: 300,
   metaPersistIntervalTicks: 200,

@@ -221,7 +221,7 @@ export class RoomOverlays {
       createdTick: appliedTick,
       expiresAtTick: paused
         ? Number.MAX_SAFE_INTEGER
-        : appliedTick + NET_TUNING.pendingBlueprintTtlTicks,
+        : appliedTick + NET_TUNING.pendingOverlayTtlTicks,
     });
   }
 
@@ -300,7 +300,7 @@ export class RoomOverlays {
 
   public promotePausedBlueprintsForLiveDrain(appliedTick: number): void {
     let changed = false;
-    const ttlExpiry = appliedTick + NET_TUNING.pendingBlueprintTtlTicks;
+    const ttlExpiry = appliedTick + NET_TUNING.pendingOverlayTtlTicks;
     const next = this.pendingBlueprints.map((bp) => {
       if (!bp.paused) return bp;
       changed = true;

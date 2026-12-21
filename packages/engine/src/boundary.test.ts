@@ -1156,6 +1156,10 @@ function isNonPublicDeclaration(decl: ts.Declaration | undefined): boolean {
   return (mods & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0;
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function formatTypeParams(decl: ts.Declaration | undefined): string {
   if (
     decl !== undefined &&
@@ -1165,7 +1169,7 @@ function formatTypeParams(decl: ts.Declaration | undefined): string {
     decl.typeParameters !== undefined &&
     decl.typeParameters.length > 0
   ) {
-    return `<${decl.typeParameters.map((tp) => tp.getText()).join(', ')}>`;
+    return `<${decl.typeParameters.map((tp) => normalizeTypeString(tp.getText())).join(', ')}>`;
   }
   return '';
 }
@@ -1177,7 +1181,9 @@ function formatMemberList(
   skipNonPublic: boolean,
 ): string {
   const members: string[] = [];
-  const props = [...type.getProperties()].sort((a, b) => a.getName().localeCompare(b.getName()));
+  const props = [...type.getProperties()].sort((a, b) =>
+    compareCodeUnits(a.getName(), b.getName()),
+  );
   for (const prop of props) {
     const propDecl = prop.valueDeclaration ?? prop.declarations?.[0];
     if (skipNonPublic && isNonPublicDeclaration(propDecl)) {
@@ -1273,7 +1279,7 @@ function collectSubpathApiLines(program: ts.Program, subpath: string): string[] 
     throw new Error(`Unable to resolve module symbol for subpath ${subpath}`);
   }
   const exportsList = [...checker.getExportsOfModule(moduleSymbol)].sort((a, b) =>
-    a.getName().localeCompare(b.getName()),
+    compareCodeUnits(a.getName(), b.getName()),
   );
   const lines = [`## ${ENGINE_PKG}/${relDir}`];
   for (const sym of exportsList) {
@@ -1303,36 +1309,36 @@ function buildEngineApiSurfaceSnapshot(): string {
 
 const FORBIDDEN_ENGINE_GENRE_TERMS: ReadonlySet<string> = new Set([
   'pylon',
+  'pylons',
   'pylonfall',
   'nullswarm',
   'swarm',
   'tower',
+  'towers',
   'turret',
+  'turrets',
   'creep',
+  'creeps',
   'minion',
+  'minions',
   'boss',
+  'bosses',
   'lane',
+  'lanes',
   'gold',
   'mana',
   'dungeon',
+  'dungeons',
   'enemy',
   'enemies',
   'projectile',
+  'projectiles',
   'damage',
   'health',
   'building',
   'buildings',
   'blueprint',
-]);
-
-/**
- * Tight allowlist for pre-existing legacy identifiers in packages/engine/.
- * Never add new entries here; rename legacy symbols when making a breaking engine release.
- */
-const LEGACY_GENRE_TERM_ALLOWLIST: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ['packages/engine/src/protocol/types.ts', new Set(['pendingBlueprintTtlTicks'])],
-  ['packages/engine/src/spatial/flowField.ts', new Set(['COST_BUILDING'])],
-  ['packages/engine/src/spatial/index.ts', new Set(['COST_BUILDING'])],
+  'blueprints',
 ]);
 
 function splitCamelAndCaseTokens(rawWord: string): string[] {
@@ -1342,13 +1348,8 @@ function splitCamelAndCaseTokens(rawWord: string): string[] {
     .filter((part) => part.length > 0);
 }
 
-function findGenreTermViolations(
-  relPath: string,
-  content: string,
-  allowlist: ReadonlyMap<string, ReadonlySet<string>> = LEGACY_GENRE_TERM_ALLOWLIST,
-): string[] {
+function findGenreTermViolations(relPath: string, content: string): string[] {
   const normalizedRel = relPath.replace(/\\/g, '/');
-  const allowedWords = allowlist.get(normalizedRel);
   const violations: string[] = [];
   const lines = content.replace(/\r\n/g, '\n').split('\n');
 
@@ -1356,9 +1357,6 @@ function findGenreTermViolations(
     const line = lines[i] ?? '';
     const rawWords = line.split(/[^A-Za-z0-9_]+/).filter((w) => w.length > 0);
     for (const rawWord of rawWords) {
-      if (allowedWords?.has(rawWord) === true) {
-        continue;
-      }
       const subParts = rawWord.split('_').filter((p) => p.length > 0);
       for (const subPart of subParts) {
         for (const token of splitCamelAndCaseTokens(subPart)) {
@@ -1388,7 +1386,7 @@ describe('engine public API surface & genre-agnostic terminology guardrails', ()
     expect(actual).toBe(expected);
   });
 
-  it('catches camelCase, snake_case, and prose genre leaks while honoring exact legacy allowlist entries', () => {
+  it('catches camelCase, snake_case, and prose genre leaks while allowing generic math terms', () => {
     const sample = [
       'export const pylonCount = 3;',
       'export class TowerManager {}',
@@ -1397,21 +1395,13 @@ describe('engine public API surface & genre-agnostic terminology guardrails', ()
       '// spawn creep wave in nullswarm',
     ].join('\n');
 
-    const unallowed = findGenreTermViolations('packages/engine/src/sim/example.ts', sample);
-    expect(unallowed).toEqual([
+    const violations = findGenreTermViolations('packages/engine/src/sim/example.ts', sample);
+    expect(violations).toEqual([
       'packages/engine/src/sim/example.ts:1 contains forbidden genre term "pylon" in "pylonCount"',
       'packages/engine/src/sim/example.ts:2 contains forbidden genre term "tower" in "TowerManager"',
       'packages/engine/src/sim/example.ts:3 contains forbidden genre term "building" in "COST_BUILDING"',
       'packages/engine/src/sim/example.ts:5 contains forbidden genre term "creep" in "creep"',
       'packages/engine/src/sim/example.ts:5 contains forbidden genre term "nullswarm" in "nullswarm"',
-    ]);
-
-    const allowlisted = findGenreTermViolations(
-      'packages/engine/src/spatial/flowField.ts',
-      'export const COST_BUILDING = 24;\nexport const extraBuilding = 1;\n',
-    );
-    expect(allowlisted).toEqual([
-      'packages/engine/src/spatial/flowField.ts:2 contains forbidden genre term "building" in "extraBuilding"',
     ]);
   });
 
