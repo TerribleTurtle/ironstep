@@ -98,6 +98,40 @@ async function loadLiveSmoke(): Promise<LiveSmokeModule> {
   return loaded;
 }
 
+function extractWorkflowHeaderBeforeJobs(yaml: string): string {
+  const normalized = yaml.replace(/\r\n/g, '\n');
+  const jobsMatch = /^jobs:\s*(?:#.*)?$/m.exec(normalized);
+  if (jobsMatch === null) {
+    throw new Error('Missing top-level "jobs:" block in ci-deploy.yml');
+  }
+  return normalized.slice(0, jobsMatch.index);
+}
+
+function extractJobStepBlocks(jobBlock: string): string[] {
+  const lines = jobBlock.replace(/\r\n/g, '\n').split('\n');
+  const stepsIdx = lines.findIndex((line) => /^ {4}steps:\s*(?:#.*)?$/.test(line));
+  if (stepsIdx === -1) {
+    throw new Error('Missing "steps:" block inside workflow job');
+  }
+  const stepBlocks: string[] = [];
+  let current: string[] = [];
+  for (let i = stepsIdx + 1; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    if (/^ {6}- /.test(line)) {
+      if (current.length > 0) {
+        stepBlocks.push(current.join('\n'));
+      }
+      current = [line];
+    } else if (current.length > 0) {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) {
+    stepBlocks.push(current.join('\n'));
+  }
+  return stepBlocks;
+}
+
 function extractWorkflowJobBlock(yaml: string, jobName: string): string {
   const lines = yaml.replace(/\r\n/g, '\n').split('\n');
   const header = `  ${jobName}:`;
@@ -483,17 +517,39 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
     expect(smoke.PYLONFALL_LIVE_ORIGIN).toBe('https://pylonfall.terribleturtles.dev');
     expect(smoke.NULLSWARM_LIVE_ORIGIN).toBe('https://nullswarm.terribleturtles.dev');
 
+    const observedRedirects: (RequestRedirect | undefined)[] = [];
+    const baseMockFetch = createMockLiveFetch({ mapResponseMode: '404' });
     const pass404 = await smoke.verifyLiveSmoke({
-      fetchImpl: createMockLiveFetch({ mapResponseMode: '404' }),
+      fetchImpl: async (input, init) => {
+        observedRedirects.push(init?.redirect);
+        return await baseMockFetch(input, init);
+      },
       expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
     });
     expect(pass404.ok).toBe(true);
+    expect(observedRedirects.length).toBeGreaterThan(0);
+    expect(observedRedirects.every((mode) => mode === 'error')).toBe(true);
     expect(pass404.checkedOrigins).toEqual([
       'https://pylonfall.terribleturtles.dev',
       'https://nullswarm.terribleturtles.dev',
     ]);
     expect(pass404.checkedScriptBundles).toBe(4);
     expect(pass404.sim040Sha256).toBe(SAMPLE_SIM_040_SHA256);
+
+    await expect(
+      smoke.verifyLiveSmoke({
+        fetchImpl: async (_input, init) => {
+          if (init?.redirect === 'error') {
+            throw new TypeError('fetch failed: unexpected redirect with redirect=error');
+          }
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'https://evil.example/' },
+          });
+        },
+        expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+      }),
+    ).rejects.toThrow(/redirect|HTTP 200/i);
 
     const passSpaFallback = await smoke.verifyLiveSmoke({
       fetchImpl: createMockLiveFetch({ mapResponseMode: 'spa-html' }),
@@ -535,6 +591,43 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
         expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
       }),
     ).rejects.toThrow(/Content-Security-Policy/i);
+
+    const weakenedScriptCspHeaders = {
+      ...DEFAULT_HTML_HEADERS,
+      'Content-Security-Policy': DEFAULT_HTML_HEADERS[
+        'Content-Security-Policy'
+      ]!.replace("script-src 'self' 'unsafe-eval'", "script-src 'self' 'unsafe-eval' 'unsafe-inline'"),
+    };
+    await expect(
+      smoke.verifyLiveSmoke({
+        fetchImpl: createMockLiveFetch({ rootHeaders: weakenedScriptCspHeaders }),
+        expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+      }),
+    ).rejects.toThrow(/Content-Security-Policy[\s\S]*script-src/i);
+
+    const omittedObjectSrcCspHeaders = {
+      ...DEFAULT_HTML_HEADERS,
+      'Content-Security-Policy': DEFAULT_HTML_HEADERS[
+        'Content-Security-Policy'
+      ]!.replace("; object-src 'none'", ''),
+    };
+    await expect(
+      smoke.verifyLiveSmoke({
+        fetchImpl: createMockLiveFetch({ rootHeaders: omittedObjectSrcCspHeaders }),
+        expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+      }),
+    ).rejects.toThrow(/Content-Security-Policy[\s\S]*object-src/i);
+
+    const duplicateDirectiveCspHeaders = {
+      ...DEFAULT_HTML_HEADERS,
+      'Content-Security-Policy': `${DEFAULT_HTML_HEADERS['Content-Security-Policy']}; connect-src *`,
+    };
+    await expect(
+      smoke.verifyLiveSmoke({
+        fetchImpl: createMockLiveFetch({ rootHeaders: duplicateDirectiveCspHeaders }),
+        expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+      }),
+    ).rejects.toThrow(/Content-Security-Policy[\s\S]*duplicate/i);
 
     await expect(
       smoke.verifyLiveSmoke({
@@ -624,15 +717,33 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
 
     expect(yaml).toMatch(/^permissions:\s*\n\s+contents:\s*read\s*$/m);
     expect(yaml).not.toMatch(/:\s*write\b/);
+    expect(yaml).not.toMatch(/\bpull_request_target\b/);
+    expect(yaml).not.toContain('secrets[');
     expect(yaml).toMatch(/CF_SEND_TELEMETRY:\s*["']false["']/);
     expect(yaml).toMatch(/\bpull_request:/);
     expect(yaml).toMatch(/\bworkflow_dispatch:/);
     expect(yaml).not.toMatch(/actions\/(?:upload|download)-artifact/);
 
+    const headerBeforeJobs = extractWorkflowHeaderBeforeJobs(yaml);
+    expect(headerBeforeJobs).toMatch(/^concurrency:\s*\n\s+group:\s*\$\{\{[^\n]*refs\/heads\/main[^\n]*cloudflare-production-pipeline[^\n]*\}\}\s*\n\s+cancel-in-progress:\s*\$\{\{\s*!\(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)\s*\}\}/m);
+
+    const usesLines = yaml
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .filter((line) => /^\s*(?:-\s+)?uses:\s+/.test(line));
+    expect(usesLines.length).toBeGreaterThanOrEqual(4);
+    for (const usesLine of usesLines) {
+      expect(
+        usesLine,
+        `expected immutable 40-char commit SHA pin on "${usesLine.trim()}"`,
+      ).toMatch(/^\s*(?:-\s+)?uses:\s+[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}(?:\s+#.*)?$/);
+    }
+
     const verifyBlock = extractWorkflowJobBlock(yaml, 'verify');
     expect(verifyBlock).toMatch(/runs-on:\s*ubuntu-latest/);
     expect(verifyBlock).toMatch(/node-version:\s*['"]?22['"]?/);
     expect(verifyBlock).not.toContain('secrets.');
+    expect(verifyBlock).not.toMatch(/\bsecrets(?:\.|\[)/);
     expect(verifyBlock).not.toMatch(/^\s+environment:/m);
     expect(verifyBlock).toContain('npm ci');
     expect(verifyBlock).toContain('npm run verify');
@@ -673,6 +784,50 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
     expect(deployBlock).toContain('working-directory: apps/pylonfall');
     expect(deployBlock).toContain('working-directory: apps/nullswarm');
     expect(deployBlock).toContain('.cloudflare/output/v1/workers/default/assets');
+
+    for (const stepBlock of [
+      ...extractJobStepBlocks(verifyBlock),
+      ...extractJobStepBlocks(deployBlock),
+    ]) {
+      if (stepBlock.includes('actions/checkout@')) {
+        expect(stepBlock).toMatch(/persist-credentials:\s*false\b/);
+      }
+    }
+
+    const deployStepBlocks = extractJobStepBlocks(deployBlock);
+    const buildStepsInDeploy = deployStepBlocks.filter((step) =>
+      step.includes('npx cf build'),
+    );
+    expect(buildStepsInDeploy.length).toBe(2);
+    for (const buildStep of buildStepsInDeploy) {
+      expect(buildStep).toContain('.cloudflare/output/v1/workers/default/assets');
+      expect(buildStep).toContain('npx cf deploy --prebuilt --dry-run');
+      expect(buildStep).not.toMatch(/npx cf deploy --prebuilt(?!\s+--dry-run)/);
+      expect(buildStep).not.toMatch(/\bsecrets(?:\.|\[)/);
+      expect(buildStep).not.toContain('CLOUDFLARE_API_TOKEN');
+      expect(buildStep).not.toContain('CLOUDFLARE_ACCOUNT_ID');
+    }
+
+    const secretStepsInDeploy = deployStepBlocks.filter((step) =>
+      /\bsecrets(?:\.|\[)/.test(step),
+    );
+    expect(secretStepsInDeploy.length).toBe(3);
+    expect(secretStepsInDeploy[0]).toContain('npm run build:sim:freeze:r2');
+    expect(secretStepsInDeploy[0]).toContain('npm run build:sim:check-r2');
+    expect(secretStepsInDeploy[0]).not.toContain('npx cf build');
+    expect(secretStepsInDeploy[1]).toContain('working-directory: apps/pylonfall');
+    expect(secretStepsInDeploy[1]).toMatch(/npx cf deploy --prebuilt(?!\s+--dry-run)/);
+    expect(secretStepsInDeploy[1]).not.toContain('npx cf build');
+    expect(secretStepsInDeploy[2]).toContain('working-directory: apps/nullswarm');
+    expect(secretStepsInDeploy[2]).toMatch(/npx cf deploy --prebuilt(?!\s+--dry-run)/);
+    expect(secretStepsInDeploy[2]).not.toContain('npx cf build');
+
+    for (const nonSecretDeployStep of deployStepBlocks.filter(
+      (step) => !secretStepsInDeploy.includes(step),
+    )) {
+      expect(nonSecretDeployStep).not.toContain('CLOUDFLARE_API_TOKEN');
+      expect(nonSecretDeployStep).not.toContain('CLOUDFLARE_ACCOUNT_ID');
+    }
   });
 
   it('enforces fail-closed public-repo hygiene across git ls-files and .gitignore', () => {

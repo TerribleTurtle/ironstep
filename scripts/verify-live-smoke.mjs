@@ -43,6 +43,57 @@ const ROBOTS_META_NOINDEX_RE =
   /<meta\b(?=[^>]*\bname=["']robots["'])(?=[^>]*\bcontent=["'][^"']*\bnoindex\b[^"']*["'])[^>]*>/i;
 const SOURCE_MAPPING_URL_RE = /[#@]\s*sourceMappingURL\s*=/;
 
+export const EXPECTED_CSP_DIRECTIVES = Object.freeze({
+  'default-src': Object.freeze(["'self'"]),
+  'script-src': Object.freeze(["'self'", "'unsafe-eval'"]),
+  'worker-src': Object.freeze(["'self'"]),
+  'style-src': Object.freeze(["'self'", "'unsafe-inline'"]),
+  'img-src': Object.freeze(["'self'", 'data:', 'blob:']),
+  'connect-src': Object.freeze(["'self'"]),
+  'font-src': Object.freeze(["'self'"]),
+  'media-src': Object.freeze(["'none'"]),
+  'object-src': Object.freeze(["'none'"]),
+  'base-uri': Object.freeze(["'none'"]),
+  'frame-ancestors': Object.freeze(["'none'"]),
+  'form-action': Object.freeze(["'self'"]),
+});
+
+function verifyContentSecurityPolicy(rawCsp, origin) {
+  const trimmed = rawCsp.trim();
+  assertSmoke(
+    trimmed.length > 0,
+    `${origin}/: missing Content-Security-Policy header`,
+  );
+
+  const parsedDirectives = new Map();
+  for (const rawSegment of trimmed.split(';')) {
+    const segment = rawSegment.trim();
+    if (segment.length === 0) continue;
+    const parts = segment.split(/\s+/);
+    const name = (parts[0] ?? '').toLowerCase();
+    const tokens = parts.slice(1).map((tok) => tok.toLowerCase());
+    assertSmoke(
+      !parsedDirectives.has(name),
+      `${origin}/: Content-Security-Policy contains duplicate directive "${name}" ("${rawCsp}")`,
+    );
+    parsedDirectives.set(name, tokens);
+  }
+
+  for (const [directive, expectedTokens] of Object.entries(EXPECTED_CSP_DIRECTIVES)) {
+    const actualTokens = parsedDirectives.get(directive);
+    assertSmoke(
+      actualTokens !== undefined,
+      `${origin}/: Content-Security-Policy missing required directive "${directive}" ("${rawCsp}")`,
+    );
+    const expectedSorted = [...expectedTokens].sort().join(' ');
+    const actualSorted = [...actualTokens].sort().join(' ');
+    assertSmoke(
+      actualTokens.length === expectedTokens.length && actualSorted === expectedSorted,
+      `${origin}/: Content-Security-Policy directive "${directive}" mismatch (expected "${expectedTokens.join(' ')}", got "${actualTokens.join(' ')}")`,
+    );
+  }
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -124,10 +175,11 @@ async function resolveExpectedSim040Sha256(options) {
 }
 
 async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
+  const baseInit = { ...init, redirect: 'error' };
   const mergedInit =
-    init?.signal !== undefined || timeoutMs <= 0
-      ? init
-      : { ...init, signal: AbortSignal.timeout(timeoutMs) };
+    baseInit.signal !== undefined || timeoutMs <= 0
+      ? baseInit
+      : { ...baseInit, signal: AbortSignal.timeout(timeoutMs) };
   return await fetchImpl(url, mergedInit);
 }
 
@@ -250,10 +302,7 @@ async function verifyCommonAppContracts(
     `${origin}/: expected X-Frame-Options: DENY, got "${xFrame}"`,
   );
   const csp = rootRes.headers.get('Content-Security-Policy') ?? '';
-  assertSmoke(
-    csp.includes("default-src 'self'") && csp.includes("frame-ancestors 'none'"),
-    `${origin}/: missing or weakened Content-Security-Policy header ("${csp}")`,
-  );
+  verifyContentSecurityPolicy(csp, origin);
 
   const html = await rootRes.text();
   assertSmoke(
