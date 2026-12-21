@@ -360,7 +360,6 @@ export async function pressKey(cdp, key, code, windowsVirtualKeyCode) {
 }
 
 export async function holdKey(cdp, key, code, durationMs) {
-  const minFrames = Math.max(3, Math.min(10, Math.ceil(durationMs / 35)));
   await cdp.send('Input.dispatchKeyEvent', {
     type: 'keyDown',
     key,
@@ -372,7 +371,7 @@ export async function holdKey(cdp, key, code, durationMs) {
       `(async () => {
         const deadline = performance.now() + ${Number(durationMs)};
         let frames = 0;
-        while (frames < ${minFrames} || performance.now() < deadline) {
+        while (frames < 2 || performance.now() < deadline) {
           await new Promise((resolve) => requestAnimationFrame(resolve));
           frames++;
         }

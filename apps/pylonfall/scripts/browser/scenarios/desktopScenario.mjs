@@ -909,7 +909,7 @@ export async function runDesktopScenario(
 
     const pannedPng = await capturePng(cdp);
     const panCandidates = [];
-    for (const fx of [0.52, 0.44, 0.6, 0.36, 0.68]) {
+    for (const fx of [0.44, 0.52, 0.36, 0.6, 0.28, 0.68]) {
       for (const fy of [0.5, 0.42, 0.58, 0.34, 0.66]) {
         panCandidates.push({
           x: Math.round(width * fx),
@@ -917,6 +917,8 @@ export async function runDesktopScenario(
         });
       }
     }
+    // Exclude #0a0d12 canvas void (b=18) so post-pan lookup stays strictly on in-bounds floor (b>=24)
+    const isInBoundsBuildableFloor = (px) => isBuildableFloor(px) && px.b >= 22;
     let panTarget = null;
     for (const cand of panCandidates) {
       const openHit = findOpenTerrainPoint(
@@ -924,7 +926,7 @@ export async function runDesktopScenario(
         width,
         height,
         [cand],
-        isBuildableFloor,
+        isInBoundsBuildableFloor,
       );
       if (openHit === null) continue;
       await mouseMove(cdp, openHit.x, openHit.y);
