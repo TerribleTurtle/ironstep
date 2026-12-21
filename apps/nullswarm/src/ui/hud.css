@@ -22,11 +22,14 @@ body,
   margin: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--ns-bg);
   color: var(--ns-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 16px;
+  -webkit-touch-callout: none;
 }
 
 .ns-sr-only {
@@ -61,6 +64,8 @@ body,
   display: block;
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 /* Full-bleed Survivor HUD overlay — zero desktop bottom bar */
@@ -112,7 +117,8 @@ body,
   grid-template-columns: 1fr auto 1fr;
   align-items: start;
   gap: 10px;
-  padding: 8px 12px 0;
+  padding: max(8px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 0
+    max(12px, env(safe-area-inset-left, 0px));
   pointer-events: none;
 }
 
@@ -292,7 +298,6 @@ body,
   display: block;
 }
 
-.ns-portrait-nudge,
 .ns-boss-bar,
 .ns-draft-strip,
 .ns-crate-banner {
@@ -301,22 +306,6 @@ body,
   border: 1px solid var(--ns-border);
   border-radius: 8px;
   backdrop-filter: blur(6px);
-}
-
-.ns-portrait-nudge {
-  display: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin: 8px 10px 0;
-  padding: 8px 12px;
-  border-color: rgba(251, 191, 36, 0.7);
-  color: var(--ns-amber);
-  font-size: 0.8rem;
-}
-
-.ns-portrait-nudge[data-dismissed='true'] {
-  display: none !important;
 }
 
 .ns-btn {
@@ -991,30 +980,53 @@ body,
   justify-content: space-between;
   align-items: flex-end;
   width: 100%;
-  padding: 0 12px 10px;
+  flex: 0 0 auto;
+  padding: 0 max(12px, env(safe-area-inset-right, 0px))
+    max(10px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
   gap: 12px;
-}
-
-.ns-touch-stick {
-  pointer-events: auto;
-  width: 112px;
-  height: 112px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
   user-select: none;
 }
 
+.ns-touch-stick {
+  position: relative;
+  pointer-events: auto;
+  width: min(44vw, 220px);
+  min-width: 132px;
+  height: 148px;
+  border-radius: 20px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
 .ns-touch-stick-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
   width: 96px;
   height: 96px;
   border-radius: 50%;
   border: 2px solid rgba(56, 189, 248, 0.55);
-  background: rgba(11, 16, 29, 0.55);
+  background: rgba(11, 16, 29, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
+  transform: translate(-50%, -50%);
+  opacity: 0.46;
+  transition: opacity 0.12s ease-out;
+  pointer-events: none;
+}
+
+.ns-touch-stick[data-active='true'] .ns-touch-stick-ring {
+  left: 0;
+  top: 0;
+  opacity: 0.96;
+  border-color: rgba(56, 189, 248, 0.9);
+  background: rgba(11, 16, 29, 0.68);
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.28);
 }
 
 .ns-touch-stick-knob {
@@ -1022,7 +1034,7 @@ body,
   height: 42px;
   border-radius: 50%;
   border: 2px solid #e0f2fe;
-  background: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.72);
   pointer-events: none;
 }
 
@@ -1033,6 +1045,8 @@ body,
   gap: 10px;
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .ns-touch-btn {
@@ -1049,6 +1063,8 @@ body,
   font-weight: 700;
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .ns-touch-btn-dash[data-ready='false'] {
@@ -1071,6 +1087,14 @@ body,
   }
 }
 
+@media (pointer: coarse) {
+  .ns-input,
+  .ns-select {
+    font-size: 16px;
+    min-height: 44px;
+  }
+}
+
 @media (pointer: coarse) and (hover: none) {
   .ns-kbd {
     display: none;
@@ -1085,15 +1109,85 @@ body,
   }
 }
 
+/* First-class mobile portrait layout (e.g. 390x844 one-handed + thumb action play) */
 @media (pointer: coarse) and (orientation: portrait) and (max-width: 640px) {
-  .ns-portrait-nudge {
-    display: flex;
+  .ns-topbar {
+    grid-template-columns: auto 1fr auto;
+    padding: max(6px, env(safe-area-inset-top, 0px))
+      max(8px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
+    gap: 6px;
+  }
+
+  .ns-arsenal-passives {
+    display: none;
+  }
+
+  .ns-arsenal-slot {
+    width: 22px;
+    height: 22px;
+  }
+
+  .ns-slot-svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .ns-clock {
+    font-size: 1.18rem;
+  }
+
+  .ns-sub-meta {
+    font-size: 0.68rem;
+    padding: 1px 7px;
+  }
+
+  .ns-hud-right {
+    gap: 4px;
+  }
+
+  .ns-stat-chip {
+    padding: 4px 6px;
+    font-size: 0.74rem;
+  }
+
+  .ns-stat-kills .ns-stat-label {
+    display: none;
+  }
+
+  .ns-btn-reboot.ns-hud-chip-btn {
+    display: none;
+  }
+
+  .ns-touch-controls {
+    align-items: flex-end;
+    padding: 0 max(10px, env(safe-area-inset-right, 0px))
+      max(16px, env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px));
+    gap: 8px;
+  }
+
+  .ns-touch-stick {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 168px;
+    height: 184px;
+  }
+
+  .ns-touch-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .ns-touch-btn {
+    min-width: 92px;
+    min-height: 52px;
   }
 }
 
 @media (max-height: 500px) and (orientation: landscape) {
   .ns-topbar {
-    padding: 5px 8px 0;
+    padding: max(5px, env(safe-area-inset-top, 0px))
+      max(8px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
     gap: 6px;
   }
 
@@ -1121,6 +1215,10 @@ body,
     font-size: 0.76rem;
   }
 
+  .ns-touch-stick {
+    height: 128px;
+  }
+
   .ns-stage-picker-dialog,
   .ns-pause-dialog,
   .ns-crate-dialog,
@@ -1128,5 +1226,30 @@ body,
   .ns-draft-dialog {
     padding: 12px 14px;
     max-height: calc(100dvh - 16px);
+  }
+
+  .ns-draft-dialog {
+    max-width: min(780px, calc(100vw - 24px));
+  }
+
+  .ns-draft-cards-modal {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .ns-draft-cards-modal .ns-draft-card {
+    min-width: 0;
+    padding: 8px 10px;
+    gap: 3px;
+  }
+
+  .ns-draft-cards-modal .ns-draft-card-head {
+    font-size: 0.78rem;
+  }
+
+  .ns-draft-cards-modal .ns-draft-card-desc,
+  .ns-draft-cards-modal .ns-draft-card-synergy {
+    font-size: 0.72rem;
   }
 }

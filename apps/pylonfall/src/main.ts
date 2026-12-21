@@ -1,4 +1,5 @@
-import { WorkerHost } from '@terribleturtles/ironstep/runtime';
+import { HapticController, WorkerHost } from '@terribleturtles/ironstep/runtime';
+import { FX_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import { SoundEngine } from './game/audio/soundEngine.ts';
 import {
   applyLocalPausedBlueprint,
@@ -16,6 +17,8 @@ import {
   inspectSwmrHeader,
 } from './game/sim/codec.ts';
 import {
+  FX_KIND_CORE_HIT,
+  FX_KIND_PYLON_SEVERED,
   MAP_LAYOUT_CANYON,
   MATCH_STATUS_ACTIVE,
   PRESET_STANDARD,
@@ -286,6 +289,9 @@ async function mountApp(
   let lastHoveredTileY = -1;
 
   const soundEngine = new SoundEngine();
+  const haptics = new HapticController({
+    isMuted: () => soundEngine.isMuted(),
+  });
   window.__pfAudioProbe = {
     triggerProbeCue: () => soundEngine.play('core_hit'),
     samplePeak: () => soundEngine.sampleOutputPeak(),
@@ -309,7 +315,7 @@ async function mountApp(
     SwarmWorldDelta,
     SwarmHudTelemetry
   >(worker, {
-    onFrame(frame, telemetry) {
+    onFrame(frame, telemetry, frameKind) {
       latestRootHash = frame.meta.hashes.root;
       const incomingDelta = frame.meta.worldDelta;
       if (incomingDelta !== null) {
@@ -342,12 +348,38 @@ async function mountApp(
           host.setPaused(true);
         }
       }
+      if (frameKind !== 'live') {
+        soundEngine.syncWatermark(frame.meta.tick, currentStatus);
+      }
+    },
+    onLiveTick(frame) {
+      const hudData = frame.meta.hud;
+      const fxEvents = frame.meta.fxEvents;
       soundEngine.processSimFrame(
         frame.meta.tick,
-        frame.meta.fxEvents,
+        fxEvents,
         hudData?.nextBurstIndex ?? -1,
         hudData?.matchStatus ?? MATCH_STATUS_ACTIVE,
       );
+      if (fxEvents !== undefined && fxEvents !== null && fxEvents.length >= FX_STRIDE_I32) {
+        let coreHit = false;
+        let pylonSevered = false;
+        for (let off = 0; off + FX_STRIDE_I32 <= fxEvents.length; off += FX_STRIDE_I32) {
+          const kind = fxEvents[off];
+          if (kind === FX_KIND_CORE_HIT) {
+            coreHit = true;
+            break;
+          }
+          if (kind === FX_KIND_PYLON_SEVERED) {
+            pylonSevered = true;
+          }
+        }
+        if (coreHit) {
+          haptics.trigger('heavy');
+        } else if (pylonSevered) {
+          haptics.trigger('warning');
+        }
+      }
     },
     onError(message) {
       if (roomClientRef?.notifySimError(message) === true) {
@@ -440,6 +472,7 @@ async function mountApp(
     },
     onPlacementRejected() {
       soundEngine.play('invalid');
+      haptics.trigger('warning');
     },
     onRelaySevered() {
       hudRef?.triggerRelaySeveredAlert();

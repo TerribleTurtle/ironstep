@@ -25,12 +25,15 @@ import {
 import {
   ATLAS_SLOT_COUNT,
   BUILTIN_THEME_PACKS,
+  CAMERA_MIN_SHORT_AXIS_TILES,
   CAMERA_ZOOM,
   DEEP_SPACE_VAULT_THEME,
   EMBER_FOUNDRY_THEME,
   FX_THEMES,
   JUICE_THEME,
   NEON_ATLAS_THEME,
+  TILE_PX,
+  computeResponsiveCameraZoom,
   getFxTheme,
 } from './theme.ts';
 
@@ -196,5 +199,19 @@ describe('Null Swarm PixiJS v8 neon atlas, ParticleContainer pools & combat juic
     const hitRunnerFx = packFx([[FX_KIND_RUNNER_HIT, 0, 0, 512, 0, 12]]);
     overlay.syncTickAndIngest(3, hitRunnerFx, 1100, false);
     expect(overlay.getTrauma()).toBeCloseTo(JUICE_THEME.runnerHitTrauma, 5);
+  });
+
+  it('clamps responsive camera zoom so >= 16 tiles remain visible on 390px mobile while keeping 1.35x on desktop', () => {
+    expect(computeResponsiveCameraZoom(1280, 720)).toBe(CAMERA_ZOOM);
+    expect(computeResponsiveCameraZoom(820, 1180)).toBe(CAMERA_ZOOM);
+
+    const portraitZoom = computeResponsiveCameraZoom(390, 844);
+    const landscapeZoom = computeResponsiveCameraZoom(844, 390);
+    expect(portraitZoom).toBeCloseTo(landscapeZoom, 6);
+    expect(portraitZoom).toBeLessThan(CAMERA_ZOOM);
+    // Visible tiles across 390px short axis must be >= 16
+    expect(390 / (TILE_PX * portraitZoom)).toBeGreaterThanOrEqual(
+      CAMERA_MIN_SHORT_AXIS_TILES - 1e-6,
+    );
   });
 });

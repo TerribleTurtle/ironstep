@@ -9,6 +9,7 @@ import type {
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
+  WorkerFrameKind,
   WorkerTelemetry,
   WorkerToHostMessage,
 } from './workerProtocol.ts';
@@ -33,6 +34,11 @@ export interface WorkerLike<
 
 export interface WorkerHostCallbacks<TWorldDelta, THud = undefined> {
   readonly onFrame?: (
+    frame: RenderFrame<TWorldDelta, THud>,
+    telemetry: WorkerTelemetry,
+    frameKind: WorkerFrameKind,
+  ) => void;
+  readonly onLiveTick?: (
     frame: RenderFrame<TWorldDelta, THud>,
     telemetry: WorkerTelemetry,
   ) => void;
@@ -91,6 +97,7 @@ export class WorkerHost<
   private readonly defaultTickHz: number;
   private readonly now: () => number;
   private readonly onFrame: WorkerHostCallbacks<TWorldDelta, THud>['onFrame'];
+  private readonly onLiveTick: WorkerHostCallbacks<TWorldDelta, THud>['onLiveTick'];
   private readonly onStatus: WorkerHostCallbacks<TWorldDelta, THud>['onStatus'];
   private readonly onError: WorkerHostCallbacks<TWorldDelta, THud>['onError'];
 
@@ -99,6 +106,7 @@ export class WorkerHost<
   private nextExportRequestId = 1;
   private disposed = false;
   private frontFrame: RenderFrame<TWorldDelta, THud> | null = null;
+  private lastFrameKind: WorkerFrameKind | null = null;
   private telemetry: WorkerTelemetry | null = null;
   private lastFrameReceivedMs = 0;
   private readonly pendingExports = new Map<number, PendingExportRequest<TCmd>>();
@@ -117,6 +125,7 @@ export class WorkerHost<
     this.tickMs = tickHzToMs(this.defaultTickHz);
     this.now = options.now ?? (() => performance.now());
     this.onFrame = options.onFrame;
+    this.onLiveTick = options.onLiveTick;
     this.onStatus = options.onStatus;
     this.onError = options.onError;
 
@@ -139,6 +148,10 @@ export class WorkerHost<
 
   public getFrontFrame(): RenderFrame<TWorldDelta, THud> | null {
     return this.frontFrame;
+  }
+
+  public getLastFrameKind(): WorkerFrameKind | null {
+    return this.lastFrameKind;
   }
 
   public getTelemetry(): WorkerTelemetry | null {
@@ -228,6 +241,7 @@ export class WorkerHost<
     );
     this.sessionId = ((this.sessionId + 1) >>> 0) || 1;
     this.frontFrame = null;
+    this.lastFrameKind = null;
     this.telemetry = null;
     this.lastFrameReceivedMs = this.now();
     return this.sessionId;
@@ -380,6 +394,7 @@ export class WorkerHost<
     }
     this.disposed = true;
     this.frontFrame = null;
+    this.lastFrameKind = null;
     this.telemetry = null;
     this.rejectPendingExports(
       new Error('WorkerHost disposed before exportState completed'),
@@ -451,10 +466,15 @@ export class WorkerHost<
       meta: message.meta,
       unitBuf: message.unitBuf,
     };
+    const frameKind: WorkerFrameKind = message.frameKind;
     this.frontFrame = nextFrame;
+    this.lastFrameKind = frameKind;
     this.telemetry = message.telemetry;
     this.lastFrameReceivedMs = this.now();
-    this.onFrame?.(nextFrame, message.telemetry);
+    this.onFrame?.(nextFrame, message.telemetry, frameKind);
+    if (frameKind === 'live') {
+      this.onLiveTick?.(nextFrame, message.telemetry);
+    }
   }
 
   private rejectPendingExports(reason: Error): void {

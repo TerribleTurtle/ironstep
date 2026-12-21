@@ -1,3 +1,8 @@
+import {
+  isPrimaryPointerButton,
+  tryReleasePointerCapture,
+  trySetPointerCapture,
+} from '@terribleturtles/ironstep/runtime';
 import type { WorkerTelemetry } from '@terribleturtles/ironstep/runtime';
 import type { RewindProposalReason } from '../game/net/protocol.ts';
 import type { RoomClientState } from '../game/net/roomClient.ts';
@@ -435,22 +440,14 @@ export class TimelinePanel {
 
     const releaseScrubberCapture = (pointerId: number): void => {
       this.isScrubbing = false;
-      if (
-        typeof this.scrubber.hasPointerCapture === 'function' &&
-        this.scrubber.hasPointerCapture(pointerId)
-      ) {
-        this.scrubber.releasePointerCapture(pointerId);
-      }
+      tryReleasePointerCapture(this.scrubber, pointerId);
     };
     this.scrubber.addEventListener('pointerdown', (event) => {
-      this.isScrubbing = true;
-      if (typeof this.scrubber.setPointerCapture === 'function') {
-        try {
-          this.scrubber.setPointerCapture(event.pointerId);
-        } catch {
-          // Synthetic pointer events without an active pointer cannot be captured
-        }
+      if (!isPrimaryPointerButton(event)) {
+        return;
       }
+      this.isScrubbing = true;
+      trySetPointerCapture(this.scrubber, event.pointerId);
     });
     this.scrubber.addEventListener('pointerup', (event) => {
       releaseScrubberCapture(event.pointerId);

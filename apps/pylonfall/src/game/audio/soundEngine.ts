@@ -402,6 +402,21 @@ export class SoundEngine {
   }
 
   /**
+   * Synchronize tick & status watermarks silently on non-live frames (`seek` / `catchup` / `init`)
+   * so audio never fires during rewinds yet resumes cleanly on the next live tick.
+   */
+  public syncWatermark(tick: number, matchStatus: MatchStatus): void {
+    if (this.disposed) {
+      return;
+    }
+    if (tick < this.lastProcessedTick) {
+      this.lastTelegraphedBurstIndex = -1;
+    }
+    this.lastProcessedTick = tick;
+    this.lastMatchStatus = matchStatus;
+  }
+
+  /**
    * Process one Worker render-frame's transient FX & HUD events under strict forward-only gating.
    * Fires zero sounds on initial frame, paused redraws, rewind scrubs, or multi-tick jumps.
    */

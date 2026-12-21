@@ -68,6 +68,9 @@ export async function runMobileLandscapeScenario(cdp, url) {
         const nudgeRect = nudge ? nudge.getBoundingClientRect() : null;
         const readyCard = document.querySelector('.pf-ready-card');
         const readyRect = readyCard ? readyCard.getBoundingClientRect() : null;
+        const readySeedInput = document.querySelector('.pf-ready-seed-input');
+        const coopInput = document.querySelector('.pf-coop-input');
+        const coopSelect = document.querySelector('.pf-coop-select');
         const topBar = document.querySelector('.pf-top-bar');
         const topRect = topBar ? topBar.getBoundingClientRect() : null;
         return {
@@ -86,6 +89,9 @@ export async function runMobileLandscapeScenario(cdp, url) {
           kbdDisplay,
           roleText,
           nudgeHeight: nudgeRect ? Math.round(nudgeRect.height) : 0,
+          readySeedFontPx: readySeedInput ? Number.parseFloat(getComputedStyle(readySeedInput).fontSize) : 0,
+          coopInputFontPx: coopInput ? Number.parseFloat(getComputedStyle(coopInput).fontSize) : 0,
+          coopSelectFontPx: coopSelect ? Number.parseFloat(getComputedStyle(coopSelect).fontSize) : 0,
           readyRect: readyRect
             ? {
                 left: readyRect.left,
@@ -146,6 +152,12 @@ export async function runMobileLandscapeScenario(cdp, url) {
     check(
       mobileMetrics.nudgeHeight === 0,
       `Expected portrait nudge hidden in landscape, got height=${mobileMetrics.nudgeHeight}`,
+    );
+    check(
+      mobileMetrics.readySeedFontPx >= 16 &&
+        mobileMetrics.coopInputFontPx >= 16 &&
+        mobileMetrics.coopSelectFontPx >= 16,
+      `Expected >=16px font-size on coarse inputs/selects to prevent iOS focus zoom, got seed=${mobileMetrics.readySeedFontPx} coopInput=${mobileMetrics.coopInputFontPx} coopSelect=${mobileMetrics.coopSelectFontPx}`,
     );
 
     // 2. Rotate to portrait (390x844) -> verify dismissible portrait nudge -> dismiss -> rotate back to 844x390
@@ -359,6 +371,83 @@ export async function runMobileLandscapeScenario(cdp, url) {
           afterTapHud.credits === expectedTapCredits,
         `Expected <10px touch tap in place mode to place 1 Wall (-8 cr, expected credits=${expectedTapCredits} across ticks ${afterPinchHud.tick}->${afterTapHud.tick}), got walls ${afterPinchHud.walls}->${afterTapHud.walls}, credits ${afterPinchHud.credits}->${afterTapHud.credits}`,
       );
+
+      // 5b. pointercancel / lostpointercapture tap-recovery check:
+      // Interrupting a touch with lostpointercapture + pointercancel must never strand zombie touch IDs.
+      const recoveryCandidates = [
+        { x: postRotateFrame.coreX - 44, y: postRotateFrame.coreY },
+        { x: postRotateFrame.coreX, y: postRotateFrame.coreY - 38 },
+        { x: postRotateFrame.coreX + 44, y: postRotateFrame.coreY - 32 },
+        { x: postRotateFrame.coreX - 44, y: postRotateFrame.coreY + 32 },
+      ].filter((pt) => Math.hypot(pt.x - openPt.x, pt.y - openPt.y) >= 24);
+      const recoveryPt = findOpenTerrainPoint(
+        await capturePng(cdp),
+        width,
+        height,
+        recoveryCandidates,
+        isBuildableFloor,
+      );
+      check(recoveryPt !== null, 'Expected second open terrain tile for lostpointercapture recovery check');
+      if (recoveryPt !== null) {
+        // Touch-down, then simulate browser/OS capture eviction via lostpointercapture + pointercancel
+        await evalJs(
+          cdp,
+          `(() => {
+            const canvas = document.querySelector('.pf-stage canvas');
+            if (!canvas) return;
+            canvas.dispatchEvent(new PointerEvent('pointerdown', {
+              bubbles: true,
+              pointerId: 77,
+              pointerType: 'touch',
+              button: 0,
+              clientX: ${recoveryPt.x},
+              clientY: ${recoveryPt.y},
+            }));
+            canvas.dispatchEvent(new PointerEvent('lostpointercapture', {
+              bubbles: true,
+              pointerId: 77,
+              pointerType: 'touch',
+              button: 0,
+              clientX: ${recoveryPt.x},
+              clientY: ${recoveryPt.y},
+            }));
+            canvas.dispatchEvent(new PointerEvent('pointerdown', {
+              bubbles: true,
+              pointerId: 78,
+              pointerType: 'touch',
+              button: 0,
+              clientX: ${recoveryPt.x},
+              clientY: ${recoveryPt.y},
+            }));
+            canvas.dispatchEvent(new PointerEvent('pointercancel', {
+              bubbles: true,
+              pointerId: 78,
+              pointerType: 'touch',
+              button: 0,
+              clientX: ${recoveryPt.x},
+              clientY: ${recoveryPt.y},
+            }));
+          })()`,
+        );
+        await waitFrames(cdp, 2);
+        await stepTicks(cdp, 1);
+        const afterInterruptHud = await readHud(cdp);
+        check(
+          afterInterruptHud.walls === afterTapHud.walls,
+          `Expected lostpointercapture/pointercancel to commit 0 builds, got walls ${afterTapHud.walls}->${afterInterruptHud.walls}`,
+        );
+
+        // Fresh single-finger tap must immediately place 1 Wall cleanly (zero zombie lockup)
+        await dispatchTouch(cdp, 'touchStart', [{ id: 8, x: recoveryPt.x, y: recoveryPt.y }]);
+        await dispatchTouch(cdp, 'touchEnd', []);
+        await waitFrames(cdp, 3);
+        await stepTicks(cdp, 2);
+        const afterRecoveryHud = await readHud(cdp);
+        check(
+          afterRecoveryHud.walls === afterInterruptHud.walls + 1,
+          `Expected tap after lostpointercapture/pointercancel to recover and place 1 Wall, got walls ${afterInterruptHud.walls}->${afterRecoveryHud.walls}`,
+        );
+      }
     }
 
     // 6. 1-finger Inspect mode: tap Core to inspect, drag >=10px to pan camera

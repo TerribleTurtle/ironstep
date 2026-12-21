@@ -25,10 +25,35 @@ import type { FxKindId } from '../sim/config.ts';
 export const TILE_PX = 28 as const;
 /** Hero-scale camera zoom (~1.35x) so characters, hazards, and shots read crisply like Vampire Survivors. */
 export const CAMERA_ZOOM = 1.35 as const;
+/** Guarantee at least 16 visible tiles across the short viewport axis (e.g. 390px phone width/height). */
+export const CAMERA_MIN_SHORT_AXIS_TILES = 16 as const;
+export const CAMERA_MIN_ZOOM = 0.55 as const;
 export const CAMERA_FOLLOW_RATE = 10 as const;
 export const OFF_SCREEN_COORD = -999999 as const;
 /** Cap HiDPI backing store to DPR-2 so @3x mobile GPUs stay fast and crisp. */
 export const MAX_RENDER_DPR = 2 as const;
+
+/**
+ * Pure short-axis minimum tile-span camera zoom clamp:
+ * keeps hero-scale `CAMERA_ZOOM` (1.35x) on desktop/tablet while zooming out smoothly
+ * on narrow mobile portrait/landscape viewports so >= 16 tiles remain visible across 390px.
+ */
+export function computeResponsiveCameraZoom(
+  screenWidthPx: number,
+  screenHeightPx: number,
+): number {
+  if (
+    !Number.isFinite(screenWidthPx) ||
+    !Number.isFinite(screenHeightPx) ||
+    screenWidthPx <= 0 ||
+    screenHeightPx <= 0
+  ) {
+    return CAMERA_ZOOM;
+  }
+  const shortAxisPx = Math.min(screenWidthPx, screenHeightPx);
+  const maxZoomForTileSpan = shortAxisPx / (CAMERA_MIN_SHORT_AXIS_TILES * TILE_PX);
+  return Math.max(CAMERA_MIN_ZOOM, Math.min(CAMERA_ZOOM, maxZoomForTileSpan));
+}
 
 export interface NullSwarmThemePalette {
   readonly bgHex: number;

@@ -1,5 +1,11 @@
-import { WorkerHost } from '@terribleturtles/ironstep/runtime';
-import { InputDeltaTracker } from '@terribleturtles/ironstep/sim';
+import {
+  HapticController,
+  WorkerHost,
+  isPrimaryPointerButton,
+  tryReleasePointerCapture,
+  trySetPointerCapture,
+} from '@terribleturtles/ironstep/runtime';
+import { FX_STRIDE_I32, InputDeltaTracker } from '@terribleturtles/ironstep/sim';
 import { NullSwarmSoundEngine } from './game/audio/soundEngine.ts';
 import { isValidRoomId } from './game/net/protocol.ts';
 import { NullSwarmRoomClient } from './game/net/roomClient.ts';
@@ -14,6 +20,9 @@ import {
   ACTION_DRAFT_MASK,
   ACTION_DRAFT_SHIFT,
   ACTION_SYSTEM_REBOOT,
+  FX_KIND_DASH,
+  FX_KIND_REBOOT_EMP,
+  FX_KIND_RUNNER_HIT,
   INPUT_DOWN,
   INPUT_EDGE_MASK,
   INPUT_LEFT,
@@ -223,6 +232,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
   let disposed = false;
 
   const sound = new NullSwarmSoundEngine();
+  const haptics = new HapticController({
+    isMuted: () => sound.isMuted(),
+  });
   const inputTracker = new InputDeltaTracker({
     heldMask: INPUT_MOVE_MASK,
     edgeMask: INPUT_EDGE_MASK,
@@ -252,11 +264,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
   function releaseMouseSteer(): void {
     if (activeMousePointerId !== null) {
-      try {
-        hud.stageEl.releasePointerCapture(activeMousePointerId);
-      } catch {
-        // Ignore if capture already released or synthetic event
-      }
+      tryReleasePointerCapture(hud.stageEl, activeMousePointerId);
       activeMousePointerId = null;
     }
     hud.stageEl.removeAttribute('data-mouse-steering');
@@ -300,6 +308,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
     }
     sound.unlock();
     sound.play('draft_pick');
+    haptics.trigger('medium');
     inputTracker.setEdgeField(ACTION_DRAFT_MASK, choice << ACTION_DRAFT_SHIFT);
     flushInputDelta();
     if (!isCoopActive()) {
@@ -545,17 +554,18 @@ export function mountApp(mountEl: HTMLElement): () => void {
     NullSwarmHudTelemetry
   >(worker, {
     tickHz: SIM_TICK_HZ,
-    onFrame: (frame, telemetry) => {
+    onFrame: (frame, telemetry, frameKind) => {
       latestHud = frame.meta.hud;
       const coop = isCoopActive();
       paused = coop ? telemetry.paused : telemetry.paused || hud.isAnyModalOpen();
       const localSlot = getLocalSlot();
 
-      sound.processSimFrame(
-        frame.meta.tick,
-        frame.meta.fxEvents,
-        latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE,
-      );
+      if (frameKind !== 'live') {
+        sound.syncWatermark(
+          frame.meta.tick,
+          latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE,
+        );
+      }
 
       if (latestHud !== undefined) {
         // Clamp crate reveal watermark after System Reboot rewinds so past crates never re-pop
@@ -616,6 +626,38 @@ export function mountApp(mountEl: HTMLElement): () => void {
           frame.meta.hashes,
           latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE,
         );
+      }
+    },
+    onLiveTick: (frame) => {
+      const fxEvents = frame.meta.fxEvents;
+      sound.processSimFrame(
+        frame.meta.tick,
+        fxEvents,
+        frame.meta.hud?.matchStatus ?? MATCH_STATUS_ACTIVE,
+      );
+      if (fxEvents !== undefined && fxEvents !== null && fxEvents.length >= FX_STRIDE_I32) {
+        let rebootEmp = false;
+        let runnerHit = false;
+        let dash = false;
+        for (let off = 0; off + FX_STRIDE_I32 <= fxEvents.length; off += FX_STRIDE_I32) {
+          const kind = fxEvents[off];
+          if (kind === FX_KIND_REBOOT_EMP) {
+            rebootEmp = true;
+            break;
+          }
+          if (kind === FX_KIND_RUNNER_HIT) {
+            runnerHit = true;
+          } else if (kind === FX_KIND_DASH) {
+            dash = true;
+          }
+        }
+        if (rebootEmp) {
+          haptics.trigger('heavy');
+        } else if (runnerHit) {
+          haptics.trigger('warning');
+        } else if (dash) {
+          haptics.trigger('light');
+        }
       }
     },
     onStatus: (telemetry) => {
@@ -715,7 +757,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
     if (
       !mouseSteerEnabled ||
       evt.pointerType !== 'mouse' ||
-      evt.button !== 0 ||
+      !isPrimaryPointerButton(evt) ||
       hud.isAnyModalOpen()
     ) {
       return;
@@ -723,11 +765,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
     sound.unlock();
     activeMousePointerId = evt.pointerId;
     hud.stageEl.setAttribute('data-mouse-steering', 'true');
-    try {
-      hud.stageEl.setPointerCapture(evt.pointerId);
-    } catch {
-      // Synthetic CDP pointer events may not support capture
-    }
+    trySetPointerCapture(hud.stageEl, evt.pointerId);
     mouseMoveMask = computeMouseSteerMoveMask(
       evt.clientX,
       evt.clientY,

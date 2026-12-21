@@ -1,4 +1,23 @@
 import {
+  DEFAULT_STICK_DEADZONE_PX,
+  DEFAULT_STICK_MAX_RADIUS_PX,
+  beginVirtualStick,
+  combineHeldMasks,
+  createVirtualStickState,
+  endVirtualStick,
+  isPrimaryPointerButton,
+  quantizeStickVector,
+  tryReleasePointerCapture,
+  trySetPointerCapture,
+  updateVirtualStick,
+} from '@terribleturtles/ironstep/runtime';
+import type {
+  CardinalMaskBits,
+  VirtualStickBounds,
+  VirtualStickConfig,
+  VirtualStickState,
+} from '@terribleturtles/ironstep/runtime';
+import {
   INPUT_DOWN,
   INPUT_LEFT,
   INPUT_MOVE_MASK,
@@ -6,9 +25,26 @@ import {
   INPUT_UP,
 } from '../game/sim/config.ts';
 
-export const TOUCH_STICK_DEADZONE_PX = 10 as const;
-export const TOUCH_STICK_MAX_RADIUS_PX = 36 as const;
+export const TOUCH_STICK_DEADZONE_PX = DEFAULT_STICK_DEADZONE_PX;
+export const TOUCH_STICK_MAX_RADIUS_PX = DEFAULT_STICK_MAX_RADIUS_PX;
 export const MOUSE_STEER_DEADZONE_PX = 18 as const;
+
+const NULLSWARM_STICK_BITS: CardinalMaskBits = {
+  up: INPUT_UP,
+  down: INPUT_DOWN,
+  left: INPUT_LEFT,
+  right: INPUT_RIGHT,
+} as const;
+
+const FLOATING_STICK_CONFIG: VirtualStickConfig = {
+  mode: 'floating',
+  maxRadiusPx: TOUCH_STICK_MAX_RADIUS_PX,
+  deadzonePx: TOUCH_STICK_DEADZONE_PX,
+  leashFollow: true,
+  bits: NULLSWARM_STICK_BITS,
+} as const;
+
+const FLOATING_RING_INSET_PX = 36 as const;
 
 export interface ViewportRectLike {
   readonly left: number;
@@ -49,11 +85,7 @@ export function combineMoveMasks(
   touchMask: number,
   mouseMask: number,
 ): number {
-  const k = keyMask & INPUT_MOVE_MASK;
-  if (k !== 0) return k;
-  const t = touchMask & INPUT_MOVE_MASK;
-  if (t !== 0) return t;
-  return mouseMask & INPUT_MOVE_MASK;
+  return combineHeldMasks([keyMask, touchMask, mouseMask], INPUT_MOVE_MASK);
 }
 
 /**
@@ -66,33 +98,7 @@ export function computeStickMoveMask(
   dyPx: number,
   deadzonePx: number = TOUCH_STICK_DEADZONE_PX,
 ): number {
-  const dist = Math.hypot(dxPx, dyPx);
-  if (!Number.isFinite(dist) || dist < deadzonePx) {
-    return 0;
-  }
-  // 8 equal 45-degree sectors centered on E, SE, S, SW, W, NW, N, NE
-  const angle = Math.atan2(dyPx, dxPx); // [-PI, PI], 0 = right, PI/2 = down
-  const sector = (Math.round(angle / (Math.PI / 4)) + 8) & 7;
-  switch (sector) {
-    case 0:
-      return INPUT_RIGHT;
-    case 1:
-      return INPUT_RIGHT | INPUT_DOWN;
-    case 2:
-      return INPUT_DOWN;
-    case 3:
-      return INPUT_LEFT | INPUT_DOWN;
-    case 4:
-      return INPUT_LEFT;
-    case 5:
-      return INPUT_LEFT | INPUT_UP;
-    case 6:
-      return INPUT_UP;
-    case 7:
-      return INPUT_RIGHT | INPUT_UP;
-    default:
-      return 0;
-  }
+  return quantizeStickVector(dxPx, dyPx, deadzonePx, NULLSWARM_STICK_BITS).mask4;
 }
 
 export interface TouchControlsCallbacks {
@@ -101,23 +107,34 @@ export interface TouchControlsCallbacks {
   readonly onReboot: () => void;
 }
 
+function computePadOriginBounds(rect: ViewportRectLike): VirtualStickBounds {
+  const insetX = Math.min(FLOATING_RING_INSET_PX, rect.width * 0.5);
+  const insetY = Math.min(FLOATING_RING_INSET_PX, rect.height * 0.5);
+  return {
+    minX: insetX,
+    minY: insetY,
+    maxX: Math.max(insetX, rect.width - insetX),
+    maxY: Math.max(insetY, rect.height - insetY),
+  };
+}
+
 /**
- * Responsive landscape-mobile touch controls:
- * - Bottom-left virtual cyber thumbstick mapping drag vectors into 8-way held bits
- * - Bottom-right tactile Dash & System Reboot action buttons (>= 48x48px)
- * - Zero scroll/zoom leakage (`touch-action: none; user-select: none`)
+ * Responsive mobile touch controls supporting both portrait (`390x844`) and
+ * dual-thumb landscape (`844x390`) play:
+ * - Floating leash-follow virtual thumbstick (origin at touch-down, leash beyond `36 px`, `10 px` deadzone, idle hint)
+ * - Tactile Dash & System Reboot action buttons (`>= 48x48 px`, primary-button guarded + keyboard accessible)
+ * - Zero scroll/zoom/callout leakage (`touch-action: none; user-select: none`)
  */
 export class TouchControls {
   public readonly rootEl: HTMLDivElement;
   private readonly stickPadEl: HTMLDivElement;
+  private readonly stickRingEl: HTMLDivElement;
   private readonly stickKnobEl: HTMLDivElement;
   private readonly dashBtn: HTMLButtonElement;
   private readonly rebootBtn: HTMLButtonElement;
   private readonly callbacks: TouchControlsCallbacks;
 
-  private activePointerId: number | null = null;
-  private originX = 0;
-  private originY = 0;
+  private stickState: VirtualStickState = createVirtualStickState();
   private lastMoveMask = 0;
 
   public constructor(callbacks: TouchControlsCallbacks) {
@@ -127,11 +144,12 @@ export class TouchControls {
     root.className = 'ns-touch-controls';
     root.setAttribute('aria-label', 'Touch gameplay controls');
 
-    // Bottom-left virtual thumbstick
+    // Floating virtual thumbstick pad with subtle idle hint
     const stickPad = document.createElement('div');
     stickPad.className = 'ns-touch-stick';
     stickPad.setAttribute('role', 'group');
     stickPad.setAttribute('aria-label', 'Movement virtual stick');
+    stickPad.setAttribute('data-active', 'false');
 
     const stickRing = document.createElement('div');
     stickRing.className = 'ns-touch-stick-ring';
@@ -142,11 +160,11 @@ export class TouchControls {
 
     stickPad.addEventListener('pointerdown', this.onStickPointerDown);
     stickPad.addEventListener('pointermove', this.onStickPointerMove);
-    stickPad.addEventListener('pointerup', this.onStickPointerUp);
-    stickPad.addEventListener('pointercancel', this.onStickPointerUp);
-    stickPad.addEventListener('lostpointercapture', this.onStickPointerUp);
+    stickPad.addEventListener('pointerup', this.onStickPointerEnd);
+    stickPad.addEventListener('pointercancel', this.onStickPointerEnd);
+    stickPad.addEventListener('lostpointercapture', this.onStickPointerEnd);
 
-    // Bottom-right tactile action cluster
+    // Tactile action cluster
     const actionCluster = document.createElement('div');
     actionCluster.className = 'ns-touch-actions';
 
@@ -156,6 +174,7 @@ export class TouchControls {
     dashBtn.textContent = 'DASH';
     dashBtn.setAttribute('aria-label', 'Cyber Dash');
     dashBtn.addEventListener('pointerdown', (evt) => {
+      if (!isPrimaryPointerButton(evt)) return;
       evt.preventDefault();
       this.callbacks.onDash();
     });
@@ -171,6 +190,7 @@ export class TouchControls {
     rebootBtn.textContent = 'REBOOT (2)';
     rebootBtn.setAttribute('aria-label', 'System Reboot');
     rebootBtn.addEventListener('pointerdown', (evt) => {
+      if (!isPrimaryPointerButton(evt)) return;
       evt.preventDefault();
       this.callbacks.onReboot();
     });
@@ -185,6 +205,7 @@ export class TouchControls {
 
     this.rootEl = root;
     this.stickPadEl = stickPad;
+    this.stickRingEl = stickRing;
     this.stickKnobEl = stickKnob;
     this.dashBtn = dashBtn;
     this.rebootBtn = rebootBtn;
@@ -204,8 +225,12 @@ export class TouchControls {
   }
 
   public reset(): void {
-    this.activePointerId = null;
-    this.stickKnobEl.style.transform = 'translate(0px, 0px)';
+    const activeId = this.stickState.pointerId;
+    this.stickState = endVirtualStick(this.stickState);
+    if (activeId !== null) {
+      tryReleasePointerCapture(this.stickPadEl, activeId);
+    }
+    this.syncStickVisuals();
     if (this.lastMoveMask !== 0) {
       this.lastMoveMask = 0;
       this.callbacks.onMoveMaskChange(0);
@@ -213,44 +238,67 @@ export class TouchControls {
   }
 
   private readonly onStickPointerDown = (evt: PointerEvent): void => {
-    if (this.activePointerId !== null) return;
+    if (!isPrimaryPointerButton(evt) || this.stickState.active) return;
     evt.preventDefault();
-    this.activePointerId = evt.pointerId;
-    try {
-      this.stickPadEl.setPointerCapture(evt.pointerId);
-    } catch {
-      // Synthetic CDP events may not support capture
-    }
     const rect = this.stickPadEl.getBoundingClientRect();
-    this.originX = rect.left + rect.width * 0.5;
-    this.originY = rect.top + rect.height * 0.5;
-    this.updateStickFromPoint(evt.clientX, evt.clientY);
+    const localX = evt.clientX - rect.left;
+    const localY = evt.clientY - rect.top;
+    const bounds = computePadOriginBounds(rect);
+    this.stickState = beginVirtualStick(
+      this.stickState,
+      evt.pointerId,
+      localX,
+      localY,
+      FLOATING_STICK_CONFIG,
+      bounds,
+    );
+    trySetPointerCapture(this.stickPadEl, evt.pointerId);
+    this.syncStickVisuals();
+    this.emitMaskIfChanged(this.stickState.mask4);
   };
 
   private readonly onStickPointerMove = (evt: PointerEvent): void => {
-    if (this.activePointerId !== evt.pointerId) return;
+    if (!this.stickState.active || this.stickState.pointerId !== evt.pointerId) {
+      return;
+    }
     evt.preventDefault();
-    this.updateStickFromPoint(evt.clientX, evt.clientY);
+    const rect = this.stickPadEl.getBoundingClientRect();
+    const localX = evt.clientX - rect.left;
+    const localY = evt.clientY - rect.top;
+    const bounds = computePadOriginBounds(rect);
+    this.stickState = updateVirtualStick(
+      this.stickState,
+      evt.pointerId,
+      localX,
+      localY,
+      FLOATING_STICK_CONFIG,
+      bounds,
+    );
+    this.syncStickVisuals();
+    this.emitMaskIfChanged(this.stickState.mask4);
   };
 
-  private readonly onStickPointerUp = (evt: PointerEvent): void => {
-    if (this.activePointerId !== evt.pointerId) return;
+  private readonly onStickPointerEnd = (evt: PointerEvent): void => {
+    if (this.stickState.pointerId !== evt.pointerId) return;
     this.reset();
   };
 
-  private updateStickFromPoint(clientX: number, clientY: number): void {
-    const dx = clientX - this.originX;
-    const dy = clientY - this.originY;
-    const dist = Math.hypot(dx, dy);
-    const maxR = TOUCH_STICK_MAX_RADIUS_PX;
-    const clampedX = dist > maxR && dist > 0 ? (dx / dist) * maxR : dx;
-    const clampedY = dist > maxR && dist > 0 ? (dy / dist) * maxR : dy;
-    this.stickKnobEl.style.transform = `translate(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px)`;
-
-    const nextMask = computeStickMoveMask(dx, dy);
+  private emitMaskIfChanged(nextMask: number): void {
     if (nextMask !== this.lastMoveMask) {
       this.lastMoveMask = nextMask;
       this.callbacks.onMoveMaskChange(nextMask);
+    }
+  }
+
+  private syncStickVisuals(): void {
+    if (this.stickState.active) {
+      this.stickPadEl.setAttribute('data-active', 'true');
+      this.stickRingEl.style.transform = `translate(${this.stickState.originX.toFixed(1)}px, ${this.stickState.originY.toFixed(1)}px) translate(-50%, -50%)`;
+      this.stickKnobEl.style.transform = `translate(${this.stickState.knobX.toFixed(1)}px, ${this.stickState.knobY.toFixed(1)}px)`;
+    } else {
+      this.stickPadEl.setAttribute('data-active', 'false');
+      this.stickRingEl.style.transform = '';
+      this.stickKnobEl.style.transform = 'translate(0px, 0px)';
     }
   }
 }

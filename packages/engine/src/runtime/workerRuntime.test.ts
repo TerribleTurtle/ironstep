@@ -1106,4 +1106,81 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
     }
     expect(exported.hashes).toEqual(oracle.hash());
   });
+
+  it('tags frameKind across init/live/seek/branch/catchup and fires onLiveTick strictly on live ticks', () => {
+    const sim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const worker = new PairedInMemoryWorker(sim, scheduler, 10);
+
+    const frameEvents: Array<{ readonly tick: number; readonly kind: string }> = [];
+    const liveTicks: number[] = [];
+
+    const host = new WorkerHost(worker, {
+      now: () => scheduler.now(),
+      onFrame(frame, _telemetry, frameKind) {
+        frameEvents.push({ tick: frame.meta.tick, kind: frameKind });
+      },
+      onLiveTick(frame) {
+        liveTicks.push(frame.meta.tick);
+      },
+    });
+
+    // Init emits 'seek' (silent for onLiveTick)
+    host.init(42, createConfig(8), { clockMode: 'local', paused: true });
+    expect(frameEvents).toEqual([{ tick: 0, kind: 'seek' }]);
+    expect(liveTicks).toEqual([]);
+    expect(host.getLastFrameKind()).toBe('seek');
+
+    // stepOnce emits 'live'
+    host.stepOnce();
+    expect(frameEvents[frameEvents.length - 1]).toEqual({ tick: 1, kind: 'live' });
+    expect(liveTicks).toEqual([1]);
+
+    // Local loop forward ticks emit 'live'
+    host.setPaused(false);
+    scheduler.advanceBy(3 * DEFAULT_TICK_MS);
+    expect(liveTicks).toEqual([1, 2, 3, 4]);
+    expect(host.getLastFrameKind()).toBe('live');
+
+    // Seek backward emits 'seek' (no onLiveTick)
+    host.seek(2, true);
+    expect(frameEvents[frameEvents.length - 1]).toEqual({ tick: 2, kind: 'seek' });
+    expect(liveTicks).toEqual([1, 2, 3, 4]);
+    expect(host.getLastFrameKind()).toBe('seek');
+
+    // Branch emits 'seek' (no onLiveTick)
+    host.branch(1, true);
+    expect(frameEvents[frameEvents.length - 1]).toEqual({ tick: 1, kind: 'seek' });
+    expect(liveTicks).toEqual([1, 2, 3, 4]);
+
+    // Remote clock: catchup emits 'catchup' (silent), single remoteTick emits 'live'
+    const remoteCfg = createConfig(8);
+    host.init(99, remoteCfg, { clockMode: 'remote', paused: false });
+    expect(host.getLastFrameKind()).toBe('seek');
+    const liveBeforeRemote = liveTicks.length;
+
+    host.pushRemoteCatchup(0, [
+      { tick: 5, commands: [] },
+      { tick: 10, commands: [] },
+    ]);
+    expect(host.getLastFrameKind()).toBe('catchup');
+    expect(liveTicks.length).toBe(liveBeforeRemote);
+
+    host.pushRemoteTick(0, 11, []);
+    expect(host.getLastFrameKind()).toBe('live');
+    expect(liveTicks[liveTicks.length - 1]).toBe(11);
+
+    // initFromSnapshot emits 'catchup' (silent for onLiveTick)
+    const snapSim = new DeterministicMockSim();
+    snapSim.init(99, remoteCfg);
+    for (let t = 1; t <= 11; t++) snapSim.step(t, []);
+    host.initFromSnapshot(99, remoteCfg, {
+      snapshotTick: 11,
+      snapshot: snapSim.serialize(),
+      expectedRootHash: snapSim.hash().root,
+      catchupTicks: [{ tick: 12, commands: [] }],
+    });
+    expect(host.getLastFrameKind()).toBe('catchup');
+    expect(liveTicks[liveTicks.length - 1]).toBe(11);
+  });
 });

@@ -252,30 +252,97 @@ function sanitizeDisplayName: (raw: string) => string | null
 function toUint8Array: (raw: ArrayBuffer | Uint8Array) => Uint8Array
 
 ## @terribleturtles/ironstep/runtime
+const CARDINAL_BIT_DOWN: 2
+const CARDINAL_BIT_LEFT: 4
+const CARDINAL_BIT_RIGHT: 8
+const CARDINAL_BIT_UP: 1
+const CARDINAL_MASK_ALL: 15
+const COMPACT_SHORT_AXIS_MAX_PX: 540
+const COMPACT_WIDTH_MAX_PX: 640
+interface CardinalMaskBits: { down: number; left: number; right: number; up: number }
 const DEFAULT_BUFFER_POOL_SIZE: 3
+const DEFAULT_CARDINAL_MASK_BITS: CardinalMaskBits
+const DEFAULT_HAPTIC_COOLDOWN_MS: 60
+const DEFAULT_HAPTIC_PATTERNS: { readonly light: HapticPattern; readonly medium: HapticPattern; readonly heavy: HapticPattern; readonly warning: HapticPattern; }
 const DEFAULT_MAX_SNAPSHOTS: 128
 const DEFAULT_MAX_STEPS_PER_PUMP: 4
 const DEFAULT_SNAPSHOT_INTERVAL_TICKS: 40
+const DEFAULT_STICK_DEADZONE_PX: 10
+const DEFAULT_STICK_MAX_RADIUS_PX: 36
+const DEFAULT_TAP_SLOP_PX: 10
 interface DedicatedWorkerScopeLike<TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>: { addEventListener: (type: "message", listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd>>) => void) => void; postMessage: (message: WorkerToHostMessage<TWorldDelta, THud, TCmd>, transfer?: Transferable[]) => void; removeEventListener: (type: "message", listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd>>) => void) => void }
+interface EventTargetLike: { addEventListener: (type: string, listener: () => void) => void; removeEventListener: (type: string, listener: () => void) => void }
 interface ExportStateOptions: { includeCommands?: boolean }
 interface ExportedWorkerState<TCmd extends BaseSimCommand = BaseSimCommand>: { branchId: number; commands?: readonly TCmd[]; hashes: StateDigest; maxRecordedTick: number; minReplayableTick: number; requestId: number; sessionId: number; snapshot: Uint8Array<ArrayBufferLike>; tick: number }
+class HapticController: new (options?: HapticControllerOptions): HapticController -> { isEnabled: () => boolean; resetCooldown: () => void; setEnabled: (enabled: boolean) => void; trigger: (cue: HapticPattern | HapticCueIntensity) => boolean }
+interface HapticControllerOptions: { cooldownMs?: number; enabled?: boolean; isMuted?: () => boolean; now?: () => number; prefersReducedMotion?: () => boolean; vibrate?: (pattern: number | number[]) => boolean }
+type HapticCueIntensity = "light" | "medium" | "heavy" | "warning"
+type HapticPattern = number | readonly number[]
 type HostToWorkerMessage<TConfig extends BaseSimConfig, TCmd extends BaseSimCommand> = { readonly type: "init"; readonly sessionId: number; readonly seed: number; readonly config: TConfig; readonly clockMode?: ClockMode; readonly paused?: boolean; } | { readonly type: "loadSnapshot"; readonly sessionId: number; readonly seed: number; readonly config: TConfig; readonly snapshotTick: number; readonly snapshot: Uint8Array; readonly expectedRootHash: number; readonly branchId?: number; readonly catchupTicks?: readonly RemoteTickEntry<TCmd>[]; readonly clockMode?: ClockMode; readonly paused?: boolean; } | { readonly type: "enqueue"; readonly sessionId: number; readonly branchId?: number; readonly command: TCmd; } | { readonly type: "enqueueBatch"; readonly sessionId: number; readonly branchId?: number; readonly commands: readonly TCmd[]; } | { readonly type: "setPaused"; readonly sessionId: number; readonly paused: boolean; } | { readonly type: "stepOnce"; readonly sessionId: number; } | { readonly type: "remoteTick"; readonly sessionId: number; readonly branchId: number; readonly tick: number; readonly commands: readonly TCmd[]; } | { readonly type: "remoteCatchup"; readonly sessionId: number; readonly branchId: number; readonly ticks: readonly RemoteTickEntry<TCmd>[]; } | { readonly type: "remoteBranch"; readonly sessionId: number; readonly branchId: number; readonly targetTick: number; readonly pause?: boolean; } | { readonly type: "seek"; readonly sessionId: number; readonly targetTick: number; readonly pause?: boolean; } | { readonly type: "branch"; readonly sessionId: number; readonly targetTick: number; readonly pause?: boolean; } | { readonly type: "exportState"; readonly sessionId: number; readonly requestId: number; readonly includeCommands?: boolean; } | { readonly type: "recycle"; readonly sessionId: number; readonly buf: ArrayBuffer; } | { readonly type: "dispose"; }
 interface InitFromSnapshotOptions<TCmd extends BaseSimCommand>: { branchId?: number; catchupTicks?: readonly RemoteTickEntry<TCmd>[]; clockMode?: "local" | "remote"; expectedRootHash: number; paused?: boolean; snapshot: Uint8Array<ArrayBufferLike>; snapshotTick: number; transferSnapshot?: boolean }
 interface InitSessionOptions: { clockMode?: "local" | "remote"; paused?: boolean }
+interface MutablePinchDelta: { distance: number; midX: number; midY: number; panDx: number; panDy: number; scaleFactor: number }
+interface PinchStepResult: { distance: number; midX: number; midY: number; panDx: number; panDy: number; scaleFactor: number }
+interface PointerButtonEventLike: { button: number; pointerType?: string }
+interface PointerCaptureTargetLike: { hasPointerCapture?: (pointerId: number) => boolean; releasePointerCapture?: (pointerId: number) => void; setPointerCapture?: (pointerId: number) => void }
+const REGULAR_WIDTH_MAX_PX: 1024
 interface RemoteTickEntry<TCmd extends BaseSimCommand>: { commands: readonly TCmd[]; tick: number }
+type ResizeObserverFactory = (callback: () => void) => ResizeObserverInstanceLike
+interface ResizeObserverInstanceLike: { disconnect: () => void; observe: (target: Element) => void }
 interface RuntimeScheduler: { clearTimeout: (handle: RuntimeTimerHandle) => void; now: () => number; setTimeout: (callback: () => void, delayMs: number) => RuntimeTimerHandle }
 interface RuntimeTimerHandle: { id: number }
+const SHORT_LANDSCAPE_MAX_HEIGHT_PX: 500
+type SingleFingerDragPolicy = "pan" | "suppress_on_slop"
+interface TouchDownInput: { activeTouchCount: number; dragPolicy: "pan" | "suppress_on_slop"; pointerId: number; x: number; y: number }
+interface TouchEndInput: { activeTouchCountAfterDelete: number; isBlocked: boolean; isCancel: boolean; pointerId: number; slopPx?: number; x: number; y: number }
+type TouchGestureAction = { readonly kind: "none"; } | { readonly kind: "enter_pinch"; } | { readonly kind: "pinch_move"; } | { readonly kind: "pan_delta"; readonly dx: number; readonly dy: number; } | { readonly kind: "tap_commit"; readonly startX: number; readonly startY: number; readonly endX: number; readonly endY: number; }
+type TouchGesturePhase = "pan" | "idle" | "pending_tap" | "multi_touch"
+interface TouchGestureState: { dragPolicy: "pan" | "suppress_on_slop"; hadMultiTouch: boolean; lastX: number; lastY: number; movedBeyondSlop: boolean; phase: "pan" | "idle" | "pending_tap" | "multi_touch"; primaryPointerId: number; startX: number; startY: number }
+interface TouchMoveInput: { activeTouchCount: number; pointerId: number; slopPx?: number; x: number; y: number }
+interface TouchPointerEndOptions: { isBlocked?: boolean; isCancel?: boolean; slopPx?: number }
+interface TouchPointerMoveResult: { action: { readonly kind: "none"; } | { readonly kind: "enter_pinch"; } | { readonly kind: "pinch_move"; } | { readonly kind: "pan_delta"; readonly dx: number; readonly dy: number; } | { readonly kind: "tap_commit"; readonly startX: number; readonly startY: number; readonly endX: number; readonly endY: number; }; pinch: PinchStepResult | null }
+class TouchPointerSession: new (): TouchPointerSession -> { activeCount: number; gestureState: TouchGestureState; hasPointer: (pointerId: number) => boolean; onLostPointerCapture: (pointerId: number) => TouchGestureAction; onPointerDown: (pointerId: number, x: number, y: number, dragPolicy: SingleFingerDragPolicy) => TouchGestureAction; onPointerEnd: (pointerId: number, x: number, y: number, options?: TouchPointerEndOptions) => TouchGestureAction; onPointerMove: (pointerId: number, x: number, y: number, slopPx?: number) => TouchPointerMoveResult; reset: (captureTarget?: PointerCaptureTargetLike | null) => void }
+interface ViewportDocumentLike: { addEventListener: (type: string, listener: () => void) => void; hidden?: boolean; removeEventListener: (type: string, listener: () => void) => void; visibilityState?: string }
+interface ViewportLifecycleHandle: { dispose: () => void; requestResize: () => void }
+interface ViewportLifecycleOptions: { createResizeObserver?: ResizeObserverFactory | null; documentTarget?: ViewportDocumentLike | null; element?: Element | null; onBlur?: () => void; onOrientationSettle?: () => void; onResize?: () => void; onVisibilityChange?: (hidden: boolean) => void; windowTarget?: ViewportWindowLike | null }
+type ViewportOrientation = "portrait" | "landscape"
+interface ViewportPosture: { heightPx: number; isCoarsePointer: boolean; isCompactPortrait: boolean; isShortLandscape: boolean; longAxisPx: number; orientation: "portrait" | "landscape"; shortAxisPx: number; sizeClass: "compact" | "regular" | "wide"; widthPx: number }
+type ViewportSizeClass = "compact" | "regular" | "wide"
+interface ViewportWindowLike: { addEventListener: (type: string, listener: () => void) => void; cancelAnimationFrame: (id: number) => void; removeEventListener: (type: string, listener: () => void) => void; requestAnimationFrame: (cb: (timestamp: number) => void) => number; screen?: { readonly orientation?: EventTargetLike | null; } | null; visualViewport?: EventTargetLike | null }
+interface VirtualStickBounds: { maxX: number; maxY: number; minX: number; minY: number }
+interface VirtualStickConfig: { bits?: CardinalMaskBits; deadzonePx?: number; leashFollow?: boolean; maxRadiusPx?: number; mode?: "floating" | "fixed" }
+type VirtualStickDirection8 = 0 | 1 | -1 | 6 | 5 | 4 | 2 | 3 | 7
+type VirtualStickMode = "floating" | "fixed"
+interface VirtualStickQuantization: { mask4: number; sector8: 0 | 1 | -1 | 6 | 5 | 4 | 2 | 3 | 7 }
+interface VirtualStickState: { active: boolean; knobX: number; knobY: number; magnitude: number; mask4: number; normX: number; normY: number; originX: number; originY: number; pointerId: number | null; sector8: 0 | 1 | -1 | 6 | 5 | 4 | 2 | 3 | 7 }
 interface ViteHotLike: { dispose: (cb: () => void) => void }
-class WorkerHost<TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>: new <TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>(worker: WorkerLike<TConfig, TCmd, TWorldDelta, THud>, options?: WorkerHostOptions<TWorldDelta, THud>): WorkerHost<TConfig, TCmd, TWorldDelta, THud> -> { bindHmrDispose: (hot: ViteHotLike | undefined) => void; branch: (targetTick: number, pause?: boolean) => void; dispose: () => void; enqueue: (command: TCmd, branchId?: number) => void; enqueueBatch: (commands: readonly TCmd[], branchId?: number) => void; exportState: (options?: ExportStateOptions) => Promise<ExportedWorkerState<TCmd>>; getFrontFrame: () => RenderFrame<TWorldDelta, THud> | null; getInterpolationAlpha: (nowMs?: number) => number; getTelemetry: () => WorkerTelemetry | null; init: (seed: number, config: TConfig, options?: InitSessionOptions) => number; initFromSnapshot: (seed: number, config: TConfig, options: InitFromSnapshotOptions<TCmd>) => number; isDisposed: () => boolean; pushRemoteBranch: (branchId: number, targetTick: number, pause?: boolean) => void; pushRemoteCatchup: (branchId: number, ticks: readonly RemoteTickEntry<TCmd>[]) => void; pushRemoteTick: (branchId: number, tick: number, commands: readonly TCmd[]) => void; seek: (targetTick: number, pause?: boolean) => void; setPaused: (paused: boolean) => void; stepOnce: () => void }
-interface WorkerHostCallbacks<TWorldDelta, THud = undefined>: { onError?: (message: string) => void; onFrame?: (frame: RenderFrame<TWorldDelta, THud>, telemetry: WorkerTelemetry) => void; onStatus?: (telemetry: WorkerTelemetry) => void }
-interface WorkerHostOptions<TWorldDelta, THud = undefined>: { now?: () => number; onError?: (message: string) => void; onFrame?: (frame: RenderFrame<TWorldDelta, THud>, telemetry: WorkerTelemetry) => void; onStatus?: (telemetry: WorkerTelemetry) => void; tickHz?: number }
+type WorkerFrameKind = "live" | "seek" | "catchup"
+class WorkerHost<TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>: new <TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>(worker: WorkerLike<TConfig, TCmd, TWorldDelta, THud>, options?: WorkerHostOptions<TWorldDelta, THud>): WorkerHost<TConfig, TCmd, TWorldDelta, THud> -> { bindHmrDispose: (hot: ViteHotLike | undefined) => void; branch: (targetTick: number, pause?: boolean) => void; dispose: () => void; enqueue: (command: TCmd, branchId?: number) => void; enqueueBatch: (commands: readonly TCmd[], branchId?: number) => void; exportState: (options?: ExportStateOptions) => Promise<ExportedWorkerState<TCmd>>; getFrontFrame: () => RenderFrame<TWorldDelta, THud> | null; getInterpolationAlpha: (nowMs?: number) => number; getLastFrameKind: () => WorkerFrameKind | null; getTelemetry: () => WorkerTelemetry | null; init: (seed: number, config: TConfig, options?: InitSessionOptions) => number; initFromSnapshot: (seed: number, config: TConfig, options: InitFromSnapshotOptions<TCmd>) => number; isDisposed: () => boolean; pushRemoteBranch: (branchId: number, targetTick: number, pause?: boolean) => void; pushRemoteCatchup: (branchId: number, ticks: readonly RemoteTickEntry<TCmd>[]) => void; pushRemoteTick: (branchId: number, tick: number, commands: readonly TCmd[]) => void; seek: (targetTick: number, pause?: boolean) => void; setPaused: (paused: boolean) => void; stepOnce: () => void }
+interface WorkerHostCallbacks<TWorldDelta, THud = undefined>: { onError?: (message: string) => void; onFrame?: (frame: RenderFrame<TWorldDelta, THud>, telemetry: WorkerTelemetry, frameKind: WorkerFrameKind) => void; onLiveTick?: (frame: RenderFrame<TWorldDelta, THud>, telemetry: WorkerTelemetry) => void; onStatus?: (telemetry: WorkerTelemetry) => void }
+interface WorkerHostOptions<TWorldDelta, THud = undefined>: { now?: () => number; onError?: (message: string) => void; onFrame?: (frame: RenderFrame<TWorldDelta, THud>, telemetry: WorkerTelemetry, frameKind: WorkerFrameKind) => void; onLiveTick?: (frame: RenderFrame<TWorldDelta, THud>, telemetry: WorkerTelemetry) => void; onStatus?: (telemetry: WorkerTelemetry) => void; tickHz?: number }
 interface WorkerLike<TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>: { onerror: ((event: ErrorEvent) => void) | null; onmessage: ((event: MessageEvent<WorkerToHostMessage<TWorldDelta, THud, TCmd>>) => void) | null; postMessage: (message: HostToWorkerMessage<TConfig, TCmd>, transfer?: Transferable[]) => void; terminate: () => void }
 class WorkerRuntime<TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>: new <TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>(sim: SimModule<TConfig, TCmd, TWorldDelta, THud>, transport: WorkerTransport<TWorldDelta, THud, TCmd>, options?: WorkerRuntimeOptions): WorkerRuntime<TConfig, TCmd, TWorldDelta, THud> -> { dispose: () => void; getTelemetry: () => WorkerTelemetry; handleMessage: (message: HostToWorkerMessage<TConfig, TCmd>) => void }
 interface WorkerRuntimeOptions: { bufferPoolSize?: number; maxSnapshots?: number; maxStepsPerPump?: number; scheduler?: RuntimeScheduler; snapshotIntervalTicks?: number; tickHz?: number }
 interface WorkerTelemetry: { activeUnits: number; branchId: number; clockMode: "local" | "remote"; droppedFrameCount: number; freeBufferCount: number; lastSeekMs: number; lastSeekTicks: number; maxRecordedTick: number; minReplayableTick: number; paused: boolean; sessionId: number; simEmaMs: number; simMs: number; snapshotCount: number; tick: number }
-type WorkerToHostMessage<TWorldDelta, THud = undefined, TCmd extends BaseSimCommand = BaseSimCommand> = { readonly type: "frame"; readonly sessionId: number; readonly meta: PackedFrameMeta<TWorldDelta, THud>; readonly unitBuf: ArrayBuffer; readonly telemetry: WorkerTelemetry; } | { readonly type: "status"; readonly sessionId: number; readonly telemetry: WorkerTelemetry; } | ({ readonly type: "exportedState"; } & ExportedWorkerState<TCmd>) | { readonly type: "error"; readonly sessionId: number; readonly message: string; }
+type WorkerToHostMessage<TWorldDelta, THud = undefined, TCmd extends BaseSimCommand = BaseSimCommand> = { readonly type: "frame"; readonly sessionId: number; readonly meta: PackedFrameMeta<TWorldDelta, THud>; readonly unitBuf: ArrayBuffer; readonly telemetry: WorkerTelemetry; readonly frameKind: WorkerFrameKind; } | { readonly type: "status"; readonly sessionId: number; readonly telemetry: WorkerTelemetry; } | ({ readonly type: "exportedState"; } & ExportedWorkerState<TCmd>) | { readonly type: "error"; readonly sessionId: number; readonly message: string; }
 interface WorkerTransport<TWorldDelta, THud = undefined, TCmd extends BaseSimCommand = BaseSimCommand>: { postMessage: (message: WorkerToHostMessage<TWorldDelta, THud, TCmd>, transfer?: Transferable[]) => void }
+function beginVirtualStick: (state: VirtualStickState, pointerId: number, x: number, y: number, config?: VirtualStickConfig, originBounds?: VirtualStickBounds) => VirtualStickState
+function classifyViewportPosture: (widthPx: number, heightPx: number, isCoarsePointer?: boolean) => ViewportPosture
+function combineHeldMasks: (masks: readonly number[], validBitMask?: number) => number
+function computePinchStepInto: (ax: number, ay: number, bx: number, by: number, prevDistance: number, prevMidX: number, prevMidY: number, out: MutablePinchDelta) => boolean
+function createTouchGestureState: () => TouchGestureState
+function createViewportLifecycle: (options: ViewportLifecycleOptions) => ViewportLifecycleHandle
+function createVirtualStickState: (originX?: number, originY?: number) => VirtualStickState
+function endVirtualStick: (state: VirtualStickState, pointerId?: number, resetOrigin?: { readonly x: number; readonly y: number; }) => VirtualStickState
+function isPrimaryPointerButton: (event: PointerButtonEventLike) => boolean
+function quantizeStickVector: (dxPx: number, dyPx: number, deadzonePx?: number, bits?: CardinalMaskBits) => VirtualStickQuantization
+function reduceTouchDown: (state: TouchGestureState, input: TouchDownInput) => { readonly state: TouchGestureState; readonly action: TouchGestureAction; }
+function reduceTouchEnd: (state: TouchGestureState, input: TouchEndInput) => { readonly state: TouchGestureState; readonly action: TouchGestureAction; }
+function reduceTouchMove: (state: TouchGestureState, input: TouchMoveInput) => { readonly state: TouchGestureState; readonly action: TouchGestureAction; }
 function startSimWorker: <TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined>(sim: SimModule<TConfig, TCmd, TWorldDelta, THud>, options?: WorkerRuntimeOptions, scope?: DedicatedWorkerScopeLike<TConfig, TCmd, TWorldDelta, THud>) => WorkerRuntime<TConfig, TCmd, TWorldDelta, THud>
+function tryReleasePointerCapture: (target: PointerCaptureTargetLike | null | undefined, pointerId: number) => boolean
+function trySetPointerCapture: (target: PointerCaptureTargetLike | null | undefined, pointerId: number) => boolean
+function updateVirtualStick: (state: VirtualStickState, pointerId: number, x: number, y: number, config?: VirtualStickConfig, originBounds?: VirtualStickBounds) => VirtualStickState
 
 ## @terribleturtles/ironstep/net
 interface ClientDiagnosticBugBundle<TSlotLabel extends string = DefaultDigestSlotLabel>: { clientBranchId: number; clientHashes: StateDigest | null; clientSlot: number; clientTick: number; desyncSubsystem: DigestSubsystemName<TSlotLabel> | null; exportedAtIso: string; serverBundle: RoomBugBundle<TSlotLabel> }
