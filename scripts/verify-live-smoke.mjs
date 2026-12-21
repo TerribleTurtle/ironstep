@@ -6,6 +6,7 @@
  *
  * Usage:
  *   node scripts/verify-live-smoke.mjs
+ *   node scripts/verify-live-smoke.mjs --retries 0
  *   node scripts/verify-live-smoke.mjs --retries 5 --retry-delay-ms 4000
  */
 
@@ -35,6 +36,11 @@ const SIM_ARCHIVE_BUILDER_PATH = path.join(
 
 export const PYLONFALL_LIVE_ORIGIN = 'https://pylonfall.terribleturtles.dev';
 export const NULLSWARM_LIVE_ORIGIN = 'https://nullswarm.terribleturtles.dev';
+export const DEFAULT_CLI_RETRIES = 9;
+export const DEFAULT_CLI_MAX_ATTEMPTS = DEFAULT_CLI_RETRIES + 1;
+export const DEFAULT_CLI_RETRY_DELAY_MS = 3000;
+export const DEFAULT_CLI_MAX_RETRY_DELAY_MS = 10_000;
+export const DEFAULT_TIMEOUT_MS = 15_000;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const SCRIPT_TAG_RE = /<script\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>/gi;
@@ -96,6 +102,28 @@ function verifyContentSecurityPolicy(rawCsp, origin) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function computeRetryDelayMs(
+  attempt,
+  retryDelayMs,
+  maxRetryDelayMs = retryDelayMs,
+) {
+  if (retryDelayMs <= 0 || maxRetryDelayMs <= 0) {
+    return 0;
+  }
+  const exponent = Math.max(0, Math.floor(attempt) - 1);
+  const scaled = Math.round(retryDelayMs * 1.5 ** exponent);
+  return Math.min(maxRetryDelayMs, scaled);
+}
+
+function withRetryCacheBust(rawUrl, attempt) {
+  if (attempt <= 1) {
+    return rawUrl;
+  }
+  const parsed = new URL(rawUrl);
+  parsed.searchParams.set('_smoke_retry', String(attempt));
+  return parsed.href;
 }
 
 function assertSmoke(condition, message) {
@@ -175,7 +203,22 @@ async function resolveExpectedSim040Sha256(options) {
 }
 
 async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
-  const baseInit = { ...init, redirect: 'error' };
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init?.headers);
+  if (method === 'GET') {
+    if (!headers.has('Cache-Control')) {
+      headers.set('Cache-Control', 'no-cache');
+    }
+    if (!headers.has('Pragma')) {
+      headers.set('Pragma', 'no-cache');
+    }
+  }
+  const baseInit = {
+    ...init,
+    headers,
+    cache: 'no-store',
+    redirect: 'error',
+  };
   const mergedInit =
     baseInit.signal !== undefined || timeoutMs <= 0
       ? baseInit
@@ -213,32 +256,54 @@ async function expectJsonResponse(res, expectedStatus, label, { requireNoStore =
   return parsed;
 }
 
-async function verifyBundleAndNoSourcemapLeak(fetchImpl, bundleUrl, timeoutMs) {
+export async function verifyBundleAndNoSourcemapLeak(
+  fetchImpl,
+  bundleUrl,
+  timeoutMs,
+  attempt = 1,
+) {
+  const parsedBundle = new URL(bundleUrl);
+  const canonicalBundleUrl = parsedBundle.href;
+  const parsedMap = new URL(canonicalBundleUrl);
+  parsedMap.pathname = `${parsedBundle.pathname}.map`;
+  parsedMap.search = '';
+  const canonicalMapUrl = parsedMap.href;
+
   const jsRes = await fetchWithTimeout(
     fetchImpl,
-    bundleUrl,
+    withRetryCacheBust(canonicalBundleUrl, attempt),
     { method: 'GET', headers: { Accept: 'application/javascript' } },
     timeoutMs,
   );
-  assertSmoke(
-    jsRes.status === 200,
-    `${bundleUrl}: expected HTTP 200 for JS bundle, got ${jsRes.status}`,
-  );
+  if (jsRes.status !== 200) {
+    await jsRes.body?.cancel();
+    assertSmoke(
+      false,
+      `${canonicalBundleUrl}: expected HTTP 200 for JS bundle, got ${jsRes.status}`,
+    );
+  }
   const jsContentType = (jsRes.headers.get('Content-Type') ?? '').toLowerCase();
-  assertSmoke(
-    jsContentType.includes('javascript'),
-    `${bundleUrl}: expected JavaScript Content-Type, got "${jsContentType}"`,
-  );
+  if (!jsContentType.includes('javascript')) {
+    await jsRes.body?.cancel();
+    assertSmoke(
+      false,
+      `${canonicalBundleUrl}: expected JavaScript Content-Type, got "${jsContentType}"`,
+    );
+  }
   const jsText = await jsRes.text();
   assertSmoke(
-    jsText.length > 0 && !SOURCE_MAPPING_URL_RE.test(jsText),
-    `${bundleUrl}: unexpected sourceMappingURL directive leaked in public client bundle`,
+    jsText.length > 0 &&
+      !jsText.trimStart().toLowerCase().startsWith('<!doctype html'),
+    `${canonicalBundleUrl}: expected non-empty JavaScript bundle payload`,
+  );
+  assertSmoke(
+    !SOURCE_MAPPING_URL_RE.test(jsText),
+    `${canonicalBundleUrl}: unexpected sourceMappingURL directive leaked in public client bundle`,
   );
 
-  const mapUrl = `${bundleUrl}.map`;
   const mapRes = await fetchWithTimeout(
     fetchImpl,
-    mapUrl,
+    withRetryCacheBust(canonicalMapUrl, attempt),
     { method: 'GET', headers: { Accept: 'application/json' } },
     timeoutMs,
   );
@@ -257,7 +322,7 @@ async function verifyBundleAndNoSourcemapLeak(fetchImpl, bundleUrl, timeoutMs) {
 
   assertSmoke(
     isSpaHtmlFallback,
-    `${mapUrl}: public .js.map sourcemap leak or unexpected status ${mapRes.status} (Content-Type="${mapContentType}")`,
+    `${canonicalMapUrl}: public .js.map sourcemap leak or unexpected status ${mapRes.status} (Content-Type="${mapContentType}")`,
   );
 }
 
@@ -265,12 +330,12 @@ async function verifyCommonAppContracts(
   fetchImpl,
   origin,
   expectedService,
-  { expectSimDisallow, timeoutMs },
+  { expectSimDisallow, timeoutMs, attempt = 1 },
 ) {
   // 1. Root HTML + edge security headers + noindex
   const rootRes = await fetchWithTimeout(
     fetchImpl,
-    `${origin}/`,
+    withRetryCacheBust(`${origin}/`, attempt),
     { method: 'GET', headers: { Accept: 'text/html' } },
     timeoutMs,
   );
@@ -313,13 +378,13 @@ async function verifyCommonAppContracts(
   // 2. Bundle <script src> and 0 .js.map sourcemap leaks
   const bundleUrls = extractBundleScriptUrls(html, origin);
   for (const bundleUrl of bundleUrls) {
-    await verifyBundleAndNoSourcemapLeak(fetchImpl, bundleUrl, timeoutMs);
+    await verifyBundleAndNoSourcemapLeak(fetchImpl, bundleUrl, timeoutMs, attempt);
   }
 
   // 3. /robots.txt
   const robotsRes = await fetchWithTimeout(
     fetchImpl,
-    `${origin}/robots.txt`,
+    withRetryCacheBust(`${origin}/robots.txt`, attempt),
     { method: 'GET' },
     timeoutMs,
   );
@@ -415,6 +480,7 @@ async function verifyPylonFallSpecificContracts(
   pylonOrigin,
   expectedSim040Sha256,
   timeoutMs,
+  attempt = 1,
 ) {
   // 1. Parked leaderboards & challenges (ENABLE_LEADERBOARDS=false -> 404 JSON)
   for (const parkedPath of [
@@ -433,7 +499,7 @@ async function verifyPylonFallSpecificContracts(
   // 2. Current immutable headless sim archive (/sim/v0.4.0.js) + exact SHA-256 parity
   const sim040Res = await fetchWithTimeout(
     fetchImpl,
-    `${pylonOrigin}/sim/v0.4.0.js`,
+    withRetryCacheBust(`${pylonOrigin}/sim/v0.4.0.js`, attempt),
     { method: 'GET', headers: { Accept: 'application/javascript' } },
     timeoutMs,
   );
@@ -462,7 +528,7 @@ async function verifyPylonFallSpecificContracts(
   // 3. Retired frozen R2 sim archive fallback (/sim/v0.3.0.js)
   const sim030Res = await fetchWithTimeout(
     fetchImpl,
-    `${pylonOrigin}/sim/v0.3.0.js`,
+    withRetryCacheBust(`${pylonOrigin}/sim/v0.3.0.js`, attempt),
     { method: 'GET', headers: { Accept: 'application/javascript' } },
     timeoutMs,
   );
@@ -486,14 +552,14 @@ async function verifyPylonFallSpecificContracts(
   // 4. Non-existent SemVer sim archive (/sim/v0.0.0.js -> 404 JSON, never SPA HTML)
   const sim000Res = await fetchWithTimeout(
     fetchImpl,
-    `${pylonOrigin}/sim/v0.0.0.js`,
+    withRetryCacheBust(`${pylonOrigin}/sim/v0.0.0.js`, attempt),
     { method: 'GET', headers: { Accept: 'application/javascript' } },
     timeoutMs,
   );
   await expectJsonResponse(sim000Res, 404, `${pylonOrigin}/sim/v0.0.0.js`);
 }
 
-async function runSingleSmokePass(options) {
+async function runSingleSmokePass(options, expectedSim040Sha256, attempt = 1) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   assertSmoke(
     typeof fetchImpl === 'function',
@@ -509,28 +575,27 @@ async function runSingleSmokePass(options) {
   const timeoutMs =
     typeof options.timeoutMs === 'number' && options.timeoutMs > 0
       ? options.timeoutMs
-      : 15_000;
-
-  const expectedSim040Sha256 = await resolveExpectedSim040Sha256(options);
+      : DEFAULT_TIMEOUT_MS;
 
   const pylonBundles = await verifyCommonAppContracts(
     fetchImpl,
     pylonOrigin,
     'pylonfall-relay',
-    { expectSimDisallow: true, timeoutMs },
+    { expectSimDisallow: true, timeoutMs, attempt },
   );
   await verifyPylonFallSpecificContracts(
     fetchImpl,
     pylonOrigin,
     expectedSim040Sha256,
     timeoutMs,
+    attempt,
   );
 
   const nullswarmBundles = await verifyCommonAppContracts(
     fetchImpl,
     nullswarmOrigin,
     'nullswarm-relay',
-    { expectSimDisallow: false, timeoutMs },
+    { expectSimDisallow: false, timeoutMs, attempt },
   );
 
   return {
@@ -549,47 +614,91 @@ export async function verifyLiveSmoke(options = {}) {
   const retryDelayMs =
     typeof options.retryDelayMs === 'number' && options.retryDelayMs >= 0
       ? options.retryDelayMs
-      : 3000;
+      : DEFAULT_CLI_RETRY_DELAY_MS;
+  const maxRetryDelayMs =
+    typeof options.maxRetryDelayMs === 'number' && options.maxRetryDelayMs >= 0
+      ? options.maxRetryDelayMs
+      : options.retryDelayMs !== undefined
+        ? retryDelayMs
+        : DEFAULT_CLI_MAX_RETRY_DELAY_MS;
+  const sleepImpl =
+    typeof options.sleepImpl === 'function' ? options.sleepImpl : sleep;
+  const onRetry =
+    typeof options.onRetry === 'function' ? options.onRetry : null;
+
+  const expectedSim040Sha256 = await resolveExpectedSim040Sha256(options);
 
   let lastError = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await runSingleSmokePass(options);
+      const result = await runSingleSmokePass(
+        options,
+        expectedSim040Sha256,
+        attempt,
+      );
+      return { ...result, attempts: attempt };
     } catch (err) {
       lastError = err;
       if (attempt < maxAttempts) {
-        await sleep(retryDelayMs);
+        const nextDelayMs = computeRetryDelayMs(
+          attempt,
+          retryDelayMs,
+          maxRetryDelayMs,
+        );
+        if (onRetry !== null) {
+          onRetry({ attempt, maxAttempts, nextDelayMs, error: err });
+        }
+        if (nextDelayMs > 0) {
+          await sleepImpl(nextDelayMs);
+        }
       }
     }
   }
   throw lastError;
 }
 
-function parseCliArgs(argv) {
-  let maxAttempts = 5;
-  let retryDelayMs = 4000;
-  let timeoutMs = 15_000;
+export function parseCliArgs(argv) {
+  let maxAttempts = DEFAULT_CLI_MAX_ATTEMPTS;
+  let retryDelayMs = DEFAULT_CLI_RETRY_DELAY_MS;
+  let maxRetryDelayMs = DEFAULT_CLI_MAX_RETRY_DELAY_MS;
+  let hasExplicitRetryDelay = false;
+  let hasExplicitMaxRetryDelay = false;
+  let timeoutMs = DEFAULT_TIMEOUT_MS;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--retries') {
-      const val = Number.parseInt(argv[i + 1] ?? '', 10);
-      if (!Number.isInteger(val) || val < 0) {
-        throw new Error(`Invalid --retries value: "${argv[i + 1] ?? ''}"`);
+      const raw = argv[i + 1] ?? '';
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(`Invalid --retries value: "${raw}"`);
       }
+      const val = Number.parseInt(raw, 10);
       maxAttempts = val + 1;
       i++;
     } else if (arg === '--retry-delay-ms') {
-      const val = Number.parseInt(argv[i + 1] ?? '', 10);
-      if (!Number.isInteger(val) || val < 0) {
-        throw new Error(`Invalid --retry-delay-ms value: "${argv[i + 1] ?? ''}"`);
+      const raw = argv[i + 1] ?? '';
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(`Invalid --retry-delay-ms value: "${raw}"`);
       }
-      retryDelayMs = val;
+      retryDelayMs = Number.parseInt(raw, 10);
+      hasExplicitRetryDelay = true;
+      i++;
+    } else if (arg === '--max-retry-delay-ms') {
+      const raw = argv[i + 1] ?? '';
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(`Invalid --max-retry-delay-ms value: "${raw}"`);
+      }
+      maxRetryDelayMs = Number.parseInt(raw, 10);
+      hasExplicitMaxRetryDelay = true;
       i++;
     } else if (arg === '--timeout-ms') {
-      const val = Number.parseInt(argv[i + 1] ?? '', 10);
-      if (!Number.isInteger(val) || val <= 0) {
-        throw new Error(`Invalid --timeout-ms value: "${argv[i + 1] ?? ''}"`);
+      const raw = argv[i + 1] ?? '';
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(`Invalid --timeout-ms value: "${raw}"`);
+      }
+      const val = Number.parseInt(raw, 10);
+      if (val <= 0) {
+        throw new Error(`Invalid --timeout-ms value: "${raw}"`);
       }
       timeoutMs = val;
       i++;
@@ -598,7 +707,11 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { maxAttempts, retryDelayMs, timeoutMs };
+  if (hasExplicitRetryDelay && !hasExplicitMaxRetryDelay) {
+    maxRetryDelayMs = retryDelayMs;
+  }
+
+  return { maxAttempts, retryDelayMs, maxRetryDelayMs, timeoutMs };
 }
 
 const isMainModule =
@@ -607,8 +720,16 @@ const isMainModule =
 
 if (isMainModule) {
   const cli = parseCliArgs(process.argv.slice(2));
-  const result = await verifyLiveSmoke(cli);
+  const result = await verifyLiveSmoke({
+    ...cli,
+    onRetry: ({ attempt, maxAttempts, nextDelayMs, error }) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[live-smoke] Attempt ${attempt}/${maxAttempts} failed (${reason}); retrying in ${nextDelayMs}ms...`,
+      );
+    },
+  });
   console.log(
-    `[live-smoke] Verified ${result.checkedOrigins.join(' & ')} (${result.checkedScriptBundles} JS bundles, 0 .js.map leaks, sim/v0.4.0.js sha256=${result.sim040Sha256.slice(0, 12)})`,
+    `[live-smoke] Verified ${result.checkedOrigins.join(' & ')} (${result.checkedScriptBundles} JS bundles, 0 .js.map leaks, sim/v0.4.0.js sha256=${result.sim040Sha256.slice(0, 12)}, attempts=${result.attempts})`,
   );
 }

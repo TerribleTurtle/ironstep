@@ -25,6 +25,13 @@ interface CdpHarnessModule {
   ) => string[];
 }
 
+interface LiveSmokeRetryEvent {
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly nextDelayMs: number;
+  readonly error: unknown;
+}
+
 interface LiveSmokeVerifyOptions {
   readonly fetchImpl?: (
     input: string | URL,
@@ -35,7 +42,10 @@ interface LiveSmokeVerifyOptions {
   readonly nullswarmOrigin?: string;
   readonly maxAttempts?: number;
   readonly retryDelayMs?: number;
+  readonly maxRetryDelayMs?: number;
   readonly timeoutMs?: number;
+  readonly sleepImpl?: (ms: number) => Promise<void>;
+  readonly onRetry?: (event: LiveSmokeRetryEvent) => void;
 }
 
 interface LiveSmokeVerifyResult {
@@ -43,12 +53,37 @@ interface LiveSmokeVerifyResult {
   readonly checkedOrigins: readonly string[];
   readonly checkedScriptBundles: number;
   readonly sim040Sha256: string;
+  readonly attempts: number;
+}
+
+interface LiveSmokeCliConfig {
+  readonly maxAttempts: number;
+  readonly retryDelayMs: number;
+  readonly maxRetryDelayMs: number;
+  readonly timeoutMs: number;
 }
 
 interface LiveSmokeModule {
   readonly PYLONFALL_LIVE_ORIGIN: string;
   readonly NULLSWARM_LIVE_ORIGIN: string;
+  readonly DEFAULT_CLI_RETRIES: number;
+  readonly DEFAULT_CLI_MAX_ATTEMPTS: number;
+  readonly DEFAULT_CLI_RETRY_DELAY_MS: number;
+  readonly DEFAULT_CLI_MAX_RETRY_DELAY_MS: number;
+  readonly DEFAULT_TIMEOUT_MS: number;
+  readonly computeRetryDelayMs: (
+    attempt: number,
+    retryDelayMs: number,
+    maxRetryDelayMs?: number,
+  ) => number;
+  readonly parseCliArgs: (argv: readonly string[]) => LiveSmokeCliConfig;
   readonly extractBundleScriptUrls: (html: string, origin: string) => string[];
+  readonly verifyBundleAndNoSourcemapLeak: (
+    fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response>,
+    bundleUrl: string,
+    timeoutMs: number,
+    attempt?: number,
+  ) => Promise<void>;
   readonly verifyLiveSmoke: (
     options?: LiveSmokeVerifyOptions,
   ) => Promise<LiveSmokeVerifyResult>;
@@ -71,7 +106,15 @@ function isLiveSmokeModule(mod: unknown): mod is LiveSmokeModule {
     isPlainRecord(mod) &&
     typeof mod['PYLONFALL_LIVE_ORIGIN'] === 'string' &&
     typeof mod['NULLSWARM_LIVE_ORIGIN'] === 'string' &&
+    typeof mod['DEFAULT_CLI_RETRIES'] === 'number' &&
+    typeof mod['DEFAULT_CLI_MAX_ATTEMPTS'] === 'number' &&
+    typeof mod['DEFAULT_CLI_RETRY_DELAY_MS'] === 'number' &&
+    typeof mod['DEFAULT_CLI_MAX_RETRY_DELAY_MS'] === 'number' &&
+    typeof mod['DEFAULT_TIMEOUT_MS'] === 'number' &&
+    typeof mod['computeRetryDelayMs'] === 'function' &&
+    typeof mod['parseCliArgs'] === 'function' &&
     typeof mod['extractBundleScriptUrls'] === 'function' &&
+    typeof mod['verifyBundleAndNoSourcemapLeak'] === 'function' &&
     typeof mod['verifyLiveSmoke'] === 'function'
   );
 }
@@ -675,6 +718,311 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
         expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
       }),
     ).rejects.toThrow(/v0\.0\.0\.js|404/);
+  });
+
+  it('extends default verify:live propagation retry window to >=60s, busts retry caches safely, and recovers from transient text/html fallbacks and request timeouts', async () => {
+    const smoke = await loadLiveSmoke();
+
+    // 1. Default CLI retry window covers >=60s via deterministic capped backoff
+    const defaultCli = smoke.parseCliArgs([]);
+    expect(defaultCli).toEqual({
+      maxAttempts: smoke.DEFAULT_CLI_MAX_ATTEMPTS,
+      retryDelayMs: smoke.DEFAULT_CLI_RETRY_DELAY_MS,
+      maxRetryDelayMs: smoke.DEFAULT_CLI_MAX_RETRY_DELAY_MS,
+      timeoutMs: smoke.DEFAULT_TIMEOUT_MS,
+    });
+    expect(defaultCli.maxAttempts).toBeGreaterThanOrEqual(9);
+    const defaultSchedule: number[] = [];
+    for (let attempt = 1; attempt < defaultCli.maxAttempts; attempt++) {
+      defaultSchedule.push(
+        smoke.computeRetryDelayMs(
+          attempt,
+          defaultCli.retryDelayMs,
+          defaultCli.maxRetryDelayMs,
+        ),
+      );
+    }
+    const totalDefaultWaitMs = defaultSchedule.reduce((sum, ms) => sum + ms, 0);
+    expect(totalDefaultWaitMs).toBeGreaterThanOrEqual(60_000);
+    for (let i = 1; i < defaultSchedule.length; i++) {
+      expect(defaultSchedule[i]!).toBeGreaterThanOrEqual(defaultSchedule[i - 1]!);
+      expect(defaultSchedule[i]!).toBeLessThanOrEqual(defaultCli.maxRetryDelayMs);
+    }
+
+    expect(smoke.parseCliArgs(['--retries', '0'])).toEqual({
+      maxAttempts: 1,
+      retryDelayMs: smoke.DEFAULT_CLI_RETRY_DELAY_MS,
+      maxRetryDelayMs: smoke.DEFAULT_CLI_MAX_RETRY_DELAY_MS,
+      timeoutMs: smoke.DEFAULT_TIMEOUT_MS,
+    });
+    expect(
+      smoke.parseCliArgs(['--retries', '5', '--retry-delay-ms', '4000']),
+    ).toEqual({
+      maxAttempts: 6,
+      retryDelayMs: 4000,
+      maxRetryDelayMs: 4000,
+      timeoutMs: smoke.DEFAULT_TIMEOUT_MS,
+    });
+    expect(
+      smoke.parseCliArgs([
+        '--retries',
+        '3',
+        '--retry-delay-ms',
+        '2000',
+        '--max-retry-delay-ms',
+        '8000',
+        '--timeout-ms',
+        '9000',
+      ]),
+    ).toEqual({
+      maxAttempts: 4,
+      retryDelayMs: 2000,
+      maxRetryDelayMs: 8000,
+      timeoutMs: 9000,
+    });
+    expect(() => smoke.parseCliArgs(['--retries', '-1'])).toThrow(/--retries/);
+    expect(() => smoke.parseCliArgs(['--retries', '2abc'])).toThrow(/--retries/);
+    expect(() => smoke.parseCliArgs(['--retry-delay-ms', '-5'])).toThrow(
+      /--retry-delay-ms/,
+    );
+    expect(() => smoke.parseCliArgs(['--max-retry-delay-ms', 'nope'])).toThrow(
+      /--max-retry-delay-ms/,
+    );
+    expect(() => smoke.parseCliArgs(['--timeout-ms', '0'])).toThrow(/--timeout-ms/);
+    expect(() => smoke.parseCliArgs(['--bogus'])).toThrow(/Unknown CLI argument/);
+
+    // 2. Transient Workers Assets SPA text/html fallback settling to application/javascript
+    const baseMockFetch = createMockLiveFetch({ mapResponseMode: '404' });
+    let nullswarmBundleHits = 0;
+    const observedNullswarmBundleUrls: string[] = [];
+    const observedNullswarmMapUrls: string[] = [];
+    const observedPostJoinUrls: string[] = [];
+    const observedGetCacheHeaders: {
+      readonly cache: RequestCache | undefined;
+      readonly cacheControl: string | null;
+      readonly pragma: string | null;
+    }[] = [];
+
+    const propagationFetch = async (
+      input: string | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const reqHeaders = new Headers(init?.headers);
+      if (method === 'GET') {
+        observedGetCacheHeaders.push({
+          cache: init?.cache,
+          cacheControl: reqHeaders.get('Cache-Control'),
+          pragma: reqHeaders.get('Pragma'),
+        });
+      }
+      if (url.pathname === '/api/rooms/ci-smoke/join' && method === 'POST') {
+        observedPostJoinUrls.push(url.href);
+      }
+      if (
+        url.hostname.startsWith('nullswarm.') &&
+        url.pathname === '/assets/index-test1234.js'
+      ) {
+        nullswarmBundleHits++;
+        observedNullswarmBundleUrls.push(url.href);
+        if (nullswarmBundleHits <= 3) {
+          return new Response(createSampleIndexHtml('Null Swarm'), {
+            status: 200,
+            headers: DEFAULT_HTML_HEADERS,
+          });
+        }
+      }
+      if (
+        url.hostname.startsWith('nullswarm.') &&
+        url.pathname === '/assets/index-test1234.js.map'
+      ) {
+        observedNullswarmMapUrls.push(url.href);
+      }
+      return await baseMockFetch(input, init);
+    };
+
+    const recordedDelays: number[] = [];
+    const retryEvents: LiveSmokeRetryEvent[] = [];
+    const settled = await smoke.verifyLiveSmoke({
+      ...defaultCli,
+      fetchImpl: propagationFetch,
+      expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+      sleepImpl: async (ms: number) => {
+        recordedDelays.push(ms);
+      },
+      onRetry: (evt) => {
+        retryEvents.push(evt);
+      },
+    });
+
+    expect(settled.ok).toBe(true);
+    expect(settled.attempts).toBe(4);
+    expect(settled.checkedScriptBundles).toBe(4);
+    expect(recordedDelays).toEqual(defaultSchedule.slice(0, 3));
+    expect(retryEvents.length).toBe(3);
+    for (const evt of retryEvents) {
+      const errMsg = evt.error instanceof Error ? evt.error.message : String(evt.error);
+      expect(errMsg).toMatch(/expected JavaScript Content-Type.*text\/html/i);
+    }
+
+    // Attempt 1 uses canonical URL; retries append _smoke_retry without corrupting .js.map
+    expect(observedNullswarmBundleUrls).toEqual([
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js',
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js?_smoke_retry=2',
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js?_smoke_retry=3',
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js?_smoke_retry=4',
+    ]);
+    expect(observedNullswarmMapUrls).toEqual([
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js.map?_smoke_retry=4',
+    ]);
+    expect(
+      observedPostJoinUrls.every((href) => !href.includes('_smoke_retry')),
+    ).toBe(true);
+    expect(observedGetCacheHeaders.length).toBeGreaterThan(0);
+    expect(
+      observedGetCacheHeaders.every(
+        (entry) =>
+          entry.cache === 'no-store' &&
+          entry.cacheControl === 'no-cache' &&
+          entry.pragma === 'no-cache',
+      ),
+    ).toBe(true);
+
+    // 3. Persistent text/html fallback exhausts maxAttempts and surfaces the final error
+    const exhaustedDelays: number[] = [];
+    await expect(
+      smoke.verifyLiveSmoke({
+        maxAttempts: 4,
+        retryDelayMs: 3000,
+        maxRetryDelayMs: 10_000,
+        fetchImpl: async (input, init) => {
+          const url = new URL(String(input));
+          if (
+            url.hostname.startsWith('nullswarm.') &&
+            url.pathname === '/assets/index-test1234.js'
+          ) {
+            return new Response(createSampleIndexHtml('Null Swarm'), {
+              status: 200,
+              headers: DEFAULT_HTML_HEADERS,
+            });
+          }
+          return await baseMockFetch(input, init);
+        },
+        expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+        sleepImpl: async (ms: number) => {
+          exhaustedDelays.push(ms);
+        },
+      }),
+    ).rejects.toThrow(/expected JavaScript Content-Type.*text\/html/i);
+    expect(exhaustedDelays).toEqual([3000, 4500, 6750]);
+
+    // 4. Direct verifyBundleAndNoSourcemapLeak keeps .js.map on pathname even with existing query params
+    const directRequestedUrls: string[] = [];
+    await smoke.verifyBundleAndNoSourcemapLeak(
+      async (input, init) => {
+        directRequestedUrls.push(String(input));
+        return await baseMockFetch(input, init);
+      },
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js?v=1',
+      5000,
+      3,
+    );
+    expect(directRequestedUrls).toEqual([
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js?v=1&_smoke_retry=3',
+      'https://nullswarm.terribleturtles.dev/assets/index-test1234.js.map?_smoke_retry=3',
+    ]);
+
+    const leakedMapFetch = createMockLiveFetch({ mapResponseMode: 'leaked-json' });
+    await expect(
+      smoke.verifyBundleAndNoSourcemapLeak(
+        leakedMapFetch,
+        'https://nullswarm.terribleturtles.dev/assets/index-test1234.js?v=1',
+        5000,
+        3,
+      ),
+    ).rejects.toThrow(/\.map|sourcemap/i);
+
+    // 5. Real AbortSignal.timeout(timeoutMs) triggers on hung requests, retries, and recovers or exhausts
+    let hungAttempts = 0;
+    const timeoutThenRecoverDelays: number[] = [];
+    const recoveredFromTimeout = await smoke.verifyLiveSmoke({
+      maxAttempts: 3,
+      retryDelayMs: 1000,
+      maxRetryDelayMs: 1000,
+      timeoutMs: 30,
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input));
+        if (
+          url.hostname.startsWith('nullswarm.') &&
+          url.pathname === '/assets/index-test1234.js'
+        ) {
+          hungAttempts++;
+          if (hungAttempts === 1) {
+            return await new Promise<Response>((_resolve, reject) => {
+              const signal = init?.signal;
+              if (signal === undefined || signal === null) {
+                reject(new Error('Expected AbortSignal on fetchWithTimeout'));
+                return;
+              }
+              if (signal.aborted) {
+                reject(signal.reason);
+                return;
+              }
+              signal.addEventListener(
+                'abort',
+                () => {
+                  reject(signal.reason);
+                },
+                { once: true },
+              );
+            });
+          }
+        }
+        return await baseMockFetch(input, init);
+      },
+      expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+      sleepImpl: async (ms: number) => {
+        timeoutThenRecoverDelays.push(ms);
+      },
+    });
+    expect(recoveredFromTimeout.ok).toBe(true);
+    expect(recoveredFromTimeout.attempts).toBe(2);
+    expect(timeoutThenRecoverDelays).toEqual([1000]);
+
+    const alwaysTimeoutDelays: number[] = [];
+    await expect(
+      smoke.verifyLiveSmoke({
+        maxAttempts: 2,
+        retryDelayMs: 500,
+        maxRetryDelayMs: 500,
+        timeoutMs: 25,
+        fetchImpl: async (_input, init) =>
+          await new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (signal === undefined || signal === null) {
+              reject(new Error('Expected AbortSignal on fetchWithTimeout'));
+              return;
+            }
+            if (signal.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            signal.addEventListener(
+              'abort',
+              () => {
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          }),
+        expectedSim040Sha256: SAMPLE_SIM_040_SHA256,
+        sleepImpl: async (ms: number) => {
+          alwaysTimeoutDelays.push(ms);
+        },
+      }),
+    ).rejects.toThrow(/abort|timeout/i);
+    expect(alwaysTimeoutDelays).toEqual([500]);
   });
 
   it('wires build:sim:freeze:r2, verify:live, and TerribleTurtle/ironstep repository metadata across package.json manifests', () => {
