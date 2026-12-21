@@ -499,6 +499,226 @@ export function createCdpMonitorCollector() {
   };
 }
 
+export const BAD_INTERNET_LATENCY_PROFILE_MS = Object.freeze([
+  125, 180, 145, 175, 130, 165,
+]);
+
+/**
+ * Install a toggleable, strictly FIFO WebSocket latency+jitter hook on a CDP tab
+ * before `Page.navigate`. Only affects `/api/rooms/` sockets when enabled, leaving
+ * Vite HMR and normal scenario phases untouched.
+ */
+export async function installWebSocketJitterHook(cdp) {
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `(() => {
+      const OrigWebSocket = window.WebSocket;
+      const ONE_WAY_JITTER_MS = [62, 90, 72, 88, 65, 82];
+      let txIdx = 0;
+      let rxIdx = 0;
+      window.__ironstepNetJitter = { enabled: false, delayedTx: 0, delayedRx: 0 };
+
+      class JitterWebSocket extends OrigWebSocket {
+        constructor(url, protocols) {
+          if (protocols !== undefined) {
+            super(url, protocols);
+          } else {
+            super(url);
+          }
+          const urlStr = typeof url === 'string' ? url : String(url);
+          this.__isRoomSocket = urlStr.includes('/api/rooms/');
+          this.__txQueue = [];
+          this.__rxQueue = [];
+          this.__txTimer = null;
+          this.__rxTimer = null;
+          this.__txLastTarget = 0;
+          this.__rxLastTarget = 0;
+          this.__closed = false;
+          this.__msgListeners = new Map();
+          super.addEventListener('close', () => {
+            this.__closed = true;
+            if (this.__txTimer !== null) {
+              clearTimeout(this.__txTimer);
+              this.__txTimer = null;
+            }
+            if (this.__rxTimer !== null) {
+              clearTimeout(this.__rxTimer);
+              this.__rxTimer = null;
+            }
+            this.__txQueue.length = 0;
+            this.__rxQueue.length = 0;
+          });
+        }
+
+        __drainTx() {
+          this.__txTimer = null;
+          if (this.__closed) {
+            this.__txQueue.length = 0;
+            return;
+          }
+          while (this.__txQueue.length > 0) {
+            const head = this.__txQueue[0];
+            const waitMs = head.deliverAt - performance.now();
+            if (waitMs > 0.5) {
+              this.__txTimer = setTimeout(() => this.__drainTx(), Math.ceil(waitMs));
+              return;
+            }
+            this.__txQueue.shift();
+            if (this.readyState === OrigWebSocket.OPEN) {
+              super.send(head.payload);
+            }
+          }
+        }
+
+        __drainRx() {
+          this.__rxTimer = null;
+          if (this.__closed) {
+            this.__rxQueue.length = 0;
+            return;
+          }
+          while (this.__rxQueue.length > 0) {
+            const head = this.__rxQueue[0];
+            const waitMs = head.deliverAt - performance.now();
+            if (waitMs > 0.5) {
+              this.__rxTimer = setTimeout(() => this.__drainRx(), Math.ceil(waitMs));
+              return;
+            }
+            this.__rxQueue.shift();
+            head.listener.call(this, head.event);
+          }
+        }
+
+        send(data) {
+          const jitterOn = this.__isRoomSocket && window.__ironstepNetJitter.enabled;
+          if (!jitterOn && this.__txQueue.length === 0) {
+            super.send(data);
+            return;
+          }
+          const now = performance.now();
+          const extraMs = jitterOn ? ONE_WAY_JITTER_MS[txIdx++ % ONE_WAY_JITTER_MS.length] : 0;
+          const deliverAt = Math.max(this.__txLastTarget, now + extraMs);
+          this.__txLastTarget = deliverAt;
+          const payload =
+            data instanceof ArrayBuffer
+              ? data.slice(0)
+              : ArrayBuffer.isView(data)
+                ? new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+                : data;
+          if (jitterOn) {
+            window.__ironstepNetJitter.delayedTx++;
+          }
+          this.__txQueue.push({ deliverAt, payload });
+          if (this.__txTimer === null) {
+            this.__txTimer = setTimeout(
+              () => this.__drainTx(),
+              Math.max(1, Math.ceil(deliverAt - now)),
+            );
+          }
+        }
+
+        addEventListener(type, listener, options) {
+          if (type !== 'message' || typeof listener !== 'function' || !this.__isRoomSocket) {
+            super.addEventListener(type, listener, options);
+            return;
+          }
+          const wrapped = (event) => {
+            const jitterOn = window.__ironstepNetJitter.enabled;
+            if (!jitterOn && this.__rxQueue.length === 0) {
+              listener.call(this, event);
+              return;
+            }
+            const now = performance.now();
+            const extraMs = jitterOn ? ONE_WAY_JITTER_MS[rxIdx++ % ONE_WAY_JITTER_MS.length] : 0;
+            const deliverAt = Math.max(this.__rxLastTarget, now + extraMs);
+            this.__rxLastTarget = deliverAt;
+            if (jitterOn) {
+              window.__ironstepNetJitter.delayedRx++;
+            }
+            this.__rxQueue.push({ deliverAt, listener, event });
+            if (this.__rxTimer === null) {
+              this.__rxTimer = setTimeout(
+                () => this.__drainRx(),
+                Math.max(1, Math.ceil(deliverAt - now)),
+              );
+            }
+          };
+          this.__msgListeners.set(listener, wrapped);
+          super.addEventListener(type, wrapped, options);
+        }
+
+        removeEventListener(type, listener, options) {
+          if (type === 'message' && this.__msgListeners.has(listener)) {
+            const wrapped = this.__msgListeners.get(listener);
+            this.__msgListeners.delete(listener);
+            super.removeEventListener(type, wrapped, options);
+            return;
+          }
+          super.removeEventListener(type, listener, options);
+        }
+      }
+
+      window.WebSocket = JitterWebSocket;
+    })();`,
+  });
+}
+
+export async function setBadInternetConditions(
+  cdp,
+  {
+    latencyMs = 150,
+    downloadBytesPerSec = 500_000,
+    uploadBytesPerSec = 250_000,
+    enableWsJitter = true,
+  } = {},
+) {
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false,
+    latency: latencyMs,
+    downloadThroughput: downloadBytesPerSec,
+    uploadThroughput: uploadBytesPerSec,
+  });
+  await cdp.send('Runtime.evaluate', {
+    expression: `(() => {
+      if (window.__ironstepNetJitter) {
+        window.__ironstepNetJitter.enabled = ${enableWsJitter ? 'true' : 'false'};
+      }
+    })()`,
+    returnByValue: true,
+  });
+}
+
+export async function clearBadInternetConditions(cdp) {
+  try {
+    await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        if (window.__ironstepNetJitter) {
+          window.__ironstepNetJitter.enabled = false;
+        }
+      })()`,
+      returnByValue: true,
+    });
+  } catch {
+    // Ignore if page target is closing
+  }
+  try {
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 0,
+      downloadThroughput: -1,
+      uploadThroughput: -1,
+    });
+  } catch {
+    // Ignore if CDP session already closed
+  }
+}
+
+export async function readWebSocketJitterStats(cdp) {
+  const res = await cdp.send('Runtime.evaluate', {
+    expression: `window.__ironstepNetJitter ? { ...window.__ironstepNetJitter } : null`,
+    returnByValue: true,
+  });
+  return res.result?.value ?? null;
+}
+
 export async function openExtraTab(
   debugPort,
   attachCdpMonitors,

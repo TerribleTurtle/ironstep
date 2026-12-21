@@ -243,6 +243,19 @@ export async function readHud(cdp) {
             (b) => (b.textContent ?? '').trim(),
           )
         : [];
+      const dialogCopyBtn = dialog?.querySelector('.pf-match-copy-btn');
+      const dialogCopyStatus = dialog?.querySelector('.pf-match-copy-status');
+      const dialogCopyFallback = dialog?.querySelector('.pf-match-copy-fallback');
+      const dialogCopyStatusVisible =
+        dialogCopyStatus?.getAttribute('data-visible') === 'true';
+      const dialogCopyStatusRole = dialogCopyStatus?.getAttribute('role') ?? '';
+      const dialogCopyStatusText = (dialogCopyStatus?.textContent ?? '').trim();
+      const dialogLastCopiedSummary =
+        dialogCopyBtn?.getAttribute('data-last-copied-summary') ?? '';
+      const dialogCopyFallbackVisible =
+        dialogCopyFallback instanceof HTMLTextAreaElement ? !dialogCopyFallback.hidden : false;
+      const dialogCopyFallbackValue =
+        dialogCopyFallback instanceof HTMLTextAreaElement ? dialogCopyFallback.value : '';
       const activeEl = document.activeElement;
       const activeInDialog =
         dialog instanceof HTMLDialogElement && activeEl !== null ? dialog.contains(activeEl) : false;
@@ -349,6 +362,12 @@ export async function readHud(cdp) {
         dialogTitle,
         dialogStats,
         dialogButtons,
+        dialogCopyStatusVisible,
+        dialogCopyStatusRole,
+        dialogCopyStatusText,
+        dialogLastCopiedSummary,
+        dialogCopyFallbackVisible,
+        dialogCopyFallbackValue,
         activeInDialog,
         activeEscapedToPage,
         activeText,

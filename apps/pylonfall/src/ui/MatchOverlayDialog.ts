@@ -5,6 +5,7 @@ import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   SIM_TICK_HZ,
+  SIM_VERSION,
 } from '../game/sim/config.ts';
 import type { MatchStatus } from '../game/sim/config.ts';
 import { formatMatchClock } from '../game/sim/hudFormat.ts';
@@ -17,6 +18,59 @@ import {
 } from './domUtils.ts';
 
 const REWIND_RETRY_SEC = Math.trunc(MATCH_CONFIG.rewindRetryOffsetTicks / SIM_TICK_HZ);
+const COPY_FEEDBACK_MS = 2500;
+
+/**
+ * Format a compact, paste-ready plain-text run summary for playtest reports & sharing.
+ */
+export function formatPylonFallRunSummary(input: MatchOverlaySyncInput): string {
+  const outcome =
+    input.matchStatus === MATCH_STATUS_VICTORY ? 'VICTORY' : 'DEFEAT';
+  const coop = input.coopState;
+  const mode =
+    coop?.phase === 'connected'
+      ? `Co-op (${coop.connectedPlayerCount}/${coop.config.playerCount}, ${coop.role ?? 'player'})`
+      : 'Solo';
+  return [
+    `Pylon Fall Run Summary (v${SIM_VERSION})`,
+    `Outcome: ${outcome}`,
+    `Mode: ${mode}`,
+    `Time Survived: ${formatMatchClock(input.displayTick)} / ${formatMatchClock(input.durationTicks)}`,
+    `Wave Reached: ${input.wave} / ${input.waveCount} (${input.phaseLabel})`,
+    `Core HP Left: ${formatInt(input.coreHp)}/${formatInt(input.coreMaxHp)} (-${formatInt(input.coreDamageTaken)} dmg)`,
+    `Enemies Defeated: ${formatInt(input.totalKilled)}`,
+    `Peak Income/s: +${formatInt(input.peakIncomePerSec)}/s`,
+    `Buildings / Pylons Lost: ${formatInt(input.buildingsDestroyed)} / ${formatInt(input.pylonsLost)}`,
+    `Map Seed: ${input.seed}`,
+  ].join('\n');
+}
+
+function legacyCopyInsideContainer(text: string, container: HTMLElement): boolean {
+  if (typeof document.execCommand !== 'function') {
+    return false;
+  }
+  const previousFocus = document.activeElement;
+  const field = document.createElement('textarea');
+  field.name = 'pf-copy-scratch';
+  field.value = text;
+  field.readOnly = true;
+  field.setAttribute('aria-hidden', 'true');
+  field.style.cssText =
+    'position:fixed;inset-block-start:0;inset-inline-start:0;opacity:0;pointer-events:none;inline-size:1px;block-size:1px;';
+  container.append(field);
+  field.focus({ preventScroll: true });
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+  }
+}
 
 export interface MatchOverlaySyncInput {
   readonly matchStatus: MatchStatus;
@@ -63,11 +117,18 @@ export class MatchOverlayDialog {
   private readonly peakIncomeVal: HTMLElement;
   private readonly lostVal: HTMLElement;
   private readonly seedVal: HTMLElement;
+  private readonly copySummaryBtn: HTMLButtonElement;
+  private readonly copyStatusEl: HTMLParagraphElement;
+  private readonly copyFallbackEl: HTMLTextAreaElement;
   private readonly retrySameSeedBtn: HTMLButtonElement;
   private readonly newSeedBtn: HTMLButtonElement;
   private readonly rewindRetryBtn: HTMLButtonElement;
   private readonly continueBtn: HTMLButtonElement;
   private dismissedOutcome: MatchStatus = MATCH_STATUS_ACTIVE;
+  private lastSyncInput: MatchOverlaySyncInput | null = null;
+  private copyStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  private copyGeneration = 0;
+  private lastCopyAnnouncement = '';
 
   public constructor(callbacks: MatchOverlayDialogCallbacks) {
     this.callbacks = callbacks;
@@ -111,6 +172,35 @@ export class MatchOverlayDialog {
       seedStat.row,
     );
 
+    const summaryBar = createEl('div', 'pf-match-summary-bar');
+    this.copySummaryBtn = createEl(
+      'button',
+      'pf-btn pf-match-copy-btn',
+      'Copy Run Summary',
+    );
+    this.copySummaryBtn.type = 'button';
+    this.copySummaryBtn.title = 'Copy structured run telemetry for playtest notes or sharing';
+    this.copyStatusEl = createEl('p', 'pf-match-copy-status');
+    this.copyStatusEl.setAttribute('role', 'status');
+    this.copyStatusEl.setAttribute('aria-live', 'polite');
+    this.copyStatusEl.dataset['visible'] = 'false';
+    summaryBar.append(this.copySummaryBtn, this.copyStatusEl);
+
+    this.copyFallbackEl = createEl('textarea', 'pf-match-copy-fallback');
+    this.copyFallbackEl.id = 'pf-match-copy-fallback';
+    this.copyFallbackEl.name = 'pf-match-copy-fallback';
+    this.copyFallbackEl.readOnly = true;
+    this.copyFallbackEl.rows = 5;
+    this.copyFallbackEl.hidden = true;
+    this.copyFallbackEl.setAttribute('aria-label', 'Run summary text');
+    this.copyFallbackEl.addEventListener('focus', () => {
+      this.copyFallbackEl.select();
+    });
+
+    this.copySummaryBtn.addEventListener('click', () => {
+      void this.handleCopyRunSummary();
+    });
+
     const actionsForm = createEl('form', 'pf-match-actions');
     actionsForm.method = 'dialog';
 
@@ -145,9 +235,17 @@ export class MatchOverlayDialog {
       this.rewindRetryBtn,
       this.continueBtn,
     );
-    this.root.append(this.titleEl, this.subtitleEl, statsList, actionsForm);
+    this.root.append(
+      this.titleEl,
+      this.subtitleEl,
+      statsList,
+      summaryBar,
+      this.copyFallbackEl,
+      actionsForm,
+    );
 
     this.root.addEventListener('close', () => {
+      this.clearCopyFeedback();
       const action = this.root.returnValue;
       this.root.returnValue = '';
 
@@ -188,6 +286,8 @@ export class MatchOverlayDialog {
 
   public reset(): void {
     this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+    this.lastSyncInput = null;
+    this.clearCopyFeedback();
     if (this.root.open) {
       this.root.close();
     }
@@ -211,6 +311,7 @@ export class MatchOverlayDialog {
     }
 
     const isVictory = status === MATCH_STATUS_VICTORY;
+    this.lastSyncInput = input;
     this.root.dataset['outcome'] = isVictory ? 'victory' : 'defeat';
     this.titleEl.textContent = isVictory ? 'VICTORY' : 'DEFEAT';
     this.subtitleEl.textContent = isVictory
@@ -268,7 +369,117 @@ export class MatchOverlayDialog {
     }
   }
 
+  private buildCurrentSummaryText(): string {
+    if (this.lastSyncInput !== null) {
+      return formatPylonFallRunSummary(this.lastSyncInput);
+    }
+    return [
+      `Pylon Fall Run Summary (v${SIM_VERSION})`,
+      `Outcome: ${this.titleEl.textContent ?? 'RUN'}`,
+      `Time Survived: ${this.timeVal.textContent ?? '—'}`,
+      `Wave Reached: ${this.waveVal.textContent ?? '—'}`,
+      `Core HP Left: ${this.coreHpVal.textContent ?? '—'}`,
+      `Enemies Defeated: ${this.killsVal.textContent ?? '—'}`,
+      `Peak Income/s: ${this.peakIncomeVal.textContent ?? '—'}`,
+      `Buildings / Pylons Lost: ${this.lostVal.textContent ?? '—'}`,
+      `Map Seed: ${this.seedVal.textContent ?? '—'}`,
+    ].join('\n');
+  }
+
+  private clearCopyFeedback(): void {
+    this.copyGeneration++;
+    if (this.copyStatusTimer !== null) {
+      clearTimeout(this.copyStatusTimer);
+      this.copyStatusTimer = null;
+    }
+    this.copySummaryBtn.removeAttribute('data-copied');
+    this.copySummaryBtn.removeAttribute('data-failed');
+    this.copyStatusEl.dataset['visible'] = 'false';
+    this.copyStatusEl.removeAttribute('data-tone');
+    this.copyStatusEl.textContent = '';
+    this.copyFallbackEl.hidden = true;
+    this.copyFallbackEl.value = '';
+  }
+
+  private announceCopyFeedback(message: string, ok: boolean, keepFallback: boolean): void {
+    if (this.copyStatusTimer !== null) {
+      clearTimeout(this.copyStatusTimer);
+      this.copyStatusTimer = null;
+    }
+    this.copySummaryBtn.removeAttribute('data-copied');
+    this.copySummaryBtn.removeAttribute('data-failed');
+    this.copyStatusEl.textContent = '';
+    this.copyStatusEl.dataset['tone'] = ok ? 'ok' : 'fallback';
+    this.copyStatusEl.dataset['visible'] = 'true';
+    this.copySummaryBtn.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+    if (!keepFallback) {
+      this.copyFallbackEl.hidden = true;
+      this.copyFallbackEl.value = '';
+    }
+    let nextMessage = message;
+    if (nextMessage === this.lastCopyAnnouncement) {
+      nextMessage += '\u00A0';
+    }
+    this.lastCopyAnnouncement = nextMessage;
+    this.copyStatusEl.textContent = nextMessage;
+
+    if (!keepFallback) {
+      this.copyStatusTimer = setTimeout(() => {
+        this.copyStatusTimer = null;
+        this.copySummaryBtn.removeAttribute('data-copied');
+        this.copySummaryBtn.removeAttribute('data-failed');
+        this.copyStatusEl.dataset['visible'] = 'false';
+        this.copyStatusEl.textContent = '';
+      }, COPY_FEEDBACK_MS);
+    }
+  }
+
+  private async handleCopyRunSummary(): Promise<void> {
+    const gen = ++this.copyGeneration;
+    const summary = this.buildCurrentSummaryText();
+    this.copySummaryBtn.dataset['lastCopiedSummary'] = summary;
+
+    let copied = false;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard !== undefined &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(summary);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (gen !== this.copyGeneration || !this.root.open) {
+      return;
+    }
+
+    if (!copied) {
+      copied = legacyCopyInsideContainer(summary, this.root);
+    }
+
+    if (copied) {
+      this.announceCopyFeedback('Run summary copied', true, false);
+      return;
+    }
+
+    // Last-resort manual copy fallback when clipboard & execCommand are both blocked
+    this.copyFallbackEl.value = summary;
+    this.copyFallbackEl.hidden = false;
+    this.copyFallbackEl.focus({ preventScroll: true });
+    this.copyFallbackEl.select();
+    this.announceCopyFeedback(
+      'Clipboard blocked — press Ctrl+C / Cmd+C to copy',
+      false,
+      true,
+    );
+  }
+
   public dispose(): void {
+    this.clearCopyFeedback();
     if (this.root.open) {
       this.root.close();
     }

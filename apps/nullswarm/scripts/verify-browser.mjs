@@ -31,10 +31,15 @@
 
 import process from 'node:process';
 import {
+  BAD_INTERNET_LATENCY_PROFILE_MS,
   CdpSession,
+  clearBadInternetConditions,
   createCdpMonitorCollector,
+  installWebSocketJitterHook,
   openExtraTab,
   pollUntil,
+  readWebSocketJitterStats,
+  setBadInternetConditions,
   sleep,
   startHeadlessChrome,
   startViteServer,
@@ -551,6 +556,60 @@ async function runDesktopScenario(
     }
     check(!escapedFocus, 'Expected native Scorecard <dialog> Tab focus to stay contained');
 
+    // Verify 1-click Copy Run Summary (clipboard path + blocked-clipboard manual fallback)
+    await clickButtonByPrefix(cdp, 'Copy Run Summary', 'dialog.ns-scorecard-dialog');
+    await waitFrames(cdp, 3);
+    const afterCopySummary = await readHud(cdp);
+    check(
+      afterCopySummary.scorecardCopyStatusVisible &&
+        afterCopySummary.scorecardCopyStatusRole === 'status' &&
+        afterCopySummary.scorecardCopyStatusText.includes('Run summary copied') &&
+        afterCopySummary.scorecardLastCopiedSummary.includes('Null Swarm Run Summary') &&
+        afterCopySummary.scorecardLastCopiedSummary.includes(`Run Seed: ${PINNED_VERIFY_SEED}`),
+      `Expected Copy Run Summary to copy structured telemetry with role="status", got vis=${afterCopySummary.scorecardCopyStatusVisible} role="${afterCopySummary.scorecardCopyStatusRole}" text="${afterCopySummary.scorecardCopyStatusText}" payloadLen=${afterCopySummary.scorecardLastCopiedSummary.length}`,
+    );
+
+    await evalJs(
+      cdp,
+      `(() => {
+        window.__nsOrigClipboard = navigator.clipboard;
+        window.__nsOrigExecCommand = document.execCommand;
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new Error('blocked')) },
+        });
+        document.execCommand = () => false;
+      })()`,
+    );
+    try {
+      await clickButtonByPrefix(cdp, 'Copy Run Summary', 'dialog.ns-scorecard-dialog');
+      await waitFrames(cdp, 3);
+      const fallbackScHud = await readHud(cdp);
+      check(
+        fallbackScHud.scorecardCopyFallbackVisible &&
+          fallbackScHud.scorecardCopyFallbackValue.includes('Null Swarm Run Summary') &&
+          fallbackScHud.scorecardCopyStatusText.includes('Clipboard blocked'),
+        `Expected blocked clipboard to reveal selectable Run Summary fallback textarea, got visible=${fallbackScHud.scorecardCopyFallbackVisible} status="${fallbackScHud.scorecardCopyStatusText}"`,
+      );
+    } finally {
+      await evalJs(
+        cdp,
+        `(() => {
+          if ('__nsOrigClipboard' in window) {
+            Object.defineProperty(navigator, 'clipboard', {
+              configurable: true,
+              value: window.__nsOrigClipboard,
+            });
+            delete window.__nsOrigClipboard;
+          }
+          if ('__nsOrigExecCommand' in window) {
+            document.execCommand = window.__nsOrigExecCommand;
+            delete window.__nsOrigExecCommand;
+          }
+        })()`,
+      );
+    }
+
     // Intercept exported .nswm Blob bytes during real Export .nswm click, then feed into file input to verify headlessly
     await evalJs(
       cdp,
@@ -726,6 +785,7 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
 
     // Guest joins in a second tab via Stage Picker -> Co-op Relay
     guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors, { width, height });
+    await installWebSocketJitterHook(guestTab.cdp);
     await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
       width,
       height,
@@ -875,19 +935,58 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
       `Expected pressing 1/2 in 2P Co-op to consume non-blocking draft strip without pausing (host: draft=${hFinalDraft.coopDraftVisible} lvl=${hFinalDraft.level} state="${hFinalDraft.matchState}" arsenal="${hostArsenalBeforePick}"->"${hFinalDraft.arsenal}", guest: draft=${gFinalDraft.coopDraftVisible} lvl=${gFinalDraft.level} state="${gFinalDraft.matchState}" arsenal="${guestArsenalBeforePick}"->"${gFinalDraft.arsenal}")`,
     );
 
-    // Trigger Smart System Rollback (R) from Host -> BOTH tabs decrement reboot charges 2 -> 1!
+    // Bad-internet (~150 ms + jitter) live 2P check: emulate jittery ~150 ms RTT + bandwidth cap on Guest,
+    // stream live 30 Hz input deltas across latency jitter steps, and trigger Smart System Rollback (R)
+    // from Host while Guest is throttled -> BOTH tabs stay synced and decrement reboot charges 2 -> 1!
+    await setBadInternetConditions(guestTab.cdp, {
+      latencyMs: BAD_INTERNET_LATENCY_PROFILE_MS[0],
+      enableWsJitter: true,
+    });
+    const jitterLegs = [
+      ['d', 'KeyD', 's', 'KeyS', 550],
+      ['a', 'KeyA', 'w', 'KeyW', 550],
+    ];
+    for (let j = 0; j < jitterLegs.length; j++) {
+      const [hk, hCode, gk, gCode, durMs] = jitterLegs[j];
+      await setBadInternetConditions(guestTab.cdp, {
+        latencyMs: BAD_INTERNET_LATENCY_PROFILE_MS[(j * 2 + 1) % BAD_INTERNET_LATENCY_PROFILE_MS.length],
+        enableWsJitter: true,
+      });
+      await Promise.all([
+        holdKey(hostCdp, hk, hCode, durMs),
+        holdKey(guestTab.cdp, gk, gCode, durMs),
+      ]);
+      await setBadInternetConditions(guestTab.cdp, {
+        latencyMs: BAD_INTERNET_LATENCY_PROFILE_MS[(j * 2 + 2) % BAD_INTERNET_LATENCY_PROFILE_MS.length],
+        enableWsJitter: true,
+      });
+    }
+
+    // Trigger Smart System Rollback (R) from Host under ~150 ms + jitter -> BOTH tabs decrement reboot charges 2 -> 1!
     await pressKey(hostCdp, 'r', 'KeyR', 82);
     const afterCoopReboot = await pollUntil(
       async () => {
         const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
         return h.rebootCharges === 1 && g.rebootCharges === 1 ? { h, g } : null;
       },
-      { timeoutMs: 5000, intervalMs: 80, throwOnTimeout: false },
+      { timeoutMs: 8000, intervalMs: 80, throwOnTimeout: false },
+    );
+    const nsJitterStats = await readWebSocketJitterStats(guestTab.cdp);
+    check(
+      nsJitterStats !== null && nsJitterStats.delayedRx >= 10 && nsJitterStats.delayedTx >= 1,
+      `Expected Null Swarm bad-internet check to delay live room WS frames (~150 ms + jitter), got stats=${JSON.stringify(nsJitterStats)}`,
     );
     check(
-      afterCoopReboot !== null,
-      `Expected 2P Smart System Rollback to sync reboot charge (2 -> 1) across Host and Guest, got host=${(await readHud(hostCdp)).rebootCharges} guest=${(await readHud(guestTab.cdp)).rebootCharges}`,
+      afterCoopReboot !== null &&
+        afterCoopReboot.h.roomInfo.includes('P1 (2/2)') &&
+        afterCoopReboot.g.roomInfo.includes('P2 (2/2)') &&
+        afterCoopReboot.h.matchState === 'live' &&
+        afterCoopReboot.g.matchState === 'live',
+      `Expected 2P Smart System Rollback under ~150 ms + jitter to sync reboot charge (2 -> 1) & keep both live, got host=${(await readHud(hostCdp)).rebootCharges} guest=${(await readHud(guestTab.cdp)).rebootCharges}`,
     );
+
+    await clearBadInternetConditions(guestTab.cdp);
+    await sleep(160);
 
     // Close Guest tab -> verify Host surfaces disconnect Safe-Spot in Co-op panel
     await guestTab.close();
@@ -906,11 +1005,14 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
   } catch (err) {
     failures.push(err instanceof Error ? err.message : String(err));
   } finally {
+    if (guestTab !== null) {
+      await clearBadInternetConditions(guestTab.cdp);
+    }
     await guestTab?.close();
   }
 
   return {
-    name: 'Multi-Tab 2P Co-op Lockstep (delta sync, 0-freeze draft, Smart System Rollback & Safe-Spot)',
+    name: 'Multi-Tab 2P Co-op Lockstep (delta sync, 0-freeze draft, ~150ms jitter, Smart System Rollback & Safe-Spot)',
     failures,
   };
 }

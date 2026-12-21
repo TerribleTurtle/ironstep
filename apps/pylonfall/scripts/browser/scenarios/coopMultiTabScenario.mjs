@@ -1,4 +1,13 @@
-import { openExtraTab, pollUntil } from '../cdpHarness.mjs';
+import {
+  BAD_INTERNET_LATENCY_PROFILE_MS,
+  clearBadInternetConditions,
+  installWebSocketJitterHook,
+  openExtraTab,
+  pollUntil,
+  readWebSocketJitterStats,
+  setBadInternetConditions,
+  sleep,
+} from '../cdpHarness.mjs';
 import {
   assert,
   capturePng,
@@ -120,6 +129,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
 
     // 2. Guest ("Lyra") joins Slot #2 and Spectator joins via ?room=<id>&spectator=1
     guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
+    await installWebSocketJitterHook(guestTab.cdp);
     await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
       width,
       height,
@@ -454,6 +464,83 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     );
     await setTimelinePanel(guestTab.cdp, false);
 
+    // 4b. Bad-internet (~150 ms + jitter) live co-op check: emulate jittery ~150 ms RTT + bandwidth cap on Guest,
+    //     unpause, place a live Wall from Guest, step latency jitter across live 20 Hz ticks & hash heartbeats,
+    //     then pause and confirm bit-exact state sync with zero desync/errors.
+    await setBadInternetConditions(guestTab.cdp, {
+      latencyMs: BAD_INTERNET_LATENCY_PROFILE_MS[0],
+      enableWsJitter: true,
+    });
+    await clickButtonByPrefix(hostCdp, 'Play');
+    await clickButtonByPrefix(guestTab.cdp, '1: Wall');
+    await mouseClick(guestTab.cdp, bpPt.x, bpPt.y, 'left');
+
+    for (let j = 1; j < BAD_INTERNET_LATENCY_PROFILE_MS.length; j++) {
+      await sleep(240);
+      await setBadInternetConditions(guestTab.cdp, {
+        latencyMs: BAD_INTERNET_LATENCY_PROFILE_MS[j],
+        enableWsJitter: true,
+      });
+    }
+
+    await pollCoopCondition(
+      async () => {
+        const [h, g] = await Promise.all([readCoopHud(hostCdp), readCoopHud(guestTab.cdp)]);
+        return !h.timelinePillText.includes('0:00') && !g.timelinePillText.includes('0:00')
+          ? { h, g }
+          : null;
+      },
+      12000,
+      'Live co-op ticks advancing past 0:00 under ~150 ms + jitter on Guest',
+    );
+
+    await clickButtonByPrefix(hostCdp, 'Pause');
+    const pausedAfterJitter = await pollCoopCondition(
+      async () => {
+        const [h, g] = await Promise.all([readCoopHud(hostCdp), readCoopHud(guestTab.cdp)]);
+        return h.matchState === 'paused' &&
+          g.matchState === 'paused' &&
+          h.timelinePillText === g.timelinePillText &&
+          h.credits === g.credits
+          ? { h, g }
+          : null;
+      },
+      12000,
+      'Host and Guest converging paused with identical clock & credits after ~150 ms + jitter',
+    );
+
+    await Promise.all([
+      mouseMove(hostCdp, bpPt.x, bpPt.y),
+      mouseMove(guestTab.cdp, bpPt.x, bpPt.y),
+    ]);
+    await waitFrames(hostCdp, 3);
+    await waitFrames(guestTab.cdp, 3);
+    const [hostInspectJitter, guestInspectJitter, jitterStats] = await Promise.all([
+      readCoopHud(hostCdp),
+      readCoopHud(guestTab.cdp),
+      readWebSocketJitterStats(guestTab.cdp),
+    ]);
+    check(
+      jitterStats !== null && jitterStats.delayedRx >= 10 && jitterStats.delayedTx >= 1,
+      `Expected bad-internet check to delay live room WS frames (~150 ms + jitter), got stats=${JSON.stringify(jitterStats)}`,
+    );
+    check(
+      hostInspectJitter.inspectorVisible &&
+        hostInspectJitter.inspectorTitle === 'Wall' &&
+        guestInspectJitter.inspectorVisible &&
+        guestInspectJitter.inspectorTitle === 'Wall' &&
+        !pausedAfterJitter.h.alertVisible &&
+        !pausedAfterJitter.g.alertVisible &&
+        pausedAfterJitter.h.errText === '' &&
+        pausedAfterJitter.g.errText === '' &&
+        pausedAfterJitter.h.rosterChips.length === 2 &&
+        pausedAfterJitter.h.rosterChips.every((c) => c.connected === 'true'),
+      `Expected Guest live Wall placement & lockstep sync under ~150 ms + jitter with 0 desyncs/errors, got hInsp="${hostInspectJitter.inspectorTitle}" gInsp="${guestInspectJitter.inspectorTitle}" hAlert=${pausedAfterJitter.h.alertVisible} gAlert=${pausedAfterJitter.g.alertVisible} hErr="${pausedAfterJitter.h.errText}" gErr="${pausedAfterJitter.g.errText}"`,
+    );
+
+    await clearBadInternetConditions(guestTab.cdp);
+    await sleep(160);
+
     // 5. Guest tab closes -> named Safe-Spot disconnect banner + Offline roster chip -> Host clicks Dismiss -> Host Reset (New Seed) keeps Co-op Room & Spectator intact on Branch #2
     await guestTab.close();
     guestTab = null;
@@ -512,12 +599,15 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
   } catch (err) {
     failures.push(err instanceof Error ? err.message : String(err));
   } finally {
+    if (guestTab !== null) {
+      await clearBadInternetConditions(guestTab.cdp);
+    }
     await guestTab?.close();
     await specTab?.close();
   }
 
   return {
-    name: 'Multi-Tab Co-op Room Sizing (4P), Spectator, Paused Blueprints, Rewind/Safe-Spot & Host Reset',
+    name: 'Multi-Tab Co-op Room Sizing (4P), Spectator, Paused Blueprints, Rewind, ~150ms Jitter & Host Reset',
     failures,
   };
 }

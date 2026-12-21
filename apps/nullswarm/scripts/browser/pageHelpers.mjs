@@ -178,6 +178,19 @@ export async function readHud(cdp) {
         }
       }
       const replayStatusEl = scorecard?.querySelector('.ns-scorecard-replay-status');
+      const copyBtnEl = scorecard?.querySelector('.ns-btn-copy-summary');
+      const copyStatusEl = scorecard?.querySelector('.ns-scorecard-copy-status');
+      const copyFallbackEl = scorecard?.querySelector('.ns-scorecard-copy-fallback');
+      const scorecardCopyStatusVisible =
+        copyStatusEl?.getAttribute('data-visible') === 'true';
+      const scorecardCopyStatusRole = copyStatusEl?.getAttribute('role') ?? '';
+      const scorecardCopyStatusText = (copyStatusEl?.textContent ?? '').trim();
+      const scorecardLastCopiedSummary =
+        copyBtnEl?.getAttribute('data-last-copied-summary') ?? '';
+      const scorecardCopyFallbackVisible =
+        copyFallbackEl instanceof HTMLTextAreaElement ? !copyFallbackEl.hidden : false;
+      const scorecardCopyFallbackValue =
+        copyFallbackEl instanceof HTMLTextAreaElement ? copyFallbackEl.value : '';
       const activeEl = document.activeElement;
       const activeInScorecard =
         scorecard instanceof HTMLDialogElement && activeEl !== null
@@ -242,6 +255,12 @@ export async function readHud(cdp) {
             ? (replayStatusEl.textContent ?? '').trim()
             : '',
         scorecardReplayTone: replayStatusEl?.getAttribute('data-tone') ?? '',
+        scorecardCopyStatusVisible,
+        scorecardCopyStatusRole,
+        scorecardCopyStatusText,
+        scorecardLastCopiedSummary,
+        scorecardCopyFallbackVisible,
+        scorecardCopyFallbackValue,
         activeInScorecard,
         activeEscapedToPage,
         h1Count: document.querySelectorAll('h1').length,
