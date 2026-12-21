@@ -13,6 +13,7 @@ import {
 import {
   TouchPointerSession,
   createViewportLifecycle,
+  lerpQ10ToFloat,
   tryReleasePointerCapture,
   trySetPointerCapture,
 } from '@terribleturtles/ironstep/runtime';
@@ -21,7 +22,6 @@ import type {
   ViewportLifecycleHandle,
 } from '@terribleturtles/ironstep/runtime';
 import {
-  Q10_SCALE,
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
 } from '@terribleturtles/ironstep/sim';
@@ -1054,7 +1054,6 @@ export class PixiSwarmRenderer
       }
 
       const pools = this.archetypePools;
-      const pxPerQ10 = TILE_PX / Q10_SCALE;
 
       for (let i = 0; i < activeCount; i++) {
         const base = i * UNIT_STRIDE_I32;
@@ -1076,8 +1075,8 @@ export class PixiSwarmRenderer
           continue;
         }
 
-        const xPx = (prevX + (currX - prevX) * clampedAlpha) * pxPerQ10;
-        const yPx = (prevY + (currY - prevY) * clampedAlpha) * pxPerQ10;
+        const xPx = lerpQ10ToFloat(prevX, currX, clampedAlpha, TILE_PX);
+        const yPx = lerpQ10ToFloat(prevY, currY, clampedAlpha, TILE_PX);
         p.x = xPx;
         p.y = yPx;
         writeCursors[kindIdx] = slot + 1;

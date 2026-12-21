@@ -114,3 +114,18 @@ export type {
   ViewportSizeClass,
   ViewportWindowLike,
 } from './viewportLifecycle.ts';
+
+export {
+  DEFAULT_FPS_SMOOTHING,
+  DEFAULT_INITIAL_FPS,
+  DEFAULT_MAX_FRAME_DT_MS,
+  DEFAULT_MIN_FRAME_DT_MS,
+  PresentationDriver,
+  lerpQ10ToFloat,
+} from './presentationDriver.ts';
+export type {
+  PresentationDriverOptions,
+  PresentationFrameSource,
+  PresentationRafHost,
+  PresentationStepInfo,
+} from './presentationDriver.ts';

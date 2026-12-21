@@ -262,10 +262,14 @@ const COMPACT_WIDTH_MAX_PX: 640
 interface CardinalMaskBits: { down: number; left: number; right: number; up: number }
 const DEFAULT_BUFFER_POOL_SIZE: 3
 const DEFAULT_CARDINAL_MASK_BITS: CardinalMaskBits
+const DEFAULT_FPS_SMOOTHING: 0.1
 const DEFAULT_HAPTIC_COOLDOWN_MS: 60
 const DEFAULT_HAPTIC_PATTERNS: { readonly light: HapticPattern; readonly medium: HapticPattern; readonly heavy: HapticPattern; readonly warning: HapticPattern; }
+const DEFAULT_INITIAL_FPS: 60
+const DEFAULT_MAX_FRAME_DT_MS: 100
 const DEFAULT_MAX_SNAPSHOTS: 128
 const DEFAULT_MAX_STEPS_PER_PUMP: 4
+const DEFAULT_MIN_FRAME_DT_MS: 0.1
 const DEFAULT_SNAPSHOT_INTERVAL_TICKS: 40
 const DEFAULT_STICK_DEADZONE_PX: 10
 const DEFAULT_STICK_MAX_RADIUS_PX: 36
@@ -285,6 +289,11 @@ interface MutablePinchDelta: { distance: number; midX: number; midY: number; pan
 interface PinchStepResult: { distance: number; midX: number; midY: number; panDx: number; panDy: number; scaleFactor: number }
 interface PointerButtonEventLike: { button: number; pointerType?: string }
 interface PointerCaptureTargetLike: { hasPointerCapture?: (pointerId: number) => boolean; releasePointerCapture?: (pointerId: number) => void; setPointerCapture?: (pointerId: number) => void }
+class PresentationDriver<TWorldDelta, THud = undefined>: new <TWorldDelta, THud = undefined>(options: PresentationDriverOptions<TWorldDelta, THud>): PresentationDriver<TWorldDelta, THud> -> { bindHmrDispose: (hot: ViteHotLike | undefined) => void; dispose: () => void; getFps: () => number; isDisposed: () => boolean; isRunning: () => boolean; start: () => void; step: (nowMs?: number) => void; stop: () => void }
+interface PresentationDriverOptions<TWorldDelta, THud = undefined>: { fpsSmoothing?: number; hot?: ViteHotLike; initialFps?: number; maxFrameDtMs?: number; minFrameDtMs?: number; now?: () => number; onAfterRender?: (info: PresentationStepInfo, telemetry: WorkerTelemetry | null) => void; onBeforeRender?: (info: PresentationStepInfo) => void; onIdle?: (info: PresentationStepInfo) => void; onLiveTick?: (frame: RenderFrame<TWorldDelta, THud>, telemetry: WorkerTelemetry | null) => void; onRender: (frame: RenderFrame<TWorldDelta, THud>, alpha: number, info: PresentationStepInfo) => void; onRenderError?: (error: unknown, info: PresentationStepInfo) => void; rafHost?: PresentationRafHost | null; source: PresentationFrameSource<TWorldDelta, THud> }
+interface PresentationFrameSource<TWorldDelta, THud = undefined>: { getFrontFrame: () => RenderFrame<TWorldDelta, THud> | null; getInterpolationAlpha: (nowMs?: number) => number; getLastFrameKind?: () => WorkerFrameKind | null; getTelemetry?: () => WorkerTelemetry | null }
+interface PresentationRafHost: { cancelAnimationFrame: (handle: number) => void; requestAnimationFrame: (callback: (timestamp: number) => void) => number }
+interface PresentationStepInfo: { dtMs: number; dtSec: number; fps: number; nowMs: number }
 const REGULAR_WIDTH_MAX_PX: 1024
 interface RemoteTickEntry<TCmd extends BaseSimCommand>: { commands: readonly TCmd[]; tick: number }
 type ResizeObserverFactory = (callback: () => void) => ResizeObserverInstanceLike
@@ -335,6 +344,7 @@ function createViewportLifecycle: (options: ViewportLifecycleOptions) => Viewpor
 function createVirtualStickState: (originX?: number, originY?: number) => VirtualStickState
 function endVirtualStick: (state: VirtualStickState, pointerId?: number, resetOrigin?: { readonly x: number; readonly y: number; }) => VirtualStickState
 function isPrimaryPointerButton: (event: PointerButtonEventLike) => boolean
+function lerpQ10ToFloat: (prevQ10: number, currQ10: number, alpha: number, scale?: number) => number
 function quantizeStickVector: (dxPx: number, dyPx: number, deadzonePx?: number, bits?: CardinalMaskBits) => VirtualStickQuantization
 function reduceTouchDown: (state: TouchGestureState, input: TouchDownInput) => { readonly state: TouchGestureState; readonly action: TouchGestureAction; }
 function reduceTouchEnd: (state: TouchGestureState, input: TouchEndInput) => { readonly state: TouchGestureState; readonly action: TouchGestureAction; }

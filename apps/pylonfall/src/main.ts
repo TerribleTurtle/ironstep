@@ -1,4 +1,8 @@
-import { HapticController, WorkerHost } from '@terribleturtles/ironstep/runtime';
+import {
+  HapticController,
+  PresentationDriver,
+  WorkerHost,
+} from '@terribleturtles/ironstep/runtime';
 import { FX_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import { SoundEngine } from './game/audio/soundEngine.ts';
 import {
@@ -54,13 +58,6 @@ const APP_CONFIG = {
   seedStepXor: 0x9e3779b9,
   seedStepMul: 1664525,
   seedStepAdd: 1013904223,
-  minFrameDtMs: 0.1,
-  maxFrameDtMs: 100,
-  msPerSec: 1000,
-  secPerMs: 0.001,
-  initialFpsEma: 60,
-  fpsEmaKeep: 0.9,
-  fpsEmaSample: 0.1,
   roomTokenStoragePrefix: 'pylonfall.room.token.',
 } as const;
 
@@ -275,10 +272,7 @@ async function mountApp(
 
   let pendingSeekTick: number | null = null;
   let pendingWorldDelta: SwarmWorldDelta | null = null;
-  let rafId = 0;
   let disposed = false;
-  let lastRafMs = performance.now();
-  let fpsEma: number = APP_CONFIG.initialFpsEma;
   let hudRef: DevHud | null = null;
   let roomClientRef: RoomClient | null = null;
   let shakeEnabled = readPersistedShakeEnabled();
@@ -1113,6 +1107,96 @@ async function mountApp(
     host.setPaused(true);
   };
 
+  const presentationDriver = new PresentationDriver<
+    SwarmWorldDelta,
+    SwarmHudTelemetry
+  >({
+    source: host,
+    onBeforeRender(info) {
+      // Coalesce rapid scrubber drags to at most 1 seek message per animation frame
+      if (pendingSeekTick !== null) {
+        const target = pendingSeekTick;
+        pendingSeekTick = null;
+        if (!roomClient.isActiveOrConnecting()) {
+          host.seek(target, true);
+        }
+      }
+      renderer.updateCamera(info.dtSec);
+    },
+    onRender(frame, alpha) {
+      const queuedDelta = pendingWorldDelta;
+      pendingWorldDelta = null;
+      if (queuedDelta !== null && frame.meta.worldDelta !== queuedDelta) {
+        renderer.render(
+          {
+            unitBuf: frame.unitBuf,
+            meta: {
+              ...frame.meta,
+              worldDelta: queuedDelta,
+            },
+          },
+          alpha,
+        );
+      } else {
+        renderer.render(frame, alpha);
+      }
+    },
+    onIdle() {
+      renderer.renderIdle();
+    },
+    onRenderError(err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Render loop error:', err);
+      hud.showError(`Renderer error: ${message}`);
+    },
+    onAfterRender(info, telemetry) {
+      hud.update({
+        fps: info.fps,
+        backendName: renderer.getBackendName(),
+        presetId: currentPresetId,
+        mapLayoutId: currentMapLayoutId,
+        playerCount: currentConfig.playerCount,
+        maxUnits: currentConfig.maxUnits,
+        seed: currentSeed,
+        activeTool: renderer.getTool(),
+        selectedBuildingId: renderer.getSelectedBuilding(),
+        credits: latestHud.credits,
+        reservedCredits: computeReservedBlueprintCredits(
+          roomClient.isActiveOrConnecting()
+            ? roomClient.getPendingBlueprints()
+            : soloPendingBlueprints,
+          currentConfig,
+        ),
+        incomePerSec: latestHud.incomePerSec,
+        coreHp: latestHud.coreHp,
+        coreMaxHp: latestHud.coreMaxHp,
+        poweredBuildings: latestHud.poweredBuildings,
+        drainingBuildings: latestHud.drainingBuildings,
+        unpoweredBuildings: latestHud.unpoweredBuildings,
+        buildingsDestroyed: latestHud.buildingsDestroyed,
+        wallsBuilt: latestHud.wallsBuilt,
+        wallsDestroyed: latestHud.wallsDestroyed,
+        peakIncomePerSec: latestHud.peakIncomePerSec,
+        coreDamageTaken: latestHud.coreDamageTaken,
+        pylonsLost: latestHud.pylonsLost,
+        totalKilled: latestHud.totalKilled,
+        wave: latestHud.wave,
+        waveCount: latestHud.waveCount,
+        matchStatus: latestHud.matchStatus,
+        matchEndTick: latestHud.matchEndTick,
+        matchDurationTicks: latestHud.matchDurationTicks,
+        nextBurstIndex: latestHud.nextBurstIndex,
+        muted: soundEngine.isMuted(),
+        shakeEnabled,
+        soloReadyPending,
+        pausedByLegend,
+        rootHash: latestRootHash,
+        telemetry,
+        coopState: roomClient.getState(),
+      });
+    },
+  });
+
   const disposeApp = (): void => {
     if (disposed) return;
     disposed = true;
@@ -1133,10 +1217,7 @@ async function mountApp(
     window.removeEventListener('pointerdown', onFirstUserGesture, { capture: true });
     window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
     delete window.__pfAudioProbe;
-    if (rafId !== 0) {
-      window.cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
+    presentationDriver.dispose();
     roomClient.dispose();
     soundEngine.dispose();
     hud.dispose();
@@ -1181,107 +1262,7 @@ async function mountApp(
     startSession(currentPresetId, currentSeed, true);
   }
 
-  const tickLoop = (nowMs: number): void => {
-    if (disposed) return;
-
-    const dtMs = Math.max(
-      APP_CONFIG.minFrameDtMs,
-      Math.min(APP_CONFIG.maxFrameDtMs, nowMs - lastRafMs),
-    );
-    lastRafMs = nowMs;
-    const instantFps = APP_CONFIG.msPerSec / dtMs;
-    fpsEma =
-      fpsEma * APP_CONFIG.fpsEmaKeep + instantFps * APP_CONFIG.fpsEmaSample;
-
-    // Coalesce rapid scrubber drags to at most 1 seek message per animation frame
-    if (pendingSeekTick !== null) {
-      const target = pendingSeekTick;
-      pendingSeekTick = null;
-      if (!roomClient.isActiveOrConnecting()) {
-        host.seek(target, true);
-      }
-    }
-
-    renderer.updateCamera(dtMs * APP_CONFIG.secPerMs);
-
-    try {
-      const frame = host.getFrontFrame();
-      if (frame !== null) {
-        const alpha = host.getInterpolationAlpha(nowMs);
-        const queuedDelta = pendingWorldDelta;
-        pendingWorldDelta = null;
-        if (queuedDelta !== null && frame.meta.worldDelta !== queuedDelta) {
-          renderer.render(
-            {
-              unitBuf: frame.unitBuf,
-              meta: {
-                ...frame.meta,
-                worldDelta: queuedDelta,
-              },
-            },
-            alpha,
-          );
-        } else {
-          renderer.render(frame, alpha);
-        }
-      } else {
-        renderer.renderIdle();
-      }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error('Render loop error:', err);
-      hud.showError(`Renderer error: ${message}`);
-    }
-
-    hud.update({
-      fps: fpsEma,
-      backendName: renderer.getBackendName(),
-      presetId: currentPresetId,
-      mapLayoutId: currentMapLayoutId,
-      playerCount: currentConfig.playerCount,
-      maxUnits: currentConfig.maxUnits,
-      seed: currentSeed,
-      activeTool: renderer.getTool(),
-      selectedBuildingId: renderer.getSelectedBuilding(),
-      credits: latestHud.credits,
-      reservedCredits: computeReservedBlueprintCredits(
-        roomClient.isActiveOrConnecting()
-          ? roomClient.getPendingBlueprints()
-          : soloPendingBlueprints,
-        currentConfig,
-      ),
-      incomePerSec: latestHud.incomePerSec,
-      coreHp: latestHud.coreHp,
-      coreMaxHp: latestHud.coreMaxHp,
-      poweredBuildings: latestHud.poweredBuildings,
-      drainingBuildings: latestHud.drainingBuildings,
-      unpoweredBuildings: latestHud.unpoweredBuildings,
-      buildingsDestroyed: latestHud.buildingsDestroyed,
-      wallsBuilt: latestHud.wallsBuilt,
-      wallsDestroyed: latestHud.wallsDestroyed,
-      peakIncomePerSec: latestHud.peakIncomePerSec,
-      coreDamageTaken: latestHud.coreDamageTaken,
-      pylonsLost: latestHud.pylonsLost,
-      totalKilled: latestHud.totalKilled,
-      wave: latestHud.wave,
-      waveCount: latestHud.waveCount,
-      matchStatus: latestHud.matchStatus,
-      matchEndTick: latestHud.matchEndTick,
-      matchDurationTicks: latestHud.matchDurationTicks,
-      nextBurstIndex: latestHud.nextBurstIndex,
-      muted: soundEngine.isMuted(),
-      shakeEnabled,
-      soloReadyPending,
-      pausedByLegend,
-      rootHash: latestRootHash,
-      telemetry: host.getTelemetry(),
-      coopState: roomClient.getState(),
-    });
-
-    rafId = window.requestAnimationFrame(tickLoop);
-  };
-
-  rafId = window.requestAnimationFrame(tickLoop);
+  presentationDriver.start();
 
   return { dispose: disposeApp };
 }
