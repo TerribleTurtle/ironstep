@@ -141,7 +141,7 @@ const PYLON_CLIENT_ADAPTER: LockstepClientAdapter<
 };
 
 /**
- * Pylon Fall multiplayer room facade binding generic `LockstepClient` (`src/engine/net/`)
+ * Pylon Fall multiplayer room facade binding generic `LockstepClient` (`@terribleturtles/ironstep/net`)
  * to render-only `RoomOverlays` (pending blueprint ghosts, teammate tile cursors, and
  * placement flashes) plus Pylon Fall's custom sandbox-continue, host-reset, and `.swmr` exports.
  */

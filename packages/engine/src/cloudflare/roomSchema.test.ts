@@ -12,7 +12,7 @@ import {
 
 const CUSTOM_LABELS = ['alpha', 'beta', 'gamma', 'delta', 'omega'] as const;
 
-describe('server/engine generic SQLite schema & helpers', () => {
+describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers', () => {
   it('migrates legacy single-row room_desync tables in place without losing active desync diagnostics', async () => {
     const stub = env.ROOM_DO.getByName('engine-schema-migration-test');
 

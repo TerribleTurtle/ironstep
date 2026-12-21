@@ -81,7 +81,7 @@ export interface PackedFrameMeta<TWorldDelta, THud = undefined> {
 
 /**
  * Headless deterministic simulation contract implemented by game sims
- * and driven by src/engine/runtime/ or a headless test/replay verifier.
+ * and driven by `@terribleturtles/ironstep/runtime` or a headless test/replay verifier.
  */
 export interface SimModule<
   TConfig extends BaseSimConfig,

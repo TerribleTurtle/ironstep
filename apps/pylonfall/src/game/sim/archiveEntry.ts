@@ -1,7 +1,7 @@
 /**
  * Pure headless simulation archive entrypoint bundled into immutable `dist/sim/v<semver>.js`.
  *
- * Strictly headless: contains only `src/engine/sim/` + `src/game/sim/` deterministic logic,
+ * Strictly headless: contains only `@terribleturtles/ironstep/{sim,spatial}` + `src/game/sim/` deterministic logic,
  * binary codecs, and competitive replay verification. Never load into main-thread UI/renderers.
  */
 export {

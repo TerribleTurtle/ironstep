@@ -956,7 +956,7 @@ export interface DedicatedWorkerScopeLike<
 
 /**
  * Bootstrap a SimModule inside a Web Worker global scope.
- * Called by src/game/worker.ts so src/engine/ never imports src/game/.
+ * Called by an app worker entrypoint (e.g. `src/game/worker.ts`) so `@terribleturtles/ironstep/runtime` stays game-agnostic.
  */
 export function startSimWorker<
   TConfig extends BaseSimConfig,

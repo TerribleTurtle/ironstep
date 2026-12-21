@@ -18,7 +18,7 @@ Genre-agnostic, renderer-agnostic deterministic lockstep simulation and multipla
 ## Build & Packaging
 
 - **Dual TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`, while `tsconfig.cloudflare.json` (`ES2022` + `@cloudflare/workers-types`) compiles `/cloudflare`—both emitting `.js` and `.d.ts` via `rewriteRelativeImportExtensions` with zero sourcemaps.
-- **Scoped workspace source condition:** Monorepo apps enable `"@terribleturtles/source"` in `tsconfig.json` `customConditions` and Vite dev `resolve.conditions` for instant HMR, while production builds and external npm consumers resolve compiled `./dist/*/index.js` and `./dist/*/index.d.ts`.
+- **Scoped workspace source condition & fresh-checkout build:** Monorepo apps enable `"@terribleturtles/source"` in `tsconfig.json` `customConditions`, Vite dev (`client` + `worker`) `resolve.conditions`, and Vitest SSR (`ssr.noExternal` / `server.deps.inline`) for instant HMR and live-source testing. `"prepare": "npm run build"` compiles `dist/` automatically on `npm install`, while production builds (`vite build`, `cf build`, `build:sim`) and external npm consumers resolve compiled `./dist/*/index.js` and `./dist/*/index.d.ts`.
 
 ## License
 
