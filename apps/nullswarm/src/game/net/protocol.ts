@@ -63,12 +63,14 @@ import {
   MAX_PLAYER_COUNT,
   NULLSWARM_DIGEST_SLOT_LABELS,
   isValidMatchStatus,
+  isValidStageLayout,
 } from '../sim/config.ts';
 import type {
   MatchStatus,
   NullSwarmCommand,
   NullSwarmConfig,
   NullSwarmDigestSlotLabel,
+  StageLayoutId,
 } from '../sim/config.ts';
 
 export const WS_SUBPROTOCOL_V1 = 'nullswarm.v1' as const;
@@ -77,7 +79,9 @@ export const WS_KEEPALIVE_PONG = 'NS_PONG' as const;
 /** Catch-up bundle magic "NSCB" (Null Swarm Catchup Bundle) in little-endian u32. */
 export const CATCHUP_BUNDLE_MAGIC = 0x4243534e as const;
 
-export type JoinRoomRequest = BaseJoinRoomRequest;
+export interface JoinRoomRequest extends BaseJoinRoomRequest {
+  readonly stageLayout?: StageLayoutId;
+}
 export type JoinRoomResponse = EngineJoinRoomResponse<MatchStatus>;
 export type RoomBugBundle = EngineRoomBugBundle<NullSwarmDigestSlotLabel>;
 export type RoomCatchupBundle = EngineRoomCatchupBundle<
@@ -168,6 +172,26 @@ export function parseJoinRoomRequest(rawBody: unknown): JoinRoomRequest {
     throw new RangeError(
       `Invalid playerCount: ${base.playerCount} (expected 1..${MAX_PLAYER_COUNT})`,
     );
+  }
+  if (
+    isPlainRecord(rawBody) &&
+    'stageLayout' in rawBody &&
+    rawBody['stageLayout'] !== undefined
+  ) {
+    const rawStage = rawBody['stageLayout'];
+    if (
+      typeof rawStage !== 'number' ||
+      !Number.isInteger(rawStage) ||
+      !isValidStageLayout(rawStage)
+    ) {
+      throw new RangeError(
+        `Invalid stageLayout: ${String(rawStage)} (expected 0..3)`,
+      );
+    }
+    return {
+      ...base,
+      stageLayout: rawStage,
+    };
   }
   return base;
 }

@@ -17,6 +17,7 @@ import {
   MATCH_STATUS_ACTIVE,
   SIM_TICK_HZ,
   SIM_VERSION,
+  STAGE_LAYOUT_CORRIDOR_H,
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
 } from '../src/game/sim/config.ts';
@@ -57,6 +58,7 @@ export function createNullSwarmLockstepAdapter(): GameLockstepAdapter<
     createRoomConfig: (request) =>
       createDefaultNullSwarmConfig({
         playerCount: request.playerCount ?? 2,
+        stageLayout: request.stageLayout ?? STAGE_LAYOUT_CORRIDOR_H,
       }),
     getPlayerCount: (config) => config.playerCount,
     configsEqual: nullSwarmConfigsEqual,

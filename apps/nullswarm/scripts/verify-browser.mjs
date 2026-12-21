@@ -670,21 +670,40 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     await hostCdp.send('Page.navigate', { url });
     await waitForReady(hostCdp);
 
-    // Host clicks Co-op Relay from Stage Picker -> opens Pause/Gear menu with Co-op panel open
+    // Host selects Vertical Shaft on Stage Picker -> Co-op Relay -> verify #ns-coop-stage synced, then pick Open Field (3)
     await waitForOverlaySettled(hostCdp, 'dialog.ns-stage-picker-dialog', true);
+    await clickSelectorTrusted(
+      hostCdp,
+      'dialog.ns-stage-picker-dialog button[data-stage-id="2"]',
+    );
+    await waitFrames(hostCdp, 2);
     await clickButtonByPrefix(hostCdp, 'Co-op Relay', 'dialog.ns-stage-picker-dialog');
     await waitForOverlaySettled(hostCdp, 'dialog.ns-stage-picker-dialog', false);
     await waitForOverlaySettled(hostCdp, 'dialog.ns-pause-dialog', true);
-    await evalJs(
+    const coopStageInit = await evalJs(
       hostCdp,
       `(() => {
         const det = document.querySelector('details.ns-coop-panel');
         if (det instanceof HTMLDetailsElement) det.open = true;
         const inp = document.getElementById('ns-room-id');
         const sel = document.getElementById('ns-player-count');
+        const stageSel = document.getElementById('ns-coop-stage');
+        const initValue = stageSel instanceof HTMLSelectElement ? stageSel.value : '';
+        const options = stageSel instanceof HTMLSelectElement
+          ? Array.from(stageSel.options).map((o) => ({ value: o.value, text: o.textContent ?? '' }))
+          : [];
         if (inp instanceof HTMLInputElement) inp.value = ${JSON.stringify(roomId)};
         if (sel instanceof HTMLSelectElement) sel.value = '2';
+        if (stageSel instanceof HTMLSelectElement) {
+          stageSel.value = '3';
+          stageSel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return { initValue, options };
       })()`,
+    );
+    check(
+      coopStageInit.initValue === '2' && coopStageInit.options.length === 4,
+      `Expected #ns-coop-stage synced to Stage Picker ("2") with 4 options, got ${JSON.stringify(coopStageInit)}`,
     );
     await clickButtonByPrefix(hostCdp, 'Join / Create', '.ns-coop-form');
     await waitForOverlaySettled(hostCdp, 'dialog.ns-pause-dialog', false);
@@ -742,6 +761,21 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     check(
       synced.h.roomInfo.includes('P1 (2/2)') && synced.g.roomInfo.includes('P2 (2/2)'),
       `Expected P1 (2/2) & P2 (2/2), got host="${synced.h.roomInfo}" guest="${synced.g.roomInfo}"`,
+    );
+    const guestSyncedStageVal = await evalJs(
+      guestTab.cdp,
+      `(() => {
+        const stageSel = document.getElementById('ns-coop-stage');
+        return stageSel instanceof HTMLSelectElement ? stageSel.value : '';
+      })()`,
+    );
+    check(
+      synced.h.subMeta.includes('OPEN FIELD') &&
+        synced.g.subMeta.includes('OPEN FIELD') &&
+        synced.h.roomInfo.includes('Open Field') &&
+        synced.g.roomInfo.includes('Open Field') &&
+        guestSyncedStageVal === '3',
+      `Expected Host & Guest synced to Open Field (3), got hostSub="${synced.h.subMeta}" guestSub="${synced.g.subMeta}" hostRoom="${synced.h.roomInfo}" guestRoom="${synced.g.roomInfo}" guestSelect="${guestSyncedStageVal}"`,
     );
 
     // Ensure unpaused so 30 Hz co-op ticks stream across both tabs
