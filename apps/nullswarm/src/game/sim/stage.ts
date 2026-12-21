@@ -199,6 +199,59 @@ export function clampStageWalls(
   outPos[outOffset + 1] = cy;
 }
 
+function slideOutOfCachedPillar(
+  layout: ResolvedStageLayoutId,
+  px: number,
+  py: number,
+  radiusQ10: number,
+  outPos: Int32Array,
+  outOffset: number,
+): void {
+  const minX = PILLAR_RECT_SCRATCH[0] ?? 0;
+  const minY = PILLAR_RECT_SCRATCH[1] ?? 0;
+  const maxX = PILLAR_RECT_SCRATCH[2] ?? 0;
+  const maxY = PILLAR_RECT_SCRATCH[3] ?? 0;
+  if (
+    px + radiusQ10 > minX &&
+    px - radiusQ10 < maxX &&
+    py + radiusQ10 > minY &&
+    py - radiusQ10 < maxY
+  ) {
+    const closestX = px < minX ? minX : px > maxX ? maxX : px;
+    const closestY = py < minY ? minY : py > maxY ? maxY : py;
+    const diffX = (px - closestX) | 0;
+    const diffY = (py - closestY) | 0;
+    const dSq = diffX * diffX + diffY * diffY;
+    if (dSq < radiusQ10 * radiusQ10) {
+      let nx = px;
+      let ny = py;
+      if (dSq === 0) {
+        const penLeft = absInt(px - minX);
+        const penRight = absInt(maxX - px);
+        const penTop = absInt(py - minY);
+        const penBottom = absInt(maxY - py);
+        const minHoriz = penLeft < penRight ? penLeft : penRight;
+        const minVert = penTop < penBottom ? penTop : penBottom;
+        if (minHoriz <= minVert) {
+          nx = penLeft <= penRight ? (minX - radiusQ10) | 0 : (maxX + radiusQ10) | 0;
+        } else {
+          ny = penTop <= penBottom ? (minY - radiusQ10) | 0 : (maxY + radiusQ10) | 0;
+        }
+      } else {
+        const dist = isqrt(dSq);
+        const push = (radiusQ10 - dist + 1) | 0;
+        scaleVecQ10(diffX, diffY, push, PUSH_VEC_SCRATCH, 0);
+        nx = (px + (PUSH_VEC_SCRATCH[0] ?? 0)) | 0;
+        ny = (py + (PUSH_VEC_SCRATCH[1] ?? 0)) | 0;
+      }
+      clampStageWalls(layout, nx, ny, radiusQ10, outPos, outOffset);
+      return;
+    }
+  }
+  outPos[outOffset] = px;
+  outPos[outOffset + 1] = py;
+}
+
 /**
  * Clamp `(x, y)` to corridor/shaft walls and smoothly slide a circle of `radiusQ10`
  * out of any overlapping seeded chunk pillar in O(1) deterministic integer Q10 math.
@@ -212,61 +265,44 @@ export function clampAndSlideStagePos(
   outPos: Int32Array,
   outOffset = 0,
 ): void {
-  clampStageWalls(layout, x, y, radiusQ10, outPos, outOffset);
-  let px = outPos[outOffset] ?? 0;
-  let py = outPos[outOffset + 1] ?? 0;
+  const worldMin = (WORLD_MIN_COORD_Q10 + radiusQ10) | 0;
+  const worldMax = (WORLD_MAX_COORD_Q10 - radiusQ10) | 0;
+  let px = x < worldMin ? worldMin : x > worldMax ? worldMax : (x | 0);
+  let py = y < worldMin ? worldMin : y > worldMax ? worldMax : (y | 0);
 
-  const baseChunkX = (px >> Q10_SHIFT) >> CHUNK_SHIFT;
-  const baseChunkY = (py >> Q10_SHIFT) >> CHUNK_SHIFT;
-  const pillarChunkX = layout === STAGE_LAYOUT_CORRIDOR_V ? 0 : baseChunkX;
-  const pillarChunkY = layout === STAGE_LAYOUT_CORRIDOR_H ? 0 : baseChunkY;
-
-  // Pillars are strictly inset >= 1.75 tiles from chunk boundaries (> max entity radius),
-  // so only the single owning chunk can ever overlap an entity circle.
-  if (
-    getStageChunkPillar(
-      seed,
-      layout,
-      pillarChunkX,
-      pillarChunkY,
-      PILLAR_RECT_SCRATCH,
-      0,
-    )
-  ) {
-    const minX = PILLAR_RECT_SCRATCH[0] ?? 0;
-    const minY = PILLAR_RECT_SCRATCH[1] ?? 0;
-    const maxX = PILLAR_RECT_SCRATCH[2] ?? 0;
-    const maxY = PILLAR_RECT_SCRATCH[3] ?? 0;
-
-    const closestX = clampInt(px, minX, maxX);
-    const closestY = clampInt(py, minY, maxY);
-    const diffX = (px - closestX) | 0;
-    const diffY = (py - closestY) | 0;
-    const dSq = diffX * diffX + diffY * diffY;
-    const radSq = radiusQ10 * radiusQ10;
-
-    if (dSq < radSq) {
-      if (dSq === 0) {
-        // Center is inside AABB: eject along shallowest axis
-        const penLeft = absInt(px - minX);
-        const penRight = absInt(maxX - px);
-        const penTop = absInt(py - minY);
-        const penBottom = absInt(maxY - py);
-        const minHoriz = penLeft < penRight ? penLeft : penRight;
-        const minVert = penTop < penBottom ? penTop : penBottom;
-        if (minHoriz <= minVert) {
-          px = penLeft <= penRight ? (minX - radiusQ10) | 0 : (maxX + radiusQ10) | 0;
-        } else {
-          py = penTop <= penBottom ? (minY - radiusQ10) | 0 : (maxY + radiusQ10) | 0;
-        }
-      } else {
-        const dist = isqrt(dSq);
-        const push = (radiusQ10 - dist + 1) | 0;
-        scaleVecQ10(diffX, diffY, push, PUSH_VEC_SCRATCH, 0);
-        px = (px + (PUSH_VEC_SCRATCH[0] ?? 0)) | 0;
-        py = (py + (PUSH_VEC_SCRATCH[1] ?? 0)) | 0;
-      }
-      clampStageWalls(layout, px, py, radiusQ10, outPos, outOffset);
+  if (layout === STAGE_LAYOUT_CORRIDOR_H) {
+    const wallLim = CORRIDOR_HALF_SPAN_Q10 - radiusQ10;
+    const lim = wallLim > Q10_SCALE ? wallLim : Q10_SCALE;
+    if (py < -lim) py = -lim;
+    else if (py > lim) py = lim;
+    const baseChunkX = (px >> Q10_SHIFT) >> CHUNK_SHIFT;
+    if (
+      baseChunkX !== 0 &&
+      baseChunkX !== -1 &&
+      getStageChunkPillar(seed, layout, baseChunkX, 0, PILLAR_RECT_SCRATCH, 0)
+    ) {
+      slideOutOfCachedPillar(layout, px, py, radiusQ10, outPos, outOffset);
+      return;
+    }
+  } else if (layout === STAGE_LAYOUT_CORRIDOR_V) {
+    const wallLim = CORRIDOR_HALF_SPAN_Q10 - radiusQ10;
+    const lim = wallLim > Q10_SCALE ? wallLim : Q10_SCALE;
+    if (px < -lim) px = -lim;
+    else if (px > lim) px = lim;
+    const baseChunkY = (py >> Q10_SHIFT) >> CHUNK_SHIFT;
+    if (
+      baseChunkY !== 0 &&
+      baseChunkY !== -1 &&
+      getStageChunkPillar(seed, layout, 0, baseChunkY, PILLAR_RECT_SCRATCH, 0)
+    ) {
+      slideOutOfCachedPillar(layout, px, py, radiusQ10, outPos, outOffset);
+      return;
+    }
+  } else {
+    const baseChunkX = (px >> Q10_SHIFT) >> CHUNK_SHIFT;
+    const baseChunkY = (py >> Q10_SHIFT) >> CHUNK_SHIFT;
+    if (getStageChunkPillar(seed, layout, baseChunkX, baseChunkY, PILLAR_RECT_SCRATCH, 0)) {
+      slideOutOfCachedPillar(layout, px, py, radiusQ10, outPos, outOffset);
       return;
     }
   }
