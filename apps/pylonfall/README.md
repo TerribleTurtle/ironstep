@@ -20,7 +20,7 @@ npm run verify                   # build @terribleturtles/ironstep + strict tsc 
 npm run build:sim                # standalone pure headless dist/sim/v<semver>.js ES archive bundle (--freeze, --r2 [--dry-run|--local], --check-r2)
 npm run build:sim:freeze:dry-run # zero-write preview of the write-once R2 sim archive freeze plan & SHA-256 digest
 npm run build:sim:check-r2       # read-only SHA-256 integrity verification against live Cloudflare R2 (pylonfall-sim-archive)
-npm run test:browser             # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, 128x128/192x192 maps, multi-window co-op, and 844x390 @3x landscape mobile touch
+npm run test:browser -w apps/pylonfall # real-Chrome CDP pixel-truth checks across DPR 1.0/1.5/2.0, 1440p rail layout, 128x128/192x192 maps, multi-window co-op, and 844x390 @3x landscape mobile touch
 npm run build:cf                 # Cloudflare cf 1.0 Worker + Static Assets + headless sim archive production bundle (deploy preview: npm run deploy:dry-run; live deploy: npm run deploy)
 ```
 
