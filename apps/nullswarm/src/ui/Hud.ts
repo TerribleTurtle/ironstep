@@ -3,8 +3,12 @@ import {
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
   SIM_TICK_HZ,
+  WEAPON_METADATA,
 } from '../game/sim/config.ts';
-import type { NullSwarmHudTelemetry } from '../game/sim/config.ts';
+import type {
+  NullSwarmDraftOfferHud,
+  NullSwarmHudTelemetry,
+} from '../game/sim/config.ts';
 
 export interface NullSwarmHudCallbacks {
   readonly onReboot: () => void;
@@ -14,6 +18,7 @@ export interface NullSwarmHudCallbacks {
   readonly onJoinRoom: (roomId: string, playerCount: number) => void;
   readonly onLeaveRoom: () => void;
   readonly onRewindSafeSpot: (tick: number) => void;
+  readonly onPickDraft: (choice: 1 | 2 | 3) => void;
 }
 
 function formatClock(ticks: number): string {
@@ -21,6 +26,54 @@ function formatClock(ticks: number): string {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function createDraftCardButtons(
+  onPickDraft: (choice: 1 | 2 | 3) => void,
+): readonly HTMLButtonElement[] {
+  const buttons: HTMLButtonElement[] = [];
+  const choices: readonly (1 | 2 | 3)[] = [1, 2, 3];
+  for (const choice of choices) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ns-draft-card';
+    btn.addEventListener('click', () => onPickDraft(choice));
+    buttons.push(btn);
+  }
+  return buttons;
+}
+
+function renderDraftCards(
+  buttons: readonly HTMLButtonElement[],
+  offers: readonly NullSwarmDraftOfferHud[],
+): void {
+  for (let i = 0; i < buttons.length; i++) {
+    const btn = buttons[i];
+    const offer = offers[i];
+    if (btn === undefined) continue;
+    if (offer === undefined) {
+      btn.hidden = true;
+      continue;
+    }
+    btn.hidden = false;
+    const badge = offer.isWeapon ? 'WEAPON' : 'MOD';
+    const lvlText = offer.overclock
+      ? `Lv${offer.currentLevel} -> OC`
+      : offer.currentLevel === 0
+        ? 'NEW Lv1'
+        : `Lv${offer.currentLevel} -> Lv${offer.nextLevel}`;
+    btn.replaceChildren();
+
+    const header = document.createElement('span');
+    header.className = 'ns-draft-card-head';
+    header.textContent = `[${offer.choiceIndex}] ${offer.name} · ${badge} (${lvlText})`;
+
+    const desc = document.createElement('span');
+    desc.className = 'ns-draft-card-desc';
+    desc.textContent = offer.summary;
+
+    btn.append(header, desc);
+  }
 }
 
 export class NullSwarmHud {
@@ -33,16 +86,27 @@ export class NullSwarmHud {
   private readonly killsEl: HTMLSpanElement;
   private readonly levelEl: HTMLSpanElement;
   private readonly xpProgressEl: HTMLProgressElement;
+  private readonly arsenalEl: HTMLSpanElement;
   private readonly rebootBtn: HTMLButtonElement;
   private readonly pauseBtn: HTMLButtonElement;
   private readonly statusLiveEl: HTMLSpanElement;
   private readonly roomInfoEl: HTMLSpanElement;
   private readonly safeSpotBtn: HTMLButtonElement;
+  private readonly bossBarEl: HTMLDivElement;
+  private readonly bossLabelEl: HTMLSpanElement;
+  private readonly bossProgressEl: HTMLProgressElement;
   private readonly bannerEl: HTMLDivElement;
   private readonly bannerTextEl: HTMLSpanElement;
   private readonly bannerActionBtn: HTMLButtonElement;
+  private readonly soloDraftDialogEl: HTMLDialogElement;
+  private readonly soloDraftTitleEl: HTMLHeadingElement;
+  private readonly soloDraftButtons: readonly HTMLButtonElement[];
+  private readonly coopDraftStripEl: HTMLElement;
+  private readonly coopDraftHeaderEl: HTMLSpanElement;
+  private readonly coopDraftButtons: readonly HTMLButtonElement[];
 
   private latestSafeSpotTick: number | null = null;
+  private lastDraftSignature = '';
 
   public constructor(
     mountEl: HTMLElement,
@@ -87,6 +151,7 @@ export class NullSwarmHud {
     this.hpEl = makeStat('HP', '100/100');
     this.killsEl = makeStat('KILLS', '0');
     this.levelEl = makeStat('LVL', '1');
+    this.arsenalEl = makeStat('MODS', 'PULSE 1');
 
     const xpWrap = document.createElement('span');
     xpWrap.className = 'ns-xp-wrap';
@@ -138,9 +203,25 @@ export class NullSwarmHud {
     topbar.appendChild(actions);
     hud.appendChild(topbar);
 
-    // Middle area: collapsible Co-op Room panel + end-of-match banner
+    // Middle area: boss bar, collapsible Co-op Room panel, non-blocking co-op draft strip & end banner
     const mid = document.createElement('div');
     mid.className = 'ns-mid';
+
+    const bossBar = document.createElement('div');
+    bossBar.className = 'ns-boss-bar';
+    bossBar.hidden = true;
+    const bossLabel = document.createElement('span');
+    bossLabel.className = 'ns-boss-label';
+    bossLabel.textContent = 'KERNEL WARDEN';
+    const bossProgress = document.createElement('progress');
+    bossProgress.className = 'ns-boss-progress';
+    bossProgress.max = 1200;
+    bossProgress.value = 1200;
+    bossBar.append(bossLabel, bossProgress);
+    mid.appendChild(bossBar);
+    this.bossBarEl = bossBar;
+    this.bossLabelEl = bossLabel;
+    this.bossProgressEl = bossProgress;
 
     const coopDetails = document.createElement('details');
     coopDetails.className = 'ns-coop-panel';
@@ -222,6 +303,24 @@ export class NullSwarmHud {
     mid.appendChild(coopDetails);
     this.coopDetailsEl = coopDetails;
 
+    // Non-blocking 2-4P Co-op Cyber-Mod Draft Strip (0 combat freezes)
+    const coopStrip = document.createElement('section');
+    coopStrip.className = 'ns-draft-strip';
+    coopStrip.setAttribute('aria-label', 'Co-op Cyber-Mod Draft');
+    coopStrip.hidden = true;
+    const coopHeader = document.createElement('span');
+    coopHeader.className = 'ns-draft-header';
+    coopHeader.textContent = 'CYBER-MOD DRAFT · Press 1 / 2 / 3';
+    const coopRow = document.createElement('div');
+    coopRow.className = 'ns-draft-cards';
+    const coopButtons = createDraftCardButtons(callbacks.onPickDraft);
+    coopRow.append(...coopButtons);
+    coopStrip.append(coopHeader, coopRow);
+    mid.appendChild(coopStrip);
+    this.coopDraftStripEl = coopStrip;
+    this.coopDraftHeaderEl = coopHeader;
+    this.coopDraftButtons = coopButtons;
+
     const banner = document.createElement('div');
     banner.className = 'ns-banner';
     banner.hidden = true;
@@ -254,7 +353,7 @@ export class NullSwarmHud {
 
     const controlsHint = document.createElement('span');
     controlsHint.textContent =
-      'WASD / Arrows: Move · Shift: Dash · R: Smart System Rollback (keeps XP/mods) · Space: Pause';
+      'WASD / Arrows: Move · Shift: Dash · 1/2/3: Draft Mod · R: Smart System Rollback · Space: Pause';
 
     const roomInfo = document.createElement('span');
     roomInfo.textContent = '1P Solo · 30 Hz';
@@ -268,7 +367,33 @@ export class NullSwarmHud {
     bottom.append(controlsHint, roomInfo, statusLive);
     hud.appendChild(bottom);
 
-    shell.appendChild(hud);
+    // Native <dialog> for 1P Solo Instant Draft Pause (Modern Web Guidance modal pattern)
+    const soloDialog = document.createElement('dialog');
+    soloDialog.className = 'ns-draft-dialog';
+    soloDialog.setAttribute('aria-labelledby', 'ns-solo-draft-title');
+    soloDialog.setAttribute('closedby', 'none');
+    soloDialog.addEventListener('cancel', (evt) => {
+      evt.preventDefault();
+    });
+
+    const soloTitle = document.createElement('h1');
+    soloTitle.id = 'ns-solo-draft-title';
+    soloTitle.className = 'ns-draft-dialog-title';
+    soloTitle.textContent = 'LEVEL UP · Choose Cyber-Mod [1 / 2 / 3]';
+
+    const soloCards = document.createElement('div');
+    soloCards.className = 'ns-draft-cards ns-draft-cards-modal';
+    const soloButtons = createDraftCardButtons(callbacks.onPickDraft);
+    if (soloButtons[0] !== undefined) {
+      soloButtons[0].autofocus = true;
+    }
+    soloCards.append(...soloButtons);
+    soloDialog.append(soloTitle, soloCards);
+    this.soloDraftDialogEl = soloDialog;
+    this.soloDraftTitleEl = soloTitle;
+    this.soloDraftButtons = soloButtons;
+
+    shell.append(hud, soloDialog);
     mountEl.replaceChildren(shell);
 
     this.rootEl = shell;
@@ -294,6 +419,7 @@ export class NullSwarmHud {
     roomState: NullSwarmRoomState | null,
   ): void {
     this.pauseBtn.textContent = paused ? 'Resume [Space]' : 'Pause [Space]';
+    const isCoop = roomState !== null && roomState.phase === 'connected';
 
     if (hud !== undefined) {
       this.clockEl.textContent = formatClock(hud.waveClockTicks);
@@ -304,11 +430,79 @@ export class NullSwarmHud {
         hud.runners.find((r) => r.slot === localSlot) ?? hud.runners[0];
       if (localRunner !== undefined) {
         this.hpEl.textContent = `${localRunner.hp}/${localRunner.maxHp}`;
+        const owned: string[] = [];
+        for (let w = 0; w < WEAPON_METADATA.length; w++) {
+          const lvl = localRunner.weaponLevels[w] ?? 0;
+          const meta = WEAPON_METADATA[w];
+          if (lvl > 0 && meta !== undefined) {
+            owned.push(`${meta.shortName} ${lvl}`);
+          }
+        }
+        this.arsenalEl.textContent = owned.length > 0 ? owned.join(' · ') : 'PULSE 1';
+
+        // Update 1P modal draft dialog vs 2-4P non-blocking HUD draft strip
+        const hasPending =
+          localRunner.pendingDrafts > 0 && localRunner.draftOffers.length === 3;
+        const soloModalMode =
+          hasPending && !isCoop && hud.runners.length === 1;
+        const coopStripMode = hasPending && !soloModalMode;
+
+        const sig = hasPending
+          ? `${soloModalMode ? 'S' : 'C'}:${localRunner.pendingDrafts}:${localRunner.draftOffers.map((o) => `${o.cardId}-${o.currentLevel}`).join(',')}`
+          : '';
+
+        if (soloModalMode) {
+          this.coopDraftStripEl.hidden = true;
+          if (sig !== this.lastDraftSignature) {
+            this.lastDraftSignature = sig;
+            this.soloDraftTitleEl.textContent =
+              localRunner.pendingDrafts > 1
+                ? `LEVEL UP (+${localRunner.pendingDrafts} queued) · Choose Cyber-Mod [1 / 2 / 3]`
+                : 'LEVEL UP · Choose Cyber-Mod [1 / 2 / 3]';
+            renderDraftCards(this.soloDraftButtons, localRunner.draftOffers);
+          }
+          if (!this.soloDraftDialogEl.open) {
+            this.soloDraftDialogEl.showModal();
+          }
+        } else {
+          if (this.soloDraftDialogEl.open) {
+            this.soloDraftDialogEl.close();
+          }
+          if (coopStripMode) {
+            this.coopDraftStripEl.hidden = false;
+            if (sig !== this.lastDraftSignature) {
+              this.lastDraftSignature = sig;
+              this.coopDraftHeaderEl.textContent =
+                localRunner.pendingDrafts > 1
+                  ? `CO-OP DRAFT (+${localRunner.pendingDrafts} banked) · Press 1 / 2 / 3 while moving`
+                  : 'CO-OP DRAFT · Press 1 / 2 / 3 while moving (0 combat freeze)';
+              renderDraftCards(this.coopDraftButtons, localRunner.draftOffers);
+            }
+          } else {
+            this.coopDraftStripEl.hidden = true;
+            this.lastDraftSignature = '';
+          }
+        }
       }
+
       this.killsEl.textContent = String(hud.totalKills);
       this.levelEl.textContent = String(hud.teamLevel);
       this.xpProgressEl.max = Math.max(1, hud.teamXpNext);
       this.xpProgressEl.value = Math.min(hud.teamXp, this.xpProgressEl.max);
+
+      if (hud.activeBoss !== null) {
+        this.bossBarEl.hidden = false;
+        const warn =
+          hud.activeBoss.telegraphTicks > 0 ? ' · SLAM INCOMING!' : '';
+        this.bossLabelEl.textContent = `${hud.activeBoss.name} (T${hud.activeBoss.tier}) ${hud.activeBoss.hp}/${hud.activeBoss.maxHp}${warn}`;
+        this.bossProgressEl.max = Math.max(1, hud.activeBoss.maxHp);
+        this.bossProgressEl.value = Math.min(
+          hud.activeBoss.hp,
+          this.bossProgressEl.max,
+        );
+      } else {
+        this.bossBarEl.hidden = true;
+      }
 
       const isVictory = hud.matchStatus === MATCH_STATUS_VICTORY;
       const isDefeat = hud.matchStatus === MATCH_STATUS_DEFEAT;
@@ -328,7 +522,7 @@ export class NullSwarmHud {
         this.bannerActionBtn.textContent = `System Reboot [R] (${hud.rebootCharges})`;
       } else if (isVictory) {
         this.bannerEl.hidden = false;
-        this.bannerTextEl.textContent = `5:00 SURVIVED · ${hud.totalKills} kills · Lvl ${hud.teamLevel}`;
+        this.bannerTextEl.textContent = `CLIMAX CLEARED · ${hud.totalKills} kills · ${hud.bossDefeatedCount} boss · Lvl ${hud.teamLevel}`;
         this.bannerActionBtn.hidden = false;
         this.bannerActionBtn.textContent = 'Continue Endless [R]';
       } else {

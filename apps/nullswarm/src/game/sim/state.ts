@@ -5,17 +5,26 @@ import {
   clampInt,
   distSq,
   isqrt,
+  mulQ10,
+  nextHandleGen,
   scaleVecQ10,
 } from '@terribleturtles/ironstep/sim';
 import { SpatialGrid } from '@terribleturtles/ironstep/spatial';
 import {
   ARENA_MARGIN_Q10,
   ARENA_MAX_COORD_Q10,
+  CLIMAX_BOSS_SPAWN_TICKS,
   DRAFT_HISTORY_CAPACITY,
+  ENEMY_AI_CHASE,
+  ENEMY_FLAG_NONE,
+  ENEMY_FLAG_REVERTED,
+  ENEMY_KIND_NULL_MITE,
+  ENEMY_TUNING_BY_KIND,
   FX_KIND_REBOOT_EMP,
   MATCH_STATUS_ACTIVE,
   MAX_PLAYER_COUNT,
   MAX_TICK_FX_EVENTS,
+  PASSIVE_COUNT,
   REBOOT_EMP_PUSH_Q10,
   REBOOT_EMP_RADIUS_Q10,
   REBOOT_SHIELD_TICKS,
@@ -23,12 +32,14 @@ import {
   RESTORE_ROLLING_SLOT_COUNT,
   RESTORE_TARGET_MIN_AGE_TICKS,
   RESTORE_TOTAL_SLOT_COUNT,
+  WEAPON_COUNT,
   computeEnemyMaxHp,
 } from './config.ts';
 import type { MatchStatus, NullSwarmConfig } from './config.ts';
 
 /**
- * Single pre-allocated zero-GC restore checkpoint slot (`< 23 KB` at maxEnemies = 2048).
+ * Single pre-allocated zero-GC restore checkpoint slot (`22,584 B` typed arrays at maxEnemies = 2048).
+ * Total `4`-slot ring = `90,336 B` (`88.2 KB`, strictly `< 96 KB`!).
  * Stores lossless Q10 arena coordinates (`Uint16Array`, 0..65535) and Int32 enemy HP.
  */
 export interface SystemRestoreSlot {
@@ -38,6 +49,8 @@ export interface SystemRestoreSlot {
   waveClockTicks: number;
   surgeWave: number;
   nextSpawnTick: number;
+  nextBossClockTicks: number;
+  climaxBossSpawned: boolean;
   enemyCount: number;
   readonly prngState: Uint32Array;
   readonly runnerPosX: Uint16Array;
@@ -74,6 +87,10 @@ export interface NullSwarmState {
   waveClockTicks: number;
   surgeWave: number;
   nextSpawnTick: number;
+  nextBossClockTicks: number;
+  climaxBossSpawned: boolean;
+  climaxBossDefeated: boolean;
+  bossDefeatedCount: number;
   matchStatus: MatchStatus;
   endlessMode: boolean;
 
@@ -99,8 +116,14 @@ export interface NullSwarmState {
   readonly runnerDashCooldown: Uint16Array;
   readonly runnerInvulnTicks: Uint16Array;
   readonly runnerRebootShieldTicks: Uint16Array;
-  readonly runnerWeaponCooldown: Uint16Array;
+  readonly runnerWeaponCooldown: Uint16Array; // Legacy alias kept synced with Pulse Shard cooldown
+  readonly runnerWeaponCooldowns: Uint16Array; // MAX_PLAYER_COUNT * WEAPON_COUNT
+  readonly runnerWeaponLevels: Uint8Array; // MAX_PLAYER_COUNT * WEAPON_COUNT
+  readonly runnerWeaponOverclock: Uint16Array; // MAX_PLAYER_COUNT * WEAPON_COUNT
+  readonly runnerPassiveLevels: Uint16Array; // MAX_PLAYER_COUNT * PASSIVE_COUNT
+  readonly runnerBladeAngle: Uint8Array; // 0..255 Q10 LUT angle
   readonly runnerUpgradeLevel: Uint16Array;
+  readonly runnerDraftCursor: Uint16Array;
   readonly runnerPendingDrafts: Uint16Array;
 
   /** Enemies SoA (dense swap-remove `0 .. enemyCount - 1`). */
@@ -113,6 +136,21 @@ export interface NullSwarmState {
   readonly enemyMaxHp: Int32Array;
   readonly enemyKind: Uint8Array;
   readonly enemyTier: Uint16Array;
+  readonly enemySlowTicks: Uint16Array;
+  readonly enemyActionTimer: Uint16Array;
+  readonly enemyState: Uint8Array;
+  readonly enemyLungeVx: Int32Array;
+  readonly enemyLungeVy: Int32Array;
+  readonly enemyBladeCooldown: Uint8Array;
+  readonly enemyFlags: Uint8Array;
+
+  /** Generational `(slot, gen)` `u32` handle pool for enemies (`0`-GC swap-remove safe). */
+  readonly enemyHandleSlot: Uint16Array; // denseIdx -> hSlot
+  readonly handleSlotToEnemy: Int16Array; // hSlot -> denseIdx (-1 if dead)
+  readonly enemyActiveGen: Uint16Array; // hSlot -> live gen (1..65535) or 0 if dead (for isHandleAlive)
+  readonly enemyLastGen: Uint16Array; // hSlot -> last assigned gen (never resets on death)
+  readonly freeHandleSlots: Uint16Array; // O(1) free slot stack
+  freeHandleTop: number;
 
   /** Projectiles SoA (dense swap-remove `0 .. projectileCount - 1`). */
   projectileCount: number;
@@ -125,10 +163,26 @@ export interface NullSwarmState {
   readonly projDamage: Int32Array;
   readonly projTtl: Uint16Array;
   readonly projOwner: Uint8Array;
+  readonly projKind: Uint8Array;
+  readonly projTargetHandle: Uint32Array;
+  readonly projRadiusQ10: Uint16Array;
+  readonly projFuseTicks: Uint16Array;
+
+  /** Pickups SoA (dense swap-remove `0 .. pickupCount - 1`). */
+  pickupCount: number;
+  readonly pickupPrevX: Int32Array;
+  readonly pickupPrevY: Int32Array;
+  readonly pickupPosX: Int32Array;
+  readonly pickupPosY: Int32Array;
+  readonly pickupKind: Uint8Array;
+  readonly pickupValue: Int32Array;
+  readonly pickupTtl: Uint16Array;
 
   /** Scratch buffers (`0` hot-path allocations). */
   readonly sepForceScratch: Int32Array;
   readonly queryScratch: Int32Array;
+  readonly chainVisitedScratch: Int32Array;
+  readonly handleScratch: Uint32Array;
 
   /** Compact per-tick FX events (`FX_STRIDE_I32 = 6`). */
   fxCount: number;
@@ -143,6 +197,8 @@ function createRestoreSlot(maxEnemies: number, isPin: boolean): SystemRestoreSlo
     waveClockTicks: 0,
     surgeWave: 0,
     nextSpawnTick: 0,
+    nextBossClockTicks: CLIMAX_BOSS_SPAWN_TICKS,
+    climaxBossSpawned: false,
     enemyCount: 0,
     prngState: new Uint32Array(4),
     runnerPosX: new Uint16Array(MAX_PLAYER_COUNT),
@@ -187,13 +243,32 @@ export function createSystemRestoreRing(maxEnemies: number): SystemRestoreRing {
   };
 }
 
+/** Initialize the O(1) free handle stack in descending order so pop yields slot 0, 1, 2... */
+export function resetEnemyHandlePool(
+  state: NullSwarmState,
+  preserveLastGen: boolean,
+): void {
+  const maxEnemies = state.config.maxEnemies;
+  state.handleSlotToEnemy.fill(-1);
+  state.enemyActiveGen.fill(0);
+  if (!preserveLastGen) {
+    state.enemyLastGen.fill(0);
+  }
+  for (let i = 0; i < maxEnemies; i++) {
+    state.freeHandleSlots[i] = maxEnemies - 1 - i;
+  }
+  state.freeHandleTop = maxEnemies;
+}
+
 export function createNullSwarmState(
   seed: number,
   config: NullSwarmConfig,
 ): NullSwarmState {
   const maxEnemies = config.maxEnemies;
   const maxProjectiles = config.maxProjectiles;
-  return {
+  const maxPickups = config.maxPickups;
+
+  const state: NullSwarmState = {
     config,
     seed: seed >>> 0,
     prng: new Prng(seed >>> 0),
@@ -206,6 +281,10 @@ export function createNullSwarmState(
     waveClockTicks: 0,
     surgeWave: 0,
     nextSpawnTick: 15,
+    nextBossClockTicks: CLIMAX_BOSS_SPAWN_TICKS,
+    climaxBossSpawned: false,
+    climaxBossDefeated: false,
+    bossDefeatedCount: 0,
     matchStatus: MATCH_STATUS_ACTIVE,
     endlessMode: false,
 
@@ -230,7 +309,13 @@ export function createNullSwarmState(
     runnerInvulnTicks: new Uint16Array(MAX_PLAYER_COUNT),
     runnerRebootShieldTicks: new Uint16Array(MAX_PLAYER_COUNT),
     runnerWeaponCooldown: new Uint16Array(MAX_PLAYER_COUNT),
+    runnerWeaponCooldowns: new Uint16Array(MAX_PLAYER_COUNT * WEAPON_COUNT),
+    runnerWeaponLevels: new Uint8Array(MAX_PLAYER_COUNT * WEAPON_COUNT),
+    runnerWeaponOverclock: new Uint16Array(MAX_PLAYER_COUNT * WEAPON_COUNT),
+    runnerPassiveLevels: new Uint16Array(MAX_PLAYER_COUNT * PASSIVE_COUNT),
+    runnerBladeAngle: new Uint8Array(MAX_PLAYER_COUNT),
     runnerUpgradeLevel: new Uint16Array(MAX_PLAYER_COUNT),
+    runnerDraftCursor: new Uint16Array(MAX_PLAYER_COUNT),
     runnerPendingDrafts: new Uint16Array(MAX_PLAYER_COUNT),
 
     enemyCount: 0,
@@ -242,6 +327,20 @@ export function createNullSwarmState(
     enemyMaxHp: new Int32Array(maxEnemies),
     enemyKind: new Uint8Array(maxEnemies),
     enemyTier: new Uint16Array(maxEnemies),
+    enemySlowTicks: new Uint16Array(maxEnemies),
+    enemyActionTimer: new Uint16Array(maxEnemies),
+    enemyState: new Uint8Array(maxEnemies),
+    enemyLungeVx: new Int32Array(maxEnemies),
+    enemyLungeVy: new Int32Array(maxEnemies),
+    enemyBladeCooldown: new Uint8Array(maxEnemies),
+    enemyFlags: new Uint8Array(maxEnemies),
+
+    enemyHandleSlot: new Uint16Array(maxEnemies),
+    handleSlotToEnemy: new Int16Array(maxEnemies),
+    enemyActiveGen: new Uint16Array(maxEnemies),
+    enemyLastGen: new Uint16Array(maxEnemies),
+    freeHandleSlots: new Uint16Array(maxEnemies),
+    freeHandleTop: maxEnemies,
 
     projectileCount: 0,
     projPrevX: new Int32Array(maxProjectiles),
@@ -253,13 +352,31 @@ export function createNullSwarmState(
     projDamage: new Int32Array(maxProjectiles),
     projTtl: new Uint16Array(maxProjectiles),
     projOwner: new Uint8Array(maxProjectiles),
+    projKind: new Uint8Array(maxProjectiles),
+    projTargetHandle: new Uint32Array(maxProjectiles),
+    projRadiusQ10: new Uint16Array(maxProjectiles),
+    projFuseTicks: new Uint16Array(maxProjectiles),
 
-    sepForceScratch: new Int32Array(2),
-    queryScratch: new Int32Array(16),
+    pickupCount: 0,
+    pickupPrevX: new Int32Array(maxPickups),
+    pickupPrevY: new Int32Array(maxPickups),
+    pickupPosX: new Int32Array(maxPickups),
+    pickupPosY: new Int32Array(maxPickups),
+    pickupKind: new Uint8Array(maxPickups),
+    pickupValue: new Int32Array(maxPickups),
+    pickupTtl: new Uint16Array(maxPickups),
+
+    sepForceScratch: new Int32Array(4),
+    queryScratch: new Int32Array(64),
+    chainVisitedScratch: new Int32Array(16),
+    handleScratch: new Uint32Array(64),
 
     fxCount: 0,
     fxBuffer: new Int32Array(MAX_TICK_FX_EVENTS * FX_STRIDE_I32),
   };
+
+  resetEnemyHandlePool(state, false);
+  return state;
 }
 
 export function rebuildEnemySpatialGrid(state: NullSwarmState): void {
@@ -315,6 +432,8 @@ export function captureRestorePoint(
   slot.waveClockTicks = state.waveClockTicks | 0;
   slot.surgeWave = state.surgeWave | 0;
   slot.nextSpawnTick = state.nextSpawnTick | 0;
+  slot.nextBossClockTicks = state.nextBossClockTicks | 0;
+  slot.climaxBossSpawned = state.climaxBossSpawned;
   slot.enemyCount = state.enemyCount | 0;
   state.prng.writeTo(slot.prngState, 0);
 
@@ -403,10 +522,10 @@ export function getLatestRestoreTick(state: NullSwarmState): number {
 
 /**
  * Execute authoritative **Smart System Rollback** (`0` heap allocations):
- * - Restores runner positions/HP/cooldowns, enemy swarm SoA, wave clock, and PRNG state from `slot`.
- * - Purges all active projectiles.
- * - Preserves `teamXp`, `teamLevel`, `runnerUpgradeLevel`, `runnerPendingDrafts`, `draftHistory`,
- *   `totalKills`, `endlessMode`, and monotonic `state.tick` (keeping linear tick-0 replay exact!).
+ * - Restores runner positions/HP/cooldowns, enemy swarm SoA, wave/boss clock, and PRNG state from `slot`.
+ * - Purges all active projectiles and uncollected pickups; marks reverted enemies `ENEMY_FLAG_REVERTED` (no XP re-farming).
+ * - Preserves `teamXp`, `teamLevel`, all weapon/passive levels, `runnerDraftCursor`, `runnerPendingDrafts`,
+ *   `draftHistory`, `totalKills`, `bossDefeatedCount`, `endlessMode`, and monotonic `state.tick`.
  * - Grants `45` ticks (`1.5 s`) of Reboot Shield invulnerability and fires a radial Q10 EMP knockback.
  */
 export function applySystemRestore(
@@ -433,6 +552,10 @@ export function applySystemRestore(
     state.runnerInvulnTicks[p] = 0;
     state.runnerRebootShieldTicks[p] = REBOOT_SHIELD_TICKS;
     state.runnerWeaponCooldown[p] = 0;
+    const wBase = p * WEAPON_COUNT;
+    for (let w = 0; w < WEAPON_COUNT; w++) {
+      state.runnerWeaponCooldowns[wBase + w] = 0;
+    }
 
     centroidX += rx;
     centroidY += ry;
@@ -440,6 +563,9 @@ export function applySystemRestore(
 
   centroidX = Math.trunc(centroidX / pCount) | 0;
   centroidY = Math.trunc(centroidY / pCount) | 0;
+
+  // Rebuild enemy handle pool preserving lastGen so pre-rollback handles are always stale
+  resetEnemyHandlePool(state, true);
 
   const restoredEnemies = clampInt(slot.enemyCount, 0, state.config.maxEnemies);
   state.enemyCount = restoredEnemies;
@@ -449,29 +575,39 @@ export function applySystemRestore(
   for (let i = 0; i < restoredEnemies; i++) {
     let ex = slot.enemyPosX[i] ?? 0;
     let ey = slot.enemyPosY[i] ?? 0;
-    const kind = slot.enemyKind[i] ?? 0;
+    const kind = slot.enemyKind[i] ?? ENEMY_KIND_NULL_MITE;
     const tier = slot.enemyTier[i] ?? 0;
+    const def = ENEMY_TUNING_BY_KIND[kind] ?? ENEMY_TUNING_BY_KIND[ENEMY_KIND_NULL_MITE];
     const maxHp = computeEnemyMaxHp(kind, tier);
     const hp = clampInt(slot.enemyHp[i] ?? maxHp, 1, maxHp);
 
-    // Apply radial Q10 EMP knockback away from squad centroid
+    // Apply radial Q10 EMP knockback away from squad centroid (scaled by archetype resist)
     const dx = ex - centroidX;
     const dy = ey - centroidY;
     const dSq = distSq(dx, dy);
     if (dSq < empRadiusSq) {
+      const scaledPush = Math.max(1, mulQ10(REBOOT_EMP_PUSH_Q10, def.empPushResistQ10));
       if (dSq === 0) {
-        ex = clampInt(ex + REBOOT_EMP_PUSH_Q10, ARENA_MARGIN_Q10, maxBound);
+        ex = clampInt(ex + scaledPush, ARENA_MARGIN_Q10, maxBound);
       } else {
         const dist = isqrt(dSq);
         const pushMag = Math.max(
           1,
-          Math.trunc(((REBOOT_EMP_RADIUS_Q10 - dist) * REBOOT_EMP_PUSH_Q10) / REBOOT_EMP_RADIUS_Q10),
+          Math.trunc(((REBOOT_EMP_RADIUS_Q10 - dist) * scaledPush) / REBOOT_EMP_RADIUS_Q10),
         );
         scaleVecQ10(dx, dy, pushMag, state.sepForceScratch, 0);
         ex = clampInt(ex + (state.sepForceScratch[0] ?? 0), ARENA_MARGIN_Q10, maxBound);
         ey = clampInt(ey + (state.sepForceScratch[1] ?? 0), ARENA_MARGIN_Q10, maxBound);
       }
     }
+
+    // Pop deterministic handle slot and bump generation
+    const hSlot = state.freeHandleSlots[--state.freeHandleTop] ?? i;
+    const nextGen = nextHandleGen(state.enemyLastGen[hSlot] ?? 0);
+    state.enemyLastGen[hSlot] = nextGen;
+    state.enemyActiveGen[hSlot] = nextGen;
+    state.enemyHandleSlot[i] = hSlot;
+    state.handleSlotToEnemy[hSlot] = i;
 
     state.enemyPrevX[i] = ex;
     state.enemyPrevY[i] = ey;
@@ -481,15 +617,25 @@ export function applySystemRestore(
     state.enemyMaxHp[i] = maxHp;
     state.enemyKind[i] = kind;
     state.enemyTier[i] = tier;
+    state.enemySlowTicks[i] = 0;
+    state.enemyActionTimer[i] = 0;
+    state.enemyState[i] = ENEMY_AI_CHASE;
+    state.enemyLungeVx[i] = 0;
+    state.enemyLungeVy[i] = 0;
+    state.enemyBladeCooldown[i] = 0;
+    state.enemyFlags[i] = ENEMY_FLAG_REVERTED;
   }
 
-  // Purge all projectiles cleanly
+  // Purge all projectiles and uncollected pickups cleanly (0 XP re-farming)
   state.projectileCount = 0;
+  state.pickupCount = 0;
 
-  // Restore wave/surge pacing & PRNG stream (note: state.tick stays strictly monotonic!)
+  // Restore wave/surge/boss pacing & PRNG stream (note: state.tick stays strictly monotonic!)
   state.waveClockTicks = slot.waveClockTicks | 0;
   state.surgeWave = slot.surgeWave | 0;
   state.nextSpawnTick = slot.nextSpawnTick | 0;
+  state.nextBossClockTicks = slot.nextBossClockTicks | 0;
+  state.climaxBossSpawned = slot.climaxBossSpawned;
   state.prng.readFrom(slot.prngState, 0);
 
   state.matchStatus = MATCH_STATUS_ACTIVE;
@@ -508,4 +654,9 @@ export function applySystemRestore(
     REBOOT_SHIELD_TICKS,
     slot.capturedTick,
   );
+}
+
+/** Clear reverted flag helper (exported for tests & clean state transitions). */
+export function clearEnemyFlags(state: NullSwarmState, idx: number): void {
+  state.enemyFlags[idx] = ENEMY_FLAG_NONE;
 }

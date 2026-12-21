@@ -10,10 +10,16 @@ import {
   DRAFT_HISTORY_CAPACITY,
   ENEMY_KIND_COUNT,
   MAX_REBOOT_CHARGES,
+  PASSIVE_COUNT,
+  PICKUP_KIND_COUNT,
+  PROJ_KIND_COUNT,
   RESTORE_PIN_SLOT_INDEX,
   RESTORE_ROLLING_SLOT_COUNT,
   RESTORE_TOTAL_SLOT_COUNT,
   SIM_VERSION,
+  WEAPON_COUNT,
+  WEAPON_MAX_LEVEL,
+  WEAPON_PULSE_SHARD,
   computeEnemyMaxHp,
   isValidMatchStatus,
 } from './config.ts';
@@ -25,9 +31,9 @@ import {
 } from './state.ts';
 import type { NullSwarmState } from './state.ts';
 
-/** Snapshot magic "NSS1" (Null Swarm Snapshot v1) in little-endian u32. */
-export const SNAPSHOT_MAGIC = 0x3153534e as const;
-export const SNAPSHOT_FORMAT_VERSION = 1 as const;
+/** Snapshot magic "NSS2" (Null Swarm Snapshot v2) in little-endian u32. */
+export const SNAPSHOT_MAGIC = 0x3253534e as const;
+export const SNAPSHOT_FORMAT_VERSION = 2 as const;
 export const SNAPSHOT_PAYLOAD_FLAG_RAW_FULL = 0 as const;
 
 const SNAPSHOT_MAX_VERSION_LEN = 64 as const;
@@ -46,6 +52,7 @@ export interface NullSwarmSnapshotHeaderInfo {
   readonly matchStatus: MatchStatus;
   readonly enemyCount: number;
   readonly projectileCount: number;
+  readonly pickupCount: number;
 }
 
 function readHeaderPrefix(
@@ -130,6 +137,12 @@ function readHeaderPrefix(
       `Snapshot projectileCount ${projectileCount} exceeds maxProjectiles ${config.maxProjectiles}`,
     );
   }
+  const pickupCount = reader.readU16LE();
+  if (pickupCount > config.maxPickups) {
+    throw new RangeError(
+      `Snapshot pickupCount ${pickupCount} exceeds maxPickups ${config.maxPickups}`,
+    );
+  }
 
   return {
     header: {
@@ -144,12 +157,13 @@ function readHeaderPrefix(
       matchStatus: rawMatchStatus,
       enemyCount,
       projectileCount,
+      pickupCount,
     },
     reader,
   };
 }
 
-/** Validate and inspect Null Swarm Snapshot v1 header (for LockstepRoomDO ingress checks). */
+/** Validate and inspect Null Swarm Snapshot v2 header (for LockstepRoomDO ingress checks). */
 export function inspectNullSwarmSnapshotHeader(
   bytes: Uint8Array,
   expectedSimVersion: string = SIM_VERSION,
@@ -158,10 +172,10 @@ export function inspectNullSwarmSnapshotHeader(
   return header;
 }
 
-/** Serialize full authoritative NullSwarmState (including SystemRestoreRing) into Snapshot v1 binary. */
+/** Serialize full authoritative NullSwarmState (including weapons, handles, pickups & SystemRestoreRing) into Snapshot v2 binary. */
 export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
   const versionBytes = TEXT_ENCODER.encode(SIM_VERSION);
-  const writer = new BinaryWriter(2048);
+  const writer = new BinaryWriter(8192);
 
   writer.writeU32LE(SNAPSHOT_MAGIC);
   writer.writeU16LE(SNAPSHOT_FORMAT_VERSION);
@@ -177,12 +191,17 @@ export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
   writer.writeByte(state.matchStatus);
   writer.writeU16LE(state.enemyCount);
   writer.writeU16LE(state.projectileCount);
+  writer.writeU16LE(state.pickupCount);
 
-  // Core scalars & persistent progression
+  // Core scalars, boss cadence & persistent progression
   writer.writeI32LE(state.worldVersion);
   writer.writeI32LE(state.waveClockTicks);
   writer.writeI32LE(state.surgeWave);
   writer.writeI32LE(state.nextSpawnTick);
+  writer.writeI32LE(state.nextBossClockTicks);
+  writer.writeByte(state.climaxBossSpawned ? 1 : 0);
+  writer.writeByte(state.climaxBossDefeated ? 1 : 0);
+  writer.writeI32LE(state.bossDefeatedCount);
   writer.writeByte(state.endlessMode ? 1 : 0);
   writer.writeI32LE(state.teamXp);
   writer.writeI32LE(state.teamLevel);
@@ -202,7 +221,7 @@ export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
     writer.writeByte(state.draftHistory[i] ?? 0);
   }
 
-  // Runners SoA
+  // Runners SoA (with 6 weapons + 4 passives + draft cursor)
   const pCount = state.config.playerCount;
   for (let p = 0; p < pCount; p++) {
     writer.writeI32LE(state.runnerPrevX[p] ?? 0);
@@ -216,12 +235,25 @@ export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
     writer.writeU16LE(state.runnerDashCooldown[p] ?? 0);
     writer.writeU16LE(state.runnerInvulnTicks[p] ?? 0);
     writer.writeU16LE(state.runnerRebootShieldTicks[p] ?? 0);
-    writer.writeU16LE(state.runnerWeaponCooldown[p] ?? 0);
+    writer.writeByte(state.runnerBladeAngle[p] ?? 0);
     writer.writeU16LE(state.runnerUpgradeLevel[p] ?? 0);
+    writer.writeU16LE(state.runnerDraftCursor[p] ?? 1);
     writer.writeU16LE(state.runnerPendingDrafts[p] ?? 0);
+
+    const wBase = p * WEAPON_COUNT;
+    for (let w = 0; w < WEAPON_COUNT; w++) {
+      writer.writeByte(state.runnerWeaponLevels[wBase + w] ?? 0);
+      writer.writeU16LE(state.runnerWeaponOverclock[wBase + w] ?? 0);
+      writer.writeU16LE(state.runnerWeaponCooldowns[wBase + w] ?? 0);
+    }
+
+    const pBase = p * PASSIVE_COUNT;
+    for (let k = 0; k < PASSIVE_COUNT; k++) {
+      writer.writeU16LE(state.runnerPassiveLevels[pBase + k] ?? 0);
+    }
   }
 
-  // Enemies SoA
+  // Enemies SoA (with AI state, slow, lunge, flags & handle slot)
   for (let i = 0; i < state.enemyCount; i++) {
     writer.writeI32LE(state.enemyPrevX[i] ?? 0);
     writer.writeI32LE(state.enemyPrevY[i] ?? 0);
@@ -231,9 +263,27 @@ export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
     writer.writeI32LE(state.enemyMaxHp[i] ?? 0);
     writer.writeByte(state.enemyKind[i] ?? 0);
     writer.writeU16LE(state.enemyTier[i] ?? 0);
+    writer.writeU16LE(state.enemySlowTicks[i] ?? 0);
+    writer.writeU16LE(state.enemyActionTimer[i] ?? 0);
+    writer.writeByte(state.enemyState[i] ?? 0);
+    writer.writeI32LE(state.enemyLungeVx[i] ?? 0);
+    writer.writeI32LE(state.enemyLungeVy[i] ?? 0);
+    writer.writeByte(state.enemyBladeCooldown[i] ?? 0);
+    writer.writeByte(state.enemyFlags[i] ?? 0);
+    writer.writeU16LE(state.enemyHandleSlot[i] ?? 0);
   }
 
-  // Projectiles SoA
+  // Generational Enemy Handle Pool (exact generation & free-slot preservation)
+  const maxEnemies = state.config.maxEnemies;
+  for (let s = 0; s < maxEnemies; s++) {
+    writer.writeU16LE(state.enemyLastGen[s] ?? 0);
+  }
+  writer.writeU16LE(state.freeHandleTop);
+  for (let i = 0; i < state.freeHandleTop; i++) {
+    writer.writeU16LE(state.freeHandleSlots[i] ?? 0);
+  }
+
+  // Projectiles SoA (with kind, generational target handle, radius & fuse)
   for (let i = 0; i < state.projectileCount; i++) {
     writer.writeI32LE(state.projPrevX[i] ?? 0);
     writer.writeI32LE(state.projPrevY[i] ?? 0);
@@ -244,6 +294,21 @@ export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
     writer.writeI32LE(state.projDamage[i] ?? 0);
     writer.writeU16LE(state.projTtl[i] ?? 0);
     writer.writeByte(state.projOwner[i] ?? 0);
+    writer.writeByte(state.projKind[i] ?? 0);
+    writer.writeU32LE(state.projTargetHandle[i] ?? 0);
+    writer.writeU16LE(state.projRadiusQ10[i] ?? 0);
+    writer.writeU16LE(state.projFuseTicks[i] ?? 0);
+  }
+
+  // Pickups SoA
+  for (let i = 0; i < state.pickupCount; i++) {
+    writer.writeI32LE(state.pickupPrevX[i] ?? 0);
+    writer.writeI32LE(state.pickupPrevY[i] ?? 0);
+    writer.writeI32LE(state.pickupPosX[i] ?? 0);
+    writer.writeI32LE(state.pickupPosY[i] ?? 0);
+    writer.writeByte(state.pickupKind[i] ?? 0);
+    writer.writeI32LE(state.pickupValue[i] ?? 0);
+    writer.writeU16LE(state.pickupTtl[i] ?? 0);
   }
 
   // Authoritative SystemRestoreRing
@@ -259,6 +324,8 @@ export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
     writer.writeI32LE(slot.waveClockTicks);
     writer.writeI32LE(slot.surgeWave);
     writer.writeI32LE(slot.nextSpawnTick);
+    writer.writeI32LE(slot.nextBossClockTicks);
+    writer.writeByte(slot.climaxBossSpawned ? 1 : 0);
     writer.writeU16LE(slot.enemyCount);
     writer.writeU32LE(slot.prngState[0] ?? 0);
     writer.writeU32LE(slot.prngState[1] ?? 0);
@@ -284,7 +351,15 @@ export function serializeNullSwarmState(state: NullSwarmState): Uint8Array {
   return writer.toUint8Array();
 }
 
-/** Deserialize Snapshot v1 binary into a fresh validated `NullSwarmState` with rebuilt `SpatialGrid`. */
+function readBoolByte(reader: BinaryReader, label: string): boolean {
+  const raw = reader.readByte();
+  if (raw !== 0 && raw !== 1) {
+    throw new RangeError(`Invalid boolean flag "${label}" in snapshot: ${raw}`);
+  }
+  return raw === 1;
+}
+
+/** Deserialize Snapshot v2 binary into a fresh validated `NullSwarmState` with rebuilt `SpatialGrid` & handle pool. */
 export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
   const { header, reader } = readHeaderPrefix(bytes, SIM_VERSION);
   const state = createNullSwarmState(header.seed, header.config);
@@ -294,16 +369,17 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
   state.matchStatus = header.matchStatus;
   state.enemyCount = header.enemyCount;
   state.projectileCount = header.projectileCount;
+  state.pickupCount = header.pickupCount;
 
   state.worldVersion = reader.readI32LE();
   state.waveClockTicks = reader.readI32LE();
   state.surgeWave = reader.readI32LE();
   state.nextSpawnTick = reader.readI32LE();
-  const rawEndless = reader.readByte();
-  if (rawEndless !== 0 && rawEndless !== 1) {
-    throw new RangeError(`Invalid endlessMode flag in snapshot: ${rawEndless}`);
-  }
-  state.endlessMode = rawEndless === 1;
+  state.nextBossClockTicks = reader.readI32LE();
+  state.climaxBossSpawned = readBoolByte(reader, 'climaxBossSpawned');
+  state.climaxBossDefeated = readBoolByte(reader, 'climaxBossDefeated');
+  state.bossDefeatedCount = Math.max(0, reader.readI32LE());
+  state.endlessMode = readBoolByte(reader, 'endlessMode');
   state.teamXp = reader.readI32LE();
   state.teamLevel = Math.max(1, reader.readI32LE());
   state.rebootCharges = clampInt(reader.readI32LE(), 0, MAX_REBOOT_CHARGES);
@@ -341,10 +417,33 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
     state.runnerDashCooldown[p] = reader.readU16LE();
     state.runnerInvulnTicks[p] = reader.readU16LE();
     state.runnerRebootShieldTicks[p] = reader.readU16LE();
-    state.runnerWeaponCooldown[p] = reader.readU16LE();
+    state.runnerBladeAngle[p] = reader.readByte();
     state.runnerUpgradeLevel[p] = reader.readU16LE();
+    state.runnerDraftCursor[p] = Math.max(1, reader.readU16LE());
     state.runnerPendingDrafts[p] = reader.readU16LE();
+
+    const wBase = p * WEAPON_COUNT;
+    for (let w = 0; w < WEAPON_COUNT; w++) {
+      const lvl = reader.readByte();
+      if (lvl > WEAPON_MAX_LEVEL) {
+        throw new RangeError(`Snapshot invalid weapon level ${lvl} for slot ${p} weapon ${w}`);
+      }
+      state.runnerWeaponLevels[wBase + w] = lvl;
+      state.runnerWeaponOverclock[wBase + w] = reader.readU16LE();
+      state.runnerWeaponCooldowns[wBase + w] = reader.readU16LE();
+    }
+    state.runnerWeaponCooldown[p] =
+      state.runnerWeaponCooldowns[wBase + WEAPON_PULSE_SHARD] ?? 0;
+
+    const pBase = p * PASSIVE_COUNT;
+    for (let k = 0; k < PASSIVE_COUNT; k++) {
+      state.runnerPassiveLevels[pBase + k] = reader.readU16LE();
+    }
   }
+
+  const maxEnemies = header.config.maxEnemies;
+  state.handleSlotToEnemy.fill(-1);
+  state.enemyActiveGen.fill(0);
 
   for (let i = 0; i < state.enemyCount; i++) {
     state.enemyPrevX[i] = clampInt(reader.readI32LE(), 0, ARENA_MAX_COORD_Q10);
@@ -359,6 +458,54 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
     }
     state.enemyKind[i] = kind;
     state.enemyTier[i] = reader.readU16LE();
+    state.enemySlowTicks[i] = reader.readU16LE();
+    state.enemyActionTimer[i] = reader.readU16LE();
+    state.enemyState[i] = reader.readByte();
+    state.enemyLungeVx[i] = reader.readI32LE();
+    state.enemyLungeVy[i] = reader.readI32LE();
+    state.enemyBladeCooldown[i] = reader.readByte();
+    state.enemyFlags[i] = reader.readByte();
+    const hSlot = reader.readU16LE();
+    if (hSlot >= maxEnemies) {
+      throw new RangeError(`Snapshot invalid enemyHandleSlot: ${hSlot}`);
+    }
+    if ((state.handleSlotToEnemy[hSlot] ?? -1) !== -1) {
+      throw new RangeError(`Snapshot duplicate enemyHandleSlot: ${hSlot}`);
+    }
+    state.enemyHandleSlot[i] = hSlot;
+    state.handleSlotToEnemy[hSlot] = i;
+  }
+
+  // Restore generational handle pool & validate partition of live vs free slots
+  for (let s = 0; s < maxEnemies; s++) {
+    state.enemyLastGen[s] = reader.readU16LE();
+  }
+  const freeTop = reader.readU16LE();
+  if (freeTop !== maxEnemies - state.enemyCount) {
+    throw new RangeError(
+      `Snapshot freeHandleTop ${freeTop} mismatches maxEnemies - enemyCount (${maxEnemies - state.enemyCount})`,
+    );
+  }
+  state.freeHandleTop = freeTop;
+  const seenFree = new Uint8Array(maxEnemies);
+  for (let i = 0; i < freeTop; i++) {
+    const fSlot = reader.readU16LE();
+    if (fSlot >= maxEnemies) {
+      throw new RangeError(`Snapshot freeHandleSlot out of range: ${fSlot}`);
+    }
+    if ((state.handleSlotToEnemy[fSlot] ?? -1) !== -1 || seenFree[fSlot] === 1) {
+      throw new RangeError(`Snapshot colliding/duplicate freeHandleSlot: ${fSlot}`);
+    }
+    seenFree[fSlot] = 1;
+    state.freeHandleSlots[i] = fSlot;
+  }
+  for (let i = 0; i < state.enemyCount; i++) {
+    const hSlot = state.enemyHandleSlot[i] ?? 0;
+    const gen = state.enemyLastGen[hSlot] ?? 0;
+    if (gen === 0) {
+      throw new RangeError(`Snapshot live enemy handle slot ${hSlot} has zero generation`);
+    }
+    state.enemyActiveGen[hSlot] = gen;
   }
 
   for (let i = 0; i < state.projectileCount; i++) {
@@ -371,6 +518,28 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
     state.projDamage[i] = reader.readI32LE();
     state.projTtl[i] = reader.readU16LE();
     state.projOwner[i] = reader.readByte();
+    const kind = reader.readByte();
+    if (kind >= PROJ_KIND_COUNT) {
+      throw new RangeError(`Snapshot invalid projKind: ${kind}`);
+    }
+    state.projKind[i] = kind;
+    state.projTargetHandle[i] = reader.readU32LE();
+    state.projRadiusQ10[i] = reader.readU16LE();
+    state.projFuseTicks[i] = reader.readU16LE();
+  }
+
+  for (let i = 0; i < state.pickupCount; i++) {
+    state.pickupPrevX[i] = clampInt(reader.readI32LE(), 0, ARENA_MAX_COORD_Q10);
+    state.pickupPrevY[i] = clampInt(reader.readI32LE(), 0, ARENA_MAX_COORD_Q10);
+    state.pickupPosX[i] = clampInt(reader.readI32LE(), 0, ARENA_MAX_COORD_Q10);
+    state.pickupPosY[i] = clampInt(reader.readI32LE(), 0, ARENA_MAX_COORD_Q10);
+    const kind = reader.readByte();
+    if (kind >= PICKUP_KIND_COUNT) {
+      throw new RangeError(`Snapshot invalid pickupKind: ${kind}`);
+    }
+    state.pickupKind[i] = kind;
+    state.pickupValue[i] = reader.readI32LE();
+    state.pickupTtl[i] = reader.readU16LE();
   }
 
   const cursor = reader.readByte();
@@ -384,11 +553,7 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
     if (slot === undefined) {
       throw new RangeError(`Missing restoreRing slot ${s}`);
     }
-    const validByte = reader.readByte();
-    if (validByte !== 0 && validByte !== 1) {
-      throw new RangeError(`Invalid restore slot valid flag: ${validByte}`);
-    }
-    slot.valid = validByte === 1;
+    slot.valid = readBoolByte(reader, `restoreSlot[${s}].valid`);
     slot.isPin = s === RESTORE_PIN_SLOT_INDEX;
     if (!slot.valid) {
       continue;
@@ -397,6 +562,8 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
     slot.waveClockTicks = reader.readI32LE();
     slot.surgeWave = reader.readI32LE();
     slot.nextSpawnTick = reader.readI32LE();
+    slot.nextBossClockTicks = reader.readI32LE();
+    slot.climaxBossSpawned = readBoolByte(reader, `restoreSlot[${s}].climaxBossSpawned`);
     const slotEnemies = reader.readU16LE();
     if (slotEnemies > header.config.maxEnemies) {
       throw new RangeError(
@@ -426,7 +593,6 @@ export function deserializeNullSwarmState(bytes: Uint8Array): NullSwarmState {
       }
       slot.enemyKind[i] = kind;
       slot.enemyTier[i] = reader.readU16LE();
-      // Validate deterministic maxHp calculation doesn't fail
       computeEnemyMaxHp(kind, slot.enemyTier[i] ?? 0);
     }
   }

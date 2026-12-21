@@ -36,6 +36,10 @@ export const MAX_ENDLESS_STAT = 1_000_000_000 as const;
 
 /** 5:00 starter run length at 30 Hz (`9,000` ticks). */
 export const STARTER_RUN_TICKS = 9_000 as const;
+/** Climax Kernel Warden spawn time at 30 Hz (`4:30` = `8,100` ticks, Surge 9). */
+export const CLIMAX_BOSS_SPAWN_TICKS = 8_100 as const;
+/** Repeating Endless Kernel Warden cadence (`3:00` = `5,400` ticks). */
+export const ENDLESS_BOSS_INTERVAL_TICKS = 5_400 as const;
 /** Surge cadence at 30 Hz (`30 s` = `900` ticks). */
 export const SURGE_INTERVAL_TICKS = 900 as const;
 
@@ -89,10 +93,17 @@ export const NULLSWARM_DIGEST_SLOT_LABELS = [
 export type NullSwarmDigestSlotLabel =
   (typeof NULLSWARM_DIGEST_SLOT_LABELS)[number];
 
-/** Compact render frame entity types (packed into low byte of `kindAndFlags`). */
+/** Isolated `deriveSeed` domain tag (`'DRAF'`) for upgrade drafts. */
+export const DOMAIN_DRAFT = 0x44524146 as const;
+
+/** Compact render frame entity types (packed into low 4 bits of `kindAndFlags`). */
 export const RENDER_ENTITY_RUNNER = 0 as const;
 export const RENDER_ENTITY_ENEMY_MITE = 1 as const;
+export const RENDER_ENTITY_ENEMY = 1 as const;
 export const RENDER_ENTITY_PROJECTILE_PULSE = 2 as const;
+export const RENDER_ENTITY_PROJECTILE = 2 as const;
+export const RENDER_ENTITY_PICKUP = 3 as const;
+export const RENDER_ENTITY_ORBIT_BLADE = 4 as const;
 
 export const RENDER_ENTITY_TYPE_MASK = 0x0f as const;
 export const RENDER_ENTITY_SLOT_SHIFT = 4 as const;
@@ -102,18 +113,87 @@ export const RENDER_FLAG_DASHING = 1 << 8;
 export const RENDER_FLAG_REBOOT_SHIELD = 1 << 9;
 export const RENDER_FLAG_INVULN = 1 << 10;
 export const RENDER_FLAG_DEAD = 1 << 11;
+export const RENDER_FLAG_SLOWED = 1 << 12;
+export const RENDER_FLAG_TELEGRAPH = 1 << 13;
 
 /** Compact FX event kinds (`FX_STRIDE_I32 = 6`). */
 export const FX_KIND_HIT = 1 as const;
 export const FX_KIND_KILL = 2 as const;
 export const FX_KIND_DASH = 3 as const;
 export const FX_KIND_REBOOT_EMP = 4 as const;
-export const MAX_TICK_FX_EVENTS = 64 as const;
+export const FX_KIND_ARC = 5 as const;
+export const FX_KIND_BEAM = 6 as const;
+export const FX_KIND_BOMB_BLAST = 7 as const;
+export const FX_KIND_BOSS_TELEGRAPH = 8 as const;
+export const FX_KIND_BOSS_SLAM = 9 as const;
+export const FX_KIND_LEVEL_UP = 10 as const;
+export const MAX_TICK_FX_EVENTS = 96 as const;
 
+/** Cyber Weapon IDs (6 data-driven cyber weapons). */
+export const WEAPON_PULSE_SHARD = 0 as const;
+export const WEAPON_ARC_CONDUIT = 1 as const;
+export const WEAPON_ORBITING_BLADES = 2 as const;
+export const WEAPON_NULL_BEAM = 3 as const;
+export const WEAPON_LOGIC_BOMB = 4 as const;
+export const WEAPON_NANO_SEEKER = 5 as const;
+export const WEAPON_COUNT = 6 as const;
+export const WEAPON_MAX_LEVEL = 8 as const;
+export const MAX_ORBIT_BLADES = 6 as const;
+
+export type WeaponId =
+  | typeof WEAPON_PULSE_SHARD
+  | typeof WEAPON_ARC_CONDUIT
+  | typeof WEAPON_ORBITING_BLADES
+  | typeof WEAPON_NULL_BEAM
+  | typeof WEAPON_LOGIC_BOMB
+  | typeof WEAPON_NANO_SEEKER;
+
+/** Cyber Passive Mod IDs (4 stackable passives). */
+export const PASSIVE_OVERCLOCK_SPEED = 0 as const;
+export const PASSIVE_KERNEL_ARMOR = 1 as const;
+export const PASSIVE_MAGNET_COIL = 2 as const;
+export const PASSIVE_COOLDOWN_TRIM = 3 as const;
+export const PASSIVE_COUNT = 4 as const;
+
+export type PassiveId =
+  | typeof PASSIVE_OVERCLOCK_SPEED
+  | typeof PASSIVE_KERNEL_ARMOR
+  | typeof PASSIVE_MAGNET_COIL
+  | typeof PASSIVE_COOLDOWN_TRIM;
+
+export const DRAFT_CARD_COUNT = WEAPON_COUNT + PASSIVE_COUNT;
+export const DRAFT_CHOICES_PER_LEVEL = 3 as const;
+export const DRAFT_HISTORY_CAPACITY = 128 as const;
+
+/** Enemy Archetypes (4 archetypes + Kernel Warden boss). */
 export const ENEMY_KIND_NULL_MITE = 0 as const;
-export const ENEMY_KIND_COUNT = 1 as const;
+export const ENEMY_KIND_FIREWALL_HULK = 1 as const;
+export const ENEMY_KIND_GLITCH_DASHER = 2 as const;
+export const ENEMY_KIND_LEECH_DRONE = 3 as const;
+export const ENEMY_KIND_KERNEL_WARDEN = 4 as const;
+export const ENEMY_KIND_COUNT = 5 as const;
 
-export const DRAFT_HISTORY_CAPACITY = 64 as const;
+/** Live enemy flags (not stored in SystemRestoreSlot to keep ring < 96 KB). */
+export const ENEMY_FLAG_NONE = 0 as const;
+export const ENEMY_FLAG_REVERTED = 1 << 0;
+
+/** Enemy behavior states (`enemyState` byte). */
+export const ENEMY_AI_CHASE = 0 as const;
+export const ENEMY_AI_TELEGRAPH = 1 as const;
+export const ENEMY_AI_LUNGE = 2 as const;
+
+/** Projectile kinds (`projKind` byte). */
+export const PROJ_KIND_PULSE_SHARD = 0 as const;
+export const PROJ_KIND_LOGIC_BOMB = 1 as const;
+export const PROJ_KIND_NANO_SEEKER = 2 as const;
+export const PROJ_KIND_ENEMY_BOLT = 3 as const;
+export const PROJ_KIND_COUNT = 4 as const;
+
+/** Pickup kinds (`pickupKind` byte). */
+export const PICKUP_KIND_DATA_SHARD = 0 as const;
+export const PICKUP_KIND_REBOOT_CELL = 1 as const;
+export const PICKUP_KIND_MED_PATCH = 2 as const;
+export const PICKUP_KIND_COUNT = 3 as const;
 
 export interface RunnerTuning {
   readonly speedQ10PerTick: number;
@@ -122,6 +202,11 @@ export interface RunnerTuning {
   readonly dashCooldownTicks: number;
   readonly hitInvulnTicks: number;
   readonly collisionRadiusQ10: number;
+  readonly baseMagnetRadiusQ10: number;
+  readonly maxMagnetRadiusQ10: number;
+  readonly pickupCollectRadiusQ10: number;
+  readonly pickupPullMinSpeedQ10: number;
+  readonly pickupPullMaxSpeedQ10: number;
 }
 
 export const RUNNER_TUNING = {
@@ -131,6 +216,11 @@ export const RUNNER_TUNING = {
   dashCooldownTicks: 45,
   hitInvulnTicks: 15,
   collisionRadiusQ10: 420,
+  baseMagnetRadiusQ10: 6 * Q10_SCALE,
+  maxMagnetRadiusQ10: 24 * Q10_SCALE,
+  pickupCollectRadiusQ10: 880,
+  pickupPullMinSpeedQ10: 360,
+  pickupPullMaxSpeedQ10: 560,
 } as const satisfies RunnerTuning;
 
 export interface PulseShardTuning {
@@ -155,7 +245,221 @@ export const PULSE_SHARD_TUNING = {
   hitRadiusQ10: 560,
 } as const satisfies PulseShardTuning;
 
+export interface ArcConduitTuning {
+  readonly baseCooldownTicks: number;
+  readonly minCooldownTicks: number;
+  readonly baseDamage: number;
+  readonly damagePerLevel: number;
+  readonly rangeQ10: number;
+  readonly chainRadiusQ10: number;
+  readonly baseChains: number;
+  readonly maxChains: number;
+  readonly baseSlowTicks: number;
+  readonly slowTicksPerLevel: number;
+  readonly slowSpeedFactorQ10: number;
+}
+
+export const ARC_CONDUIT_TUNING = {
+  baseCooldownTicks: 34,
+  minCooldownTicks: 12,
+  baseDamage: 22,
+  damagePerLevel: 9,
+  rangeQ10: 13 * Q10_SCALE,
+  chainRadiusQ10: 8 * Q10_SCALE,
+  baseChains: 3,
+  maxChains: 9,
+  baseSlowTicks: 60,
+  slowTicksPerLevel: 12,
+  slowSpeedFactorQ10: 560, // ~55% speed while slowed
+} as const satisfies ArcConduitTuning;
+
+export interface OrbitingBladesTuning {
+  readonly baseDamage: number;
+  readonly damagePerLevel: number;
+  readonly baseRadiusQ10: number;
+  readonly radiusPerLevelQ10: number;
+  readonly baseAngularStep: number;
+  readonly hitRadiusQ10: number;
+  readonly hitCooldownTicks: number;
+}
+
+export const ORBITING_BLADES_TUNING = {
+  baseDamage: 18,
+  damagePerLevel: 7,
+  baseRadiusQ10: 3200,
+  radiusPerLevelQ10: 192,
+  baseAngularStep: 5,
+  hitRadiusQ10: 720,
+  hitCooldownTicks: 6,
+} as const satisfies OrbitingBladesTuning;
+
+export interface NullBeamTuning {
+  readonly baseCooldownTicks: number;
+  readonly minCooldownTicks: number;
+  readonly baseDamage: number;
+  readonly damagePerLevel: number;
+  readonly rangeQ10: number;
+  readonly lengthQ10: number;
+  readonly baseHalfWidthQ10: number;
+  readonly halfWidthPerLevelQ10: number;
+}
+
+export const NULL_BEAM_TUNING = {
+  baseCooldownTicks: 54,
+  minCooldownTicks: 22,
+  baseDamage: 48,
+  damagePerLevel: 18,
+  rangeQ10: 18 * Q10_SCALE,
+  lengthQ10: 20 * Q10_SCALE,
+  baseHalfWidthQ10: 760,
+  halfWidthPerLevelQ10: 64,
+} as const satisfies NullBeamTuning;
+
+export interface LogicBombTuning {
+  readonly baseCooldownTicks: number;
+  readonly minCooldownTicks: number;
+  readonly baseDamage: number;
+  readonly damagePerLevel: number;
+  readonly rangeQ10: number;
+  readonly lobSpeedQ10: number;
+  readonly lobTicks: number;
+  readonly fuseTicks: number;
+  readonly triggerRadiusQ10: number;
+  readonly baseBlastRadiusQ10: number;
+  readonly blastRadiusPerLevelQ10: number;
+}
+
+export const LOGIC_BOMB_TUNING = {
+  baseCooldownTicks: 66,
+  minCooldownTicks: 26,
+  baseDamage: 62,
+  damagePerLevel: 24,
+  rangeQ10: 14 * Q10_SCALE,
+  lobSpeedQ10: 360,
+  lobTicks: 10,
+  fuseTicks: 42,
+  triggerRadiusQ10: 1400,
+  baseBlastRadiusQ10: 3600,
+  blastRadiusPerLevelQ10: 320,
+} as const satisfies LogicBombTuning;
+
+export interface NanoSeekerTuning {
+  readonly baseCooldownTicks: number;
+  readonly minCooldownTicks: number;
+  readonly baseDamage: number;
+  readonly damagePerLevel: number;
+  readonly acquireRangeQ10: number;
+  readonly speedQ10PerTick: number;
+  readonly steerLerpQ10: number;
+  readonly ttlTicks: number;
+  readonly hitRadiusQ10: number;
+}
+
+export const NANO_SEEKER_TUNING = {
+  baseCooldownTicks: 30,
+  minCooldownTicks: 12,
+  baseDamage: 32,
+  damagePerLevel: 12,
+  acquireRangeQ10: 14 * Q10_SCALE,
+  speedQ10PerTick: 480,
+  steerLerpQ10: 280,
+  ttlTicks: 90,
+  hitRadiusQ10: 620,
+} as const satisfies NanoSeekerTuning;
+
+export interface WeaponMetadata {
+  readonly id: WeaponId;
+  readonly name: string;
+  readonly shortName: string;
+  readonly summary: string;
+}
+
+export const WEAPON_METADATA = [
+  {
+    id: WEAPON_PULSE_SHARD,
+    name: 'Pulse Shard',
+    shortName: 'PULSE',
+    summary: 'Auto-aimed rapid kinetic shard (+spread at Lv4/Lv7)',
+  },
+  {
+    id: WEAPON_ARC_CONDUIT,
+    name: 'Arc Conduit',
+    shortName: 'ARC',
+    summary: 'Chain-lightning bolt that slows tethered targets',
+  },
+  {
+    id: WEAPON_ORBITING_BLADES,
+    name: 'Orbiting Blades',
+    shortName: 'BLADE',
+    summary: 'Q10 LUT cyber-blades slicing surrounding swarms',
+  },
+  {
+    id: WEAPON_NULL_BEAM,
+    name: 'Null Beam',
+    shortName: 'BEAM',
+    summary: 'High-energy piercing rail line across the swarm',
+  },
+  {
+    id: WEAPON_LOGIC_BOMB,
+    name: 'Logic Bomb',
+    shortName: 'BOMB',
+    summary: 'Proximity-triggered AoE cyber mine detonation',
+  },
+  {
+    id: WEAPON_NANO_SEEKER,
+    name: 'Nano Seeker',
+    shortName: 'SEEK',
+    summary: 'Generational-handle homing missile lock',
+  },
+] as const satisfies readonly WeaponMetadata[];
+
+export interface PassiveMetadata {
+  readonly id: PassiveId;
+  readonly name: string;
+  readonly shortName: string;
+  readonly summary: string;
+}
+
+export const PASSIVE_METADATA = [
+  {
+    id: PASSIVE_OVERCLOCK_SPEED,
+    name: 'Overclock Servos',
+    shortName: 'SPD',
+    summary: '+10% runner speed and dash velocity',
+  },
+  {
+    id: PASSIVE_KERNEL_ARMOR,
+    name: 'Kernel Armor',
+    shortName: 'HP',
+    summary: '+25 Max HP and instant +25 repair',
+  },
+  {
+    id: PASSIVE_MAGNET_COIL,
+    name: 'Magnet Coil',
+    shortName: 'MAG',
+    summary: '+2 tile shard magnet range and +10% XP gain',
+  },
+  {
+    id: PASSIVE_COOLDOWN_TRIM,
+    name: 'Cooldown Trim',
+    shortName: 'CDR',
+    summary: '-8% weapon cycle cooldown across all weapons',
+  },
+] as const satisfies readonly PassiveMetadata[];
+
+export const PASSIVE_TUNING = {
+  speedPctPerLevel: 10,
+  maxSpeedBonusPct: 100,
+  armorHpPerLevel: 25,
+  magnetRadiusPerLevelQ10: 2 * Q10_SCALE,
+  xpBonusPctPerLevel: 10,
+  cooldownTrimPctPerLevel: 8,
+  maxCooldownTrimPct: 60,
+} as const;
+
 export interface EnemyArchetypeTuning {
+  readonly kind: number;
+  readonly name: string;
   readonly baseHp: number;
   readonly hpPerSurge: number;
   readonly baseDamage: number;
@@ -166,10 +470,15 @@ export interface EnemyArchetypeTuning {
   readonly separationWeightQ10: number;
   readonly separationMaxNeighbors: number;
   readonly xpValue: number;
+  readonly unlockSurge: number;
+  readonly spawnWeight: number;
+  readonly empPushResistQ10: number;
 }
 
 export const ENEMY_TUNING_BY_KIND = [
   {
+    kind: ENEMY_KIND_NULL_MITE,
+    name: 'Null Mite',
     baseHp: 24,
     hpPerSurge: 10,
     baseDamage: 12,
@@ -178,10 +487,104 @@ export const ENEMY_TUNING_BY_KIND = [
     collisionRadiusQ10: 360,
     separationRadiusQ10: 960,
     separationWeightQ10: 384,
-    separationMaxNeighbors: 6,
+    separationMaxNeighbors: 4,
     xpValue: 10,
+    unlockSurge: 0,
+    spawnWeight: 55,
+    empPushResistQ10: Q10_SCALE,
+  },
+  {
+    kind: ENEMY_KIND_FIREWALL_HULK,
+    name: 'Firewall Hulk',
+    baseHp: 110,
+    hpPerSurge: 38,
+    baseDamage: 20,
+    damagePerSurge: 5,
+    speedQ10PerTick: 76,
+    collisionRadiusQ10: 580,
+    separationRadiusQ10: 1320,
+    separationWeightQ10: 460,
+    separationMaxNeighbors: 6,
+    xpValue: 28,
+    unlockSurge: 1,
+    spawnWeight: 18,
+    empPushResistQ10: 512,
+  },
+  {
+    kind: ENEMY_KIND_GLITCH_DASHER,
+    name: 'Glitch Dasher',
+    baseHp: 42,
+    hpPerSurge: 14,
+    baseDamage: 16,
+    damagePerSurge: 4,
+    speedQ10PerTick: 142,
+    collisionRadiusQ10: 380,
+    separationRadiusQ10: 980,
+    separationWeightQ10: 340,
+    separationMaxNeighbors: 6,
+    xpValue: 18,
+    unlockSurge: 2,
+    spawnWeight: 16,
+    empPushResistQ10: 900,
+  },
+  {
+    kind: ENEMY_KIND_LEECH_DRONE,
+    name: 'Leech Drone',
+    baseHp: 54,
+    hpPerSurge: 18,
+    baseDamage: 14,
+    damagePerSurge: 3,
+    speedQ10PerTick: 112,
+    collisionRadiusQ10: 420,
+    separationRadiusQ10: 1160,
+    separationWeightQ10: 420,
+    separationMaxNeighbors: 6,
+    xpValue: 22,
+    unlockSurge: 3,
+    spawnWeight: 14,
+    empPushResistQ10: 840,
+  },
+  {
+    kind: ENEMY_KIND_KERNEL_WARDEN,
+    name: 'Kernel Warden',
+    baseHp: 1200,
+    hpPerSurge: 320,
+    baseDamage: 28,
+    damagePerSurge: 6,
+    speedQ10PerTick: 92,
+    collisionRadiusQ10: 960,
+    separationRadiusQ10: 1800,
+    separationWeightQ10: 256,
+    separationMaxNeighbors: 4,
+    xpValue: 160,
+    unlockSurge: 9,
+    spawnWeight: 0,
+    empPushResistQ10: 256,
   },
 ] as const satisfies readonly EnemyArchetypeTuning[];
+
+export const ENEMY_SPECIAL_TUNING = {
+  dasherTriggerRangeQ10: 9 * Q10_SCALE,
+  dasherWindupTicks: 15,
+  dasherLungeTicks: 12,
+  dasherLungeSpeedQ10: 430,
+  dasherCooldownTicks: 75,
+  leechPreferredMinQ10: 7 * Q10_SCALE,
+  leechPreferredMaxQ10: 12 * Q10_SCALE,
+  leechFireRangeQ10: 15 * Q10_SCALE,
+  leechFireCooldownTicks: 72,
+  leechBoltSpeedQ10: 360,
+  leechBoltTtlTicks: 75,
+  leechBoltHitRadiusQ10: 440,
+  wardenSlamCooldownTicks: 135,
+  wardenSlamWindupTicks: 45,
+  wardenSlamRadiusQ10: 7 * Q10_SCALE,
+  wardenSlamDamageMultPct: 160,
+  wardenRadialBolts: 8,
+  wardenBoltSpeedQ10: 320,
+  wardenBoltTtlTicks: 90,
+  wardenDeathShardCount: 8,
+} as const;
 
 export const SPAWN_TUNING = {
   initialSpawnIntervalTicks: 24,
@@ -193,6 +596,8 @@ export const SPAWN_TUNING = {
   surgeBurstCap: 64,
   spawnMinRadiusQ10: 14 * Q10_SCALE,
   spawnMaxRadiusQ10: 22 * Q10_SCALE,
+  pickupTtlTicks: 1_800,
+  medPatchHealAmount: 30,
 } as const;
 
 export const PROGRESSION_TUNING = {
@@ -220,6 +625,27 @@ export interface NullSwarmCommand extends BaseSimCommand {
   readonly inputByte: number;
 }
 
+export interface NullSwarmDraftOfferHud {
+  readonly choiceIndex: 1 | 2 | 3;
+  readonly cardId: number;
+  readonly isWeapon: boolean;
+  readonly name: string;
+  readonly shortName: string;
+  readonly currentLevel: number;
+  readonly nextLevel: number;
+  readonly overclock: boolean;
+  readonly summary: string;
+}
+
+export interface NullSwarmBossHud {
+  readonly name: string;
+  readonly hp: number;
+  readonly maxHp: number;
+  readonly tier: number;
+  readonly telegraphTicks: number;
+  readonly telegraphTotalTicks: number;
+}
+
 export interface NullSwarmRunnerHud {
   readonly slot: number;
   readonly hp: number;
@@ -229,6 +655,9 @@ export interface NullSwarmRunnerHud {
   readonly upgradeLevel: number;
   readonly pendingDrafts: number;
   readonly alive: boolean;
+  readonly weaponLevels: readonly number[];
+  readonly passiveLevels: readonly number[];
+  readonly draftOffers: readonly NullSwarmDraftOfferHud[];
 }
 
 export interface NullSwarmHudTelemetry {
@@ -239,7 +668,9 @@ export interface NullSwarmHudTelemetry {
   readonly endlessMode: boolean;
   readonly activeEnemies: number;
   readonly activeProjectiles: number;
+  readonly activePickups: number;
   readonly totalKills: number;
+  readonly bossDefeatedCount: number;
   readonly teamXp: number;
   readonly teamXpNext: number;
   readonly teamLevel: number;
@@ -248,6 +679,7 @@ export interface NullSwarmHudTelemetry {
   readonly lastRebootTick: number;
   readonly hasRestorePoint: boolean;
   readonly latestRestoreTick: number;
+  readonly activeBoss: NullSwarmBossHud | null;
   readonly runners: readonly NullSwarmRunnerHud[];
 }
 
@@ -282,7 +714,8 @@ export function computeEnemyMaxHp(kind: number, surgeTier: number): number {
   const def = ENEMY_TUNING_BY_KIND[kind] ?? ENEMY_TUNING_BY_KIND[ENEMY_KIND_NULL_MITE];
   const tier = clampInt(surgeTier, 0, 100_000);
   const linear = def.baseHp + tier * def.hpPerSurge;
-  const endlessBonus = tier > 10 ? (tier - 10) * (tier - 10) * 6 : 0;
+  const endlessScale = kind === ENEMY_KIND_KERNEL_WARDEN ? 48 : 6;
+  const endlessBonus = tier > 10 ? (tier - 10) * (tier - 10) * endlessScale : 0;
   return clampEndlessStat(linear + endlessBonus, 1);
 }
 

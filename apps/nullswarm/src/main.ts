@@ -29,6 +29,7 @@ import type {
   NullSwarmHudTelemetry,
   NullSwarmWorldDelta,
 } from './game/sim/config.ts';
+import { shouldAutoPauseForDraft } from './game/sim/draft.ts';
 import { exportNswmReplayFromState } from './game/sim/replay.ts';
 import { NullSwarmHud } from './ui/Hud.ts';
 
@@ -124,6 +125,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
   let latestHud: NullSwarmHudTelemetry | undefined;
   let latestRoomState: NullSwarmRoomState | null = null;
   let paused = false;
+  let autoPausedForDraft = false;
   let localSeq = 1;
   let rafId = 0;
   let disposed = false;
@@ -139,6 +141,16 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
   let roomClient: NullSwarmRoomClient | null = null;
 
+  function submitDraftPick(choice: 1 | 2 | 3): void {
+    inputTracker.setEdgeField(ACTION_DRAFT_MASK, choice << ACTION_DRAFT_SHIFT);
+    flushInputDelta();
+    if (autoPausedForDraft && (roomClient === null || !roomClient.isConnected())) {
+      autoPausedForDraft = false;
+      paused = false;
+      host.setPaused(false);
+    }
+  }
+
   const hud = new NullSwarmHud(mountEl, {
     onReboot: () => {
       inputTracker.triggerEdge(ACTION_SYSTEM_REBOOT);
@@ -148,6 +160,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
       if (roomClient !== null && roomClient.isConnected()) {
         roomClient.sendPause(!paused);
       } else {
+        autoPausedForDraft = false;
         paused = !paused;
         host.setPaused(paused);
         hud.update(latestHud, paused, 1, latestRoomState);
@@ -184,6 +197,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
         return;
       }
       if (roomClient === null) return;
+      autoPausedForDraft = false;
       inputTracker.reset(0);
       hud.setStatusMessage(`Joining room ${roomId}...`);
       void roomClient
@@ -210,6 +224,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
         hud.setStatusMessage(`Proposed Safe-Spot rewind to tick ${tick}`);
       }
     },
+    onPickDraft: (choice) => {
+      submitDraftPick(choice);
+    },
   });
 
   const renderer = new PixiNullSwarmRenderer(hud.stageEl);
@@ -224,13 +241,32 @@ export function mountApp(mountEl: HTMLElement): () => void {
     onFrame: (frame, telemetry) => {
       latestHud = frame.meta.hud;
       paused = telemetry.paused;
+      const isConnected = roomClient !== null && roomClient.isConnected();
       const localSlot =
         latestRoomState !== null && latestRoomState.phase === 'connected'
           ? latestRoomState.slot
           : 1;
+
+      // 1P solo: classic instant local pause on pending draft; 2-4P co-op: 0 combat freezes
+      if (latestHud !== undefined) {
+        const localRunner =
+          latestHud.runners.find((r) => r.slot === localSlot) ??
+          latestHud.runners[0];
+        const wantsDraftPause = shouldAutoPauseForDraft(
+          latestHud.runners.length,
+          isConnected,
+          localRunner?.pendingDrafts ?? 0,
+        );
+        if (wantsDraftPause && !paused) {
+          autoPausedForDraft = true;
+          paused = true;
+          host.setPaused(true);
+        }
+      }
+
       hud.update(latestHud, paused, localSlot, latestRoomState);
 
-      if (roomClient !== null && roomClient.isConnected()) {
+      if (isConnected && roomClient !== null) {
         roomClient.notifySimFrame(
           telemetry.sessionId,
           frame.meta.tick,
@@ -256,6 +292,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
     onStateChange: (state) => {
       latestRoomState = state;
       if (state.phase === 'connected') {
+        autoPausedForDraft = false;
         renderer.setFocusSlot(state.slot);
       }
       hud.update(
@@ -287,6 +324,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
     inputTracker.reset(0);
     localSeq = 1;
     paused = false;
+    autoPausedForDraft = false;
     renderer.setFocusSlot(1);
     host.init(generateSeed(), cfg, { clockMode: 'local', paused: false });
     hud.setStatusMessage('Solo run active (30 Hz)');
@@ -328,9 +366,10 @@ export function mountApp(mountEl: HTMLElement): () => void {
     }
 
     if (evt.code === 'Digit1' || evt.code === 'Digit2' || evt.code === 'Digit3') {
-      const choice = evt.code === 'Digit1' ? 1 : evt.code === 'Digit2' ? 2 : 3;
-      inputTracker.setEdgeField(ACTION_DRAFT_MASK, choice << ACTION_DRAFT_SHIFT);
-      flushInputDelta();
+      evt.preventDefault();
+      const choice: 1 | 2 | 3 =
+        evt.code === 'Digit1' ? 1 : evt.code === 'Digit2' ? 2 : 3;
+      submitDraftPick(choice);
       return;
     }
 
@@ -339,6 +378,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
       if (roomClient !== null && roomClient.isConnected()) {
         roomClient.sendPause(!paused);
       } else {
+        autoPausedForDraft = false;
         paused = !paused;
         host.setPaused(paused);
         hud.update(latestHud, paused, 1, latestRoomState);
