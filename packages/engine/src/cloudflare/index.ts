@@ -69,6 +69,27 @@ export type {
 } from './roomHelpers.ts';
 
 export {
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+  MAX_JOIN_JSON_BYTES,
+  NO_INDEX_ROBOTS_TAG,
+  checkEdgeRateLimit,
+  handleRoomEdgeRoute,
+  isJsonContentType,
+  jsonNoStore,
+  parseRoomApiRoute,
+  readBoundedBytes,
+  resolveClientIpKey,
+  sealUnmatchedApiRoute,
+  withEdgeSecurityHeaders,
+} from './roomEdgeRouter.ts';
+export type {
+  EdgeRateLimiterLike,
+  ParsedRoomApiRoute,
+  RoomEdgeRouteOptions,
+  RoomEdgeStubLike,
+} from './roomEdgeRouter.ts';
+
+export {
   clearAllSnapshotsSync,
   clearRoomDesyncSync,
   deleteSnapshotAtTickSync,

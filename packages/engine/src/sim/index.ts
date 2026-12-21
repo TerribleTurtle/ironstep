@@ -70,7 +70,28 @@ export {
   fnv1aU8,
 } from './hash.ts';
 
-export { Prng } from './prng.ts';
+export { Prng, deriveSeed } from './prng.ts';
+
+export {
+  ENTITY_HANDLE_GEN_MASK,
+  ENTITY_HANDLE_SLOT_MASK,
+  MAX_ENTITY_HANDLE_GEN,
+  MAX_ENTITY_HANDLE_SLOT,
+  NULL_ENTITY_HANDLE,
+  isHandleAlive,
+  isNullEntityHandle,
+  nextHandleGen,
+  packEntityHandle,
+  unpackHandleGen,
+  unpackHandleSlot,
+} from './entityHandle.ts';
+
+export {
+  DEFAULT_INPUT_EDGE_MASK,
+  DEFAULT_INPUT_HELD_MASK,
+  InputDeltaTracker,
+} from './inputDelta.ts';
+export type { InputDeltaTrackerOptions } from './inputDelta.ts';
 
 export { Timeline, compareCommands } from './timeline.ts';
 export type {

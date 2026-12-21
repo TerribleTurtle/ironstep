@@ -1,0 +1,481 @@
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = path.resolve(__dirname, '../..');
+export const DEFAULT_CDP_TIMEOUT_MS = 15000;
+
+export function resolveViteBinPath() {
+  const vitePkgPath = require.resolve('vite/package.json');
+  return path.join(path.dirname(vitePkgPath), 'bin', 'vite.js');
+}
+
+export function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function pollUntil(
+  predicate,
+  {
+    timeoutMs = 5000,
+    intervalMs = 60,
+    description = 'condition',
+    describeFailure = null,
+    throwOnTimeout = true,
+  } = {},
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await predicate();
+    if (value) {
+      return value;
+    }
+    await sleep(intervalMs);
+  }
+  if (throwOnTimeout) {
+    const detail = describeFailure ? ` (${await describeFailure()})` : '';
+    throw new Error(`Timed out waiting for ${description}${detail}`);
+  }
+  return null;
+}
+
+export function findChromeBinary() {
+  const fromEnv = process.env.CHROME_PATH;
+  if (fromEnv && existsSync(fromEnv)) {
+    return fromEnv;
+  }
+
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const pf = process.env['ProgramFiles'] ?? 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+    const local = process.env['LOCALAPPDATA'] ?? '';
+    candidates.push(
+      path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+    );
+  }
+
+  for (const p of candidates) {
+    if (p && existsSync(p)) return p;
+  }
+  throw new Error(
+    'No Chrome/Chromium/Edge binary found. Set CHROME_PATH to your browser executable.',
+  );
+}
+
+export async function getFreePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (addr === null || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to allocate free TCP port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+export async function waitForHttp(url, timeoutMs = 15000) {
+  return await pollUntil(
+    async () => {
+      try {
+        const res = await fetch(url);
+        return res.ok ? res : null;
+      } catch {
+        return null;
+      }
+    },
+    { timeoutMs, intervalMs: 120, description: url },
+  );
+}
+
+export class CdpSession {
+  constructor(wsUrl, defaultTimeoutMs = DEFAULT_CDP_TIMEOUT_MS) {
+    this.wsUrl = wsUrl;
+    this.defaultTimeoutMs = defaultTimeoutMs;
+    this.ws = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+  }
+
+  rejectAllPending(reason) {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  async connect() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => {
+      const connectTimer = setTimeout(() => {
+        reject(new Error(`Timed out connecting to CDP WebSocket: ${this.wsUrl}`));
+      }, this.defaultTimeoutMs);
+      this.ws.addEventListener(
+        'open',
+        () => {
+          clearTimeout(connectTimer);
+          resolve();
+        },
+        { once: true },
+      );
+      this.ws.addEventListener(
+        'error',
+        (err) => {
+          clearTimeout(connectTimer);
+          reject(err);
+        },
+        { once: true },
+      );
+    });
+    this.ws.addEventListener('close', (event) => {
+      this.rejectAllPending(
+        new Error(
+          `CDP WebSocket closed unexpectedly (code=${event.code}, reason=${event.reason || 'none'})`,
+        ),
+      );
+    });
+    this.ws.addEventListener('error', () => {
+      this.rejectAllPending(new Error('CDP WebSocket encountered a transport error'));
+    });
+    this.ws.addEventListener('message', (event) => {
+      const msg = JSON.parse(String(event.data));
+      if (typeof msg.id === 'number') {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.error) {
+            entry.reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+          } else {
+            entry.resolve(msg.result ?? {});
+          }
+        }
+      } else if (typeof msg.method === 'string') {
+        const handlers = this.listeners.get(msg.method);
+        if (handlers) {
+          for (const fn of handlers) fn(msg.params ?? {});
+        }
+      }
+    });
+  }
+
+  on(method, handler) {
+    let set = this.listeners.get(method);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(method, set);
+    }
+    set.add(handler);
+  }
+
+  send(method, params = {}, timeoutMs = this.defaultTimeoutMs) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`CDP WebSocket not open for ${method}`));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP RPC timeout after ${timeoutMs}ms: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  close() {
+    this.rejectAllPending(new Error('CDP session closed'));
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+  }
+}
+
+export async function startViteServer({
+  appRoot,
+  host = '127.0.0.1',
+  timeoutMs = 15000,
+} = {}) {
+  if (!appRoot || typeof appRoot !== 'string') {
+    throw new Error('startViteServer requires a non-empty appRoot path');
+  }
+  const port = await getFreePort();
+  const viteBin = resolveViteBinPath();
+  const child = spawn(
+    process.execPath,
+    [viteBin, '--host', host, '--port', String(port), '--strictPort'],
+    {
+      cwd: appRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  const url = `http://${host}:${port}/`;
+  try {
+    await waitForHttp(url, timeoutMs);
+  } catch (err) {
+    child.kill();
+    throw err;
+  }
+  return {
+    url,
+    stop() {
+      child.kill();
+    },
+  };
+}
+
+export async function startHeadlessChrome({
+  tempPrefix = 'ironstep-cdp-',
+  windowWidth = 1280,
+  windowHeight = 720,
+  timeoutMs = 15000,
+} = {}) {
+  const chromeBin = findChromeBinary();
+  const debugPort = await getFreePort();
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), tempPrefix));
+
+  const child = spawn(
+    chromeBin,
+    [
+      '--headless=new',
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${userDataDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      `--window-size=${windowWidth},${windowHeight}`,
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  // Preserve exact Windows teardown order: kill Chrome -> await exit (cleared/unref'd 3s timeout) -> remove temp dir
+  const cleanupChrome = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => {
+        let exitTimer = null;
+        const onExit = () => {
+          if (exitTimer !== null) {
+            clearTimeout(exitTimer);
+            exitTimer = null;
+          }
+          resolve();
+        };
+        child.once('close', onExit);
+        exitTimer = setTimeout(() => {
+          exitTimer = null;
+          child.off('close', onExit);
+          resolve();
+        }, 3000);
+        exitTimer.unref();
+      });
+      child.kill();
+      await exited;
+    }
+    try {
+      await rm(userDataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 150,
+      });
+    } catch {
+      // Best-effort fallback if an OS handle outlives retries
+    }
+  };
+
+  let pageTarget;
+  try {
+    const listUrl = `http://127.0.0.1:${debugPort}/json/list`;
+    const res = await waitForHttp(listUrl, timeoutMs);
+    const targets = await res.json();
+    pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) ?? null;
+    if (!pageTarget) {
+      throw new Error('Failed to locate CDP page target');
+    }
+  } catch (err) {
+    await cleanupChrome();
+    throw err;
+  }
+
+  return {
+    wsUrl: pageTarget.webSocketDebuggerUrl,
+    debugPort,
+    stop: cleanupChrome,
+  };
+}
+
+export function createCdpMonitorCollector() {
+  const consoleErrors = [];
+  const pageExceptions = [];
+  const failedResponses = [];
+  const auditIssues = [];
+
+  const attachCdpMonitors = async (session) => {
+    await session.send('Page.enable');
+    await session.send('Runtime.enable');
+    await session.send('Network.enable');
+    await session.send('Performance.enable');
+    await session.send('Audits.enable');
+    try {
+      await session.send('HeapProfiler.enable');
+    } catch {
+      // Optional in restricted CDP builds
+    }
+
+    session.on('Audits.issueAdded', (params) => {
+      const issue = params.issue;
+      if (issue) {
+        auditIssues.push(`${issue.code ?? 'UnknownIssue'}: ${JSON.stringify(issue.details ?? {})}`);
+      }
+    });
+
+    session.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') {
+        const text = (params.args ?? [])
+          .map((a) => a.value ?? a.description ?? '')
+          .join(' ');
+        consoleErrors.push(text);
+      }
+    });
+    session.on('Runtime.exceptionThrown', (params) => {
+      const desc =
+        params.exceptionDetails?.exception?.description ??
+        params.exceptionDetails?.text ??
+        'Uncaught exception';
+      pageExceptions.push(desc);
+    });
+    const requestUrls = new Map();
+    session.on('Network.requestWillBeSent', (params) => {
+      if (typeof params.requestId === 'string') {
+        requestUrls.set(params.requestId, params.request?.url ?? '');
+      }
+    });
+    session.on('Network.responseReceived', (params) => {
+      const status = params.response?.status ?? 0;
+      if (status >= 400) {
+        failedResponses.push(`${status} ${params.response?.url ?? ''}`);
+      }
+    });
+    session.on('Network.loadingFailed', (params) => {
+      if (params.canceled === true) {
+        return;
+      }
+      const reqUrl = requestUrls.get(params.requestId) ?? params.requestId ?? 'unknown';
+      failedResponses.push(`${params.errorText ?? 'loadingFailed'} ${reqUrl}`);
+    });
+  };
+
+  return {
+    consoleErrors,
+    pageExceptions,
+    failedResponses,
+    auditIssues,
+    attachCdpMonitors,
+  };
+}
+
+export async function openExtraTab(
+  debugPort,
+  attachCdpMonitors,
+  { width = 1280, height = 720 } = {},
+) {
+  const verRes = await waitForHttp(`http://127.0.0.1:${debugPort}/json/version`, 10000);
+  const ver = await verRes.json();
+  const browserCdp = new CdpSession(ver.webSocketDebuggerUrl);
+  await browserCdp.connect();
+  let targetId = '';
+  try {
+    const created = await browserCdp.send('Target.createTarget', {
+      url: 'about:blank',
+      newWindow: true,
+      width,
+      height,
+    });
+    targetId = created.targetId;
+  } finally {
+    browserCdp.close();
+  }
+
+  const targetWsUrl = await pollUntil(
+    async () => {
+      const listRes = await waitForHttp(`http://127.0.0.1:${debugPort}/json/list`, 5000);
+      const list = await listRes.json();
+      const found = list.find((t) => t.id === targetId && t.webSocketDebuggerUrl);
+      return found ? found.webSocketDebuggerUrl : null;
+    },
+    {
+      timeoutMs: 10000,
+      intervalMs: 60,
+      description: `CDP WebSocket URL for targetId=${targetId}`,
+    },
+  );
+
+  const tabCdp = new CdpSession(targetWsUrl);
+  await tabCdp.connect();
+  await attachCdpMonitors(tabCdp);
+
+  let closed = false;
+  return {
+    cdp: tabCdp,
+    targetId,
+    async close() {
+      if (closed) return;
+      closed = true;
+      tabCdp.close();
+      const bCdp = new CdpSession(ver.webSocketDebuggerUrl);
+      await bCdp.connect();
+      try {
+        await bCdp.send('Target.closeTarget', { targetId });
+      } catch {
+        // target may already have closed
+      } finally {
+        bCdp.close();
+      }
+    },
+  };
+}

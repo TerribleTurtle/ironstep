@@ -205,7 +205,7 @@ export default tseslint.config(
   ...tseslint.configs.recommended,
   {
     name: 'boundary/workspace-scripts',
-    files: ['apps/*/scripts/**/*.mjs'],
+    files: ['scripts/**/*.mjs', 'apps/*/scripts/**/*.mjs'],
     languageOptions: {
       globals: {
         ...globals.node,

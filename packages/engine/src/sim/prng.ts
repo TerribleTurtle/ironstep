@@ -1,4 +1,4 @@
-import { FNV1A_OFFSET_BASIS, fnv1aU32 } from './hash.ts';
+import { FNV1A_OFFSET_BASIS, fnv1aU16, fnv1aU32, fnv1aU8 } from './hash.ts';
 
 function rotl32(x: number, k: number): number {
   return ((x << k) | (x >>> (32 - k))) >>> 0;
@@ -9,6 +9,34 @@ function splitMix32Step(state: number): number {
   t = Math.imul(t ^ (t >>> 16), 0x85ebca6b) >>> 0;
   t = Math.imul(t ^ (t >>> 13), 0xc2b2ae35) >>> 0;
   return (t ^ (t >>> 16)) >>> 0;
+}
+
+/**
+ * Derive an isolated, deterministic unsigned 32-bit substream seed from a master seed,
+ * domain tag (numeric constant or string label), and up to two integer indices.
+ * Keeps subsystem RNG streams (e.g. loot, drafts, waves) independent of combat consumption.
+ */
+export function deriveSeed(
+  masterSeed: number,
+  domainTag: number | string,
+  indexA = 0,
+  indexB = 0,
+): number {
+  let h: number = FNV1A_OFFSET_BASIS;
+  h = fnv1aU32(h, masterSeed >>> 0);
+  if (typeof domainTag === 'string') {
+    h = fnv1aU8(h, 1);
+    h = fnv1aU32(h, domainTag.length >>> 0);
+    for (let i = 0; i < domainTag.length; i++) {
+      h = fnv1aU16(h, domainTag.charCodeAt(i));
+    }
+  } else {
+    h = fnv1aU8(h, 0);
+    h = fnv1aU32(h, domainTag >>> 0);
+  }
+  h = fnv1aU32(h, indexA >>> 0);
+  h = fnv1aU32(h, indexB >>> 0);
+  return splitMix32Step((h + 0x9e3779b9) >>> 0);
 }
 
 /**

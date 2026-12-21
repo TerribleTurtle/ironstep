@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Prng } from './prng.ts';
+import { Prng, deriveSeed } from './prng.ts';
 
 describe('prng.ts deterministic xoshiro128**', () => {
   it('produces identical sequences for identical seeds including seed 0', () => {
@@ -86,5 +86,45 @@ describe('prng.ts deterministic xoshiro128**', () => {
 
     expect(rng.chance(0, 100)).toBe(false);
     expect(rng.chance(100, 100)).toBe(true);
+  });
+
+  it('derives deterministic, order-sensitive, domain-isolated uint32 substream seeds via deriveSeed', () => {
+    const s1 = deriveSeed(1337, 'draft', 2, 1);
+    const s2 = deriveSeed(1337, 'draft', 2, 1);
+    expect(s1).toBe(s2);
+    expect(Number.isInteger(s1) && s1 >= 0 && s1 <= 0xffffffff).toBe(true);
+
+    // Default optional indices equal explicit 0
+    expect(deriveSeed(1337, 0x44524146)).toBe(deriveSeed(1337, 0x44524146, 0, 0));
+    expect(deriveSeed(1337, 0x44524146, 5)).toBe(deriveSeed(1337, 0x44524146, 5, 0));
+
+    // Order-sensitive indices and domain tags
+    expect(deriveSeed(1337, 'draft', 1, 2)).not.toBe(deriveSeed(1337, 'draft', 2, 1));
+    expect(deriveSeed(1337, 'draft', 1, 1)).not.toBe(deriveSeed(1337, 'loot', 1, 1));
+    expect(deriveSeed(1337, 0, 0, 0)).not.toBe(deriveSeed(1337, '', 0, 0));
+    expect(deriveSeed(1337, 1, 0, 0)).not.toBe(deriveSeed(1338, 1, 0, 0));
+
+    // Zero collisions across 512 adjacent (domain, indexA, indexB) tuples
+    const seen = new Set<number>();
+    for (let domain = 0; domain < 4; domain++) {
+      for (let level = 0; level < 16; level++) {
+        for (let slot = 0; slot < 8; slot++) {
+          const derived = deriveSeed(42, domain, level, slot);
+          expect(derived).toBeGreaterThanOrEqual(0);
+          expect(derived).toBeLessThanOrEqual(0xffffffff);
+          seen.add(derived);
+        }
+      }
+    }
+    expect(seen.size).toBe(4 * 16 * 8);
+
+    // Substream isolation: advancing combat RNG does not alter derived draft stream
+    const draftA = new Prng(deriveSeed(9001, 'draft', 3, 1));
+    const combat = new Prng(deriveSeed(9001, 'combat', 3, 1));
+    for (let i = 0; i < 100; i++) combat.nextU32();
+    const draftB = new Prng(deriveSeed(9001, 'draft', 3, 1));
+    for (let i = 0; i < 16; i++) {
+      expect(draftA.nextU32()).toBe(draftB.nextU32());
+    }
   });
 });
