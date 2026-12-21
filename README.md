@@ -52,6 +52,12 @@ npm run test:browser                   # real-Chrome CDP WebGPU pixel-truth chec
 2. **Scoped Source Condition for Instant DX, Compiled `dist/` for Production:** Workspace apps resolve `"@terribleturtles/source"` during `tsc` typechecking, `vite` dev HMR (`client` + `worker`), and Vitest SSR (`ssr.noExternal`), while `"prepare": "npm run build"` initializes `packages/engine/dist/` on `npm install` and `npm run verify`, `vite build`, `cf build`, `build:sim`, and `npm publish` compile and consume `./dist/**/*.js` + `./dist/**/*.d.ts` so production Workers and external npm consumers execute identical artifacts.
 3. **Fail-Closed Lint & AST Guards:** `eslint.config.js` and `packages/engine/src/boundary.test.ts` enforce module boundaries, determinism purity (forbidding floating-point `Math.*`, `Date`, `performance.now`, `JSON`, and browser globals in pure sim/spatial code), zero relative engine imports from `apps/*`, zero `setAlarm()` calls in Durable Objects, and non-empty file matches across every ESLint boundary rule and Vitest project glob.
 
+## Showcase Games & Roadmap
+
+- **[Pylon Fall](apps/pylonfall/README.md)** (`apps/pylonfall` · live at **https://pylonfall.terribleturtles.dev**): `20 Hz` `1–8` player co-op swarm-defense game with sculpted `80×80`–`192×192` canyon flow fields, BFS Relay Pylon power networks, shared paused blueprints, compact `SWMR` binary replays, and immutable R2 headless sim archives.
+- **Null Swarm** (`apps/nullswarm` · *in development*): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta lockstep streams, non-blocking co-op roguelike upgrade drafting, `Int32`-clamped endless scaling, and cheat-proof **Smart System Rollback** (restoring pre-breach arena state while keeping earned XP and cyber-mods).
+- **Post-Showcase Engine Tracks:** Opt-in speculative rollback & local forced-rollback sync-test driver, optional WebRTC P2P DataChannel transport, self-hosted Node/Bun (`/node`) WebSocket + SQLite room adapter, public starter kit + determinism ESLint preset, and companion `no_std`/`wasm32` Rust simulation core.
+
 ## Documentation
 
 - **Engine Package Reference:** [`packages/engine/README.md`](packages/engine/README.md)

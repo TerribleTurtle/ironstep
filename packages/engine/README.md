@@ -15,6 +15,12 @@ Genre-agnostic, renderer-agnostic deterministic lockstep simulation and multipla
 | `@terribleturtles/ironstep/net` | Browser Client | `LockstepClient`, `browserSocket`, `TabTokenLease` (`BroadcastChannel`), and drift-corrected `TickJitterBuffer` (depends only on `/sim` and `/protocol`) |
 | `@terribleturtles/ironstep/cloudflare` | Cloudflare Workers | Hibernating SQLite `LockstepRoomDO` behind `GameLockstepAdapter`, daily free-tier `QuotaDO`, `roomSchema`, and `roomHelpers` (`cloudflare:workers` + `/sim` + `/protocol`; `0` ambient `Env`, `0` `setAlarm()`) |
 
+## Core Capabilities
+
+- **Pure Fixed-Point Simulation (`/sim`, `/spatial`):** Integer `Q10` (`1,024` sub-units/tile) math and trig LUTs, seeded `xoshiro128**` `Prng`, 5-slot `24`-byte `StateDigest` FNV-1a subsystem hashing, floor-pinned `Timeline` rewind/branching, pure headless `ReplayCodec` (`u16` length-prefixed config default + fixed-length legacy compatibility), and optional octile `FlowField` + 0-GC `SpatialGrid`.
+- **Configurable `20–60 Hz` Cadence & Zero-Copy Worker Bridge (`/runtime`, `/net`):** Drift-corrected unrounded `(anchorMs + (stepCount * 1000) / tickHz)` stepping across `WorkerRuntime`, `WorkerHost` interpolation alpha, and `TickJitterBuffer`, backed by a 3-buffer Transferable `ArrayBuffer` pool sized via `SimModule.getRenderBufferByteLength()` (`0` bytes enables allocation-free no-transfer mode).
+- **Hibernating Cloudflare Durable Object Relay (`/protocol`, `/cloudflare`):** Headless Catchup v3 & binary WebSocket codecs (`createLockstepProtocolCodec`) paired with SQLite-backed `LockstepRoomDO` (`GameLockstepAdapter`, Web Crypto SHA-256 session tokens, peer snapshot corroboration, majority-vote rewinds, disconnect Safe-Spots, `0` `setAlarm()` calls) and per-Worker `QuotaDO` daily Free-tier circuit breakers.
+
 ## Build & Packaging
 
 - **Dual TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`, while `tsconfig.cloudflare.json` (`ES2022` + `@cloudflare/workers-types`) compiles `/cloudflare`—both emitting `.js` and `.d.ts` via `rewriteRelativeImportExtensions` with zero sourcemaps.
