@@ -267,6 +267,8 @@ export async function runMobileLandscapeScenario(cdp, url) {
     await waitFrames(cdp, 3);
 
     // 4. 2-finger pinch-zoom in 'place' mode -> 0 accidental placements (even when finger-1 lands first!)
+    const passiveIncomeBetween = (beforeHud, afterHud) =>
+      (Math.floor(afterHud.tick / 20) - Math.floor(beforeHud.tick / 20)) * 6;
     const beforePinchHud = await readHud(cdp);
     const f1StartX = postRotateFrame.coreX - 42;
     const f2StartX = postRotateFrame.coreX + 42;
@@ -307,11 +309,13 @@ export async function runMobileLandscapeScenario(cdp, url) {
       36,
       isCoreCyan,
     );
+    const expectedPinchCredits =
+      beforePinchHud.credits + passiveIncomeBetween(beforePinchHud, afterPinchHud);
     check(
       afterPinchHud.walls === beforePinchHud.walls &&
-        afterPinchHud.credits === beforePinchHud.credits &&
+        afterPinchHud.credits === expectedPinchCredits &&
         !afterPinchHud.creditsFull.includes('plan'),
-      `Expected 2-finger pinch in place mode to commit 0 accidental builds, got walls ${beforePinchHud.walls}->${afterPinchHud.walls}, credits ${beforePinchHud.credits}->${afterPinchHud.credits} ("${afterPinchHud.creditsFull}")`,
+      `Expected 2-finger pinch in place mode to commit 0 accidental builds (expected credits=${expectedPinchCredits} across ticks ${beforePinchHud.tick}->${afterPinchHud.tick}), got walls ${beforePinchHud.walls}->${afterPinchHud.walls}, credits ${beforePinchHud.credits}->${afterPinchHud.credits} ("${afterPinchHud.creditsFull}")`,
     );
     check(
       postPinchCore.matches > prePinchCore.matches * 1.35,
@@ -348,10 +352,12 @@ export async function runMobileLandscapeScenario(cdp, url) {
       await waitFrames(cdp, 3);
       await stepTicks(cdp, 2);
       const afterTapHud = await readHud(cdp);
+      const expectedTapCredits =
+        afterPinchHud.credits - 8 + passiveIncomeBetween(afterPinchHud, afterTapHud);
       check(
         afterTapHud.walls === afterPinchHud.walls + 1 &&
-          afterTapHud.credits === afterPinchHud.credits - 8,
-        `Expected <10px touch tap in place mode to place 1 Wall (-8 cr), got walls ${afterPinchHud.walls}->${afterTapHud.walls}, credits ${afterPinchHud.credits}->${afterTapHud.credits}`,
+          afterTapHud.credits === expectedTapCredits,
+        `Expected <10px touch tap in place mode to place 1 Wall (-8 cr, expected credits=${expectedTapCredits} across ticks ${afterPinchHud.tick}->${afterTapHud.tick}), got walls ${afterPinchHud.walls}->${afterTapHud.walls}, credits ${afterPinchHud.credits}->${afterTapHud.credits}`,
       );
     }
 
