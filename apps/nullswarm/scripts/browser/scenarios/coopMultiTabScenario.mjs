@@ -343,6 +343,9 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
       ['a', 'KeyA', 'd', 'KeyD', 3200],
       ['w', 'KeyW', 's', 'KeyS', 750],
       ['a', 'KeyA', 'd', 'KeyD', 2800],
+      ['s', 'KeyS', 'w', 'KeyW', 1100],
+      ['d', 'KeyD', 'a', 'KeyA', 3000],
+      ['a', 'KeyA', 'd', 'KeyD', 3000],
     ];
     let coopDraftObserved = false;
     for (const [hk, hCode, gk, gCode, durMs] of legs) {
