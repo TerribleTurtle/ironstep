@@ -30,7 +30,7 @@ import {
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
 } from './config.ts';
-import { spawnEnemyAt } from './combat.ts';
+import { spawnEnemyAt } from './entities.ts';
 import { createNullSwarmSim } from './nullSwarmSim.ts';
 import {
   SNAPSHOT_FORMAT_VERSION,

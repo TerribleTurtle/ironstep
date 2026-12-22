@@ -1,147 +1,51 @@
+import {
+  PINNED_VERIFY_SEED,
+  capturePng,
+  clickButtonByPrefix,
+  clickSelectorTrusted,
+  dispatchTouch,
+  dispatchVisibilityHidden,
+  evalJs,
+  holdKey,
+  mouseMove,
+  parseCliUrl,
+  pressKey,
+  probeAudioMuted,
+  probeAudioSignal,
+  readJsHeapUsedBytes,
+  readMinVisibleFont,
+  reportScenarioFailures,
+  setViewport,
+  waitForOverlaySettled,
+  waitFrames,
+  withBlockedClipboard,
+  withPinnedSeed,
+} from '../../../../scripts/browser/pageHelpers.mjs';
 import { pollUntil } from './cdpHarness.mjs';
-import { decodePng } from './pixels.mjs';
 
-export function assert(condition, message) {
-  if (!condition) {
-    throw new Error(`ASSERTION FAILED: ${message}`);
-  }
-}
-
-export function parseIntLoose(raw) {
-  const cleaned = String(raw ?? '0').replace(/[^0-9-]/g, '');
-  return Number.parseInt(cleaned, 10) || 0;
-}
-
-export async function evalJs(cdp, expression) {
-  const res = await cdp.send('Runtime.evaluate', {
-    expression,
-    awaitPromise: true,
-    returnByValue: true,
-  });
-  if (res.exceptionDetails) {
-    const desc =
-      res.exceptionDetails.exception?.description ??
-      res.exceptionDetails.text ??
-      'Eval error';
-    throw new Error(desc);
-  }
-  return res.result?.value;
-}
-
-export async function waitFrames(cdp, count = 4) {
-  await evalJs(
-    cdp,
-    `(async () => { for (let i = 0; i < ${count}; i++) await new Promise(r => requestAnimationFrame(r)); })()`,
-  );
-}
-
-export async function waitForOverlaySettled(cdp, selector, wantOpen, timeoutMs = 4000) {
-  await pollUntil(
-    async () =>
-      await evalJs(
-        cdp,
-        `(() => {
-          const el = document.querySelector(${JSON.stringify(selector)});
-          if (!(el instanceof HTMLElement)) return ${!wantOpen};
-          const isTopLayer = el instanceof HTMLDialogElement || el.hasAttribute('popover');
-          let isOpen = false;
-          if (el instanceof HTMLDialogElement) {
-            isOpen = el.open;
-          } else if (el.hasAttribute('popover')) {
-            try {
-              isOpen = el.matches(':popover-open');
-            } catch {
-              isOpen = el.classList.contains(':popover-open');
-            }
-          } else if (el.hasAttribute('data-open')) {
-            isOpen = el.getAttribute('data-open') === 'true';
-          } else {
-            isOpen = !el.hidden && getComputedStyle(el).display !== 'none';
-          }
-          if (isOpen !== ${Boolean(wantOpen)}) return false;
-          const anims = typeof el.getAnimations === 'function'
-            ? el.getAnimations({ subtree: true })
-            : [];
-          if (anims.some((a) => a.playState === 'running')) return false;
-          const style = getComputedStyle(el);
-          if (${Boolean(wantOpen)}) {
-            return (
-              style.display !== 'none' &&
-              style.visibility !== 'hidden' &&
-              Number.parseFloat(style.opacity || '1') >= 0.98
-            );
-          }
-          if (isTopLayer) {
-            return style.display === 'none';
-          }
-          return (
-            style.display === 'none' ||
-            style.visibility === 'hidden' ||
-            Number.parseFloat(style.opacity || '0') <= 0.02
-          );
-        })()`,
-      ),
-    {
-      timeoutMs,
-      intervalMs: 25,
-      description: `overlay ${selector} wantOpen=${wantOpen}`,
-    },
-  );
-  await waitFrames(cdp, 2);
-}
-
-export async function capturePng(cdp) {
-  const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
-  return decodePng(Buffer.from(data, 'base64'));
-}
-
-export async function readJsHeapUsedBytes(cdp) {
-  try {
-    await cdp.send('HeapProfiler.collectGarbage');
-  } catch {
-    // HeapProfiler may be unavailable; continue with Performance.getMetrics
-  }
-  const { metrics } = await cdp.send('Performance.getMetrics');
-  const entry = (metrics ?? []).find((m) => m.name === 'JSHeapUsedSize');
-  return typeof entry?.value === 'number' ? entry.value : 0;
-}
-
-export async function readMinVisibleFont(cdp) {
-  return await evalJs(
-    cdp,
-    `(() => {
-      let minVisibleFontPx = Infinity;
-      let minVisibleFontSample = '';
-      for (const el of document.querySelectorAll('body *')) {
-        if (!(el instanceof HTMLElement)) continue;
-        const style = getComputedStyle(el);
-        if (
-          style.display === 'none' ||
-          style.visibility === 'hidden' ||
-          style.opacity === '0'
-        ) {
-          continue;
-        }
-        const r = el.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) continue;
-        let hasDirectText = false;
-        for (const node of el.childNodes) {
-          if (node.nodeType === Node.TEXT_NODE && (node.textContent ?? '').trim().length > 0) {
-            hasDirectText = true;
-            break;
-          }
-        }
-        if (!hasDirectText) continue;
-        const fs = Number.parseFloat(style.fontSize);
-        if (Number.isFinite(fs) && fs < minVisibleFontPx) {
-          minVisibleFontPx = fs;
-          minVisibleFontSample = el.tagName + '.' + el.className + ':' + fs + 'px';
-        }
-      }
-      return { minVisibleFontPx, minVisibleFontSample };
-    })()`,
-  );
-}
+export {
+  PINNED_VERIFY_SEED,
+  capturePng,
+  clickButtonByPrefix,
+  clickSelectorTrusted,
+  dispatchTouch,
+  dispatchVisibilityHidden,
+  evalJs,
+  holdKey,
+  mouseMove,
+  parseCliUrl,
+  pressKey,
+  probeAudioMuted,
+  probeAudioSignal,
+  readJsHeapUsedBytes,
+  readMinVisibleFont,
+  reportScenarioFailures,
+  setViewport,
+  waitForOverlaySettled,
+  waitFrames,
+  withBlockedClipboard,
+  withPinnedSeed,
+};
 
 export async function readHud(cdp) {
   return await evalJs(
@@ -322,131 +226,13 @@ export async function waitForReady(cdp) {
   return ready;
 }
 
-export async function mouseMove(cdp, x, y, buttons = 0) {
-  await cdp.send('Input.dispatchMouseEvent', {
-    type: 'mouseMoved',
-    x,
-    y,
-    button: buttons === 1 ? 'left' : 'none',
-    buttons,
-  });
-}
-
-export async function mouseClick(cdp, x, y, button = 'left') {
-  const buttons = button === 'right' ? 2 : 1;
-  await mouseMove(cdp, x, y);
-  await cdp.send('Input.dispatchMouseEvent', {
-    type: 'mousePressed',
-    x,
-    y,
-    button,
-    buttons,
-    clickCount: 1,
-  });
-  await cdp.send('Input.dispatchMouseEvent', {
-    type: 'mouseReleased',
-    x,
-    y,
-    button,
-    buttons: 0,
-    clickCount: 1,
-  });
-}
-
-export async function clickSelectorTrusted(cdp, selector) {
-  const rect = await evalJs(
+export async function deployFromStagePicker(cdp, stageId = 1) {
+  await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', true);
+  await clickSelectorTrusted(
     cdp,
-    `(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return null;
-      if (typeof el.scrollIntoView === 'function') {
-        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
-      const r = el.getBoundingClientRect();
-      return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
-    })()`,
+    `dialog.ns-stage-picker-dialog button[data-stage-id="${stageId}"]`,
   );
-  if (!rect) {
-    throw new Error(`Element "${selector}" not found for trusted click`);
-  }
-  await mouseClick(cdp, rect.x, rect.y, 'left');
-}
-
-export async function clickButtonByPrefix(cdp, prefix, scopeSelector = '') {
-  const clicked = await evalJs(
-    cdp,
-    `(() => {
-      const root = ${JSON.stringify(scopeSelector)}
-        ? document.querySelector(${JSON.stringify(scopeSelector)})
-        : document;
-      if (!root) return false;
-      const btn = Array.from(root.querySelectorAll('button')).find((b) =>
-        (b.textContent ?? '').trim().startsWith(${JSON.stringify(prefix)}),
-      );
-      if (!btn) return false;
-      btn.click();
-      return true;
-    })()`,
-  );
-  if (!clicked) {
-    throw new Error(
-      `Button starting with "${prefix}" not found${scopeSelector ? ` in "${scopeSelector}"` : ''}`,
-    );
-  }
-}
-
-export async function pressKey(cdp, key, code, windowsVirtualKeyCode) {
-  await cdp.send('Input.dispatchKeyEvent', {
-    type: 'keyDown',
-    key,
-    code,
-    windowsVirtualKeyCode,
-  });
-  await cdp.send('Input.dispatchKeyEvent', {
-    type: 'keyUp',
-    key,
-    code,
-    windowsVirtualKeyCode,
-  });
-}
-
-export async function holdKey(cdp, key, code, durationMs) {
-  await cdp.send('Input.dispatchKeyEvent', {
-    type: 'keyDown',
-    key,
-    code,
-  });
-  try {
-    await evalJs(
-      cdp,
-      `(async () => {
-        const deadline = performance.now() + ${Number(durationMs)};
-        let frames = 0;
-        while (frames < 2 || performance.now() < deadline) {
-          await new Promise((resolve) => requestAnimationFrame(resolve));
-          frames++;
-        }
-      })()`,
-    );
-  } finally {
-    await cdp.send('Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      key,
-      code,
-    });
-  }
-}
-
-export async function dispatchTouch(cdp, type, points) {
-  await cdp.send('Input.dispatchTouchEvent', {
-    type,
-    touchPoints: points.map((p) => ({
-      x: Math.round(p.x),
-      y: Math.round(p.y),
-      id: p.id,
-      radiusX: 10,
-      radiusY: 10,
-      force: 1,
-    })),
-  });
+  await waitFrames(cdp, 2);
+  await clickSelectorTrusted(cdp, 'dialog.ns-stage-picker-dialog button.ns-btn-deploy');
+  await waitForOverlaySettled(cdp, 'dialog.ns-stage-picker-dialog', false);
 }

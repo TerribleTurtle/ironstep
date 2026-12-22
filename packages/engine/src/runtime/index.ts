@@ -163,3 +163,30 @@ export type {
   PresentationRafHost,
   PresentationStepInfo,
 } from './presentationDriver.ts';
+
+export {
+  DEFAULT_PROCEDURAL_AUDIO_CONFIG,
+  ProceduralSoundEngine,
+  createBrowserAudioBackend,
+} from './proceduralAudio.ts';
+export type {
+  AudioBackendPort,
+  AudioBackendState,
+  AudioCompressorConfig,
+  AudioNoiseBufferPort,
+  AudioNoiseLayerParams,
+  AudioOscillatorLayerParams,
+  ProceduralAudioConfig,
+  ProceduralSoundEngineOptions,
+  ProceduralSoundEngineRuntimeOptions,
+  SfxBodyLayer,
+  SfxChordStep,
+  SfxFilterType,
+  SfxNoiseKind,
+  SfxOscType,
+  SfxPriority,
+  SfxRecipe,
+  SfxTailLayer,
+  SfxTransientLayer,
+  StorageLike,
+} from './proceduralAudio.ts';

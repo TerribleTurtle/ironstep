@@ -49,16 +49,16 @@ public/
 └── _headers             # Static edge security & no-index headers (X-Robots-Tag, nosniff, DENY, PixiJS-safe CSP)
 scripts/
 ├── verify-browser.mjs   # Real-Chrome WebGPU CDP gate (DPR 1.0/2.0, audio peak probe, .nswm roundtrip, 2P co-op stage sync & ~150 ms jitter, landscape + portrait touch)
-└── browser/             # Thin wrappers delegating to root scripts/browser/{cdpHarness,pngPixels}.mjs
+└── browser/             # Thin wrappers & scenarios delegating to root scripts/browser/{cdpHarness,pngPixels,pageHelpers}.mjs
 server/
 ├── index.ts             # Edge HTTP & WebSocket router (/api/health, /api/rooms/* via /cloudflare roomEdgeRouter, /api/* 404 seal)
 ├── quotaDO.ts           # Null Swarm QuotaDO<Env> binding over @terribleturtles/ironstep/cloudflare
 └── roomDO.ts            # Null Swarm RoomDO + createNullSwarmLockstepAdapter() (30 Hz, salted 'nullswarm-ip:', 0 setAlarm())
 src/
 ├── game/
-│   ├── audio/           # Zero-asset 14-voice procedural Web Audio cyber synth (sfxConfig.ts, soundEngine.ts, DynamicsCompressorNode, M mute)
+│   ├── audio/           # Zero-asset 14-voice procedural Web Audio cyber synth (sfxConfig.ts, soundEngine.ts over @terribleturtles/ironstep/runtime)
 │   ├── net/             # Headless NULLSWARM_PROTOCOL_CODEC (nullswarm.v1, NSCB catch-up) & NullSwarmRoomClient facade
-│   ├── sim/             # Pure 30 Hz Q10 NullSwarmSim, 6 weapons (combat.ts), 4 enemies + Kernel Warden boss, Q10 magnet shards,
+│   ├── sim/             # Pure 30 Hz Q10 NullSwarmSim, 6 weapons & 4 enemies + Kernel Warden boss (entities/progression/weapons/enemies.ts), Q10 magnet shards,
 │   │                    # isolated deriveSeed draft (draft.ts), 1 B codec, .nswm ReplayCodec, Snapshot v2 (NSS2) & < 96 KB SystemRestoreRing
 │   ├── render/          # PixiJS v8 WebGPU/WebGL2 renderer (12-slot neon atlas, minimal dynamicProperties ParticleContainer pools,
 │   │                    # priority-budgeted FX ring, trauma^2 shake, danger vignette & System Rollback scanline wave)

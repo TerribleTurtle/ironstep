@@ -13,6 +13,8 @@ import {
   mouseWheelZoom,
   parseFormattedInt,
   pressKey,
+  probeAudioMuted,
+  probeAudioSignal,
   readHud,
   readHudSafeFrame,
   readJsHeapUsedBytes,
@@ -22,11 +24,13 @@ import {
   setDevDrawer,
   setMenuPopover,
   setTimelinePanel,
+  setViewport,
   stepTicks,
   waitForDevTick,
   waitForOverlaySettled,
   waitForSimReady,
   waitFrames,
+  withBlockedClipboard,
 } from '../pageHelpers.mjs';
 import {
   countPixelsInBoxCss,
@@ -55,12 +59,7 @@ export async function runDesktopScenario(
     if (!cond) failures.push(msg);
   };
 
-  await cdp.send('Emulation.setDeviceMetricsOverride', {
-    width,
-    height,
-    deviceScaleFactor: dpr,
-    mobile: false,
-  });
+  await setViewport(cdp, { width, height, dpr, mobile: false });
 
   await cdp.send('Page.navigate', { url });
   const readyHud = await waitForSimReady(cdp, 0);
@@ -318,40 +317,13 @@ export async function runDesktopScenario(
     await setMenuPopover(cdp, false);
 
     // Probe digital audio signal after real user gesture (multi-window retry avoids single-window CI audio scheduling races)
-    const audioProbe = await evalJs(
-      cdp,
-      `(async () => {
-        const probe = window.__pfAudioProbe;
-        if (!probe) return { available: false };
-        const stateDeadline = performance.now() + 1000;
-        while (probe.getState() !== 'running' && performance.now() < stateDeadline) {
-          await new Promise(r => setTimeout(r, 15));
-        }
-        let triggered1 = false;
-        let peakUnmuted = 0;
-        for (let attempt = 0; attempt < 3 && peakUnmuted <= 0.001; attempt++) {
-          triggered1 = probe.triggerProbeCue() || triggered1;
-          const winDeadline = performance.now() + 180;
-          while (performance.now() < winDeadline) {
-            peakUnmuted = Math.max(peakUnmuted, probe.samplePeak());
-            if (peakUnmuted > 0.001) break;
-            await new Promise(r => setTimeout(r, 8));
-          }
-        }
-        return {
-          available: true,
-          state: probe.getState(),
-          triggered1,
-          peakUnmuted,
-        };
-      })()`,
-    );
+    const audioProbe = await probeAudioSignal(cdp, '__pfAudioProbe');
     check(
       audioProbe.available && audioProbe.state === 'running',
       `Expected Web Audio AudioContext running after user gesture [dpr=${dpr}], got ${JSON.stringify(audioProbe)}`,
     );
     check(
-      audioProbe.triggered1 && audioProbe.peakUnmuted > 0.001,
+      audioProbe.triggered && audioProbe.peak > 0.001,
       `Expected unmuted Web Audio digital signal peak > 0.001 [dpr=${dpr}], got ${JSON.stringify(audioProbe)}`,
     );
 
@@ -359,32 +331,7 @@ export async function runDesktopScenario(
     await pressKey(cdp, 'm', 'KeyM', 77);
     await waitFrames(cdp, 2);
     const mutedHud = await readHud(cdp);
-    const mutedCheck = await evalJs(
-      cdp,
-      `(async () => {
-        const probe = window.__pfAudioProbe;
-        const decayDeadline = performance.now() + 900;
-        let quietStreak = 0;
-        while (probe && quietStreak < 6 && performance.now() < decayDeadline) {
-          if (probe.samplePeak() <= 0.0005) {
-            quietStreak++;
-          } else {
-            quietStreak = 0;
-          }
-          if (quietStreak < 6) {
-            await new Promise(r => setTimeout(r, 15));
-          }
-        }
-        const blocked = probe ? probe.triggerProbeCue() : false;
-        let peakMuted = probe ? probe.samplePeak() : -1;
-        for (let i = 0; i < 5 && probe; i++) {
-          await new Promise(r => setTimeout(r, 10));
-          peakMuted = Math.max(peakMuted, probe.samplePeak());
-        }
-        const stored = window.localStorage.getItem('pylonfall.audio.muted');
-        return { blocked, peakMuted, stored };
-      })()`,
-    );
+    const mutedCheck = await probeAudioMuted(cdp, '__pfAudioProbe', 'pylonfall.audio.muted');
     check(
       mutedHud.mutePressed && mutedCheck.stored === '1',
       `Expected M hotkey to set Mute aria-pressed="true" and persist localStorage="1", got pressed=${mutedHud.mutePressed} stored="${mutedCheck.stored}"`,
@@ -397,28 +344,13 @@ export async function runDesktopScenario(
     // Unmute via Mute button -> aria-pressed="false" and signal restores > 0.001
     await clickButtonByPrefix(cdp, 'Mute');
     await waitFrames(cdp, 2);
-    const unmutedCheck = await evalJs(
-      cdp,
-      `(async () => {
-        await new Promise(r => setTimeout(r, 35));
-        const probe = window.__pfAudioProbe;
-        let triggered2 = false;
-        let peakRestored = 0;
-        for (let attempt = 0; attempt < 3 && peakRestored <= 0.001 && probe; attempt++) {
-          triggered2 = probe.triggerProbeCue() || triggered2;
-          const winDeadline = performance.now() + 180;
-          while (performance.now() < winDeadline) {
-            peakRestored = Math.max(peakRestored, probe.samplePeak());
-            if (peakRestored > 0.001) break;
-            await new Promise(r => setTimeout(r, 8));
-          }
-        }
-        return { triggered2, peakRestored };
-      })()`,
-    );
+    const unmutedCheck = await probeAudioSignal(cdp, '__pfAudioProbe', {
+      waitForRunning: false,
+      preDelayMs: 35,
+    });
     const unmutedHud = await readHud(cdp);
     check(
-      !unmutedHud.mutePressed && unmutedCheck.triggered2 && unmutedCheck.peakRestored > 0.001,
+      !unmutedHud.mutePressed && unmutedCheck.triggered && unmutedCheck.peak > 0.001,
       `Expected unmuting via Mute button to restore audio peak > 0.001 [dpr=${dpr}], got pressed=${unmutedHud.mutePressed} check=${JSON.stringify(unmutedCheck)}`,
     );
 
@@ -1308,19 +1240,7 @@ export async function runDesktopScenario(
       );
 
       // Verify manual fallback textarea appears when clipboard + execCommand are blocked
-      await evalJs(
-        cdp,
-        `(() => {
-          window.__pfOrigClipboard = navigator.clipboard;
-          window.__pfOrigExecCommand = document.execCommand;
-          Object.defineProperty(navigator, 'clipboard', {
-            configurable: true,
-            value: { writeText: () => Promise.reject(new Error('blocked')) },
-          });
-          document.execCommand = () => false;
-        })()`,
-      );
-      try {
+      await withBlockedClipboard(cdp, async () => {
         await clickButtonByPrefix(cdp, 'Copy Run Summary', 'dialog.pf-match-dialog');
         await waitFrames(cdp, 3);
         const fallbackHud = await readHud(cdp);
@@ -1330,24 +1250,7 @@ export async function runDesktopScenario(
             fallbackHud.dialogCopyStatusText.includes('Clipboard blocked'),
           `Expected blocked clipboard to reveal selectable Run Summary fallback textarea, got visible=${fallbackHud.dialogCopyFallbackVisible} status="${fallbackHud.dialogCopyStatusText}"`,
         );
-      } finally {
-        await evalJs(
-          cdp,
-          `(() => {
-            if ('__pfOrigClipboard' in window) {
-              Object.defineProperty(navigator, 'clipboard', {
-                configurable: true,
-                value: window.__pfOrigClipboard,
-              });
-              delete window.__pfOrigClipboard;
-            }
-            if ('__pfOrigExecCommand' in window) {
-              document.execCommand = window.__pfOrigExecCommand;
-              delete window.__pfOrigExecCommand;
-            }
-          })()`,
-        );
-      }
+      });
 
       // Click Retry Same Seed inside <dialog> -> closes modal, restarts Wave 1 LIVE with the exact same seed
       await clickButtonByPrefix(cdp, 'Retry Same Seed', 'dialog.pf-match-dialog');
@@ -1456,12 +1359,7 @@ export async function runDesktopScenario(
   if (testResize) {
     const newW = 1280;
     const newH = 720;
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: newW,
-      height: newH,
-      deviceScaleFactor: dpr,
-      mobile: false,
-    });
+    await setViewport(cdp, { width: newW, height: newH, dpr, mobile: false });
     await evalJs(cdp, `window.dispatchEvent(new Event('resize'));`);
     await waitFrames(cdp, 8);
 

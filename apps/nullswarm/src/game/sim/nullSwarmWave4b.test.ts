@@ -10,15 +10,15 @@ import {
   unpackHandleGen,
   unpackHandleSlot,
 } from '@terribleturtles/ironstep/sim';
+import { findActiveBossIndex } from './enemies.ts';
 import {
-  applyDraftChoice,
-  findActiveBossIndex,
   getEnemyHandle,
   resolveEnemyHandle,
   spawnEnemyAt,
   spawnPickup,
   swapRemoveEnemy,
-} from './combat.ts';
+} from './entities.ts';
+import { applyDraftChoice } from './progression.ts';
 import {
   ACTION_DASH,
   ACTION_DRAFT_SHIFT,

@@ -1,3 +1,15 @@
+import type {
+  ProceduralAudioConfig,
+  SfxBodyLayer,
+  SfxChordStep,
+  SfxFilterType,
+  SfxNoiseKind,
+  SfxOscType,
+  SfxPriority,
+  SfxRecipe as EngineSfxRecipe,
+  SfxTailLayer,
+  SfxTransientLayer,
+} from '@terribleturtles/ironstep/runtime';
 import {
   FX_KIND_ARC,
   FX_KIND_BUILDING_DESTROYED,
@@ -12,6 +24,17 @@ import {
   FX_KIND_WAVE_BURST,
 } from '../sim/config.ts';
 import type { FxKindId } from '../sim/config.ts';
+
+export type {
+  SfxBodyLayer,
+  SfxChordStep,
+  SfxFilterType,
+  SfxNoiseKind,
+  SfxOscType,
+  SfxPriority,
+  SfxTailLayer,
+  SfxTransientLayer,
+};
 
 export type SfxCueId =
   | 'place'
@@ -30,57 +53,7 @@ export type SfxCueId =
   | 'victory'
   | 'defeat';
 
-export type SfxPriority = 'critical' | 'combat' | 'ambient';
-export type SfxNoiseKind = 'white' | 'pink' | 'brown';
-export type SfxOscType = 'sine' | 'triangle' | 'sawtooth' | 'square';
-export type SfxFilterType = 'lowpass' | 'highpass' | 'bandpass';
-
-export interface SfxTransientLayer {
-  readonly noise: SfxNoiseKind;
-  readonly filterType: SfxFilterType;
-  readonly filterFreqHz: number;
-  readonly filterQ: number;
-  readonly durationSec: number;
-  readonly gain: number;
-}
-
-export interface SfxBodyLayer {
-  readonly oscType: SfxOscType;
-  readonly startFreqHz: number;
-  readonly endFreqHz: number;
-  readonly durationSec: number;
-  readonly gain: number;
-  readonly attackSec: number;
-  /** Optional chord harmonic multipliers played sequentially/stacked (e.g., victory/defeat stings). */
-  readonly chordSteps?: readonly {
-    readonly offsetSec: number;
-    readonly freqRatio: number;
-    readonly durationSec: number;
-    readonly gainScale: number;
-  }[];
-}
-
-export interface SfxTailLayer {
-  readonly noise: SfxNoiseKind;
-  readonly filterType: SfxFilterType;
-  readonly startFreqHz: number;
-  readonly endFreqHz: number;
-  readonly filterQ: number;
-  readonly durationSec: number;
-  readonly gain: number;
-}
-
-export interface SfxRecipe {
-  readonly id: SfxCueId;
-  readonly priority: SfxPriority;
-  readonly minIntervalMs: number;
-  readonly gain: number;
-  /** Presentation-only pitch/rate jitter ratio (e.g. 0.04 = +/-4%). */
-  readonly detuneJitterRatio: number;
-  readonly transient?: SfxTransientLayer;
-  readonly body?: SfxBodyLayer;
-  readonly tail?: SfxTailLayer;
-}
+export type SfxRecipe = EngineSfxRecipe<SfxCueId>;
 
 export const AUDIO_ENGINE_CONFIG = {
   /** Global concurrent voice cap (within 12-16 budget). */
@@ -109,7 +82,7 @@ export const AUDIO_ENGINE_CONFIG = {
     attack: 0.003,
     release: 0.15,
   },
-} as const;
+} as const satisfies ProceduralAudioConfig;
 
 export const SFX_CONFIG = {
   place: {
