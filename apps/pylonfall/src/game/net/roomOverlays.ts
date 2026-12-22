@@ -240,7 +240,10 @@ export class RoomOverlays {
     if (senderSlot < 1 || senderSlot === selfSlot || commands.length === 0) {
       return;
     }
-    const baseTick = Math.max(appliedTick, hintTick);
+    const baseTick = Math.min(
+      Math.max(appliedTick, hintTick),
+      appliedTick + NET_TUNING.pendingOverlayTtlTicks,
+    );
     const expiresAtTick = baseTick + NET_TUNING.pendingOverlayTtlTicks;
     let next = this.pendingBlueprints;
     let changed = false;

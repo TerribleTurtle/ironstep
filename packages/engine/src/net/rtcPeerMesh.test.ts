@@ -559,6 +559,94 @@ describe('RtcPeerMesh (2-4P glare-free unordered DataChannels, Trickle ICE & per
       mesh.dispose(false);
     }
   });
+
+  it('renegotiates cleanly when lower slot disables/re-enables P2P or supersedes without bye, and emits relay when re-offer drops an open link', async () => {
+    const fabric = new MockRtcFabric();
+    const timers = new FakeTimerHub();
+    const cfg: MeshConfig = { tickHz: 20 };
+    const meshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+    const transportEvents: { viewer: number; peer: number; transport: PeerLinkTransport }[] = [];
+
+    const makeMesh = (slot: 1 | 2): RtcPeerMesh<MeshConfig, MeshCmd> =>
+      new RtcPeerMesh<MeshConfig, MeshCmd>({
+        localSlot: slot,
+        branchId: 0,
+        maxPlayers: 4,
+        createPeerConnection: fabric.createFactoryForSlot(slot),
+        protocol: MESH_PROTOCOL,
+        getConfig: () => cfg,
+        now: timers.now,
+        scheduleInterval: timers.scheduleInterval,
+        scheduleTimeout: timers.scheduleTimeout,
+        sendSignal: (toSlot, signalKind, payload) => {
+          meshes.get(toSlot)?.handleSignal({
+            branchId: 0,
+            fromSlot: slot,
+            signalKind,
+            payload,
+          });
+        },
+        onPeerTransportChange: (peer, transport) => {
+          transportEvents.push({ viewer: slot, peer, transport });
+        },
+      });
+
+    meshes.set(1, makeMesh(1));
+    meshes.set(2, makeMesh(2));
+    meshes.get(1)!.syncPeers(0b11);
+    meshes.get(2)!.syncPeers(0b11);
+    await flushMicrotasks();
+
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+
+    // 1. Lower slot (slot 1) toggles P2P OFF (sends 'bye'), slot 2 receives syncPeers while slot 1 is off,
+    //    then slot 1 toggles P2P back ON with a fresh RtcPeerMesh -> MUST renegotiate to 'p2p' (no deadlock!)
+    meshes.get(1)!.dispose(true);
+    meshes.delete(1);
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('relay');
+    meshes.get(2)!.syncPeers(0b11);
+
+    meshes.set(1, makeMesh(1));
+    meshes.get(1)!.syncPeers(0b11);
+    await flushMicrotasks();
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+
+    // 2. Lower slot reconnects via silent WS supersede (fresh mesh WITHOUT sending 'bye') while slot 2 is still 'open'
+    transportEvents.length = 0;
+    meshes.get(1)!.dispose(false);
+    meshes.set(1, makeMesh(1));
+    meshes.get(1)!.syncPeers(0b11);
+    await flushMicrotasks();
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+    expect(
+      transportEvents.some((e) => e.viewer === 2 && e.peer === 1 && e.transport === 'relay'),
+    ).toBe(true);
+    expect(
+      transportEvents.some((e) => e.viewer === 2 && e.peer === 1 && e.transport === 'p2p'),
+    ).toBe(true);
+
+    // 3. Re-offer from lower slot while link is 'open' that subsequently fails MUST emit 'relay' immediately
+    transportEvents.length = 0;
+    fabric.blockPair(1, 2);
+    meshes.get(2)!.handleSignal({
+      branchId: 0,
+      fromSlot: 1,
+      signalKind: 'offer',
+      payload: new TextEncoder().encode('offer:999999'),
+    });
+    await flushMicrotasks();
+    timers.advanceBy(9000);
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('relay');
+    expect(
+      transportEvents.some((e) => e.viewer === 2 && e.peer === 1 && e.transport === 'relay'),
+    ).toBe(true);
+
+    meshes.get(1)?.dispose(false);
+    meshes.get(2)?.dispose(false);
+  });
 });
 
 // Keep BinaryReader/BinaryWriter referenced strictly via MESH_CMD_CODEC sanity check

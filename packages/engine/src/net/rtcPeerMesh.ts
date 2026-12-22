@@ -701,14 +701,24 @@ export class RtcPeerMesh<
     switch (signal.signalKind) {
       case 'ready': {
         const existing = this.peers.get(fromSlot);
-        if (existing !== undefined && existing.phase === 'fallback') {
-          // Allow a peer that re-announced readiness after a prior fallback/restart to retry cleanly
+        if (
+          existing !== undefined &&
+          (existing.phase === 'fallback' || existing.phase === 'open')
+        ) {
+          // Allow a peer that re-announced readiness after fallback, re-enable, or silent WS supersede to renegotiate cleanly.
+          const wasOpen = existing.phase === 'open';
           this.resetPeerResources(existing, 'waiting_ready');
           existing.sentReady = false;
+          existing.remoteReady = false;
+          if (wasOpen) {
+            this.onPeerTransportChange?.(fromSlot, 'relay');
+            this.syncPingLoop();
+          }
         }
         const entry = this.getOrCreatePeer(fromSlot);
+        const wasRemoteReady = entry.remoteReady;
         entry.remoteReady = true;
-        if (!entry.sentReady) {
+        if (!entry.sentReady || !wasRemoteReady) {
           entry.sentReady = true;
           this.emitSignalSafe(fromSlot, 'ready', EMPTY_BYTES);
         }
@@ -786,6 +796,7 @@ export class RtcPeerMesh<
         const wasOpen = entry.phase === 'open';
         this.resetPeerResources(entry, 'waiting_ready');
         entry.remoteReady = false;
+        entry.sentReady = false;
         if (wasOpen) {
           this.onPeerTransportChange?.(fromSlot, 'relay');
         }
@@ -1149,9 +1160,15 @@ export class RtcPeerMesh<
   }
 
   private async beginOffer(entry: PeerLinkEntry): Promise<void> {
-    const preservedIce = entry.pendingIceCandidates.slice();
+    const wasOpen = entry.phase === 'open';
+    const preservedIce =
+      entry.phase === 'waiting_ready' ? entry.pendingIceCandidates.slice() : [];
     this.resetPeerResources(entry, 'connecting');
     entry.pendingIceCandidates.push(...preservedIce);
+    if (wasOpen) {
+      this.onPeerTransportChange?.(entry.slot, 'relay');
+      this.syncPingLoop();
+    }
     const gen = entry.generation;
 
     const iceServers = await this.resolveIceServersSafe();
@@ -1188,9 +1205,15 @@ export class RtcPeerMesh<
   }
 
   private async handleIncomingOffer(entry: PeerLinkEntry, sdp: string): Promise<void> {
-    const preservedIce = entry.pendingIceCandidates.slice();
+    const wasOpen = entry.phase === 'open';
+    const preservedIce =
+      entry.phase === 'waiting_ready' ? entry.pendingIceCandidates.slice() : [];
     this.resetPeerResources(entry, 'connecting');
     entry.pendingIceCandidates.push(...preservedIce);
+    if (wasOpen) {
+      this.onPeerTransportChange?.(entry.slot, 'relay');
+      this.syncPingLoop();
+    }
     const gen = entry.generation;
 
     const iceServers = await this.resolveIceServersSafe();

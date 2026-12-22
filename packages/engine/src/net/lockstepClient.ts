@@ -100,7 +100,7 @@ export type {
 export const DEFAULT_CLOCK_PING_INTERVAL_MS = 500 as const;
 export const MIN_CLOCK_PING_INTERVAL_MS = 250 as const;
 const CONFIRMED_HASH_RING_SIZE = 64 as const;
-const MAX_TRACKED_GOSSIP_TICKS = 256 as const;
+const MAX_UNVERIFIED_GOSSIP_TICKS = 16 as const;
 const MAX_TRACKED_PEER_HINTS_PER_SLOT = 128 as const;
 const EMPTY_TICK_COMMANDS_BLOB = new Uint8Array([0]);
 
@@ -2473,11 +2473,10 @@ export class LockstepClient<
       if (uTick !== ((this.highestDispatchedTick + 1) >>> 0)) {
         break;
       }
-      if (this.p2pGossipAppliedHashes.size >= MAX_TRACKED_GOSSIP_TICKS) {
-        const oldestKey = this.p2pGossipAppliedHashes.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.p2pGossipAppliedHashes.delete(oldestKey);
-        }
+      // Never evict unverified ticks: cap P2P tick-tail lead so every gossip-applied tick
+      // remains tracked until canonical WS verifies its hash.
+      if (this.p2pGossipAppliedHashes.size >= MAX_UNVERIFIED_GOSSIP_TICKS) {
+        break;
       }
       this.p2pGossipAppliedHashes.set(uTick, entry.commandsBlobHash >>> 0);
       this.highestDispatchedTick = uTick;

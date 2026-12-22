@@ -1359,4 +1359,264 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
     host1.dispose();
     host2.dispose();
   });
+
+  it('caps unverified P2P tick-tail gossip so a forged flood can never evict hashes or silently drop canonical WS ticks', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 64,
+      maxPlayers: 2,
+      turbo: false,
+    };
+    const cfgHex = bytesToHex(encodeArenaConfig(arenaCfg));
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+    const sched: RuntimeScheduler = {
+      now: () => 1000,
+      setTimeout: () => ({ id: 1 }),
+      clearTimeout: () => {},
+    };
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      Record<string, never>,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > | null = null;
+    const host = new DirectSimHost(new ArenaSim(), {
+      tickHz: 60,
+      scheduler: sched,
+      now: () => sched.now(),
+      onConfirmedTick: (ev) => {
+        clientRef?.notifyConfirmedTick(
+          ev.sessionId,
+          ev.tick,
+          ev.branchId,
+          ev.hashes,
+          LOCKSTEP_MATCH_ACTIVE,
+        );
+      },
+      onFrame: (f, tel) => {
+        clientRef?.notifySimFrame(
+          tel.sessionId,
+          f.meta.tick,
+          f.meta.branchId,
+          f.meta.hashes,
+          LOCKSTEP_MATCH_ACTIVE,
+        );
+      },
+    });
+
+    interface FloodDc {
+      label: string;
+      binaryType: string;
+      readyState: 'connecting' | 'open' | 'closing' | 'closed';
+      onopen: (() => void) | null;
+      onclose: (() => void) | null;
+      onerror: ((event: unknown) => void) | null;
+      onmessage: ((event: { readonly data: unknown }) => void) | null;
+      send: (data: Uint8Array) => void;
+      close: () => void;
+    }
+
+    const dcBox: { dc: FloodDc | null } = { dc: null };
+    const createPc: CreateRtcPeerConnectionFn = () => {
+      const pc: RtcPeerConnectionLike = {
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        onicecandidate: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        createDataChannel(label) {
+          const dc: FloodDc = {
+            label,
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {
+              dc.readyState = 'closed';
+            },
+          };
+          return dc;
+        },
+        async createOffer() {
+          return { type: 'offer', sdp: 'offer:1' };
+        },
+        async createAnswer() {
+          return { type: 'answer', sdp: 'answer:2' };
+        },
+        async setLocalDescription() {},
+        async setRemoteDescription() {
+          const dc: FloodDc = {
+            label: 'ironstep.p2p',
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {
+              dc.readyState = 'closed';
+            },
+          };
+          dcBox.dc = dc;
+          pc.ondatachannel?.({ channel: dc });
+          dc.onopen?.();
+        },
+        async addIceCandidate() {},
+        close() {},
+      };
+      return pc;
+    };
+
+    const wsBox: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    let catchupFetches = 0;
+    const errors: string[] = [];
+
+    const client = new LockstepClient<ArenaConfig, ArenaCommand, Record<string, never>, ArenaSlotLabel, number, ArenaCustomS2C>(
+      host,
+      adapter,
+      {
+        syncMode: 'rollback',
+        rollback: { maxRollbackFrames: 8, inputDelayTicks: 0 },
+        p2p: { enabled: true, createPeerConnection: createPc, pingIntervalMs: 500 },
+        now: () => sched.now(),
+        scheduleInterval: () => () => {},
+        onError: (msg) => errors.push(msg),
+        fetchFn: async (input) => {
+          if (input.endsWith('/join')) {
+            return new Response(
+              JSON.stringify({
+                roomId: 'flood-arena',
+                slot: 2,
+                playerUid: 'uid-2',
+                sessionToken: '2'.repeat(64),
+                role: 'guest',
+                simVersion: '1.0.0',
+                seed: 4242,
+                configHex: cfgHex,
+                branchId: 0,
+                currentTick: 0,
+                paused: false,
+                matchStatus: LOCKSTEP_MATCH_ACTIVE,
+                inLobby: false,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          catchupFetches += 1;
+          const bundle = ARENA_PROTOCOL.encodeCatchupBundle({
+            simVersion: '1.0.0',
+            seed: 4242,
+            config: arenaCfg,
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: LOCKSTEP_MATCH_ACTIVE,
+            snapshot: null,
+            tickCommands: [],
+            safeSpots: [],
+            players: [
+              { slot: 1, role: 'host', displayName: 'Host', connected: true },
+              { slot: 2, role: 'guest', displayName: 'Guest', connected: true },
+            ],
+            spectatorCount: 0,
+          });
+          return new Response(new Uint8Array(bundle), {
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream' },
+          });
+        },
+        openSocketFn: async (_url, _protocols, handlers) => {
+          wsBox.handlers = handlers;
+          handlers.onOpen();
+          return {
+            send() {},
+            close() {},
+          };
+        },
+      },
+    );
+
+    clientRef = client;
+    await client.connect('flood-arena');
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 2,
+        role: 'guest',
+        paused: false,
+        matchStatus: LOCKSTEP_MATCH_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed: 4242,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+    // Open P2P link from slot 1 -> slot 2 via offer signal
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 1,
+        signalKind: 'offer',
+        payload: new TextEncoder().encode('offer:1'),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+    expect(dcBox.dc).not.toBeNull();
+    expect(client.hasFullP2pCoverage()).toBe(true);
+
+    // Untrusted peer floods 280 forged sequential ticks (18 batches of 16 ticks) ahead of WS!
+    for (let start = 1; start <= 280; start += 16) {
+      const entries = [];
+      for (let t = start; t < start + 16 && t <= 280; t += 1) {
+        entries.push({
+          tick: t,
+          commands: [{ tick: t, seq: 0, playerId: 1, kind: 1, dx: 9, dy: 0 }],
+        });
+      }
+      const forgedBundle = ARENA_PROTOCOL.encodeRtcTickBundleFrame(
+        { branchId: 0, senderSlot: 1, entries },
+        arenaCfg,
+      );
+      dcBox.dc?.onmessage?.({ data: forgedBundle });
+    }
+
+    // Victim must NEVER advance unboundedly ahead of canonical WS (capped at <= 16 unverified ticks)
+    expect(host.getConfirmedTick()).toBeLessThanOrEqual(16);
+
+    // Canonical WS tick 1 (empty commands) arrives -> MUST still detect mismatch against tick 1 and rehydrate!
+    const fetchesBeforeWs = catchupFetches;
+    wsBox.handlers?.onMessage(ARENA_PROTOCOL.encodeServerTickFrame(0, 1, [], arenaCfg).frame);
+    for (let i = 0; i < 32; i += 1) {
+      await Promise.resolve();
+    }
+    expect(errors.some((e) => e.includes('P2P tick gossip mismatch at tick 1'))).toBe(true);
+    expect(client.isP2pEnabled()).toBe(false);
+    expect(catchupFetches).toBeGreaterThan(fetchesBeforeWs);
+
+    client.dispose();
+    host.dispose();
+  });
 });
