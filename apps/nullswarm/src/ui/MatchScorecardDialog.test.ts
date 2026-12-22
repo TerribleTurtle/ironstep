@@ -41,6 +41,8 @@ function makeHud(overrides: Partial<NullSwarmHudTelemetry> = {}): NullSwarmHudTe
         maxHp: 100,
         dashCooldownTicks: 0,
         rebootShieldTicks: 0,
+        lagShieldTicks: 0,
+        lagShieldCooldownTicks: 0,
         upgradeLevel: 9,
         pendingDrafts: 0,
         alive: false,

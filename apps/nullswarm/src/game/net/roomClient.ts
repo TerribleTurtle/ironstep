@@ -9,14 +9,21 @@ import type {
   LockstepSimExportView,
   LockstepSimHost,
   LockstepSimTelemetryView,
+  LockstepSyncMode,
   OpenRoomSocketFn,
+  RollbackSimHost,
   RoomConnectionPhase,
   RoomFetchFn,
   RoomSocketConnection,
   RoomSocketHandlers,
   TabBroadcastChannel,
 } from '@terribleturtles/ironstep/net';
-import type { StateDigest } from '@terribleturtles/ironstep/sim';
+import type {
+  PeerLinkState,
+  RollbackConfig,
+  RollbackNetMetrics,
+  StateDigest,
+} from '@terribleturtles/ironstep/sim';
 import { NSWM_REPLAY_CODEC } from '../sim/codec.ts';
 import {
   MATCH_STATUS_ACTIVE,
@@ -39,10 +46,45 @@ import type { JoinRoomRequest, RewindProposalReason } from './protocol.ts';
 export const TAB_SESSION_CHANNEL_NAME = 'nullswarm.room.session.v1' as const;
 export const TAB_SESSION_MESSAGE_PREFIX = 'ns_tab_' as const;
 
+/**
+ * Default 30 Hz rollback tuning for Null Swarm co-op:
+ * - `maxRollbackFrames: 12` (`400 ms` rewind window at 30 Hz, comfortably covering cross-ocean RTT + jitter)
+ * - `inputDelayTicks: 0` initial delay with `autoInputDelay: true` blending `1–3` delay frames at `180–250 ms` RTT
+ * - `clockPingIntervalMs: 400` for responsive RTT/jitter convergence
+ */
+export const NULLSWARM_DEFAULT_ROLLBACK_CONFIG: RollbackConfig = Object.freeze({
+  maxRollbackFrames: 12,
+  inputDelayTicks: 0,
+});
+export const NULLSWARM_CLOCK_PING_INTERVAL_MS = 400 as const;
+
+/**
+ * Computes the target adaptive input delay frames at 30 Hz (`33.33 ms/tick`) for a given RTT & jitter.
+ * Local/regional links (`< 130 ms`) stay at `0` delay; cross-ocean (`180–250 ms` RTT + jitter) blends `1–3` frames.
+ */
+export function computeNullSwarmAutoDelayTicks(
+  rttMs: number,
+  jitterMs: number,
+): number {
+  const safeRtt = Number.isFinite(rttMs) && rttMs > 0 ? rttMs : 0;
+  const safeJitter = Number.isFinite(jitterMs) && jitterMs > 0 ? jitterMs : 0;
+  const oneWayMs = safeRtt * 0.5;
+  const tickMs = 1000 / SIM_TICK_HZ;
+  const raw = Math.floor((oneWayMs + safeJitter) / (tickMs * 2));
+  if (raw < 0) return 0;
+  if (raw > 3) return 3;
+  return raw;
+}
+
 export type {
   CreateTabChannelFn,
   LockstepLobbyState,
+  LockstepSyncMode,
   OpenRoomSocketFn,
+  PeerLinkState,
+  RollbackConfig,
+  RollbackNetMetrics,
+  RollbackSimHost,
   RoomConnectionPhase,
   RoomFetchFn,
   RoomSocketConnection,
@@ -52,7 +94,9 @@ export type {
 
 export type NullSwarmSimTelemetryView = LockstepSimTelemetryView;
 export type NullSwarmSimExportView = LockstepSimExportView<NullSwarmCommand>;
-export type NullSwarmSimHost = LockstepSimHost<NullSwarmConfig, NullSwarmCommand>;
+export type NullSwarmSimHost =
+  | RollbackSimHost<NullSwarmConfig, NullSwarmCommand>
+  | LockstepSimHost<NullSwarmConfig, NullSwarmCommand>;
 export type NullSwarmRoomState = LockstepClientState<
   NullSwarmConfig,
   NullSwarmDigestSlotLabel,
@@ -66,6 +110,10 @@ export interface NullSwarmRoomClientOptions {
   readonly baseOrigin?: string;
   readonly fetchFn?: RoomFetchFn;
   readonly openSocketFn?: OpenRoomSocketFn;
+  readonly syncMode?: LockstepSyncMode;
+  readonly rollback?: RollbackConfig;
+  readonly autoInputDelay?: boolean;
+  readonly clockPingIntervalMs?: number;
   readonly jitterBufferTicks?: number;
   readonly tickHz?: number;
   readonly heartbeatIntervalTicks?: number;
@@ -77,6 +125,10 @@ export interface NullSwarmRoomClientOptions {
   readonly tabProbeTimeoutMs?: number;
   readonly onStateChange?: (state: NullSwarmRoomState) => void;
   readonly onSessionConfig?: (seed: number, config: NullSwarmConfig) => void;
+  readonly onPeerLinkStateChange?: (
+    peer: PeerLinkState,
+    allPeers: readonly PeerLinkState[],
+  ) => void;
   readonly onError?: (message: string) => void;
 }
 
@@ -115,7 +167,17 @@ export class NullSwarmRoomClient {
     host: NullSwarmSimHost,
     options: NullSwarmRoomClientOptions = {},
   ) {
+    const syncMode: LockstepSyncMode = options.syncMode ?? 'rollback';
     this.client = new LockstepClient(host, NULLSWARM_CLIENT_ADAPTER, {
+      syncMode,
+      ...(syncMode === 'rollback'
+        ? {
+            rollback: options.rollback ?? NULLSWARM_DEFAULT_ROLLBACK_CONFIG,
+            autoInputDelay: options.autoInputDelay ?? true,
+            clockPingIntervalMs:
+              options.clockPingIntervalMs ?? NULLSWARM_CLOCK_PING_INTERVAL_MS,
+          }
+        : {}),
       ...(options.baseOrigin !== undefined ? { baseOrigin: options.baseOrigin } : {}),
       ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
       ...(options.openSocketFn !== undefined
@@ -152,6 +214,9 @@ export class NullSwarmRoomClient {
       ...(options.onSessionConfig !== undefined
         ? { onSessionConfig: options.onSessionConfig }
         : {}),
+      ...(options.onPeerLinkStateChange !== undefined
+        ? { onPeerLinkStateChange: options.onPeerLinkStateChange }
+        : {}),
       ...(options.onError !== undefined ? { onError: options.onError } : {}),
     });
   }
@@ -166,6 +231,14 @@ export class NullSwarmRoomClient {
 
   public getState(): NullSwarmRoomState {
     return this.client.getState();
+  }
+
+  public getRollbackNetMetrics(): RollbackNetMetrics | null {
+    return this.client.getRollbackNetMetrics();
+  }
+
+  public getPeerLinkStates(): readonly PeerLinkState[] {
+    return this.client.getPeerLinkStates();
   }
 
   public async connect(
@@ -191,6 +264,16 @@ export class NullSwarmRoomClient {
     matchStatus: MatchStatus,
   ): void {
     this.client.notifySimFrame(sessionId, tick, branchId, hashes, matchStatus);
+  }
+
+  public notifyConfirmedTick(
+    sessionId: number,
+    tick: number,
+    branchId: number,
+    hashes: StateDigest,
+    matchStatus: MatchStatus,
+  ): void {
+    this.client.notifyConfirmedTick(sessionId, tick, branchId, hashes, matchStatus);
   }
 
   public sendInputByte(inputByte: number): boolean {

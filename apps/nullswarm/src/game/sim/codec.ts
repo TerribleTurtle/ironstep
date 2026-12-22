@@ -21,6 +21,7 @@ import type {
 } from '@terribleturtles/ironstep/sim';
 import {
   CMD_INPUT_DELTA,
+  CMD_LAG_SHIELD,
   MAX_PLAYER_COUNT,
   MIN_PLAYER_COUNT,
   SIM_VERSION,
@@ -75,16 +76,24 @@ export function assertValidNullSwarmCommand(
   ) {
     throw new RangeError(`Invalid command.playerId: ${cmd.playerId}`);
   }
-  if (cmd.kind !== CMD_INPUT_DELTA) {
-    throw new RangeError(`Invalid command.kind: ${cmd.kind}`);
+  const rawKind: number = cmd.kind;
+  if (cmd.kind === CMD_INPUT_DELTA) {
+    if (
+      !Number.isInteger(cmd.inputByte) ||
+      cmd.inputByte < 0 ||
+      cmd.inputByte > 0xff
+    ) {
+      throw new RangeError(`Invalid command.inputByte: ${cmd.inputByte}`);
+    }
+    return;
   }
-  if (
-    !Number.isInteger(cmd.inputByte) ||
-    cmd.inputByte < 0 ||
-    cmd.inputByte > 0xff
-  ) {
-    throw new RangeError(`Invalid command.inputByte: ${cmd.inputByte}`);
+  if (cmd.kind === CMD_LAG_SHIELD) {
+    if (typeof cmd.active !== 'boolean') {
+      throw new RangeError(`Invalid command.active: ${String(cmd.active)}`);
+    }
+    return;
   }
+  throw new RangeError(`Invalid command.kind: ${String(rawKind)}`);
 }
 
 /** Serialize all 11 `NullSwarmConfig` fields into a canonical 44-byte little-endian block. */
@@ -221,8 +230,8 @@ export function nullSwarmConfigsEqual(
 }
 
 /**
- * Compact wire codec for 1-byte `inputByte` commands:
- * `[playerId: varint][seqDelta: varint][inputByte: u8]` (3 bytes typical per delta event).
+ * Compact wire codec for 1-byte `inputByte` and server-emitted `CMD_LAG_SHIELD` commands:
+ * `[header=(playerId<<1)|kindBit: varint][seqDelta: varint][payload: u8]` (3 bytes typical per event).
  */
 const NULLSWARM_COMMAND_STREAM_CODEC = createCommandStreamCodec<
   NullSwarmConfig,
@@ -231,12 +240,17 @@ const NULLSWARM_COMMAND_STREAM_CODEC = createCommandStreamCodec<
   minCommandWireBytes: 3,
   validateCommand: assertValidNullSwarmCommand,
   writeCommand(writer, cmd, seqDelta) {
-    writer.writeVarintU32(cmd.playerId);
+    const kindBit = cmd.kind === CMD_LAG_SHIELD ? 1 : 0;
+    writer.writeVarintU32((cmd.playerId << 1) | kindBit);
     writer.writeVarintU32(seqDelta);
-    writer.writeByte(cmd.inputByte & 0xff);
+    writer.writeByte(
+      cmd.kind === CMD_LAG_SHIELD ? (cmd.active ? 1 : 0) : cmd.inputByte & 0xff,
+    );
   },
   readCommand(reader, tick, prevSeq, prevPlayerId, indexInTick, config) {
-    const playerId = reader.readVarintU32();
+    const header = reader.readVarintU32();
+    const kindBit = header & 1;
+    const playerId = header >>> 1;
     const maxSlot = config !== undefined ? config.playerCount : MAX_PLAYER_COUNT;
     if (playerId < MIN_PLAYER_COUNT || playerId > maxSlot) {
       throw new RangeError(`Invalid wire command playerId: ${playerId}`);
@@ -255,13 +269,28 @@ const NULLSWARM_COMMAND_STREAM_CODEC = createCommandStreamCodec<
       );
     }
 
-    const inputByte = reader.readByte();
+    const payload = reader.readByte();
+    if (kindBit === 1) {
+      if (payload !== 0 && payload !== 1) {
+        throw new RangeError(`Invalid wire lag-shield payload: ${payload}`);
+      }
+      const cmd: NullSwarmCommand = {
+        tick: tick >>> 0,
+        seq: nextSeq >>> 0,
+        playerId,
+        kind: CMD_LAG_SHIELD,
+        active: payload === 1,
+      };
+      assertValidNullSwarmCommand(cmd, config);
+      return cmd;
+    }
+
     const cmd: NullSwarmCommand = {
       tick: tick >>> 0,
       seq: nextSeq >>> 0,
       playerId,
       kind: CMD_INPUT_DELTA,
-      inputByte,
+      inputByte: payload,
     };
     assertValidNullSwarmCommand(cmd, config);
     return cmd;

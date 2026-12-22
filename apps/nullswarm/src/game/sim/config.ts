@@ -111,6 +111,11 @@ export const INPUT_EDGE_MASK = 0xf0 as const;
 export const DIAG_NORM_Q10 = 724 as const;
 
 export const CMD_INPUT_DELTA = 1 as const;
+export const CMD_LAG_SHIELD = 2 as const;
+
+/** Bounded deterministic Lag-Shield protection (`5 s` = `150` ticks at 30 Hz) & per-slot anti-abuse cooldown (`30 s` = `900` ticks). */
+export const LAG_SHIELD_DURATION_TICKS = 150 as const;
+export const LAG_SHIELD_COOLDOWN_TICKS = 900 as const;
 
 export const MATCH_STATUS_ACTIVE = 0 as const;
 export const MATCH_STATUS_VICTORY = 1 as const;
@@ -158,6 +163,7 @@ export const RENDER_FLAG_SLOWED = 1 << 12;
 export const RENDER_FLAG_TELEGRAPH = 1 << 13;
 export const RENDER_FLAG_HIT_FLASH = 1 << 14;
 export const RENDER_FLAG_ELITE = 1 << 15;
+export const RENDER_FLAG_LAG_SHIELD = 1 << 16;
 
 /** Compact FX event kinds (`FX_STRIDE_I32 = 6`). */
 export const FX_KIND_HIT = 1 as const;
@@ -742,11 +748,21 @@ export interface NullSwarmConfig extends BaseSimConfig {
   readonly stageLayout: StageLayoutId;
 }
 
-export interface NullSwarmCommand extends BaseSimCommand {
+export interface NullSwarmInputDeltaCommand extends BaseSimCommand {
   readonly kind: typeof CMD_INPUT_DELTA;
   /** Packed 1-byte `u8` player input delta (`bits 0..3` move, `bit 4` dash, `bits 5..6` draft, `bit 7` reboot/continue). */
   readonly inputByte: number;
 }
+
+export interface NullSwarmLagShieldCommand extends BaseSimCommand {
+  readonly kind: typeof CMD_LAG_SHIELD;
+  /** `true` activates bounded Lag-Shield (subject to per-slot cooldown); `false` clears it on peer recovery. */
+  readonly active: boolean;
+}
+
+export type NullSwarmCommand =
+  | NullSwarmInputDeltaCommand
+  | NullSwarmLagShieldCommand;
 
 export interface NullSwarmDraftOfferHud {
   readonly choiceIndex: 1 | 2 | 3;
@@ -784,6 +800,8 @@ export interface NullSwarmRunnerHud {
   readonly maxHp: number;
   readonly dashCooldownTicks: number;
   readonly rebootShieldTicks: number;
+  readonly lagShieldTicks: number;
+  readonly lagShieldCooldownTicks: number;
   readonly upgradeLevel: number;
   readonly pendingDrafts: number;
   readonly alive: boolean;
@@ -1001,7 +1019,7 @@ export function createInputDeltaCmd(
   seq: number,
   playerId: number,
   inputByte: number,
-): NullSwarmCommand {
+): NullSwarmInputDeltaCommand {
   return {
     tick: tick >>> 0,
     seq: seq >>> 0,
@@ -1009,6 +1027,37 @@ export function createInputDeltaCmd(
     kind: CMD_INPUT_DELTA,
     inputByte: inputByte & 0xff,
   };
+}
+
+export function createLagShieldCmd(
+  tick: number,
+  seq: number,
+  playerId: number,
+  active: boolean,
+): NullSwarmLagShieldCommand {
+  return {
+    tick: tick >>> 0,
+    seq: seq >>> 0,
+    playerId: playerId >>> 0,
+    kind: CMD_LAG_SHIELD,
+    active,
+  };
+}
+
+export function nullSwarmCommandsPayloadEqual(
+  a: NullSwarmCommand,
+  b: NullSwarmCommand,
+): boolean {
+  if (a.kind !== b.kind) {
+    return false;
+  }
+  if (a.kind === CMD_INPUT_DELTA && b.kind === CMD_INPUT_DELTA) {
+    return (a.inputByte & 0xff) === (b.inputByte & 0xff);
+  }
+  if (a.kind === CMD_LAG_SHIELD && b.kind === CMD_LAG_SHIELD) {
+    return a.active === b.active;
+  }
+  return false;
 }
 
 export function coalesceNullSwarmWorldDelta(

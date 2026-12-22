@@ -13,6 +13,7 @@ import { hexToBytes } from '@terribleturtles/ironstep/protocol';
 import {
   NULLSWARM_PROTOCOL_CODEC,
   WS_ERR_BAD_FRAME,
+  WS_ERR_DISALLOWED_CMD,
   WS_ERR_INVALID_LOBBY,
   WS_KEEPALIVE_PING,
   WS_KEEPALIVE_PONG,
@@ -21,6 +22,7 @@ import {
 } from '../src/game/net/protocol.ts';
 import {
   ACTION_DASH,
+  CMD_LAG_SHIELD,
   DEFAULT_STARTING_HP,
   INPUT_RIGHT,
   MATCH_STATUS_ACTIVE,
@@ -32,6 +34,7 @@ import {
   STAGE_LAYOUT_RANDOM,
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
+  createLagShieldCmd,
 } from '../src/game/sim/config.ts';
 import { createNullSwarmSim } from '../src/game/sim/nullSwarmSim.ts';
 import { WS_MESSAGES_PER_BILLED_REQUEST } from './quotaDO.ts';
@@ -631,6 +634,88 @@ describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () 
     expect(postReturn.connectedPlayerMask).toBe(0b11);
     expect(postReturn.seed).toBe(98765);
     expect(await runDurableObjectAlarm(roomStub)).toBe(false);
+
+    ws1.close(1000, 'done');
+    ws2Re.close(1000, 'done');
+  });
+
+  it('emits server-authoritative CMD_LAG_SHIELD on peer disconnect/reconnect and rejects client-spoofed Lag-Shield commands', async () => {
+    const roomId = 'ns-lag-shield-room';
+    const join1 = await postJoin(roomId, '203.0.113.80', {
+      playerCount: 2,
+      displayName: 'ShieldHost',
+    });
+    const join2 = await postJoin(roomId, '203.0.113.81', {
+      displayName: 'ShieldGuest',
+    });
+    const p1 = parseJoinRoomResponse(await join1.json());
+    const p2 = parseJoinRoomResponse(await join2.json());
+
+    const p1Frames: ReturnType<typeof NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame>[] = [];
+    const ws1 = await openRoomSocket(roomId, p1.sessionToken, '203.0.113.80', (evt) => {
+      const bin = coerceBinaryPayload(evt.data);
+      if (bin !== null) {
+        p1Frames.push(NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame(bin));
+      }
+    });
+    const ws2 = await openRoomSocket(roomId, p2.sessionToken, '203.0.113.81');
+
+    // Start live 30 Hz match
+    ws1.send(NULLSWARM_PROTOCOL_CODEC.encodeClientPauseFrame(0, false));
+    await waitUntil(
+      () => p1Frames.some((f) => f.type === 'tick' && f.tick >= 1),
+      'match ticking before Lag-Shield test',
+    );
+
+    // 1. Client trying to spoof CMD_LAG_SHIELD over WS MUST be rejected with WS_ERR_DISALLOWED_CMD
+    ws1.send(
+      NULLSWARM_PROTOCOL_CODEC.encodeClientCommandsFrame({
+        branchId: 0,
+        tick: 0,
+        commands: [createLagShieldCmd(0, 0, 1, true)],
+      }),
+    );
+    await waitUntil(
+      () =>
+        p1Frames.some(
+          (f) => f.type === 'error' && f.errorCode === WS_ERR_DISALLOWED_CMD,
+        ),
+      'client-spoofed CMD_LAG_SHIELD rejected',
+    );
+
+    // 2. Disconnecting P2 triggers onPeerLinkTransition -> authoritative CMD_LAG_SHIELD(active=true) for slot 2
+    ws2.close(1000, 'simulate stall/disconnect');
+    await waitUntil(
+      () =>
+        p1Frames.some(
+          (f) =>
+            f.type === 'tick' &&
+            f.commands.some(
+              (c) =>
+                c.kind === CMD_LAG_SHIELD &&
+                c.playerId === 2 &&
+                c.active === true,
+            ),
+        ),
+      'server emitted authoritative CMD_LAG_SHIELD(active=true) on P2 disconnect',
+    );
+
+    // 3. Reconnecting P2 triggers onPeerLinkTransition -> authoritative CMD_LAG_SHIELD(active=false) for slot 2
+    const ws2Re = await openRoomSocket(roomId, p2.sessionToken, '203.0.113.81');
+    await waitUntil(
+      () =>
+        p1Frames.some(
+          (f) =>
+            f.type === 'tick' &&
+            f.commands.some(
+              (c) =>
+                c.kind === CMD_LAG_SHIELD &&
+                c.playerId === 2 &&
+                c.active === false,
+            ),
+        ),
+      'server emitted authoritative CMD_LAG_SHIELD(active=false) on P2 reconnect',
+    );
 
     ws1.close(1000, 'done');
     ws2Re.close(1000, 'done');

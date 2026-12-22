@@ -524,7 +524,7 @@ describe('Null Swarm Wave 4b: 6 cyber weapons, 4 enemies + Kernel Warden boss, d
     const header = inspectNullSwarmSnapshotHeader(bytes, SIM_VERSION);
     expect(header.magic).toBe(SNAPSHOT_MAGIC);
     expect(header.formatVersion).toBe(SNAPSHOT_FORMAT_VERSION);
-    expect(header.formatVersion).toBe(3);
+    expect(header.formatVersion).toBe(4);
 
     const restored = createNullSwarmSim();
     restored.deserialize(bytes);

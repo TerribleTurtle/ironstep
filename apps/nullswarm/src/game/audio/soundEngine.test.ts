@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { FX_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import {
+  FX_KIND_BOSS_SPAWN,
   FX_KIND_IDS,
+  FX_KIND_LEVEL_UP,
   FX_KIND_PULSE_FIRE,
   FX_KIND_REBOOT_EMP,
   FX_KIND_RUNNER_HIT,
@@ -373,5 +375,66 @@ describe('Null Swarm Zero-Asset Procedural Web Audio Cyber Synth', () => {
     expect(engine2.play('pulse')).toBe(true);
     expect(engine2.sampleOutputPeak()).toBeGreaterThan(0);
     engine2.dispose();
+  });
+
+  it('gates irreversible cues on confirmedTick and prevents duplicate speculative SFX on rollback resimulations', () => {
+    let clockMs = 5000;
+    const backend = new FakeAudioBackend();
+    const engine = new NullSwarmSoundEngine({
+      storage: new MemoryStorage(),
+      nowMs: () => clockMs,
+      random: () => 0.5,
+      isDocumentHidden: () => false,
+      backendFactory: () => backend,
+      attachVisibilityListener: false,
+    });
+    engine.unlock();
+
+    // Seed initial tick 10 at confirmedTick 10
+    expect(engine.processSimFrame(10, null, MATCH_STATUS_ACTIVE, 10)).toBe(0);
+
+    // Speculative tick 11: pulse fires immediately, but boss_spawn + level_up + reboot stay queued
+    clockMs += 150;
+    const tick11Fx = packFxList([
+      FX_KIND_PULSE_FIRE,
+      FX_KIND_BOSS_SPAWN,
+      FX_KIND_LEVEL_UP,
+      FX_KIND_REBOOT_EMP,
+    ]);
+    expect(engine.processSimFrame(11, tick11Fx, MATCH_STATUS_ACTIVE, 10)).toBe(1);
+
+    // Rollback resimulation of tick 11 MUST NOT double-fire speculative pulse SFX
+    clockMs += 150;
+    expect(engine.processSimFrame(11, tick11Fx, MATCH_STATUS_ACTIVE, 10)).toBe(0);
+
+    // Speculative tick 12 with VICTORY must NOT fire victory fanfare before confirmedTick reaches 12
+    clockMs += 150;
+    expect(engine.processSimFrame(12, null, MATCH_STATUS_VICTORY, 10)).toBe(0);
+
+    // Confirming tick 11 flushes queued irreversible cues (boss_spawn + level_up + reboot), still no victory
+    clockMs += 150;
+    const flushed11 = engine.flushConfirmedTick(11, MATCH_STATUS_VICTORY, 12);
+    expect(flushed11).toBe(3);
+
+    // Confirming tick 12 flushes victory fanfare once
+    clockMs += 150;
+    const flushed12 = engine.flushConfirmedTick(12, MATCH_STATUS_VICTORY, 12);
+    expect(flushed12).toBe(1);
+
+    // Repeated confirm at tick 12 does not double-fire
+    clockMs += 150;
+    expect(engine.flushConfirmedTick(12, MATCH_STATUS_VICTORY, 12)).toBe(0);
+
+    // Speculative cue invalidated by rollback MUST NOT fire when that tick is later confirmed
+    engine.syncWatermark(20, MATCH_STATUS_ACTIVE);
+    clockMs += 150;
+    expect(
+      engine.processSimFrame(21, packFxList([FX_KIND_BOSS_SPAWN]), MATCH_STATUS_ACTIVE, 20),
+    ).toBe(0);
+    engine.invalidateSpeculativeAfter(20);
+    clockMs += 150;
+    expect(engine.flushConfirmedTick(21, MATCH_STATUS_ACTIVE, 21)).toBe(0);
+
+    engine.dispose();
   });
 });

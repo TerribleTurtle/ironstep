@@ -28,6 +28,7 @@ export interface PauseSettingsDialogCallbacks {
   ) => void;
   readonly onLeaveRoom: () => void;
   readonly onRewindSafeSpot: (tick: number) => void;
+  readonly onExportDiagnostics?: () => void;
   readonly onWillOpen: () => void;
 }
 
@@ -120,6 +121,7 @@ export class PauseSettingsDialog {
   private readonly coopStageSelectEl: HTMLSelectElement;
   private readonly roomInfoEl: HTMLSpanElement;
   private readonly safeSpotBtn: HTMLButtonElement;
+  private readonly exportDiagBtn: HTMLButtonElement;
 
   private selectedStageLayout: StageLayoutId = STAGE_LAYOUT_CORRIDOR_H;
   private latestSafeSpotTick: number | null = null;
@@ -248,7 +250,7 @@ export class PauseSettingsDialog {
     const coopDetails = document.createElement('details');
     coopDetails.className = 'ns-coop-panel';
     const summary = document.createElement('summary');
-    summary.textContent = 'Co-op Relay (2–4P Lockstep)';
+    summary.textContent = 'Co-op Relay (2–4P Rollback)';
     coopDetails.appendChild(summary);
 
     const roomInfo = document.createElement('span');
@@ -331,6 +333,16 @@ export class PauseSettingsDialog {
     });
     this.safeSpotBtn = safeSpotBtn;
 
+    const exportDiagBtn = document.createElement('button');
+    exportDiagBtn.type = 'button';
+    exportDiagBtn.className = 'ns-btn ns-btn-export-diag';
+    exportDiagBtn.textContent = 'Export Diagnostics';
+    exportDiagBtn.hidden = true;
+    exportDiagBtn.addEventListener('click', () => {
+      callbacks.onExportDiagnostics?.();
+    });
+    this.exportDiagBtn = exportDiagBtn;
+
     form.addEventListener('submit', (evt) => {
       evt.preventDefault();
       const id = roomInput.value.trim();
@@ -356,6 +368,7 @@ export class PauseSettingsDialog {
       joinBtn,
       leaveBtn,
       safeSpotBtn,
+      exportDiagBtn,
     );
     coopDetails.append(roomInfo, form);
     this.coopDetailsEl = coopDetails;
@@ -485,6 +498,18 @@ export class PauseSettingsDialog {
     } else {
       this.safeSpotBtn.hidden = true;
     }
+
+    const isConnected =
+      input.roomState !== null && input.roomState.phase === 'connected';
+    const hasDesync =
+      isConnected &&
+      input.roomState !== null &&
+      input.roomState.desyncAlert !== null;
+    this.exportDiagBtn.hidden = !isConnected;
+    this.exportDiagBtn.textContent = hasDesync
+      ? 'Export Desync Bundle'
+      : 'Export Diagnostics';
+    this.exportDiagBtn.classList.toggle('ns-btn-accent', hasDesync);
   }
 
   public dispose(): void {

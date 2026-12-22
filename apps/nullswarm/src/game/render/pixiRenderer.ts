@@ -10,6 +10,7 @@ import {
   TilingSprite,
 } from 'pixi.js';
 import {
+  VisualErrorSmoother,
   createViewportLifecycle,
   lerpQ10ToFloat,
 } from '@terribleturtles/ironstep/runtime';
@@ -45,6 +46,7 @@ import {
   RENDER_FLAG_DEAD,
   RENDER_FLAG_ELITE,
   RENDER_FLAG_HIT_FLASH,
+  RENDER_FLAG_LAG_SHIELD,
   RENDER_FLAG_REBOOT_SHIELD,
   RENDER_FLAG_SLOWED,
   RENDER_FLAG_TELEGRAPH,
@@ -141,6 +143,16 @@ export class PixiNullSwarmRenderer
   private readonly app: Application;
   private readonly initPromise: Promise<void>;
   private readonly fxOverlayController = new NullSwarmFxOverlay();
+  private readonly remoteRunnerSmoother = new VisualErrorSmoother({
+    capacity: MAX_PLAYER_COUNT,
+    halfLifeMs: 55,
+    maxSnapDistance: 128,
+    epsilon: 0.25,
+  });
+  private readonly lastRenderedRunnerX = new Float32Array(MAX_PLAYER_COUNT);
+  private readonly lastRenderedRunnerY = new Float32Array(MAX_PLAYER_COUNT);
+  private readonly hasLastRenderedRunner = new Uint8Array(MAX_PLAYER_COUNT);
+  private pendingRollbackSmooth = false;
   private readonly slowMarkerCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 2);
   private readonly telegraphMarkerCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 2);
   private readonly hitFlashCoords = new Float32Array(DEFAULT_MAX_ENEMIES * 3);
@@ -239,6 +251,11 @@ export class PixiNullSwarmRenderer
     this.cameraFocusSlot = slot >= 1 && slot <= 4 ? slot : 1;
   }
 
+  /** Flag the next render frame to exponentially smooth remote runner rollback snaps. */
+  public markRollbackCorrection(): void {
+    this.pendingRollbackSmooth = true;
+  }
+
   public isShakeEnabled(): boolean {
     return this.fxOverlayController.isShakeEnabled();
   }
@@ -264,6 +281,9 @@ export class PixiNullSwarmRenderer
 
   public resetVisualEffects(): void {
     this.fxOverlayController.reset(this.fxGraphics, this.screenOverlay);
+    this.remoteRunnerSmoother.clear();
+    this.hasLastRenderedRunner.fill(0);
+    this.pendingRollbackSmooth = false;
     this.hasCameraInit = false;
     this.stageDirty = true;
     for (const txt of this.dmgTextPool) {
@@ -666,6 +686,9 @@ export class PixiNullSwarmRenderer
         ? Math.max(0, Math.min(0.1, (nowMs - this.lastRenderMs) * 0.001))
         : 0.016;
     this.lastRenderMs = nowMs;
+    this.remoteRunnerSmoother.decay(dtSec * 1000);
+    const shouldRecordRollbackSmooth = this.pendingRollbackSmooth;
+    this.pendingRollbackSmooth = false;
     const prefersReducedMotion = this.prefersReducedMotion;
     const pal = this.themePack.palette;
 
@@ -730,11 +753,35 @@ export class PixiNullSwarmRenderer
         const isDead = (kindAndFlags & RENDER_FLAG_DEAD) !== 0;
         const isDashing = (kindAndFlags & RENDER_FLAG_DASHING) !== 0;
         const hasShield = (kindAndFlags & RENDER_FLAG_REBOOT_SHIELD) !== 0;
+        const hasLagShield = (kindAndFlags & RENDER_FLAG_LAG_SHIELD) !== 0;
         const runnerHud = hud?.runners[subKind - 1];
+        const slotIdx = subKind - 1;
+        let renderX = xPx;
+        let renderY = yPx;
+
+        if (slotIdx >= 0 && slotIdx < MAX_PLAYER_COUNT) {
+          if (subKind !== this.cameraFocusSlot) {
+            if (
+              shouldRecordRollbackSmooth &&
+              this.hasLastRenderedRunner[slotIdx] === 1
+            ) {
+              this.remoteRunnerSmoother.recordCorrection(
+                slotIdx,
+                (this.lastRenderedRunnerX[slotIdx] ?? xPx) - xPx,
+                (this.lastRenderedRunnerY[slotIdx] ?? yPx) - yPx,
+              );
+            }
+            renderX = xPx + this.remoteRunnerSmoother.getOffsetX(slotIdx);
+            renderY = yPx + this.remoteRunnerSmoother.getOffsetY(slotIdx);
+          }
+          this.lastRenderedRunnerX[slotIdx] = renderX;
+          this.lastRenderedRunnerY[slotIdx] = renderY;
+          this.hasLastRenderedRunner[slotIdx] = 1;
+        }
 
         if (!foundFocus || subKind === this.cameraFocusSlot) {
-          targetCamX = xPx;
-          targetCamY = yPx;
+          targetCamX = renderX;
+          targetCamY = renderY;
           if (subKind === this.cameraFocusSlot) {
             foundFocus = true;
           }
@@ -776,23 +823,30 @@ export class PixiNullSwarmRenderer
           !isDead && moved && !prefersReducedMotion
             ? Math.sin(nowMs * 0.022) * 1.8
             : 0;
-        const drawY = yPx + bobY;
+        const drawY = renderY + bobY;
 
         // Soft ground shadow anchoring the character
         runnerOverlay
-          .ellipse(xPx, yPx + 10, 11, 5)
+          .ellipse(renderX, renderY + 10, 11, 5)
           .fill({ color: 0x000000, alpha: 0.45 });
 
         if (hasShield) {
           runnerOverlay
-            .circle(xPx, drawY, 21)
+            .circle(renderX, drawY, 21)
             .fill({ color: pal.rebootShieldHex, alpha: 0.16 })
             .stroke({ width: 2.5, color: pal.rebootShieldHex, alpha: 0.94 });
         }
 
+        if (hasLagShield) {
+          runnerOverlay
+            .circle(renderX, drawY, 23)
+            .fill({ color: 0x38bdf8, alpha: 0.14 })
+            .stroke({ width: 2.2, color: 0x38bdf8, alpha: 0.9 });
+        }
+
         if (isDashing) {
           runnerOverlay
-            .circle(xPx, drawY, 16)
+            .circle(renderX, drawY, 16)
             .stroke({ width: 2.2, color: pal.runnerDashHex, alpha: 0.78 });
         }
 
@@ -805,13 +859,13 @@ export class PixiNullSwarmRenderer
 
         // Outer dark contrast outline + rounded armored body
         runnerOverlay
-          .circle(xPx, drawY, 11)
+          .circle(renderX, drawY, 11)
           .fill(baseColor)
           .stroke({ width: 2.4, color: 0x090a0f, alpha: 0.95 });
         // Directional visor pointing along runnerFacing
         if (!isDead) {
           runnerOverlay
-            .circle(xPx + ux * 5.2, drawY + uy * 5.2, 4.4)
+            .circle(renderX + ux * 5.2, drawY + uy * 5.2, 4.4)
             .fill(0xf59e0b)
             .stroke({ width: 1.2, color: 0xffffff, alpha: 0.95 });
         }
@@ -822,8 +876,8 @@ export class PixiNullSwarmRenderer
         const ratio = Math.max(0, Math.min(1, hp / maxHp));
         const barW = 30;
         const barH = 4;
-        const barX = xPx - barW / 2;
-        const barY = yPx + 17;
+        const barX = renderX - barW / 2;
+        const barY = renderY + 17;
         runnerOverlay
           .rect(barX - 1, barY - 1, barW + 2, barH + 2)
           .fill({ color: 0x000000, alpha: 0.75 });
@@ -838,7 +892,7 @@ export class PixiNullSwarmRenderer
         if (hud !== undefined && subKind === this.cameraFocusSlot && hud.rebootCharges > 0) {
           const pips = Math.min(5, hud.rebootCharges);
           const pipGap = 6;
-          const startPipX = xPx - ((pips - 1) * pipGap) / 2;
+          const startPipX = renderX - ((pips - 1) * pipGap) / 2;
           for (let c = 0; c < pips; c++) {
             runnerOverlay
               .circle(startPipX + c * pipGap, barY + 8, 2.2)

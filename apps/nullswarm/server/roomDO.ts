@@ -14,6 +14,7 @@ import {
   nullSwarmConfigsEqual,
 } from '../src/game/sim/codec.ts';
 import {
+  CMD_LAG_SHIELD,
   MATCH_STATUS_ACTIVE,
   MAX_PLAYER_COUNT,
   SIM_TICK_HZ,
@@ -21,6 +22,7 @@ import {
   STAGE_LAYOUT_CORRIDOR_H,
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
+  createLagShieldCmd,
   isValidStageLayout,
 } from '../src/game/sim/config.ts';
 import type {
@@ -51,10 +53,14 @@ export function createNullSwarmLockstepAdapter(): GameLockstepAdapter<
   NullSwarmDigestSlotLabel,
   MatchStatus
 > {
+  // Authoritative WeakSet of server-minted Lag-Shield commands so clients can never spoof CMD_LAG_SHIELD over WS.
+  const serverMintedLagShieldCmds = new WeakSet<NullSwarmCommand>();
+
   return {
     simVersion: SIM_VERSION,
     activeMatchStatus: MATCH_STATUS_ACTIVE,
     defaultTickHz: SIM_TICK_HZ,
+    peerLinkPolicy: 'custom',
     lobbyPolicy: {
       kind: 'countdown',
       firstReadyCountdownMs: 60_000,
@@ -92,9 +98,34 @@ export function createNullSwarmLockstepAdapter(): GameLockstepAdapter<
     getPlayerCount: (config) => config.playerCount,
     configsEqual: nullSwarmConfigsEqual,
     stampIngressCommand: (cmd, tick, seq, playerSlot, config) => {
+      if (cmd.kind === CMD_LAG_SHIELD) {
+        if (!serverMintedLagShieldCmds.has(cmd)) {
+          throw new Error('disallowed command: CMD_LAG_SHIELD is server-only');
+        }
+        serverMintedLagShieldCmds.delete(cmd);
+        const stamped = createLagShieldCmd(tick, seq, playerSlot, cmd.active);
+        assertValidNullSwarmCommand(stamped, config);
+        return stamped;
+      }
       const stamped = createInputDeltaCmd(tick, seq, playerSlot, cmd.inputByte);
       assertValidNullSwarmCommand(stamped, config);
       return stamped;
+    },
+    onPeerLinkTransition: (slot, nextState, tick, config) => {
+      if (slot < 1 || slot > config.playerCount) {
+        return null;
+      }
+      if (nextState === 'stalled' || nextState === 'disconnected') {
+        const cmd = createLagShieldCmd((tick + 1) >>> 0, 0, slot, true);
+        serverMintedLagShieldCmds.add(cmd);
+        return [cmd];
+      }
+      if (nextState === 'nominal') {
+        const cmd = createLagShieldCmd((tick + 1) >>> 0, 0, slot, false);
+        serverMintedLagShieldCmds.add(cmd);
+        return [cmd];
+      }
+      return null;
     },
     inspectSnapshotHeader: (stateBlob, expectedSimVersion) =>
       inspectNullSwarmSnapshotHeader(stateBlob, expectedSimVersion),

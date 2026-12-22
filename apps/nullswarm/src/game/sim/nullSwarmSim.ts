@@ -48,6 +48,8 @@ import {
   ACTION_DRAFT_SHIFT,
   ACTION_SYSTEM_REBOOT,
   CLIMAX_BOSS_SPAWN_TICKS,
+  CMD_INPUT_DELTA,
+  CMD_LAG_SHIELD,
   CORRIDOR_HALF_SPAN_TILES,
   DIAG_NORM_Q10,
   ENDLESS_BOSS_INTERVAL_TICKS,
@@ -65,6 +67,8 @@ import {
   INPUT_MOVE_MASK,
   INPUT_RIGHT,
   INPUT_UP,
+  LAG_SHIELD_COOLDOWN_TICKS,
+  LAG_SHIELD_DURATION_TICKS,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
@@ -84,6 +88,7 @@ import {
   RENDER_FLAG_ELITE,
   RENDER_FLAG_HIT_FLASH,
   RENDER_FLAG_INVULN,
+  RENDER_FLAG_LAG_SHIELD,
   RENDER_FLAG_REBOOT_SHIELD,
   RENDER_FLAG_SLOWED,
   RENDER_FLAG_TELEGRAPH,
@@ -114,7 +119,10 @@ import type {
 import { buildDraftOfferHud } from './draft.ts';
 import {
   deserializeNullSwarmState,
+  deserializeNullSwarmStateInPlace,
+  getMaxNullSwarmSnapshotByteLength,
   serializeNullSwarmState,
+  serializeNullSwarmStateInto,
 } from './snapshot.ts';
 import { clampAndSlideStagePos } from './stage.ts';
 import {
@@ -214,6 +222,8 @@ function hashPlayers(state: NullSwarmState): number {
     h = fnv1aU16(h, state.runnerDashCooldown[p] ?? 0);
     h = fnv1aU16(h, state.runnerInvulnTicks[p] ?? 0);
     h = fnv1aU16(h, state.runnerRebootShieldTicks[p] ?? 0);
+    h = fnv1aU16(h, state.runnerLagShieldTicks[p] ?? 0);
+    h = fnv1aU16(h, state.runnerLagShieldCooldown[p] ?? 0);
     h = fnv1aU8(h, state.runnerBladeAngle[p] ?? 0);
     h = fnv1aU16(h, state.runnerUpgradeLevel[p] ?? 0);
     h = fnv1aU16(h, state.runnerDraftCursor[p] ?? 0);
@@ -413,6 +423,8 @@ export class NullSwarmSim
       state.runnerDashCooldown[p] = 0;
       state.runnerInvulnTicks[p] = 0;
       state.runnerRebootShieldTicks[p] = 0;
+      state.runnerLagShieldTicks[p] = 0;
+      state.runnerLagShieldCooldown[p] = 0;
       state.runnerWeaponCooldown[p] = 0;
       state.runnerBladeAngle[p] = 0;
       state.runnerUpgradeLevel[p] = 0;
@@ -460,14 +472,41 @@ export class NullSwarmSim
     const pCount = state.config.playerCount;
     let rebootTriggeredThisTick = false;
 
-    // 1. Apply 1-byte input-delta commands (ordered canonically by caller / Timeline)
+    // 1. Apply 1-byte input-delta & deterministic Lag-Shield commands (ordered canonically by caller / Timeline)
     for (let i = 0; i < commands.length; i++) {
       const cmd = commands[i];
       if (cmd === undefined) continue;
       const slotIdx = (cmd.playerId | 0) - 1;
       if (slotIdx < 0 || slotIdx >= pCount) continue;
 
+      if (cmd.kind === CMD_LAG_SHIELD) {
+        if (cmd.active) {
+          if (
+            state.matchStatus === MATCH_STATUS_ACTIVE &&
+            (state.runnerHp[slotIdx] ?? 0) > 0 &&
+            (state.runnerLagShieldCooldown[slotIdx] ?? 0) === 0
+          ) {
+            state.runnerLagShieldTicks[slotIdx] = LAG_SHIELD_DURATION_TICKS;
+            state.runnerLagShieldCooldown[slotIdx] = LAG_SHIELD_COOLDOWN_TICKS;
+            state.runnerHeldInput[slotIdx] = 0;
+            state.runnerDashTicks[slotIdx] = 0;
+            state.runnerVelX[slotIdx] = 0;
+            state.runnerVelY[slotIdx] = 0;
+          }
+        } else {
+          state.runnerLagShieldTicks[slotIdx] = 0;
+        }
+        continue;
+      }
+
+      if (cmd.kind !== CMD_INPUT_DELTA) {
+        continue;
+      }
+
       const byte = cmd.inputByte & 0xff;
+      if (byte !== 0 && (state.runnerLagShieldTicks[slotIdx] ?? 0) > 0) {
+        state.runnerLagShieldTicks[slotIdx] = 0;
+      }
       state.runnerHeldInput[slotIdx] = byte & INPUT_MOVE_MASK;
 
       // Draft card selection (bits 5..6: 1..3) resolved via isolated deriveSeed substream
@@ -541,6 +580,14 @@ export class NullSwarmSim
         state.runnerRebootShieldTicks[p] =
           (state.runnerRebootShieldTicks[p] ?? 1) - 1;
       }
+      if ((state.runnerLagShieldTicks[p] ?? 0) > 0) {
+        state.runnerLagShieldTicks[p] =
+          (state.runnerLagShieldTicks[p] ?? 1) - 1;
+      }
+      if ((state.runnerLagShieldCooldown[p] ?? 0) > 0) {
+        state.runnerLagShieldCooldown[p] =
+          (state.runnerLagShieldCooldown[p] ?? 1) - 1;
+      }
 
       const wBase = p * WEAPON_COUNT;
       for (let w = 0; w < WEAPON_COUNT; w++) {
@@ -552,7 +599,7 @@ export class NullSwarmSim
       state.runnerWeaponCooldown[p] =
         state.runnerWeaponCooldowns[wBase + WEAPON_PULSE_SHARD] ?? 0;
 
-      if ((state.runnerHp[p] ?? 0) <= 0) {
+      if ((state.runnerHp[p] ?? 0) <= 0 || (state.runnerLagShieldTicks[p] ?? 0) > 0) {
         state.runnerDashTicks[p] = 0;
         state.runnerVelX[p] = 0;
         state.runnerVelY[p] = 0;
@@ -865,12 +912,24 @@ export class NullSwarmSim
     );
   }
 
+  public getMaxSnapshotByteLength(): number {
+    return getMaxNullSwarmSnapshotByteLength(this.getState().config);
+  }
+
   public serialize(): Uint8Array {
     return serializeNullSwarmState(this.getState());
   }
 
+  public serializeInto(dest: Uint8Array): number {
+    return serializeNullSwarmStateInto(this.getState(), dest);
+  }
+
   public deserialize(bytes: Uint8Array): void {
     this.state = deserializeNullSwarmState(bytes);
+  }
+
+  public deserializeInPlace(src: Uint8Array): void {
+    this.state = deserializeNullSwarmStateInPlace(this.state, src);
   }
 
   public getRenderBufferByteLength(): number {
@@ -910,6 +969,8 @@ export class NullSwarmSim
       if ((state.runnerDashTicks[p] ?? 0) > 0) flags |= RENDER_FLAG_DASHING;
       if ((state.runnerRebootShieldTicks[p] ?? 0) > 0)
         flags |= RENDER_FLAG_REBOOT_SHIELD;
+      if ((state.runnerLagShieldTicks[p] ?? 0) > 0)
+        flags |= RENDER_FLAG_LAG_SHIELD;
       if ((state.runnerInvulnTicks[p] ?? 0) > 0) flags |= RENDER_FLAG_INVULN;
       if (hp <= 0) flags |= RENDER_FLAG_DEAD;
 
@@ -1062,6 +1123,8 @@ export class NullSwarmSim
         maxHp: state.runnerMaxHp[p] ?? state.config.startingHp,
         dashCooldownTicks: state.runnerDashCooldown[p] ?? 0,
         rebootShieldTicks: state.runnerRebootShieldTicks[p] ?? 0,
+        lagShieldTicks: state.runnerLagShieldTicks[p] ?? 0,
+        lagShieldCooldownTicks: state.runnerLagShieldCooldown[p] ?? 0,
         upgradeLevel: state.runnerUpgradeLevel[p] ?? 0,
         pendingDrafts,
         alive: hp > 0,
