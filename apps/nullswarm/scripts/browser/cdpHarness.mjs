@@ -7,18 +7,21 @@ import {
   REPO_ROOT,
   clearBadInternetConditions,
   createCdpMonitorCollector,
+  dumpCoopReproBundleOnFailure,
   findChromeBinary,
   getFreePort,
   installWebSocketJitterHook,
   openExtraTab,
   pollUntil,
   readWebSocketJitterStats,
+  resolveReproDumpDir,
   resolveViteBinPath,
   setBadInternetConditions,
   sleep,
   startHeadlessChrome as startSharedHeadlessChrome,
   startViteServer as startSharedViteServer,
   waitForHttp,
+  writeReproDumpFile,
 } from '../../../../scripts/browser/cdpHarness.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -32,16 +35,19 @@ export {
   REPO_ROOT,
   clearBadInternetConditions,
   createCdpMonitorCollector,
+  dumpCoopReproBundleOnFailure,
   findChromeBinary,
   getFreePort,
   installWebSocketJitterHook,
   openExtraTab,
   pollUntil,
   readWebSocketJitterStats,
+  resolveReproDumpDir,
   resolveViteBinPath,
   setBadInternetConditions,
   sleep,
   waitForHttp,
+  writeReproDumpFile,
 };
 
 export async function startViteServer(options = {}) {

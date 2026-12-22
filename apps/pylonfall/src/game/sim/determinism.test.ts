@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import {
+  replayBugBundle,
+  runDeterminismCheck,
+} from '@terribleturtles/ironstep/runtime';
 import { firstDivergingDigestSlot, digestsEqual } from '@terribleturtles/ironstep/sim';
 import { Timeline } from '@terribleturtles/ironstep/sim';
 import { UNIT_STRIDE_BYTES, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
+import { bytesToHex } from '@terribleturtles/ironstep/protocol';
+import {
+  decodeReplayCommandStream,
+  encodeReplayCommandStream,
+  readSwarmConfigLE,
+  writeSwarmConfigLE,
+} from './codec.ts';
 import {
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
@@ -14,8 +25,10 @@ import {
   PRESET_STRESS,
   RULE_FLAG_ALLOW_DEBUG_COMMANDS,
   RULE_FLAG_NONE,
+  SIM_VERSION,
   STANDARD_CONFIG,
   STRESS_CONFIG,
+  SWARM_DIGEST_SLOT_LABELS,
   UNIT_KIND_BREAKER,
   UNIT_KIND_SWARMER,
   WAVE_SPAWN_BURSTS,
@@ -771,5 +784,70 @@ describe('SwarmSim Day-1 determinism gate', () => {
       expect(digestsEqual(uninterrupted.hash(), splitB.hash())).toBe(true);
       expect(splitB.getState().totalSpawned).toBe(uninterrupted.getState().totalSpawned);
     }
+  });
+
+  it('passes one-call runDeterminismCheck() and replayBugBundle() peer-drift diagnosis on SwarmSim', () => {
+    const seed = 0x51a4c0de;
+    const config = STANDARD_CONFIG;
+    const commands = buildCommandSchedule(config);
+
+    const detResult = runDeterminismCheck({
+      createSim: createSwarmSim,
+      seed,
+      config,
+      totalTicks: 600,
+      commands,
+      snapshotTicks: [300],
+      digestSlotLabels: SWARM_DIGEST_SLOT_LABELS,
+    });
+    expect(detResult.ok).toBe(true);
+    expect(detResult.checkedInPlaceRoundTrip).toBe(false);
+    expect(detResult.snapshotTicksChecked).toEqual([300]);
+
+    const cfgBytes = writeSwarmConfigLE(config);
+    const streamBytes = encodeReplayCommandStream(
+      commands.filter((c) => c.tick <= 600),
+      config,
+    );
+    const canonical = detResult.finalHashes;
+    const driftedPeer = {
+      root: (canonical.root ^ 0x0000cafe) >>> 0,
+      slots: [
+        canonical.slots[0],
+        canonical.slots[1],
+        (canonical.slots[2] ^ 0x0000cafe) >>> 0,
+        canonical.slots[3],
+        canonical.slots[4],
+      ] as const,
+    };
+
+    const replayDiag = replayBugBundle({
+      bundle: {
+        roomId: 'pylon-repro-check',
+        simVersion: SIM_VERSION,
+        seed,
+        configHex: bytesToHex(cfgBytes),
+        branchId: 0,
+        currentTick: 600,
+        replayStreamHex: bytesToHex(streamBytes),
+        desync: {
+          branchId: 0,
+          tick: 600,
+          slotA: 1,
+          slotB: 2,
+          subsystem: 'economy',
+          hashesA: canonical,
+          hashesB: driftedPeer,
+        },
+      },
+      createSim: createSwarmSim,
+      decodeConfig: (bytes) => readSwarmConfigLE(bytes, 0),
+      decodeReplayCommandStream,
+      digestSlotLabels: SWARM_DIGEST_SLOT_LABELS,
+    });
+    expect(replayDiag.verdict).toBe('slotB_drifted');
+    expect(replayDiag.driftedSlots).toEqual([2]);
+    expect(replayDiag.driftedSubsystem).toBe('economy');
+    expect(digestsEqual(replayDiag.finalHashes, canonical)).toBe(true);
   });
 });

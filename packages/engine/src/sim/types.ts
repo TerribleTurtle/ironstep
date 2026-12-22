@@ -150,6 +150,30 @@ export interface StateDigest {
   readonly slots: StateDigestSlots;
 }
 
+/**
+ * Server-free local reproduction bundle emitted by `RollbackDriver` when a Fixed or Chaos
+ * Sync-Test rollback resimulation diverges from the original forward hash.
+ */
+export interface SyncTestReproBundle<
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> {
+  readonly kind: 'ironstep.syncTestRepro';
+  readonly version: 1;
+  readonly simVersion: string;
+  readonly seed: number;
+  readonly configHex: string;
+  readonly tick: number;
+  readonly baseTick: number;
+  readonly rollbackDepth: number;
+  readonly chaos: boolean;
+  readonly chaosSeed: number | null;
+  readonly expectedHashes: StateDigest;
+  readonly actualHashes: StateDigest;
+  readonly divergingSlot: StateDigestSlotIndex | 'root' | null;
+  readonly confirmedCommands: readonly TCmd[];
+  readonly replayStreamHex: string;
+}
+
 export interface PackedFrameMeta<TWorldDelta, THud = undefined> {
   readonly tick: number;
   readonly branchId: number;

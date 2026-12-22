@@ -6,6 +6,7 @@ import type {
   RollbackConfig,
   RollbackTelemetry,
   StateDigest,
+  SyncTestReproBundle,
 } from '../sim/types.ts';
 
 export type WorkerFrameKind = 'live' | 'seek' | 'catchup';
@@ -212,6 +213,7 @@ export type WorkerToHostMessage<
       readonly type: 'error';
       readonly sessionId: number;
       readonly message: string;
+      readonly syncTestRepro?: SyncTestReproBundle<TCmd>;
     };
 
 export interface WorkerTransport<

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { RoomBugBundle } from '../protocol/index.ts';
 import {
   LOCKSTEP_MATCH_ACTIVE,
   bytesToHex,
@@ -34,6 +35,7 @@ import type {
 } from '../sim/types.ts';
 import { LockstepClient, TabTokenLease } from './index.ts';
 import type {
+  ClientDiagnosticBugBundle,
   LockstepClientAdapter,
   RoomSocketConnection,
   RoomSocketHandlers,
@@ -537,5 +539,289 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
 
     tabA.dispose();
     tabB.dispose();
+  });
+
+  it('auto-freezes the first ClientDiagnosticBugBundle in the background on desyncAlert before disconnect/reset clears local state', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 400,
+      maxPlayers: 2,
+      turbo: false,
+    };
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      tabChannelName: 'arena.tabs.v1',
+      tabMessagePrefix: 'ar',
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      { readonly seed?: number },
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > | null = null;
+    const { host, dispose: disposeHost } = createInMemoryHost(
+      (sessionId, tick, branchId, hashes) => {
+        clientRef?.notifySimFrame(sessionId, tick, branchId, hashes, 0);
+      },
+    );
+    const socketRig: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    const bugBundleResolvers: Array<(res: Response) => void> = [];
+    let bugBundleFetchCount = 0;
+
+    const serverBugBundle: RoomBugBundle<ArenaSlotLabel> = {
+      roomId: 'arena-desync-freeze',
+      simVersion: '1.0.0',
+      seed: 555,
+      configHex: bytesToHex(encodeArenaConfig(arenaCfg)),
+      branchId: 0,
+      currentTick: 3,
+      replayStreamHex: bytesToHex(
+        ARENA_CMD_STREAM.encodeReplayCommandStream(
+          [{ tick: 1, seq: 0, playerId: 1, kind: 1, dx: 2, dy: 1 }],
+          arenaCfg,
+        ),
+      ),
+      desync: {
+        branchId: 0,
+        tick: 3,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'motion',
+        hashesA: createStateDigest(1, 2, 3, 4, 5),
+        hashesB: createStateDigest(9, 2, 3, 4, 5),
+      },
+      safeSpots: [],
+    };
+
+    const frozenCallbacks: ClientDiagnosticBugBundle<ArenaSlotLabel>[] = [];
+    const client = new LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      { readonly seed?: number },
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    >(host, adapter, {
+      baseOrigin: 'https://arena.example.test',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      onDesyncBundleFrozen: (bundle) => {
+        frozenCallbacks.push(bundle);
+      },
+      fetchFn: async (input) => {
+        if (input.endsWith('/join')) {
+          return Response.json({
+            roomId: 'arena-desync-freeze',
+            slot: 1,
+            playerUid: 'uid-freeze-1',
+            sessionToken: 'c'.repeat(32),
+            role: 'host',
+            simVersion: '1.0.0',
+            seed: 555,
+            configHex: bytesToHex(encodeArenaConfig(arenaCfg)),
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          });
+        }
+        if (input.includes('/catchup')) {
+          const bytes = ARENA_PROTOCOL.encodeCatchupBundle({
+            simVersion: '1.0.0',
+            seed: 555,
+            config: arenaCfg,
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: LOCKSTEP_MATCH_ACTIVE,
+            snapshot: null,
+            tickCommands: [],
+            safeSpots: [],
+          });
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          return new Response(copy.buffer, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          });
+        }
+        if (input.endsWith('/bug-bundle')) {
+          bugBundleFetchCount += 1;
+          return await new Promise<Response>((resolve) => {
+            bugBundleResolvers.push(resolve);
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${input}`);
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        socketRig.handlers = handlers;
+        handlers.onOpen();
+        const conn: RoomSocketConnection = {
+          send() {
+            // no-op
+          },
+          close() {
+            // no-op
+          },
+        };
+        return conn;
+      },
+    });
+    clientRef = client;
+
+    await client.connect('arena-desync-freeze');
+    const activeHandlers = socketRig.handlers;
+    expect(activeHandlers).not.toBeNull();
+    if (activeHandlers === null) return;
+
+    activeHandlers.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 1,
+        role: 'host',
+        paused: false,
+        matchStatus: LOCKSTEP_MATCH_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed: 555,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+
+    const tick3Digest = createStateDigest(11, 22, 33, 44, 55);
+    const tick4Digest = createStateDigest(66, 77, 88, 99, 100);
+    client.notifyConfirmedTick(1, 3, 0, tick3Digest, LOCKSTEP_MATCH_ACTIVE);
+    client.notifyConfirmedTick(1, 4, 0, tick4Digest, LOCKSTEP_MATCH_ACTIVE);
+
+    // Trigger first desyncAlert targeting tick 3, then a duplicate alert (must NOT trigger a 2nd fetch)
+    activeHandlers.onMessage(
+      ARENA_PROTOCOL.encodeServerDesyncAlertFrame({
+        branchId: 0,
+        tick: 3,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'motion',
+        hashA: 11,
+        hashB: 99,
+      }),
+    );
+    activeHandlers.onMessage(
+      ARENA_PROTOCOL.encodeServerDesyncAlertFrame({
+        branchId: 0,
+        tick: 4,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'score',
+        hashA: 66,
+        hashB: 88,
+      }),
+    );
+    expect(bugBundleFetchCount).toBe(1);
+
+    // Wipe live client session state immediately via disconnect() while the fetch is still in flight
+    client.disconnect();
+    expect(client.getState().phase).toBe('disconnected');
+    expect(client.getState().desyncAlert).toBeNull();
+
+    // exportDesyncBugBundle() after disconnect awaits the still-in-flight auto-freeze capture!
+    const exportedWhileInFlight = client.exportDesyncBugBundle();
+
+    // Now resolve the background /bug-bundle response
+    const firstResolver = bugBundleResolvers.shift();
+    expect(firstResolver).toBeDefined();
+    firstResolver?.(Response.json(serverBugBundle));
+
+    const frozen = await client.waitForFrozenDesyncBugBundle();
+    expect(frozen).not.toBeNull();
+    expect(frozenCallbacks).toHaveLength(1);
+    expect(client.getFrozenDesyncBugBundle()).toEqual(frozen);
+    expect(await exportedWhileInFlight).toEqual(frozen);
+    expect(frozen?.clientSlot).toBe(1);
+    expect(frozen?.clientTick).toBe(3);
+    expect(frozen?.clientBranchId).toBe(0);
+    expect(frozen?.clientHashes).toEqual(tick3Digest);
+    expect(frozen?.desyncSubsystem).toBe('motion');
+    expect(frozen?.serverBundle.roomId).toBe('arena-desync-freeze');
+
+    // Reconnect and verify stale in-flight capture cleared by clearFrozenDesyncBugBundle() cannot clobber a newer alert
+    client.clearFrozenDesyncBugBundle();
+    expect(client.getFrozenDesyncBugBundle()).toBeNull();
+    await client.connect('arena-desync-freeze');
+    const secondHandlers = socketRig.handlers;
+    expect(secondHandlers).not.toBeNull();
+    if (secondHandlers === null) return;
+    secondHandlers.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 1,
+        role: 'host',
+        paused: false,
+        matchStatus: LOCKSTEP_MATCH_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed: 555,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+    secondHandlers.onMessage(
+      ARENA_PROTOCOL.encodeServerDesyncAlertFrame({
+        branchId: 0,
+        tick: 3,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'motion',
+        hashA: 11,
+        hashB: 99,
+      }),
+    );
+    const staleResolver = bugBundleResolvers.shift();
+    expect(staleResolver).toBeDefined();
+    client.clearFrozenDesyncBugBundle();
+    secondHandlers.onMessage(
+      ARENA_PROTOCOL.encodeServerDesyncAlertFrame({
+        branchId: 0,
+        tick: 4,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'score',
+        hashA: 66,
+        hashB: 88,
+      }),
+    );
+    const freshResolver = bugBundleResolvers.shift();
+    expect(freshResolver).toBeDefined();
+    // Resolve stale capture FIRST -> must be ignored so fresh capture wins!
+    staleResolver?.(Response.json(serverBugBundle));
+    await Promise.resolve();
+    expect(client.getFrozenDesyncBugBundle()).toBeNull();
+    freshResolver?.(
+      Response.json({
+        ...serverBugBundle,
+        currentTick: 4,
+        desync: { ...serverBugBundle.desync!, tick: 4, subsystem: 'score' },
+      }),
+    );
+    const freshFrozen = await client.waitForFrozenDesyncBugBundle();
+    expect(freshFrozen?.desyncSubsystem).toBe('score');
+    expect(frozenCallbacks).toHaveLength(2);
+
+    client.dispose();
+    disposeHost();
   });
 });

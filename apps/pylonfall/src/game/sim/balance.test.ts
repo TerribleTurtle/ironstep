@@ -1,5 +1,25 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { Q10_SCALE, isqrt, tileCenterQ10 } from '@terribleturtles/ironstep/sim';
+import {
+  createLocalReproBundle,
+  replayBugBundle,
+} from '@terribleturtles/ironstep/runtime';
+import type { LocalReproBundle } from '@terribleturtles/ironstep/runtime';
+import {
+  Q10_SCALE,
+  digestsEqual,
+  isqrt,
+  tileCenterQ10,
+} from '@terribleturtles/ironstep/sim';
+import type { StateDigest } from '@terribleturtles/ironstep/sim';
+import {
+  decodeReplayCommandStream,
+  encodeReplayCommandStream,
+  readSwarmConfigLE,
+  writeSwarmConfigLE,
+} from './codec.ts';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -22,8 +42,10 @@ import {
   MIN_PLAYER_COUNT,
   POWER_STATE_UNPOWERED,
   SIM_TICK_HZ,
+  SIM_VERSION,
   STANDARD_CONFIG,
   STRESS_CONFIG,
+  SWARM_DIGEST_SLOT_LABELS,
   TILE_CLIFF,
   TILE_DEFS,
   TILE_OPEN,
@@ -573,6 +595,11 @@ type BeginnerBotProfile = 'afk' | 'imperfect_beginner' | 'expanding_novice';
 
 interface PylonFallBotRunResult {
   readonly seed: number;
+  readonly profile: BeginnerBotProfile;
+  readonly config: SwarmSimConfig;
+  readonly commands: readonly SwarmCommand[];
+  readonly hashes: StateDigest;
+  readonly finalTick: number;
   readonly matchStatus: number;
   readonly wave: number;
   readonly survivedTicks: number;
@@ -581,6 +608,62 @@ interface PylonFallBotRunResult {
   readonly peakIncomePerSec: number;
   readonly placedCount: number;
   readonly pylonsLost: number;
+}
+
+function dumpPylonFallBotReproBundle(
+  run: PylonFallBotRunResult,
+  reason: string,
+  explicitDir?: string,
+): { readonly filePath: string; readonly bundle: LocalReproBundle } {
+  const dir =
+    explicitDir !== undefined
+      ? resolve(explicitDir)
+      : process.env['IRONSTEP_REPRO_DIR'] !== undefined &&
+          process.env['IRONSTEP_REPRO_DIR'].trim().length > 0
+        ? resolve(process.env['IRONSTEP_REPRO_DIR'].trim())
+        : join(tmpdir(), 'ironstep-repro-dumps');
+  mkdirSync(dir, { recursive: true });
+
+  const bundle = createLocalReproBundle({
+    simVersion: SIM_VERSION,
+    seed: run.seed,
+    config: run.config,
+    currentTick: run.finalTick,
+    commands: run.commands,
+    hashes: run.hashes,
+    encodeConfig: (cfg) => writeSwarmConfigLE(cfg),
+    encodeReplayCommandStream,
+    roomId: `pylonfall-bot-${run.profile}-${run.seed}`,
+    label: `pylonfall-bot-sweep:${run.profile}`,
+    metadata: {
+      profile: run.profile,
+      wave: run.wave,
+      survivedTicks: run.survivedTicks,
+      totalKilled: run.totalKilled,
+      peakIncomePerSec: run.peakIncomePerSec,
+      reason: reason.slice(0, 240),
+    },
+  });
+  const filePath = join(
+    dir,
+    `pylonfall-bot-${run.profile}-seed${run.seed}-${Date.now()}.repro.json`,
+  );
+  writeFileSync(filePath, `${JSON.stringify(bundle, null, 2)}\n`, 'utf8');
+  return { filePath, bundle };
+}
+
+function withPylonFallBotReproDump(
+  run: PylonFallBotRunResult,
+  assertFn: () => void,
+): void {
+  try {
+    assertFn();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const { filePath } = dumpPylonFallBotReproBundle(run, msg);
+    console.error(`[REPRO] Pylon Fall bot-sweep failure dumped to ${filePath}`);
+    throw new Error(`${msg}\n[REPRO BUNDLE]: ${filePath}`, { cause: err });
+  }
 }
 
 const BEGINNER_SWEEP_FIXTURES = {
@@ -728,6 +811,7 @@ function runPylonFallBeginnerBot(
   let ringCursor = 0;
   let wallCursor = 0;
   let lastPylonActionTick = -200;
+  const recordedCommands: SwarmCommand[] = [];
 
   const tryPlace = (
     tick: number,
@@ -942,6 +1026,12 @@ function runPylonFallBeginnerBot(
       }
     }
 
+    for (let i = 0; i < cmds.length; i += 1) {
+      const c = cmds[i];
+      if (c !== undefined) {
+        recordedCommands.push(c);
+      }
+    }
     sim.step(tick, cmds);
     if (st.matchStatus === MATCH_STATUS_DEFEAT || st.matchStatus === MATCH_STATUS_VICTORY) {
       break;
@@ -950,6 +1040,11 @@ function runPylonFallBeginnerBot(
 
   return {
     seed,
+    profile,
+    config,
+    commands: recordedCommands,
+    hashes: sim.hash(),
+    finalTick: st.tick,
     matchStatus: st.matchStatus,
     wave: st.wave,
     survivedTicks: st.matchEndTick > 0 ? st.matchEndTick : st.tick,
@@ -965,11 +1060,13 @@ describe('Step 1e: Pylon Fall automated beginner playtest proxy sweeps', () => {
   it('defeats zero-build AFK players deterministically while sparing the 0:30 Calm opener', () => {
     for (const seed of BEGINNER_SWEEP_FIXTURES.afkSeeds) {
       const res = runPylonFallBeginnerBot(seed, 'afk');
-      expect(res.matchStatus, `AFK seed ${seed} should lose`).toBe(MATCH_STATUS_DEFEAT);
-      expect(res.coreHp).toBe(0);
-      expect(res.survivedTicks).toBeGreaterThan(600);
-      expect(res.survivedTicks).toBeLessThan(MATCH_CONFIG.durationTicks);
-      expect(res.totalKilled).toBe(0);
+      withPylonFallBotReproDump(res, () => {
+        expect(res.matchStatus, `AFK seed ${seed} should lose`).toBe(MATCH_STATUS_DEFEAT);
+        expect(res.coreHp).toBe(0);
+        expect(res.survivedTicks).toBeGreaterThan(600);
+        expect(res.survivedTicks).toBeLessThan(MATCH_CONFIG.durationTicks);
+        expect(res.totalKilled).toBe(0);
+      });
     }
   });
 
@@ -980,28 +1077,30 @@ describe('Step 1e: Pylon Fall automated beginner playtest proxy sweeps', () => {
         runPylonFallBeginnerBot(seed, 'imperfect_beginner'),
       );
       for (const res of runs) {
-        expect(
-          res.peakIncomePerSec,
-          `beginner seed ${res.seed} should power starter extractors`,
-        ).toBeGreaterThanOrEqual(STANDARD_CONFIG.passiveIncomePerSec + 12);
-        expect(res.placedCount, `beginner seed ${res.seed} placed count`).toBeGreaterThanOrEqual(8);
-        expect(
-          res.wave,
-          `beginner seed ${res.seed} wiped too early at tick ${res.survivedTicks} (wave ${res.wave}, kills=${res.totalKilled})`,
-        ).toBeGreaterThanOrEqual(3);
-        expect(
-          res.survivedTicks,
-          `beginner seed ${res.seed} survived ticks`,
-        ).toBeGreaterThanOrEqual(2400);
-        expect(
-          res.totalKilled,
-          `beginner seed ${res.seed} kills`,
-        ).toBeGreaterThanOrEqual(200);
-        // Imperfect starter-only play should still feel genuine pressure (not lossless auto-win)
-        expect(
-          res.coreHp < STANDARD_CONFIG.coreMaxHp || res.matchStatus === MATCH_STATUS_DEFEAT,
-          `beginner seed ${res.seed} should face real wave pressure`,
-        ).toBe(true);
+        withPylonFallBotReproDump(res, () => {
+          expect(
+            res.peakIncomePerSec,
+            `beginner seed ${res.seed} should power starter extractors`,
+          ).toBeGreaterThanOrEqual(STANDARD_CONFIG.passiveIncomePerSec + 12);
+          expect(res.placedCount, `beginner seed ${res.seed} placed count`).toBeGreaterThanOrEqual(8);
+          expect(
+            res.wave,
+            `beginner seed ${res.seed} wiped too early at tick ${res.survivedTicks} (wave ${res.wave}, kills=${res.totalKilled})`,
+          ).toBeGreaterThanOrEqual(3);
+          expect(
+            res.survivedTicks,
+            `beginner seed ${res.seed} survived ticks`,
+          ).toBeGreaterThanOrEqual(2400);
+          expect(
+            res.totalKilled,
+            `beginner seed ${res.seed} kills`,
+          ).toBeGreaterThanOrEqual(200);
+          // Imperfect starter-only play should still feel genuine pressure (not lossless auto-win)
+          expect(
+            res.coreHp < STANDARD_CONFIG.coreMaxHp || res.matchStatus === MATCH_STATUS_DEFEAT,
+            `beginner seed ${res.seed} should face real wave pressure`,
+          ).toBe(true);
+        });
       }
     },
     30_000,
@@ -1013,20 +1112,49 @@ describe('Step 1e: Pylon Fall automated beginner playtest proxy sweeps', () => {
       for (const seed of BEGINNER_SWEEP_FIXTURES.expandingSeeds) {
         const beginner = runPylonFallBeginnerBot(seed, 'imperfect_beginner');
         const expanding = runPylonFallBeginnerBot(seed, 'expanding_novice');
-        expect(
-          expanding.peakIncomePerSec,
-          `seed ${seed} expanding peakIncome (${expanding.peakIncomePerSec}) should beat starter-only beginner (${beginner.peakIncomePerSec})`,
-        ).toBeGreaterThan(beginner.peakIncomePerSec);
-        expect(
-          expanding.survivedTicks,
-          `seed ${seed} expanding survival (${expanding.survivedTicks}) should meet or beat beginner (${beginner.survivedTicks})`,
-        ).toBeGreaterThanOrEqual(beginner.survivedTicks);
-        expect(
-          expanding.totalKilled,
-          `seed ${seed} expanding kills (${expanding.totalKilled}) should beat beginner (${beginner.totalKilled})`,
-        ).toBeGreaterThan(beginner.totalKilled);
+        withPylonFallBotReproDump(expanding, () => {
+          expect(
+            expanding.peakIncomePerSec,
+            `seed ${seed} expanding peakIncome (${expanding.peakIncomePerSec}) should beat starter-only beginner (${beginner.peakIncomePerSec})`,
+          ).toBeGreaterThan(beginner.peakIncomePerSec);
+          expect(
+            expanding.survivedTicks,
+            `seed ${seed} expanding survival (${expanding.survivedTicks}) should meet or beat beginner (${beginner.survivedTicks})`,
+          ).toBeGreaterThanOrEqual(beginner.survivedTicks);
+          expect(
+            expanding.totalKilled,
+            `seed ${seed} expanding kills (${expanding.totalKilled}) should beat beginner (${beginner.totalKilled})`,
+          ).toBeGreaterThan(beginner.totalKilled);
+        });
       }
     },
     30_000,
   );
+
+  it('dumps a replayBugBundle()-verified JSON repro artifact on bot-sweep failure', () => {
+    const run = runPylonFallBeginnerBot(1337, 'afk');
+    const tempDir = mkdtempSync(join(tmpdir(), 'pf-bot-repro-'));
+    try {
+      const { filePath, bundle } = dumpPylonFallBotReproBundle(
+        run,
+        'synthetic-bot-failure',
+        tempDir,
+      );
+      const rawText = readFileSync(filePath, 'utf8');
+      const parsed: unknown = JSON.parse(rawText);
+      expect(parsed).toEqual(bundle);
+
+      const replayed = replayBugBundle({
+        bundle,
+        createSim: createSwarmSim,
+        decodeConfig: (bytes) => readSwarmConfigLE(bytes, 0),
+        decodeReplayCommandStream,
+        digestSlotLabels: SWARM_DIGEST_SLOT_LABELS,
+      });
+      expect(replayed.replayedTick).toBe(run.finalTick);
+      expect(digestsEqual(replayed.finalHashes, run.hashes)).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

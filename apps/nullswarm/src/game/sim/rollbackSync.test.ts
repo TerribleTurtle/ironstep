@@ -1,11 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { RollbackDriver } from '@terribleturtles/ironstep/runtime';
+import { bytesToHex } from '@terribleturtles/ironstep/protocol';
+import {
+  RollbackDriver,
+  replayBugBundle,
+  runDeterminismCheck,
+} from '@terribleturtles/ironstep/runtime';
 import { Timeline, digestsEqual } from '@terribleturtles/ironstep/sim';
 import { computeNullSwarmAutoDelayTicks } from '../net/roomClient.ts';
 import {
   decodeCommandPacket,
+  decodeReplayCommandStream,
   encodeCommandPacket,
   encodeNswmReplay,
+  encodeReplayCommandStream,
+  readNullSwarmConfigLE,
+  writeNullSwarmConfigLE,
 } from './codec.ts';
 import {
   ACTION_DASH,
@@ -18,6 +27,8 @@ import {
   INPUT_UP,
   LAG_SHIELD_COOLDOWN_TICKS,
   LAG_SHIELD_DURATION_TICKS,
+  NULLSWARM_DIGEST_SLOT_LABELS,
+  SIM_VERSION,
   STAGE_LAYOUT_OPEN_FIELD,
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
@@ -321,5 +332,86 @@ describe('Null Swarm Wave 2: Zero-GC Rollback, Cold-Chunk Cache, Sync-Test & Lag
     expect(computeNullSwarmAutoDelayTicks(180, 20)).toBe(1);
     expect(computeNullSwarmAutoDelayTicks(220, 30)).toBe(2);
     expect(computeNullSwarmAutoDelayTicks(250, 80)).toBe(3);
+  });
+
+  it('passes one-call runDeterminismCheck() (replay-twice, serializeInto/deserializeInPlace & Chaos Sync-Test) and replayBugBundle() on NullSwarmSim', () => {
+    const cfg = createDefaultNullSwarmConfig({
+      playerCount: 2,
+      stageLayout: STAGE_LAYOUT_OPEN_FIELD,
+    });
+    const seed = 0x777123;
+    const totalTicks = 180;
+    const schedule = buildMultiPlayerTestSchedule(totalTicks);
+    const flatCommands: NullSwarmCommand[] = [];
+    for (let t = 1; t <= totalTicks; t++) {
+      const list = schedule.get(t);
+      if (list !== undefined) {
+        flatCommands.push(...list);
+      }
+    }
+
+    const encodeCfg = (c: NullSwarmConfig): Uint8Array => writeNullSwarmConfigLE(c);
+
+    const detResult = runDeterminismCheck({
+      createSim: createNullSwarmSim,
+      seed,
+      config: cfg,
+      totalTicks,
+      commands: flatCommands,
+      snapshotTicks: [130],
+      syncTest: { chaos: true, maxChaosFrames: 6, seed: 0x5a17c0de },
+      commandComparator: nullSwarmCommandsPayloadEqual,
+      encodeConfig: encodeCfg,
+      encodeReplayCommandStream,
+      digestSlotLabels: NULLSWARM_DIGEST_SLOT_LABELS,
+    });
+
+    expect(detResult.ok).toBe(true);
+    expect(detResult.checkedInPlaceRoundTrip).toBe(true);
+    expect(detResult.syncTestChecks).toBeGreaterThanOrEqual(totalTicks - 1);
+    expect(detResult.syncTestReproBundle).toBeNull();
+
+    // Verify replayBugBundle() pinpoints peer drift on NullSwarmSim
+    const canonical = detResult.finalHashes;
+    const driftedSlotA = {
+      root: (canonical.root ^ 0x13572468) >>> 0,
+      slots: [
+        (canonical.slots[0] ^ 0x13572468) >>> 0,
+        canonical.slots[1],
+        canonical.slots[2],
+        canonical.slots[3],
+        canonical.slots[4],
+      ] as const,
+    };
+
+    const replayDiag = replayBugBundle({
+      bundle: {
+        roomId: 'ns-repro-check',
+        simVersion: SIM_VERSION,
+        seed,
+        configHex: bytesToHex(encodeCfg(cfg)),
+        branchId: 0,
+        currentTick: totalTicks,
+        replayStreamHex: bytesToHex(encodeReplayCommandStream(flatCommands, cfg)),
+        desync: {
+          branchId: 0,
+          tick: totalTicks,
+          slotA: 1,
+          slotB: 2,
+          subsystem: NULLSWARM_DIGEST_SLOT_LABELS[0],
+          hashesA: driftedSlotA,
+          hashesB: canonical,
+        },
+      },
+      createSim: createNullSwarmSim,
+      decodeConfig: (bytes) => readNullSwarmConfigLE(bytes, 0),
+      decodeReplayCommandStream,
+      digestSlotLabels: NULLSWARM_DIGEST_SLOT_LABELS,
+    });
+
+    expect(replayDiag.verdict).toBe('slotA_drifted');
+    expect(replayDiag.driftedSlots).toEqual([1]);
+    expect(replayDiag.driftedSubsystem).toBe(NULLSWARM_DIGEST_SLOT_LABELS[0]);
+    expect(digestsEqual(replayDiag.finalHashes, canonical)).toBe(true);
   });
 });

@@ -1,6 +1,7 @@
 import {
   BAD_INTERNET_LATENCY_PROFILE_MS,
   clearBadInternetConditions,
+  dumpCoopReproBundleOnFailure,
   installWebSocketJitterHook,
   openExtraTab,
   pollUntil,
@@ -31,6 +32,8 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
   };
 
   let guestTab = null;
+  let reproDumpPath = null;
+  let lastJitterStats = null;
 
   try {
     await setViewport(hostCdp, { width, height, dpr: 1, mobile: false });
@@ -386,6 +389,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
       { timeoutMs: 8000, intervalMs: 80, throwOnTimeout: false },
     );
     const nsJitterStats = await readWebSocketJitterStats(guestTab.cdp);
+    lastJitterStats = nsJitterStats;
     check(
       nsJitterStats !== null && nsJitterStats.delayedRx >= 10 && nsJitterStats.delayedTx >= 1,
       `Expected Null Swarm bad-internet check to delay live room WS frames (~150 ms + jitter), got stats=${JSON.stringify(nsJitterStats)}`,
@@ -419,6 +423,16 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
   } catch (err) {
     failures.push(err instanceof Error ? err.message : String(err));
   } finally {
+    if (failures.length > 0) {
+      reproDumpPath = await dumpCoopReproBundleOnFailure({
+        appName: 'nullswarm',
+        scenario: 'coop-multitab-jitter',
+        roomId,
+        url,
+        failures,
+        extraContext: { jitterStats: lastJitterStats },
+      });
+    }
     if (guestTab !== null) {
       await clearBadInternetConditions(guestTab.cdp);
     }
@@ -428,5 +442,6 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
   return {
     name: 'Multi-Tab 2P Co-op Lockstep (delta sync, 0-freeze draft, ~150ms jitter, Smart System Rollback & Safe-Spot)',
     failures,
+    ...(reproDumpPath !== null ? { reproDumpPath } : {}),
   };
 }

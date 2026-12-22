@@ -255,6 +255,16 @@ export interface LockstepClientOptions<
   readonly heartbeatIntervalTicks?: number | undefined;
   readonly snapshotUploadIntervalTicks?: number | undefined;
   readonly autoUploadSnapshots?: boolean | undefined;
+  /**
+   * Automatically capture and freeze the first `ClientDiagnosticBugBundle` in the background
+   * when `desyncAlert` arrives, before reconnect, rewind, or room reset clears local state.
+   * Defaults to `true`.
+   */
+  readonly autoFreezeDesyncBundle?: boolean | undefined;
+  /** Fires once when the first auto-frozen `ClientDiagnosticBugBundle` completes capture. */
+  readonly onDesyncBundleFrozen?:
+    | ((bundle: ClientDiagnosticBugBundle<TSlotLabel>) => void)
+    | undefined;
   /** Opt-in sync mode (`'lockstep'` default; `'rollback'` requires a `RollbackSimHost`). */
   readonly syncMode?: LockstepSyncMode | undefined;
   /** Rollback tuning forwarded when `syncMode === 'rollback'`. */

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import net from 'node:net';
@@ -778,4 +778,124 @@ export async function openExtraTab(
       }
     },
   };
+}
+
+function sanitizeFileSegment(raw, fallback = 'repro') {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+export function resolveReproDumpDir(explicitDir = null, env = process.env) {
+  if (typeof explicitDir === 'string' && explicitDir.trim().length > 0) {
+    return path.resolve(explicitDir.trim());
+  }
+  const fromEnv = env?.IRONSTEP_REPRO_DIR;
+  if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) {
+    return path.resolve(fromEnv.trim());
+  }
+  return path.join(os.tmpdir(), 'ironstep-repro-dumps');
+}
+
+export function writeReproDumpFile(
+  payload,
+  {
+    appName = 'ironstep',
+    scenario = 'repro',
+    tag = 'bundle',
+    outputDir = null,
+    env = process.env,
+    timestampMs = Date.now(),
+  } = {},
+) {
+  const dir = resolveReproDumpDir(outputDir, env);
+  mkdirSync(dir, { recursive: true });
+  const fileName = `${sanitizeFileSegment(appName)}-${sanitizeFileSegment(scenario)}-${sanitizeFileSegment(tag)}-${timestampMs}.repro.json`;
+  const filePath = path.join(dir, fileName);
+  writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  return filePath;
+}
+
+/**
+ * Fetch the live server `/api/rooms/:roomId/bug-bundle` and dump a self-contained
+ * `.repro.json` diagnostic file whenever a multi-tab / bad-internet co-op browser
+ * scenario fails. Best-effort: never masks the original scenario failures.
+ */
+export async function dumpCoopReproBundleOnFailure({
+  appName,
+  scenario = 'coop',
+  roomId,
+  url,
+  failures,
+  extraContext = null,
+  outputDir = null,
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  fetchTimeoutMs = 5_000,
+} = {}) {
+  if (!Array.isArray(failures) || failures.length === 0) {
+    return null;
+  }
+
+  let origin = null;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    // Keep origin null when scenario URL is unavailable or malformed
+  }
+
+  let serverBundle = null;
+  let fetchError = null;
+  if (origin !== null && typeof roomId === 'string' && roomId.length > 0) {
+    try {
+      const signal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(fetchTimeoutMs)
+          : undefined;
+      const res = await fetchImpl(
+        `${origin}/api/rooms/${encodeURIComponent(roomId)}/bug-bundle`,
+        signal !== undefined ? { signal } : undefined,
+      );
+      if (res.ok) {
+        serverBundle = await res.json();
+      } else {
+        fetchError = `HTTP ${res.status}`;
+      }
+    } catch (err) {
+      fetchError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const payload = {
+    kind: 'ironstep.browserCoopRepro',
+    version: 1,
+    dumpedAtIso: new Date().toISOString(),
+    appName: String(appName ?? 'ironstep'),
+    scenario: String(scenario ?? 'coop'),
+    roomId: String(roomId ?? ''),
+    failures: [...failures],
+    ...(extraContext !== null ? { extraContext } : {}),
+    ...(fetchError !== null ? { bugBundleFetchError: fetchError } : {}),
+    serverBundle,
+  };
+
+  try {
+    const filePath = writeReproDumpFile(payload, {
+      appName,
+      scenario,
+      tag: roomId || 'room',
+      outputDir,
+      env,
+    });
+    console.error(`[REPRO] Dumped co-op failure repro bundle to ${filePath}`);
+    return filePath;
+  } catch (err) {
+    console.error(
+      `[REPRO] Failed to write co-op repro dump: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
 }

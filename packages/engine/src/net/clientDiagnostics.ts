@@ -5,7 +5,7 @@ import type {
   ServerDesyncAlertPayload,
 } from '../protocol/index.ts';
 import type { ReplayCodec } from '../sim/replayCodec.ts';
-import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
+import type { BaseSimCommand, BaseSimConfig, StateDigest } from '../sim/types.ts';
 import type { RoomFetchFn } from './browserSocket.ts';
 import type {
   ClientDiagnosticBugBundle,
@@ -164,6 +164,46 @@ export async function buildFullReplay<
     tick: finalTick,
     branchId: exportedBranch,
     usedCatchupHistory: true,
+  };
+}
+
+export interface FrozenDesyncBugBundleCaptureContext<
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+> {
+  readonly roomId: string;
+  readonly baseOrigin: string;
+  readonly fetchFn: RoomFetchFn;
+  readonly parseRoomBugBundle: (raw: unknown) => RoomBugBundle<TSlotLabel>;
+  readonly capturedSlot: number;
+  readonly capturedTick: number;
+  readonly capturedBranchId: number;
+  readonly capturedHashes: StateDigest | null;
+  readonly desyncAlert: ServerDesyncAlertPayload<TSlotLabel>;
+  readonly nowIso?: () => string;
+}
+
+export async function captureFrozenDesyncBugBundle<
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+>(
+  ctx: FrozenDesyncBugBundleCaptureContext<TSlotLabel>,
+): Promise<ClientDiagnosticBugBundle<TSlotLabel>> {
+  const res = await ctx.fetchFn(
+    `${ctx.baseOrigin}/api/rooms/${encodeURIComponent(ctx.roomId)}/bug-bundle`,
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to fetch room bug bundle (${res.status})`);
+  }
+  const serverBundle = ctx.parseRoomBugBundle(await res.json());
+  const nowIso = ctx.nowIso ?? (() => new Date().toISOString());
+  return {
+    exportedAtIso: nowIso(),
+    clientSlot: ctx.capturedSlot,
+    clientTick: ctx.capturedTick,
+    clientBranchId: ctx.capturedBranchId,
+    clientHashes: ctx.capturedHashes,
+    desyncSubsystem:
+      ctx.desyncAlert.subsystem ?? serverBundle.desync?.subsystem ?? null,
+    serverBundle,
   };
 }
 

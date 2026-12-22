@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FNV1A_OFFSET_BASIS,
   RepeatLastCommandPredictor,
+  Timeline,
   createStateDigest,
   digestsEqual,
   fnv1aI32,
@@ -13,9 +14,11 @@ import type {
   PackedFrameMeta,
   SimModule,
   StateDigest,
+  SyncTestReproBundle,
 } from '../sim/index.ts';
 import { DirectSimHost } from './directSimHost.ts';
 import { PresentationDriver } from './presentationDriver.ts';
+import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
 import { WorkerHost } from './workerHost.ts';
 import type { WorkerLike } from './workerHost.ts';
 import { WorkerRuntime } from './workerRuntime.ts';
@@ -228,6 +231,7 @@ function createWorkerHarness(
     readonly inputPredictor?: RepeatLastCommandPredictor<RbCmd>;
     readonly onConfirmedTick?: (ev: ConfirmedTickEvent) => void;
     readonly onError?: (msg: string) => void;
+    readonly onSyncTestMismatch?: (bundle: SyncTestReproBundle<RbCmd>) => void;
   },
 ): {
   readonly host: WorkerHost<RbConfig, RbCmd, RbWorldDelta>;
@@ -269,6 +273,9 @@ function createWorkerHarness(
       ? { onConfirmedTick: (ev) => options.onConfirmedTick?.(ev) }
       : {}),
     ...(options?.onError !== undefined ? { onError: options.onError } : {}),
+    ...(options?.onSyncTestMismatch !== undefined
+      ? { onSyncTestMismatch: options.onSyncTestMismatch }
+      : {}),
   });
   return { host, runtime };
 }
@@ -628,5 +635,123 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     expect(confirmedTicks).toEqual([11]);
 
     host.dispose();
+  });
+
+  it('emits a server-free SyncTestReproBundle from RollbackDriver, DirectSimHost, and WorkerHost on Sync-Test mismatch', () => {
+    const encodeCfg = (cfg: RbConfig): Uint8Array =>
+      new Uint8Array([cfg.tickHz ?? 20, cfg.maxUnits & 0xff]);
+    const encodeStream = (cmds: readonly RbCmd[]): Uint8Array =>
+      new Uint8Array(cmds.map((c) => c.tick & 0xff));
+
+    // 1. Direct RollbackDriver mismatch emits SyncTestMismatchError + callback + getLastSyncTestReproBundle()
+    const badDirectSim = new RollbackFixtureSim();
+    badDirectSim.injectHiddenDrift = true;
+    badDirectSim.init(0x51a0cafe, { maxUnits: 8, tickHz: 20 });
+    const timeline = new Timeline<RbCmd>({ maxSnapshots: 16 });
+    const directBundles: SyncTestReproBundle<RbCmd>[] = [];
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 8, syncTest: { fixedFrames: 2 } },
+      seed: 0x51a0cafe,
+      configHex: '1408',
+      encodeReplayCommandStream: encodeStream,
+      onSyncTestMismatch: (bundle) => directBundles.push(bundle),
+    });
+    driver.reset(0, badDirectSim, badDirectSim.hash());
+
+    let caughtErr: unknown = null;
+    try {
+      for (let t = 1; t <= 4; t += 1) {
+        const cmds: RbCmd[] =
+          t === 1 ? [{ tick: 1, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 5, dy: 0 }] : [];
+        timeline.recordCommands(cmds);
+        badDirectSim.step(t, cmds);
+        driver.recordAndVerifyLocalTick(
+          badDirectSim,
+          t,
+          badDirectSim.hash(),
+          timeline,
+          () => t * 50,
+        );
+      }
+    } catch (err: unknown) {
+      caughtErr = err;
+    }
+
+    expect(caughtErr).toBeInstanceOf(SyncTestMismatchError);
+    expect(directBundles).toHaveLength(1);
+    const directBundle = driver.getLastSyncTestReproBundle();
+    expect(directBundle).not.toBeNull();
+    expect(directBundle?.kind).toBe('ironstep.syncTestRepro');
+    expect(directBundle?.version).toBe(1);
+    expect(directBundle?.seed).toBe(0x51a0cafe);
+    expect(directBundle?.configHex).toBe('1408');
+    expect(directBundle?.tick).toBe(2);
+    expect(directBundle?.baseTick).toBe(0);
+    expect(directBundle?.rollbackDepth).toBe(2);
+    expect(directBundle?.chaos).toBe(false);
+    expect(directBundle?.divergingSlot).toBe(0);
+    expect(digestsEqual(directBundle!.expectedHashes, directBundle!.actualHashes)).toBe(false);
+    expect(directBundle?.confirmedCommands).toEqual([
+      { tick: 1, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 5, dy: 0 },
+    ]);
+    expect(directBundle?.replayStreamHex).toBe('01');
+
+    // 2. DirectSimHost forwards SyncTestReproBundle to onSyncTestMismatch (once) and getLastSyncTestReproBundle()
+    const sched = new FakeScheduler();
+    const badHostSim = new RollbackFixtureSim();
+    badHostSim.injectHiddenDrift = true;
+    const hostBundles: SyncTestReproBundle<RbCmd>[] = [];
+    const hostErrors: string[] = [];
+    const host = new DirectSimHost(badHostSim, {
+      scheduler: sched,
+      tickHz: 20,
+      encodeConfig: encodeCfg,
+      encodeReplayCommandStream: encodeStream,
+      onSyncTestMismatch: (b) => hostBundles.push(b),
+      onError: (m) => hostErrors.push(m),
+    });
+    host.init(0x7777, { maxUnits: 12, tickHz: 20 }, {
+      clockMode: 'local',
+      paused: false,
+      rollback: { syncTest: { chaos: true, maxChaosFrames: 3, seed: 0x1234 } },
+    });
+    host.enqueue({ tick: 0, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 2, dy: 0 });
+    sched.advanceBy(200);
+
+    expect(hostErrors.length).toBeGreaterThan(0);
+    expect(hostBundles).toHaveLength(1);
+    const saved = host.getLastSyncTestReproBundle();
+    expect(saved).toEqual(hostBundles[0]);
+    expect(saved?.seed).toBe(0x7777);
+    expect(saved?.configHex).toBe('140c');
+    expect(saved?.chaos).toBe(true);
+    expect(saved?.chaosSeed).toBe(0x1234);
+    expect(saved?.divergingSlot).toBe(0);
+    expect(saved?.confirmedCommands.length).toBeGreaterThanOrEqual(1);
+    host.dispose();
+
+    // 3. WorkerHost message-bridge path also forwards SyncTestReproBundle cleanly
+    const workerSched = new FakeScheduler();
+    const badWorkerSim = new RollbackFixtureSim();
+    badWorkerSim.injectHiddenDrift = true;
+    const workerBundles: SyncTestReproBundle<RbCmd>[] = [];
+    const workerErrors: string[] = [];
+    const { host: workerHost } = createWorkerHarness(badWorkerSim, workerSched, {
+      onError: (m) => workerErrors.push(m),
+      onSyncTestMismatch: (b) => workerBundles.push(b),
+    });
+    workerHost.init(0x9999, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'local',
+      paused: false,
+      rollback: { syncTest: { fixedFrames: 2 } },
+    });
+    workerSched.advanceBy(200);
+
+    expect(workerErrors.length).toBeGreaterThan(0);
+    expect(workerBundles).toHaveLength(1);
+    expect(workerHost.getLastSyncTestReproBundle()).toEqual(workerBundles[0]);
+    expect(workerHost.getLastSyncTestReproBundle()?.seed).toBe(0x9999);
+    expect(workerHost.getLastSyncTestReproBundle()?.rollbackDepth).toBe(2);
+    workerHost.dispose();
   });
 });

@@ -4,6 +4,7 @@ import type {
   ClockMode,
   RenderFrame,
   RollbackConfig,
+  SyncTestReproBundle,
 } from '../sim/types.ts';
 import { SimHostCore } from './hostCore.ts';
 import type { PresentationFrameSource } from './presentationDriver.ts';
@@ -41,7 +42,11 @@ export interface WorkerLike<
   terminate(): void;
 }
 
-export interface WorkerHostCallbacks<TWorldDelta, THud = undefined> {
+export interface WorkerHostCallbacks<
+  TWorldDelta,
+  THud = undefined,
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> {
   readonly onFrame?: (
     frame: RenderFrame<TWorldDelta, THud>,
     telemetry: WorkerTelemetry,
@@ -57,10 +62,14 @@ export interface WorkerHostCallbacks<TWorldDelta, THud = undefined> {
   ) => void;
   readonly onStatus?: (telemetry: WorkerTelemetry) => void;
   readonly onError?: (message: string) => void;
+  readonly onSyncTestMismatch?: (bundle: SyncTestReproBundle<TCmd>) => void;
 }
 
-export interface WorkerHostOptions<TWorldDelta, THud = undefined>
-  extends WorkerHostCallbacks<TWorldDelta, THud> {
+export interface WorkerHostOptions<
+  TWorldDelta,
+  THud = undefined,
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> extends WorkerHostCallbacks<TWorldDelta, THud, TCmd> {
   readonly tickHz?: number;
   readonly now?: () => number;
   readonly maxConfirmedEvents?: number;
@@ -110,6 +119,7 @@ export interface SimHost<
   getLastFrameKind(): WorkerFrameKind | null;
   getTelemetry(): WorkerTelemetry | null;
   getConfirmedTick(): number;
+  getLastSyncTestReproBundle?(): SyncTestReproBundle<TCmd> | null;
   drainConfirmedEvents(): readonly ConfirmedTickEvent[];
   getInterpolationAlpha(nowMs?: number): number;
   init(seed: number, config: TConfig, options?: InitSessionOptions): number;
@@ -168,7 +178,7 @@ export class WorkerHost<
 
   public constructor(
     worker: WorkerLike<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
-    options: WorkerHostOptions<TWorldDelta, THud> = {},
+    options: WorkerHostOptions<TWorldDelta, THud, TCmd> = {},
   ) {
     this.core = new SimHostCore<
       TConfig,
@@ -228,6 +238,10 @@ export class WorkerHost<
 
   public getConfirmedTick(): number {
     return this.core.getConfirmedTick();
+  }
+
+  public getLastSyncTestReproBundle(): SyncTestReproBundle<TCmd> | null {
+    return this.core.getLastSyncTestReproBundle();
   }
 
   public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {

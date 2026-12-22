@@ -21,6 +21,7 @@ import type {
   ServerDesyncAlertPayload,
   ServerRewindProposalPayload,
 } from '../protocol/index.ts';
+import { cloneStateDigest } from '../sim/hash.ts';
 import type { ReplayCodec } from '../sim/replayCodec.ts';
 import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
@@ -44,7 +45,11 @@ import type {
   RoomFetchFn,
   RoomSocketConnection,
 } from './browserSocket.ts';
-import { buildDesyncBugBundle, buildFullReplay } from './clientDiagnostics.ts';
+import {
+  buildDesyncBugBundle,
+  buildFullReplay,
+  captureFrozenDesyncBugBundle,
+} from './clientDiagnostics.ts';
 import {
   HydrationGate,
   deduplicateSafeSpots,
@@ -139,6 +144,10 @@ export class LockstepClient<
   private readonly explicitHeartbeatIntervalTicks: number | undefined;
   private readonly explicitSnapshotUploadIntervalTicks: number | undefined;
   private readonly autoUploadSnapshots: boolean;
+  private readonly autoFreezeDesyncBundle: boolean;
+  private readonly onDesyncBundleFrozen:
+    | ((bundle: ClientDiagnosticBugBundle<TSlotLabel>) => void)
+    | undefined;
   private readonly readStoredToken: ((roomId: string) => string | null) | undefined;
   private readonly writeStoredToken:
     | ((roomId: string, token: string) => void)
@@ -226,6 +235,12 @@ export class LockstepClient<
   private readonly peerLinkStates = new Map<number, PeerLinkState>();
   private connectionEpoch = 0;
   private disposed = false;
+  private hasTriggeredDesyncAutoFreeze = false;
+  private desyncAutoFreezeEpoch = 0;
+  private frozenDesyncBundle: ClientDiagnosticBugBundle<TSlotLabel> | null = null;
+  private frozenDesyncBundlePromise: Promise<
+    ClientDiagnosticBugBundle<TSlotLabel> | null
+  > | null = null;
 
   public constructor(
     host: LockstepSimHost<TConfig, TCmd> | RollbackSimHost<TConfig, TCmd>,
@@ -292,6 +307,8 @@ export class LockstepClient<
         ? Math.max(1, options.snapshotUploadIntervalTicks)
         : undefined;
     this.autoUploadSnapshots = options.autoUploadSnapshots ?? true;
+    this.autoFreezeDesyncBundle = options.autoFreezeDesyncBundle ?? true;
+    this.onDesyncBundleFrozen = options.onDesyncBundleFrozen;
     this.readStoredToken = options.readStoredToken;
     this.writeStoredToken = options.writeStoredToken;
     this.onStateChange = options.onStateChange;
@@ -1188,9 +1205,46 @@ export class LockstepClient<
     );
   }
 
+  /**
+   * Return the first `ClientDiagnosticBugBundle` auto-frozen in the background on `desyncAlert`,
+   * preserved across reconnects, rewinds, room resets, and disconnects until explicitly cleared.
+   */
+  public getFrozenDesyncBugBundle(): ClientDiagnosticBugBundle<TSlotLabel> | null {
+    return this.frozenDesyncBundle;
+  }
+
+  /**
+   * Wait for any in-flight background `desyncAlert` bug-bundle capture to settle and return it.
+   */
+  public async waitForFrozenDesyncBugBundle(): Promise<
+    ClientDiagnosticBugBundle<TSlotLabel> | null
+  > {
+    if (this.frozenDesyncBundle !== null) {
+      return this.frozenDesyncBundle;
+    }
+    if (this.frozenDesyncBundlePromise !== null) {
+      return await this.frozenDesyncBundlePromise;
+    }
+    return null;
+  }
+
+  /** Clear the cached auto-frozen desync bundle and re-arm auto-freeze for future alerts. */
+  public clearFrozenDesyncBugBundle(): void {
+    this.desyncAutoFreezeEpoch += 1;
+    this.hasTriggeredDesyncAutoFreeze = false;
+    this.frozenDesyncBundle = null;
+    this.frozenDesyncBundlePromise = null;
+  }
+
   public async exportDesyncBugBundle(): Promise<
     ClientDiagnosticBugBundle<TSlotLabel>
   > {
+    if (this.roomId === null) {
+      const frozen = await this.waitForFrozenDesyncBugBundle();
+      if (frozen !== null) {
+        return frozen;
+      }
+    }
     return buildDesyncBugBundle({
       roomId: this.roomId,
       baseOrigin: this.baseOrigin,
@@ -1512,6 +1566,7 @@ export class LockstepClient<
         this.jitterBuffer.flushAll();
         this.host.setPaused(true);
         this.syncClockPingLoop();
+        this.triggerDesyncAutoFreeze(frame);
         const msg = `Desync detected at tick ${frame.tick} (${frame.subsystem}: slot #${frame.slotA} vs #${frame.slotB})`;
         this.reportError(msg);
         return;
@@ -1760,6 +1815,63 @@ export class LockstepClient<
           this.reportError(`Rewind re-hydration failed: ${msg}`);
         });
     }
+  }
+
+  private triggerDesyncAutoFreeze(
+    alert: ServerDesyncAlertPayload<TSlotLabel>,
+  ): void {
+    if (
+      !this.autoFreezeDesyncBundle ||
+      this.hasTriggeredDesyncAutoFreeze ||
+      this.roomId === null
+    ) {
+      return;
+    }
+    this.hasTriggeredDesyncAutoFreeze = true;
+    const captureEpoch = ++this.desyncAutoFreezeEpoch;
+
+    const capturedRoomId = this.roomId;
+    const capturedSlot = this.slot;
+    const matchedSample =
+      this.findConfirmedHash(alert.branchId, alert.tick) ??
+      (this.latestHashes !== null && this.latestHashes.branchId === this.branchId
+        ? this.latestHashes
+        : null);
+    const capturedBranchId =
+      matchedSample !== null ? matchedSample.branchId : this.branchId;
+    const capturedTick =
+      matchedSample !== null ? matchedSample.tick : this.appliedTick;
+    const capturedHashes =
+      matchedSample !== null ? cloneStateDigest(matchedSample.hashes) : null;
+
+    const capturePromise = captureFrozenDesyncBugBundle({
+      roomId: capturedRoomId,
+      baseOrigin: this.baseOrigin,
+      fetchFn: this.fetchFn,
+      parseRoomBugBundle: (raw) => this.adapter.protocol.parseRoomBugBundle(raw),
+      capturedSlot,
+      capturedTick,
+      capturedBranchId,
+      capturedHashes,
+      desyncAlert: alert,
+    })
+      .then((bundle) => {
+        if (
+          captureEpoch === this.desyncAutoFreezeEpoch &&
+          this.hasTriggeredDesyncAutoFreeze &&
+          this.frozenDesyncBundle === null
+        ) {
+          this.frozenDesyncBundle = bundle;
+          if (!this.disposed) {
+            this.onDesyncBundleFrozen?.(bundle);
+          }
+          return bundle;
+        }
+        return null;
+      })
+      .catch(() => null);
+
+    this.frozenDesyncBundlePromise = capturePromise;
   }
 
   private reportError(message: string): void {

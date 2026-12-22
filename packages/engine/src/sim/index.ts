@@ -29,6 +29,7 @@ export type {
   StateDigest,
   StateDigestSlotIndex,
   StateDigestSlots,
+  SyncTestReproBundle,
 } from './types.ts';
 
 export {

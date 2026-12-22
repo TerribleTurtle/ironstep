@@ -14,8 +14,9 @@ import type {
   PackedFrameMeta,
   RollbackConfig,
   SimModule,
+  SyncTestReproBundle,
 } from '../sim/types.ts';
-import { RollbackDriver } from './rollbackDriver.ts';
+import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
 import type {
   ConfirmedTickEvent,
   HostToWorkerMessage,
@@ -57,6 +58,7 @@ export interface RuntimeScheduler {
 
 export interface WorkerRuntimeOptions<
   TCmd extends BaseSimCommand = BaseSimCommand,
+  TConfig extends BaseSimConfig = BaseSimConfig,
 > {
   readonly bufferPoolSize?: number;
   readonly snapshotIntervalTicks?: number;
@@ -70,6 +72,23 @@ export interface WorkerRuntimeOptions<
   readonly commandComparator?: CommandPayloadComparator<TCmd>;
   /** Maximum confirmed tick events attached per host flush (defaults to `64`). */
   readonly maxConfirmedEventsPerFlush?: number;
+  /** Optional binary config encoder used to populate `configHex` on Sync-Test repro bundles. */
+  readonly encodeConfig?: (config: TConfig) => Uint8Array;
+  /** Optional binary command-stream encoder used to populate `replayStreamHex` on Sync-Test repro bundles. */
+  readonly encodeReplayCommandStream?: (
+    commands: readonly TCmd[],
+    config?: TConfig,
+  ) => Uint8Array;
+  /** Optional callback fired inside the runtime when a Sync-Test hash mismatch emits a repro bundle. */
+  readonly onSyncTestMismatch?: (bundle: SyncTestReproBundle<TCmd>) => void;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
+  }
+  return out;
 }
 
 function createDefaultScheduler(): RuntimeScheduler {
@@ -110,6 +129,13 @@ export class WorkerRuntime<
   private readonly inputPredictor: InputPredictor<TCmd> | undefined;
   private readonly commandComparator: CommandPayloadComparator<TCmd> | undefined;
   private readonly maxConfirmedEventsPerFlush: number;
+  private readonly encodeConfig: ((config: TConfig) => Uint8Array) | undefined;
+  private readonly encodeReplayCommandStream:
+    | ((commands: readonly TCmd[], config?: TConfig) => Uint8Array)
+    | undefined;
+  private readonly onSyncTestMismatch:
+    | ((bundle: SyncTestReproBundle<TCmd>) => void)
+    | undefined;
 
   private rollbackDriver: RollbackDriver<
     TConfig,
@@ -158,7 +184,7 @@ export class WorkerRuntime<
   public constructor(
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
     transport: WorkerTransport<TWorldDelta, THud, TCmd, TQueryRes>,
-    options: WorkerRuntimeOptions<TCmd> = {},
+    options: WorkerRuntimeOptions<TCmd, TConfig> = {},
   ) {
     const bufferPoolSize = options.bufferPoolSize ?? DEFAULT_BUFFER_POOL_SIZE;
     const snapshotIntervalTicks =
@@ -201,6 +227,9 @@ export class WorkerRuntime<
     this.inputPredictor = options.inputPredictor;
     this.commandComparator = options.commandComparator;
     this.maxConfirmedEventsPerFlush = maxConfirmedEventsPerFlush;
+    this.encodeConfig = options.encodeConfig;
+    this.encodeReplayCommandStream = options.encodeReplayCommandStream;
+    this.onSyncTestMismatch = options.onSyncTestMismatch;
   }
 
   public getTelemetry(): WorkerTelemetry {
@@ -335,10 +364,15 @@ export class WorkerRuntime<
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      const syncTestRepro =
+        err instanceof SyncTestMismatchError
+          ? (this.rollbackDriver?.getLastSyncTestReproBundle() ?? undefined)
+          : undefined;
       this.transport.postMessage({
         type: 'error',
         sessionId: this.sessionId,
         message: msg,
+        ...(syncTestRepro !== undefined ? { syncTestRepro } : {}),
       });
     }
   }
@@ -370,6 +404,21 @@ export class WorkerRuntime<
       (rollbackConfig?.syncTest?.fixedFrames ?? 0) > 0 ||
       rollbackConfig?.syncTest?.chaos === true;
     if (clockMode === 'rollback' || syncTestActive) {
+      const activeConfig = this.config;
+      let configHex = '';
+      if (this.encodeConfig !== undefined && activeConfig !== null) {
+        try {
+          configHex = bytesToHex(this.encodeConfig(activeConfig));
+        } catch {
+          configHex = '';
+        }
+      }
+      const streamEncoder = this.encodeReplayCommandStream;
+      const encodeStreamForSession =
+        streamEncoder !== undefined
+          ? (commands: readonly TCmd[]): Uint8Array =>
+              streamEncoder(commands, activeConfig ?? undefined)
+          : undefined;
       this.rollbackDriver = new RollbackDriver<
         TConfig,
         TCmd,
@@ -384,6 +433,14 @@ export class WorkerRuntime<
           : {}),
         ...(this.commandComparator !== undefined
           ? { commandComparator: this.commandComparator }
+          : {}),
+        seed: this.seed,
+        configHex,
+        ...(encodeStreamForSession !== undefined
+          ? { encodeReplayCommandStream: encodeStreamForSession }
+          : {}),
+        ...(this.onSyncTestMismatch !== undefined
+          ? { onSyncTestMismatch: this.onSyncTestMismatch }
           : {}),
       });
       this.rollbackDriver.reset(baseTick, this.sim, hashes);
@@ -1254,10 +1311,15 @@ export class WorkerRuntime<
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      const syncTestRepro =
+        err instanceof SyncTestMismatchError
+          ? (this.rollbackDriver?.getLastSyncTestReproBundle() ?? undefined)
+          : undefined;
       this.transport.postMessage({
         type: 'error',
         sessionId: this.sessionId,
         message: msg,
+        ...(syncTestRepro !== undefined ? { syncTestRepro } : {}),
       });
       this.paused = true;
       this.clearTimer();
@@ -1458,7 +1520,7 @@ export function startSimWorker<
   TQueryRes = never,
 >(
   sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
-  options?: WorkerRuntimeOptions<TCmd>,
+  options?: WorkerRuntimeOptions<TCmd, TConfig>,
   scope?: DedicatedWorkerScopeLike<
     TConfig,
     TCmd,
