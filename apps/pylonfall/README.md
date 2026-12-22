@@ -48,7 +48,7 @@ npm run verify:live              # post-deploy HTTPS headers, CSP, CSRF, R2 sim 
 
 ## App Architecture (`apps/pylonfall`)
 
-All engine primitives are imported strictly by package subpath from `@terribleturtles/ironstep/{sim,spatial,protocol,runtime,net,cloudflare}` (`0` relative engine imports):
+All engine primitives are imported strictly by package subpath from `@terribleturtles/ironstep/{sim,spatial,protocol,runtime,net,cloudflare}` (6 of the 7 engine subpaths; `0` relative engine imports):
 
 ```text
 cloudflare.config.ts  # cf 1.0 typed Worker (pylonfall.terribleturtles.dev) + SQLite RoomDO, LeaderboardDO
@@ -62,7 +62,7 @@ scripts/
 ├── build-sim-archive.mjs # Standalone single-chunk headless sim/v<semver>.js ES bundle builder + write-once
 │                         # cf r2 objects freeze & SHA-256 verification bridge (createRequire cf resolution)
 ├── verify-browser.mjs    # Thin CLI entrypoint for zero-dep CDP real-Chrome pixel-truth, audio, a11y & heap checks
-└── browser/              # App wrapper over root scripts/browser/{cdpHarness,pngPixels,pageHelpers}.mjs + theme predicates & 4 scenarios
+└── browser/              # App wrapper over root scripts/browser/{cdpHarness,pngPixels,pageHelpers}.mjs + theme predicates & 4 scenario modules (5 scenarios)
 server/
 ├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/{challenges,leaderboards}/* behind
 │                     # ENABLE_LEADERBOARDS, delegating /api/rooms/* + edge headers/404 seal to /cloudflare roomEdgeRouter)
@@ -84,7 +84,7 @@ src/
 
 ### Core Guarantees
 
-- **Strict six-subpath workspace boundaries:** All production `apps/pylonfall/src/**` files forbid `server/`, `cloudflare:*`, `/cloudflare`, and relative paths into `packages/engine/`; `@terribleturtles/ironstep/sim` (including `ReplayCodec`) stays 100% pure and map-free, `/spatial`, `/protocol` (headless, zero browser/network globals), and `/runtime` depend only on `/sim`, and `/net` depends only on `{/sim,/protocol}`; production `apps/pylonfall/server/**` forbids `pixi.js`, UI, renderer, audio, `src/main.ts`, `@terribleturtles/ironstep/{runtime,net}`, `src/game/worker.ts`, and browser-only `src/game/net/*`, while `@terribleturtles/ironstep/cloudflare` imports strictly `cloudflare:workers` + `{/sim,/protocol}` with `0` ambient `Env` and `0` `setAlarm()`—enforced by ESLint and TypeScript AST boundary tests with non-empty file-match assertions.
+- **Strict seven-subpath workspace boundaries:** All production `apps/pylonfall/src/**` files forbid `server/`, `cloudflare:*`, `node:*`, `/cloudflare`, `/node`, internal `/room`, and relative paths into `packages/engine/`; `@terribleturtles/ironstep/sim` (including `ReplayCodec`) stays 100% pure and map-free, `/spatial`, `/protocol` (headless, zero browser/network globals), and `/runtime` depend only on `/sim`, `/net` depends only on `{/sim,/protocol}`, and internal `room` stays runtime-free (`{/sim,/protocol}`, `0` `cloudflare:*`/`node:*`); production `apps/pylonfall/server/**` forbids `pixi.js`, UI, renderer, audio, `src/main.ts`, `@terribleturtles/ironstep/{runtime,net}`, `src/game/worker.ts`, and browser-only `src/game/net/*`, while `@terribleturtles/ironstep/cloudflare` imports strictly `cloudflare:workers` + `{/sim,/protocol,internal /room}` with `0` ambient `Env` and `0` `setAlarm()`—enforced by ESLint and TypeScript AST boundary tests with non-empty file-match assertions.
 - **Static no-index & edge security headers:** `index.html` emits `<meta name="robots" content="noindex, nofollow, noarchive" />`, `public/robots.txt` allows `/` while disallowing `/api/` and `/sim/`, and `public/_headers` applies `X-Robots-Tag`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options: DENY`, `Permissions-Policy`, and a PixiJS-safe `Content-Security-Policy` (`'unsafe-eval'` + `form-action 'self'`) to static assets.
 - **Deterministic fixed-point simulation:** Configurable `20–60 Hz` engine cadence (`20 Hz` / `50 ms` for Pylon Fall) over integer Q10 (`1,024` sub-units/tile) SoA buffers and fixed-width 24-byte `StateDigest` hashes (`{ root, slots: [u32×5] }`) with no floating-point `Math.*`, wall-clock, or unordered collection iteration inside `step()`.
 - **Zero-copy render bridge & read-only `query()` inspection:** A 3-buffer Transferable `ArrayBuffer` ring sized dynamically via `SimModule.getRenderBufferByteLength()` (`24 bytes/unit` packing `prevX, prevY, currX, currY, kindAndFlags, hp` for Pylon Fall, or explicit no-transfer mode at `0` bytes) plus lightweight per-tick HUD telemetry and compact FX events avoids swap-remove ghosts and unnecessary canvas uploads, while hover/keyboard tile inspection routes through async `WorkerHost.query()` against live worker state (`createInspectableSwarmSim()` in `inspect.ts`) without extra main-thread sim arrays or UI strings in `swarmSim.ts` / `dist/sim/v0.4.0.js`.
@@ -102,4 +102,4 @@ src/
 - [x] **Engine Extraction (`@terribleturtles/ironstep`):**
   - [x] Genre-agnostic core (`E1`): optional `/spatial` (`FlowField`, `SpatialGrid`), map-free `BaseSimConfig`, `SimModule.getRenderBufferByteLength()` (`0`-byte no-transfer mode), 24-byte `StateDigest` with legacy R2 hash normalization, and drift-corrected `20–60 Hz` `tickHz`
   - [x] Reusable multiplayer core (`E2`): pure `/sim` `ReplayCodec` (`u16` config length prefix + fixed-100 B `SWMR` v1 compat), headless `/protocol` (Catchup v3), browser `/net` (`LockstepClient`, `TabTokenLease`, `TickJitterBuffer`), and zero-ambient-`Env` `/cloudflare` (`LockstepRoomDO`, `QuotaDO`, `GameLockstepAdapter`)
-  - [x] Workspace monorepo packaging (`packages/engine` + `apps/pylonfall`): MIT-licensed `@terribleturtles/ironstep` (`"files": ["dist"]`, zero root `.` barrel, 6 ordered `"@terribleturtles/source"` subpaths, dual client/Cloudflare tsconfigs, `0` relative engine imports, `createRequire` hoisted CLI resolution, and multi-app non-empty boundary glob assertions)
+  - [x] Workspace monorepo packaging (`packages/engine` + `apps/pylonfall`): MIT-licensed `@terribleturtles/ironstep` (`"files": ["dist"]`, zero root `.` barrel, 7 ordered `"@terribleturtles/source"` subpaths incl. `/node` & runtime-free `LockstepRoomCore`, 4-target client/room/Cloudflare/Node tsconfigs, `0` relative engine imports, `createRequire` hoisted CLI resolution, and multi-app non-empty boundary glob assertions)

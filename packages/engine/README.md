@@ -24,7 +24,7 @@ Genre-agnostic, renderer-agnostic deterministic lockstep and opt-in rollback sim
 
 ## Build & Packaging
 
-- **Multi-target TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`; `tsconfig.room.json` (`ES2022`, `types: []`) compiles the internal runtime-free `room` core; `tsconfig.cloudflare.json` (`@cloudflare/workers-types`) compiles `/cloudflare`; and `tsconfig.node.json` (`@types/node`) compiles `/node`—all emitting `.js` and `.d.ts` via `rewriteRelativeImportExtensions` with zero sourcemaps and zero cross-runtime `.d.ts` leaks.
+- **Multi-target TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`; `tsconfig.room.json` (`ES2022` + `DOM`, `types: []`) compiles the internal runtime-free `room` core; `tsconfig.cloudflare.json` (`@cloudflare/workers-types`) compiles `/cloudflare`; and `tsconfig.node.json` (`@types/node`) compiles `/node`—all emitting `.js` and `.d.ts` via `rewriteRelativeImportExtensions` with zero sourcemaps and zero cross-runtime `.d.ts` leaks.
 - **Scoped workspace source condition & fresh-checkout build:** Monorepo apps enable `"@terribleturtles/source"` in `tsconfig.json` `customConditions`, Vite dev (`client` + `worker`) `resolve.conditions`, and Vitest SSR (`ssr.noExternal` / `server.deps.inline`) for instant HMR and live-source testing. `"prepare": "npm run build"` compiles `dist/` automatically on `npm install`, while production builds (`vite build`, `cf build`, `build:sim`) and external npm consumers resolve compiled `./dist/*/index.js` and `./dist/*/index.d.ts`.
 
 ## Contract & Hygiene Guardrails

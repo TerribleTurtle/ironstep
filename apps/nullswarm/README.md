@@ -37,7 +37,7 @@ npm run verify:live                                                # post-deploy
 
 ## App Architecture (`apps/nullswarm`)
 
-All engine primitives are imported strictly by package subpath from `@terribleturtles/ironstep/{sim,spatial,protocol,runtime,net,cloudflare}` (`0` relative engine imports):
+All engine primitives are imported strictly by package subpath from `@terribleturtles/ironstep/{sim,spatial,protocol,runtime,net,cloudflare}` (6 of the 7 engine subpaths; `0` relative engine imports):
 
 ```text
 cloudflare.config.ts     # cf 1.0 Worker (nullswarm.terribleturtles.dev) + selfWorkerRef SQLite RoomDO & QuotaDO (40,000/day)
