@@ -3,6 +3,7 @@ import type {
   BaseSimCommand,
   BaseSimConfig,
   RenderFrame,
+  SyncTestReproBundle,
 } from '../sim/types.ts';
 import type {
   ExportStateOptions,
@@ -75,8 +76,13 @@ export class SimHostCore<
   private readonly onFrame: WorkerHostCallbacks<TWorldDelta, THud>['onFrame'];
   private readonly onLiveTick: WorkerHostCallbacks<TWorldDelta, THud>['onLiveTick'];
   private readonly onConfirmedTick: WorkerHostCallbacks<TWorldDelta, THud>['onConfirmedTick'];
-  private readonly onStatus: WorkerHostCallbacks<TWorldDelta, THud>['onStatus'];
-  private readonly onError: WorkerHostCallbacks<TWorldDelta, THud>['onError'];
+  private readonly onStatus: WorkerHostCallbacks<TWorldDelta, THud, TCmd>['onStatus'];
+  private readonly onError: WorkerHostCallbacks<TWorldDelta, THud, TCmd>['onError'];
+  private readonly onSyncTestMismatch: WorkerHostCallbacks<
+    TWorldDelta,
+    THud,
+    TCmd
+  >['onSyncTestMismatch'];
   private readonly maxConfirmedEvents: number;
 
   private sessionId = 0;
@@ -89,6 +95,7 @@ export class SimHostCore<
   private lastFrameKind: WorkerFrameKind | null = null;
   private telemetry: WorkerTelemetry | null = null;
   private lastFrameReceivedMs = 0;
+  private lastSyncTestReproBundle: SyncTestReproBundle<TCmd> | null = null;
   private readonly confirmedEventsQueue: ConfirmedTickEvent[] = [];
   private readonly pendingExports = new Map<number, PendingExportRequest<TCmd>>();
   private readonly pendingQueries = new Map<number, PendingQueryRequest<TQueryRes>>();
@@ -96,7 +103,7 @@ export class SimHostCore<
   public constructor(
     sender: HostMessageSender<TConfig, TCmd, TQueryReq>,
     hostLabel: string,
-    options: WorkerHostOptions<TWorldDelta, THud> = {},
+    options: WorkerHostOptions<TWorldDelta, THud, TCmd> = {},
   ) {
     this.sender = sender;
     this.hostLabel = hostLabel;
@@ -108,6 +115,7 @@ export class SimHostCore<
     this.onConfirmedTick = options.onConfirmedTick;
     this.onStatus = options.onStatus;
     this.onError = options.onError;
+    this.onSyncTestMismatch = options.onSyncTestMismatch;
     const rawMaxConfirmed = options.maxConfirmedEvents ?? DEFAULT_MAX_CONFIRMED_EVENTS;
     if (!Number.isInteger(rawMaxConfirmed) || rawMaxConfirmed < 1) {
       throw new RangeError(
@@ -138,6 +146,10 @@ export class SimHostCore<
       return 0;
     }
     return this.telemetry.confirmedTick ?? this.telemetry.tick;
+  }
+
+  public getLastSyncTestReproBundle(): SyncTestReproBundle<TCmd> | null {
+    return this.lastSyncTestReproBundle;
   }
 
   public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
@@ -436,6 +448,7 @@ export class SimHostCore<
     this.frontFrame = null;
     this.lastFrameKind = null;
     this.telemetry = null;
+    this.lastSyncTestReproBundle = null;
     this.confirmedEventsQueue.length = 0;
     this.rejectPendingExports(
       new Error(`${this.hostLabel} disposed before exportState completed`),
@@ -468,7 +481,13 @@ export class SimHostCore<
         const err = new Error(message.message);
         this.rejectPendingExports(err);
         this.rejectPendingQueries(err);
-        this.onError?.(message.message);
+        if (message.syncTestRepro !== undefined) {
+          this.lastSyncTestReproBundle = message.syncTestRepro;
+          this.onSyncTestMismatch?.(message.syncTestRepro);
+        }
+        if (!this.disposed) {
+          this.onError?.(message.message);
+        }
       }
       return;
     }
@@ -587,6 +606,7 @@ export class SimHostCore<
     this.frontFrame = null;
     this.lastFrameKind = null;
     this.telemetry = null;
+    this.lastSyncTestReproBundle = null;
     this.confirmedEventsQueue.length = 0;
     this.lastFrameReceivedMs = this.now();
     return this.sessionId;

@@ -52,12 +52,38 @@ export {
   MAX_ROLLBACK_FRAMES_LIMIT,
   MIN_ROLLBACK_FRAMES,
   RollbackDriver,
+  SyncTestMismatchError,
 } from './rollbackDriver.ts';
 export type {
   AuthoritativeBatchResult,
   ConfirmedTickSnapshot,
   RollbackDriverOptions,
+  RollbackReproContext,
 } from './rollbackDriver.ts';
+
+export {
+  DeterminismCheckError,
+  createLocalReproBundle,
+  replayBugBundle,
+  runDeterminismCheck,
+} from './desyncRepro.ts';
+export type {
+  CreateLocalReproBundleOptions,
+  DeterminismCheckFailure,
+  DeterminismCheckOptions,
+  DeterminismCheckPhase,
+  DeterminismCheckResult,
+  LocalReproBundle,
+  ReplayBugBundleOptions,
+  ReplayBugBundleResult,
+  ReplayBugBundleVerdict,
+  ReplayClientComparison,
+  ReplayDesyncComparison,
+  ReplayableBugBundleInput,
+  ReplayableClientDiagnosticBugBundle,
+  ReplayableDesyncRecord,
+  ReplayableRoomBugBundle,
+} from './desyncRepro.ts';
 
 export {
   DEFAULT_VISUAL_SMOOTH_CAPACITY,

@@ -1,6 +1,7 @@
 import {
   BAD_INTERNET_LATENCY_PROFILE_MS,
   clearBadInternetConditions,
+  dumpCoopReproBundleOnFailure,
   installWebSocketJitterHook,
   openExtraTab,
   pollUntil,
@@ -52,6 +53,8 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
 
   let guestTab = null;
   let specTab = null;
+  let reproDumpPath = null;
+  let lastJitterStats = null;
 
   try {
     await setViewport(hostCdp, { width, height, dpr, mobile: false });
@@ -643,6 +646,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
       readCoopHud(guestTab.cdp),
       readWebSocketJitterStats(guestTab.cdp),
     ]);
+    lastJitterStats = jitterStats;
     check(
       jitterStats !== null && jitterStats.delayedRx >= 10 && jitterStats.delayedTx >= 1,
       `Expected bad-internet check to delay live room WS frames (~150 ms + jitter), got stats=${JSON.stringify(jitterStats)}`,
@@ -722,6 +726,16 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
   } catch (err) {
     failures.push(err instanceof Error ? err.message : String(err));
   } finally {
+    if (failures.length > 0) {
+      reproDumpPath = await dumpCoopReproBundleOnFailure({
+        appName: 'pylonfall',
+        scenario: 'coop-multitab-jitter',
+        roomId,
+        url,
+        failures,
+        extraContext: { jitterStats: lastJitterStats },
+      });
+    }
     if (guestTab !== null) {
       await clearBadInternetConditions(guestTab.cdp);
     }
@@ -732,5 +746,6 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
   return {
     name: 'Multi-Tab Co-op Room Sizing (4P), Spectator, Paused Blueprints, Rewind, ~150ms Jitter & Host Reset',
     failures,
+    ...(reproDumpPath !== null ? { reproDumpPath } : {}),
   };
 }

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -23,6 +24,16 @@ interface CdpHarnessModule {
   readonly buildHeadlessChromeArgs: (
     options: HeadlessChromeArgsOptions,
   ) => string[];
+  readonly dumpCoopReproBundleOnFailure: (options: {
+    readonly appName: string;
+    readonly scenario?: string;
+    readonly roomId: string;
+    readonly url: string;
+    readonly failures: readonly string[];
+    readonly extraContext?: Record<string, unknown> | null;
+    readonly outputDir?: string | null;
+    readonly fetchImpl?: (input: string) => Promise<Response>;
+  }) => Promise<string | null>;
 }
 
 interface LiveSmokeRetryEvent {
@@ -97,7 +108,8 @@ function isCdpHarnessModule(mod: unknown): mod is CdpHarnessModule {
   return (
     isPlainRecord(mod) &&
     Array.isArray(mod['LINUX_CI_CHROME_FLAGS']) &&
-    typeof mod['buildHeadlessChromeArgs'] === 'function'
+    typeof mod['buildHeadlessChromeArgs'] === 'function' &&
+    typeof mod['dumpCoopReproBundleOnFailure'] === 'function'
   );
 }
 
@@ -1412,5 +1424,58 @@ describe('Wave 4d.1 CI/CD pipeline, Linux CDP flags, live smoke verifier & publi
     }
 
     expect(violations).toEqual([]);
+  });
+
+  it('dumps a self-contained co-op repro bundle JSON file on browser scenario failure and skips when failures are empty', async () => {
+    const { dumpCoopReproBundleOnFailure } = await loadCdpHarness();
+    const tempDir = mkdtempSync(join(tmpdir(), 'ironstep-coop-repro-'));
+    try {
+      const noOp = await dumpCoopReproBundleOnFailure({
+        appName: 'nullswarm',
+        scenario: 'coop-multitab-jitter',
+        roomId: 'room-clean',
+        url: 'http://127.0.0.1:5173/?seed=1337',
+        failures: [],
+        outputDir: tempDir,
+      });
+      expect(noOp).toBeNull();
+
+      const fakeServerBundle = {
+        roomId: 'room-fail-1',
+        simVersion: '0.4.0',
+        seed: 1337,
+        configHex: '1e00',
+        branchId: 0,
+        currentTick: 42,
+        replayStreamHex: '010203',
+        desync: null,
+        safeSpots: [],
+      };
+      const dumpedPath = await dumpCoopReproBundleOnFailure({
+        appName: 'nullswarm',
+        scenario: 'coop-multitab-jitter',
+        roomId: 'room-fail-1',
+        url: 'http://127.0.0.1:5173/?seed=1337',
+        failures: ['Expected 2P jitter sync'],
+        extraContext: { jitterStats: { delayedRx: 14, delayedTx: 3 } },
+        outputDir: tempDir,
+        fetchImpl: async (input: string) => {
+          expect(input).toBe('http://127.0.0.1:5173/api/rooms/room-fail-1/bug-bundle');
+          return Response.json(fakeServerBundle);
+        },
+      });
+      expect(dumpedPath).not.toBeNull();
+      expect(existsSync(dumpedPath ?? '')).toBe(true);
+      const parsed: unknown = JSON.parse(readFileSync(dumpedPath ?? '', 'utf8'));
+      expect(isPlainRecord(parsed)).toBe(true);
+      if (isPlainRecord(parsed)) {
+        expect(parsed['kind']).toBe('ironstep.browserCoopRepro');
+        expect(parsed['roomId']).toBe('room-fail-1');
+        expect(parsed['failures']).toEqual(['Expected 2P jitter sync']);
+        expect(parsed['serverBundle']).toEqual(fakeServerBundle);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

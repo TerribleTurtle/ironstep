@@ -1,5 +1,20 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  createLocalReproBundle,
+  replayBugBundle,
+} from '@terribleturtles/ironstep/runtime';
+import type { LocalReproBundle } from '@terribleturtles/ironstep/runtime';
 import { Q10_SCALE, digestsEqual } from '@terribleturtles/ironstep/sim';
+import type { StateDigest } from '@terribleturtles/ironstep/sim';
+import {
+  decodeReplayCommandStream,
+  encodeReplayCommandStream,
+  readNullSwarmConfigLE,
+  writeNullSwarmConfigLE,
+} from './codec.ts';
 import {
   ACTION_DASH,
   ACTION_DRAFT_SHIFT,
@@ -13,12 +28,14 @@ import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MINI_BOSS_SPAWN_TICKS,
+  NULLSWARM_DIGEST_SLOT_LABELS,
   PASSIVE_COOLDOWN_TRIM,
   PASSIVE_COUNT,
   PICKUP_KIND_DATA_SHARD,
   PICKUP_KIND_SUPPLY_CRATE,
   PROJ_KIND_ENEMY_BOLT,
   RENDER_FLAG_HIT_FLASH,
+  SIM_VERSION,
   STAGE_LAYOUT_CORRIDOR_H,
   STAGE_LAYOUT_CORRIDOR_V,
   STAGE_LAYOUT_OPEN_FIELD,
@@ -30,7 +47,12 @@ import {
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
 } from './config.ts';
-import type { MatchStatus, ResolvedStageLayoutId } from './config.ts';
+import type {
+  MatchStatus,
+  NullSwarmCommand,
+  NullSwarmConfig,
+  ResolvedStageLayoutId,
+} from './config.ts';
 import { damageEnemy, spawnEnemyAt, spawnPickup } from './entities.ts';
 import { generateDraftCardIds } from './draft.ts';
 import { createNullSwarmSim } from './nullSwarmSim.ts';
@@ -219,13 +241,75 @@ describe('Wave 2: Survivor XP Curve, 6-Level Weapons, Knockback, Supply Crates &
 
 interface NullSwarmBeginnerRunResult {
   readonly seed: number;
+  readonly mode: 'afk' | 'imperfect_beginner';
   readonly stageLayout: ResolvedStageLayoutId;
+  readonly config: NullSwarmConfig;
+  readonly commands: readonly NullSwarmCommand[];
+  readonly hashes: StateDigest;
+  readonly finalTick: number;
   readonly matchStatus: MatchStatus;
   readonly waveClockTicks: number;
   readonly surgeWave: number;
   readonly teamLevel: number;
   readonly totalKills: number;
   readonly totalReboots: number;
+}
+
+function dumpNullSwarmBotReproBundle(
+  run: NullSwarmBeginnerRunResult,
+  reason: string,
+  explicitDir?: string,
+): { readonly filePath: string; readonly bundle: LocalReproBundle } {
+  const dir =
+    explicitDir !== undefined
+      ? resolve(explicitDir)
+      : process.env['IRONSTEP_REPRO_DIR'] !== undefined &&
+          process.env['IRONSTEP_REPRO_DIR'].trim().length > 0
+        ? resolve(process.env['IRONSTEP_REPRO_DIR'].trim())
+        : join(tmpdir(), 'ironstep-repro-dumps');
+  mkdirSync(dir, { recursive: true });
+
+  const bundle = createLocalReproBundle({
+    simVersion: SIM_VERSION,
+    seed: run.seed,
+    config: run.config,
+    currentTick: run.finalTick,
+    commands: run.commands,
+    hashes: run.hashes,
+    encodeConfig: (c) => writeNullSwarmConfigLE(c),
+    encodeReplayCommandStream,
+    roomId: `nullswarm-bot-${run.mode}-s${run.stageLayout}-${run.seed}`,
+    label: `nullswarm-bot-sweep:${run.mode}`,
+    metadata: {
+      mode: run.mode,
+      stageLayout: run.stageLayout,
+      waveClockTicks: run.waveClockTicks,
+      surgeWave: run.surgeWave,
+      teamLevel: run.teamLevel,
+      totalKills: run.totalKills,
+      reason: reason.slice(0, 240),
+    },
+  });
+  const filePath = join(
+    dir,
+    `nullswarm-bot-${run.mode}-s${run.stageLayout}-seed${run.seed}-${Date.now()}.repro.json`,
+  );
+  writeFileSync(filePath, `${JSON.stringify(bundle, null, 2)}\n`, 'utf8');
+  return { filePath, bundle };
+}
+
+function withNullSwarmBotReproDump(
+  run: NullSwarmBeginnerRunResult,
+  assertFn: () => void,
+): void {
+  try {
+    assertFn();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const { filePath } = dumpNullSwarmBotReproBundle(run, msg);
+    console.error(`[REPRO] Null Swarm bot-sweep failure dumped to ${filePath}`);
+    throw new Error(`${msg}\n[REPRO BUNDLE]: ${filePath}`, { cause: err });
+  }
 }
 
 const NULLSWARM_BEGINNER_SWEEP = {
@@ -261,6 +345,7 @@ function runNullSwarmBeginnerBot(
   let blindDraftIndex = 0;
   let lastRebootTriggerTick = -300;
   let dashSkipParity = 0;
+  const recordedCommands: NullSwarmCommand[] = [];
 
   const scanSq = 8 * Q10_SCALE * (8 * Q10_SCALE);
   const dangerSq = 2 * Q10_SCALE * (2 * Q10_SCALE);
@@ -351,9 +436,11 @@ function runNullSwarmBeginnerBot(
       draftVisibleSinceTick = -1;
     }
 
-    const cmds = [];
+    const cmds: NullSwarmCommand[] = [];
     if (heldMoveMask !== lastMask || edgeByte !== 0) {
-      cmds.push(createInputDeltaCmd(tick, seq++, 1, heldMoveMask | edgeByte));
+      const cmd = createInputDeltaCmd(tick, seq++, 1, heldMoveMask | edgeByte);
+      cmds.push(cmd);
+      recordedCommands.push(cmd);
       lastMask = heldMoveMask;
     }
     sim.step(tick, cmds);
@@ -362,7 +449,12 @@ function runNullSwarmBeginnerBot(
   const finalState = sim.getState();
   return {
     seed,
+    mode,
     stageLayout,
+    config: cfg,
+    commands: recordedCommands,
+    hashes: sim.hash(),
+    finalTick: finalState.tick,
     matchStatus: finalState.matchStatus,
     waveClockTicks: finalState.waveClockTicks,
     surgeWave: finalState.surgeWave,
@@ -376,12 +468,14 @@ describe('Step 1e: Null Swarm automated beginner playtest proxy sweeps', () => {
   it('defeats stationary AFK players across all 3 stage layouts without instant spawn-kills', () => {
     for (const stageLayout of NULLSWARM_BEGINNER_SWEEP.stages) {
       const res = runNullSwarmBeginnerBot(1337, stageLayout, 'afk');
-      expect(
-        res.matchStatus,
-        `AFK runner on stage ${stageLayout} should be defeated`,
-      ).toBe(MATCH_STATUS_DEFEAT);
-      expect(res.waveClockTicks).toBeGreaterThan(90);
-      expect(res.waveClockTicks).toBeLessThan(NULLSWARM_BEGINNER_SWEEP.maxTicks);
+      withNullSwarmBotReproDump(res, () => {
+        expect(
+          res.matchStatus,
+          `AFK runner on stage ${stageLayout} should be defeated`,
+        ).toBe(MATCH_STATUS_DEFEAT);
+        expect(res.waveClockTicks).toBeGreaterThan(90);
+        expect(res.waveClockTicks).toBeLessThan(NULLSWARM_BEGINNER_SWEEP.maxTicks);
+      });
     }
   });
 
@@ -389,27 +483,55 @@ describe('Step 1e: Null Swarm automated beginner playtest proxy sweeps', () => {
     for (const stageLayout of NULLSWARM_BEGINNER_SWEEP.stages) {
       for (const seed of NULLSWARM_BEGINNER_SWEEP.seeds) {
         const res = runNullSwarmBeginnerBot(seed, stageLayout, 'imperfect_beginner');
-        expect(
-          res.waveClockTicks,
-          `beginner seed=${seed} stage=${stageLayout} died too early at clock=${res.waveClockTicks} (surge=${res.surgeWave}, lvl=${res.teamLevel}, kills=${res.totalKills}, reboots=${res.totalReboots})`,
-        ).toBeGreaterThanOrEqual(1_800);
-        expect(
-          res.surgeWave,
-          `beginner seed=${seed} stage=${stageLayout} surge`,
-        ).toBeGreaterThanOrEqual(2);
-        expect(
-          res.teamLevel,
-          `beginner seed=${seed} stage=${stageLayout} teamLevel`,
-        ).toBeGreaterThanOrEqual(4);
-        expect(
-          res.teamLevel,
-          `beginner seed=${seed} stage=${stageLayout} teamLevel ceiling`,
-        ).toBeLessThanOrEqual(18);
-        expect(
-          res.totalKills,
-          `beginner seed=${seed} stage=${stageLayout} totalKills`,
-        ).toBeGreaterThanOrEqual(40);
+        withNullSwarmBotReproDump(res, () => {
+          expect(
+            res.waveClockTicks,
+            `beginner seed=${seed} stage=${stageLayout} died too early at clock=${res.waveClockTicks} (surge=${res.surgeWave}, lvl=${res.teamLevel}, kills=${res.totalKills}, reboots=${res.totalReboots})`,
+          ).toBeGreaterThanOrEqual(1_800);
+          expect(
+            res.surgeWave,
+            `beginner seed=${seed} stage=${stageLayout} surge`,
+          ).toBeGreaterThanOrEqual(2);
+          expect(
+            res.teamLevel,
+            `beginner seed=${seed} stage=${stageLayout} teamLevel`,
+          ).toBeGreaterThanOrEqual(4);
+          expect(
+            res.teamLevel,
+            `beginner seed=${seed} stage=${stageLayout} teamLevel ceiling`,
+          ).toBeLessThanOrEqual(18);
+          expect(
+            res.totalKills,
+            `beginner seed=${seed} stage=${stageLayout} totalKills`,
+          ).toBeGreaterThanOrEqual(40);
+        });
       }
+    }
+  });
+
+  it('dumps a replayBugBundle()-verified JSON repro artifact on bot-sweep failure', () => {
+    const run = runNullSwarmBeginnerBot(1337, STAGE_LAYOUT_CORRIDOR_H, 'afk');
+    const tempDir = mkdtempSync(join(tmpdir(), 'ns-bot-repro-'));
+    try {
+      const { filePath, bundle } = dumpNullSwarmBotReproBundle(
+        run,
+        'synthetic-bot-failure',
+        tempDir,
+      );
+      const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
+      expect(parsed).toEqual(bundle);
+
+      const replayed = replayBugBundle({
+        bundle,
+        createSim: createNullSwarmSim,
+        decodeConfig: (bytes) => readNullSwarmConfigLE(bytes, 0),
+        decodeReplayCommandStream,
+        digestSlotLabels: NULLSWARM_DIGEST_SLOT_LABELS,
+      });
+      expect(replayed.replayedTick).toBe(run.finalTick);
+      expect(digestsEqual(replayed.finalHashes, run.hashes)).toBe(true);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

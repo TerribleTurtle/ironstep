@@ -3,6 +3,7 @@ import type {
   BaseSimConfig,
   RenderFrame,
   SimModule,
+  SyncTestReproBundle,
 } from '../sim/types.ts';
 import { SimHostCore } from './hostCore.ts';
 import type {
@@ -29,8 +30,9 @@ export interface DirectSimHostOptions<
   TWorldDelta,
   THud = undefined,
   TCmd extends BaseSimCommand = BaseSimCommand,
-> extends WorkerHostOptions<TWorldDelta, THud>,
-    WorkerRuntimeOptions<TCmd> {}
+  TConfig extends BaseSimConfig = BaseSimConfig,
+> extends WorkerHostOptions<TWorldDelta, THud, TCmd>,
+    WorkerRuntimeOptions<TCmd, TConfig> {}
 
 /**
  * Zero-Worker, same-thread `SimHost` backed directly by `WorkerRuntime`.
@@ -58,7 +60,7 @@ export class DirectSimHost<
 
   public constructor(
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
-    options: DirectSimHostOptions<TWorldDelta, THud, TCmd> = {},
+    options: DirectSimHostOptions<TWorldDelta, THud, TCmd, TConfig> = {},
   ) {
     const inboundQueue: HostToWorkerMessage<TConfig, TCmd, TQueryReq>[] = [];
     const outboundQueue: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>[] =
@@ -98,7 +100,7 @@ export class DirectSimHost<
       },
     };
 
-    const runtimeOptions: WorkerRuntimeOptions<TCmd> = {
+    const runtimeOptions: WorkerRuntimeOptions<TCmd, TConfig> = {
       ...(options.bufferPoolSize !== undefined
         ? { bufferPoolSize: options.bufferPoolSize }
         : {}),
@@ -121,13 +123,19 @@ export class DirectSimHost<
       ...(options.maxConfirmedEventsPerFlush !== undefined
         ? { maxConfirmedEventsPerFlush: options.maxConfirmedEventsPerFlush }
         : {}),
+      ...(options.encodeConfig !== undefined
+        ? { encodeConfig: options.encodeConfig }
+        : {}),
+      ...(options.encodeReplayCommandStream !== undefined
+        ? { encodeReplayCommandStream: options.encodeReplayCommandStream }
+        : {}),
       scheduler: wrappedScheduler,
     };
 
     const scheduler = options.scheduler;
     const resolvedNow =
       options.now ?? (scheduler !== undefined ? () => scheduler.now() : undefined);
-    const hostOptions: WorkerHostOptions<TWorldDelta, THud> = {
+    const hostOptions: WorkerHostOptions<TWorldDelta, THud, TCmd> = {
       ...(options.tickHz !== undefined ? { tickHz: options.tickHz } : {}),
       ...(resolvedNow !== undefined ? { now: resolvedNow } : {}),
       ...(options.maxConfirmedEvents !== undefined
@@ -140,6 +148,9 @@ export class DirectSimHost<
         : {}),
       ...(options.onStatus !== undefined ? { onStatus: options.onStatus } : {}),
       ...(options.onError !== undefined ? { onError: options.onError } : {}),
+      ...(options.onSyncTestMismatch !== undefined
+        ? { onSyncTestMismatch: options.onSyncTestMismatch }
+        : {}),
     };
 
     const flushPendingRecycles = (): void => {
@@ -275,6 +286,10 @@ export class DirectSimHost<
 
   public getConfirmedTick(): number {
     return this.core.getConfirmedTick();
+  }
+
+  public getLastSyncTestReproBundle(): SyncTestReproBundle<TCmd> | null {
+    return this.core.getLastSyncTestReproBundle();
   }
 
   public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {

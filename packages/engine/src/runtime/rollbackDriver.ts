@@ -1,4 +1,8 @@
-import { digestsEqual, firstDivergingDigestSlot } from '../sim/hash.ts';
+import {
+  cloneStateDigest,
+  digestsEqual,
+  firstDivergingDigestSlot,
+} from '../sim/hash.ts';
 import {
   EmptyInputPredictor,
   commandListsEqual,
@@ -20,6 +24,7 @@ import type {
   RollbackTelemetry,
   SimModule,
   StateDigest,
+  SyncTestReproBundle,
 } from '../sim/types.ts';
 import type { RemoteTickEntry } from './workerProtocol.ts';
 
@@ -40,10 +45,36 @@ interface PendingLocalEntry<TCmd extends BaseSimCommand> {
   scheduledTick: number;
 }
 
+export interface RollbackReproContext<TCmd extends BaseSimCommand = BaseSimCommand> {
+  readonly seed?: number;
+  readonly configHex?: string;
+  readonly encodeReplayCommandStream?: (commands: readonly TCmd[]) => Uint8Array;
+}
+
+export class SyncTestMismatchError<
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> extends Error {
+  public readonly bundle: SyncTestReproBundle<TCmd>;
+
+  public constructor(message: string, bundle: SyncTestReproBundle<TCmd>) {
+    super(message);
+    this.name = 'SyncTestMismatchError';
+    this.bundle = bundle;
+  }
+}
+
 export interface RollbackDriverOptions<TCmd extends BaseSimCommand> {
   readonly config?: RollbackConfig;
   readonly inputPredictor?: InputPredictor<TCmd>;
   readonly commandComparator?: CommandPayloadComparator<TCmd>;
+  /** Optional session seed recorded into emitted `SyncTestReproBundle` payloads. */
+  readonly seed?: number;
+  /** Optional encoded config hex string recorded into emitted `SyncTestReproBundle` payloads. */
+  readonly configHex?: string;
+  /** Optional command-stream encoder used to populate `replayStreamHex` on Sync-Test mismatch. */
+  readonly encodeReplayCommandStream?: (commands: readonly TCmd[]) => Uint8Array;
+  /** Optional callback invoked with a frozen `SyncTestReproBundle` immediately before throwing on mismatch. */
+  readonly onSyncTestMismatch?: (bundle: SyncTestReproBundle<TCmd>) => void;
 }
 
 export interface AuthoritativeBatchResult {
@@ -87,6 +118,14 @@ function normalizeLocalSlot(raw: number | undefined): number {
   return clampInt(raw, 0, 8);
 }
 
+function bytesToLowerHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
 /**
  * Modular rollback state machine owned by `WorkerRuntime`.
  * Manages the pre-allocated snapshot ring, speculative prediction, 1-for-1 FIFO
@@ -112,6 +151,16 @@ export class RollbackDriver<
   private readonly syncTestMaxChaosFrames: number;
   private readonly chaosSeed: number;
   private readonly chaosPrng: Prng;
+  private readonly onSyncTestMismatch:
+    | ((bundle: SyncTestReproBundle<TCmd>) => void)
+    | undefined;
+
+  private reproSeed: number;
+  private reproConfigHex: string;
+  private encodeReplayCommandStream:
+    | ((commands: readonly TCmd[]) => Uint8Array)
+    | undefined;
+  private lastSyncTestReproBundle: SyncTestReproBundle<TCmd> | null = null;
 
   private inputDelayTicks: number;
   private confirmedTick = 0;
@@ -177,6 +226,10 @@ export class RollbackDriver<
     this.syncTestMaxChaosFrames = Math.min(rawMaxChaos, this.maxRollbackFrames);
     this.chaosSeed = (syncCfg?.seed ?? DEFAULT_CHAOS_SYNC_TEST_SEED) >>> 0;
     this.chaosPrng = new Prng(this.chaosSeed);
+    this.onSyncTestMismatch = options.onSyncTestMismatch;
+    this.reproSeed = options.seed !== undefined ? options.seed >>> 0 : 0;
+    this.reproConfigHex = options.configHex ?? '';
+    this.encodeReplayCommandStream = options.encodeReplayCommandStream;
 
     this.executedTicks = new Int32Array(this.ringCapacity).fill(-1);
     this.executedCmds = new Array<readonly TCmd[]>(this.ringCapacity).fill(EMPTY_COMMANDS);
@@ -190,6 +243,24 @@ export class RollbackDriver<
 
   public isSyncTestEnabled(): boolean {
     return this.syncTestFixedFrames > 0 || this.syncTestChaos;
+  }
+
+  /** Update session metadata recorded into any future `SyncTestReproBundle` on mismatch. */
+  public setReproContext(context: RollbackReproContext<TCmd>): void {
+    if (context.seed !== undefined) {
+      this.reproSeed = context.seed >>> 0;
+    }
+    if (context.configHex !== undefined) {
+      this.reproConfigHex = context.configHex;
+    }
+    if (context.encodeReplayCommandStream !== undefined) {
+      this.encodeReplayCommandStream = context.encodeReplayCommandStream;
+    }
+  }
+
+  /** Return the most recent `SyncTestReproBundle` emitted by a Sync-Test hash mismatch, if any. */
+  public getLastSyncTestReproBundle(): SyncTestReproBundle<TCmd> | null {
+    return this.lastSyncTestReproBundle;
   }
 
   public getConfirmedTick(): number {
@@ -254,6 +325,7 @@ export class RollbackDriver<
     this.windowClampCount = 0;
     this.lastRollbackMs = 0;
     this.syncTestCheckCount = 0;
+    this.lastSyncTestReproBundle = null;
   }
 
   /**
@@ -332,6 +404,7 @@ export class RollbackDriver<
           t <= this.confirmedTick
             ? timeline.getCommandsForTick(t)
             : this.getExecutedCommandsForTick(t),
+        timeline,
         nowMs,
       );
     }
@@ -362,6 +435,7 @@ export class RollbackDriver<
       uTick,
       hashes,
       (t) => timeline.getCommandsForTick(t),
+      timeline,
       nowMs,
     );
   }
@@ -778,11 +852,32 @@ export class RollbackDriver<
     }
   }
 
+  private collectReproCommandsUpTo(
+    currentTick: number,
+    timeline: Timeline<TCmd>,
+  ): readonly TCmd[] {
+    const confirmedCap = Math.min(currentTick, this.confirmedTick);
+    const collected = timeline.getCommandsInRange(0, confirmedCap);
+    if (currentTick > this.confirmedTick) {
+      for (let t = this.confirmedTick + 1; t <= currentTick; t += 1) {
+        const specCmds = this.getExecutedCommandsForTick(t);
+        for (let i = 0; i < specCmds.length; i += 1) {
+          const cmd = specCmds[i];
+          if (cmd !== undefined) {
+            collected.push(cmd);
+          }
+        }
+      }
+    }
+    return collected;
+  }
+
   private runSyncTestVerification(
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
     currentTick: number,
     expectedHashes: StateDigest,
     getCommandsForTick: (tick: number) => readonly TCmd[],
+    timeline: Timeline<TCmd>,
     nowMs: () => number,
   ): boolean {
     const oldest = this.ring.getOldestTick();
@@ -847,8 +942,39 @@ export class RollbackDriver<
       const slot = firstDivergingDigestSlot(actualHashes, expectedHashes);
       const expectedHex = (expectedHashes.root >>> 0).toString(16).padStart(8, '0');
       const actualHex = (actualHashes.root >>> 0).toString(16).padStart(8, '0');
-      throw new Error(
+      const confirmedCommands = this.collectReproCommandsUpTo(currentTick, timeline);
+      let replayStreamHex = '';
+      if (this.encodeReplayCommandStream !== undefined) {
+        try {
+          replayStreamHex = bytesToLowerHex(
+            this.encodeReplayCommandStream(confirmedCommands),
+          );
+        } catch {
+          replayStreamHex = '';
+        }
+      }
+      const bundle: SyncTestReproBundle<TCmd> = {
+        kind: 'ironstep.syncTestRepro',
+        version: 1,
+        simVersion: sim.simVersion,
+        seed: this.reproSeed,
+        configHex: this.reproConfigHex,
+        tick: currentTick >>> 0,
+        baseTick: (currentTick - deepest) >>> 0,
+        rollbackDepth: deepest,
+        chaos: this.syncTestChaos,
+        chaosSeed: this.syncTestChaos ? this.chaosSeed : null,
+        expectedHashes: cloneStateDigest(expectedHashes),
+        actualHashes: cloneStateDigest(actualHashes),
+        divergingSlot: slot,
+        confirmedCommands,
+        replayStreamHex,
+      };
+      this.lastSyncTestReproBundle = bundle;
+      this.onSyncTestMismatch?.(bundle);
+      throw new SyncTestMismatchError(
         `Sync-Test determinism mismatch at tick ${currentTick} (depth=${deepest}, slot=${String(slot)}): expected root 0x${expectedHex}, got 0x${actualHex}`,
+        bundle,
       );
     }
 
