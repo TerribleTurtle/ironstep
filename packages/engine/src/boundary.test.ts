@@ -46,6 +46,7 @@ const ENGINE_SPATIAL_ROOT = join(ENGINE_SRC_ROOT, 'spatial');
 const ENGINE_PROTOCOL_ROOT = join(ENGINE_SRC_ROOT, 'protocol');
 const ENGINE_NET_ROOT = join(ENGINE_SRC_ROOT, 'net');
 const ENGINE_RUNTIME_ROOT = join(ENGINE_SRC_ROOT, 'runtime');
+const ENGINE_ROOM_ROOT = join(ENGINE_SRC_ROOT, 'room');
 const ENGINE_CLOUDFLARE_ROOT = join(ENGINE_SRC_ROOT, 'cloudflare');
 const GAME_SIM_ROOT = join(PYLONFALL_SRC_ROOT, 'game', 'sim');
 
@@ -336,10 +337,21 @@ function isForbiddenForServer(spec: string, target: string): boolean {
   );
 }
 
+function isAllowedForEngineRoom(spec: string, target: string): boolean {
+  return (
+    !spec.startsWith('cloudflare:') &&
+    !spec.startsWith('node:') &&
+    (matchesPrefix(target, 'packages/engine/src/room') ||
+      matchesPrefix(target, 'packages/engine/src/sim') ||
+      matchesPrefix(target, 'packages/engine/src/protocol'))
+  );
+}
+
 function isAllowedForEngineCloudflare(spec: string, target: string): boolean {
   return (
     spec === 'cloudflare:workers' ||
     matchesPrefix(target, 'packages/engine/src/cloudflare') ||
+    matchesPrefix(target, 'packages/engine/src/room') ||
     matchesPrefix(target, 'packages/engine/src/sim') ||
     matchesPrefix(target, 'packages/engine/src/protocol')
   );
@@ -1020,12 +1032,14 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
     expect(violations).toEqual([]);
   });
 
-  it('locks packages/engine/src/cloudflare/** (/cloudflare) to cloudflare:workers + ../sim + ../protocol with zero ambient Env and zero setAlarm()', () => {
+  it('locks packages/engine/src/room/** (runtime-free core) and packages/engine/src/cloudflare/** (/cloudflare) with zero ambient Env and zero setAlarm()', () => {
+    const engineRoomFiles = collectProductionTsFiles(ENGINE_ROOM_ROOT);
     const engineCloudflareFiles = collectProductionTsFiles(ENGINE_CLOUDFLARE_ROOT);
     const appServerFiles = listWorkspaceAppDirs().flatMap((dir) =>
       collectProductionTsFiles(join(dir, 'server')),
     );
-    const allServerFiles = [...engineCloudflareFiles, ...appServerFiles];
+    const allServerFiles = [...engineRoomFiles, ...engineCloudflareFiles, ...appServerFiles];
+    expect(engineRoomFiles.length).toBeGreaterThan(0);
     expect(engineCloudflareFiles.length).toBeGreaterThan(0);
     expect(appServerFiles.length).toBeGreaterThan(0);
 
@@ -1042,6 +1056,25 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
       const codeOnly = extractCodeOnly(content);
       if (/\.setAlarm\s*\(/.test(codeOnly)) {
         violations.push(`${relative(REPO_ROOT, file)} calls forbidden setAlarm()`);
+      }
+    }
+
+    for (const file of engineRoomFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (!isAllowedForEngineRoom(spec, target)) {
+          violations.push(
+            `${relative(REPO_ROOT, file)} imports disallowed "${spec}" (-> ${target})`,
+          );
+        }
+      }
+      for (const label of findPatternViolations(content, FORBIDDEN_BROWSER_GLOBAL_PATTERNS)) {
+        violations.push(`${relative(REPO_ROOT, file)} references forbidden browser global ${label}`);
+      }
+      const codeOnly = extractCodeOnly(content);
+      if (/\bEnv\b/.test(codeOnly)) {
+        violations.push(`${relative(REPO_ROOT, file)} references ambient Env`);
       }
     }
 

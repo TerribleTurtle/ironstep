@@ -1,28 +1,29 @@
 import { DurableObject } from 'cloudflare:workers';
+import {
+  WS_MESSAGES_PER_BILLED_REQUEST,
+  computeDailyBilledRequests,
+  formatUtcDay,
+  secondsUntilNextUtcDay,
+} from '../room/roomTime.ts';
+import type {
+  NewRoomGateReason,
+  NewRoomGateResult,
+} from '../room/roomTime.ts';
+
+export {
+  WS_MESSAGES_PER_BILLED_REQUEST,
+  computeDailyBilledRequests,
+  formatUtcDay,
+  secondsUntilNextUtcDay,
+};
+export type { NewRoomGateReason, NewRoomGateResult };
 
 export const DEFAULT_DAILY_BILLED_REQUEST_CAP = 80_000;
 export const DEFAULT_DAILY_ROOMS_PER_IP_CAP = 20;
-export const WS_MESSAGES_PER_BILLED_REQUEST = 20;
 
 export interface QuotaEnv {
   readonly DAILY_BILLED_REQUEST_CAP?: number | undefined;
   readonly DAILY_ROOMS_PER_IP_CAP?: number | undefined;
-}
-
-export type NewRoomGateReason =
-  | 'ok'
-  | 'ip_daily_limit'
-  | 'global_daily_budget';
-
-export interface NewRoomGateResult {
-  readonly allowed: boolean;
-  readonly reason: NewRoomGateReason;
-  readonly retryAfterSec: number;
-  readonly utcDay: string;
-  readonly billedRequests: number;
-  readonly dailyBilledCap: number;
-  readonly ipRoomsCreated: number;
-  readonly ipDailyCap: number;
 }
 
 export interface QuotaSummary {
@@ -45,33 +46,6 @@ type QuotaDailyRow = {
 type IpDailyCreatesRow = {
   rooms_created: number;
 };
-
-export function formatUtcDay(nowMs: number = Date.now()): string {
-  const date = new Date(nowMs);
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(date.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-export function secondsUntilNextUtcDay(nowMs: number = Date.now()): number {
-  const date = new Date(nowMs);
-  const nextMidnightMs = Date.UTC(
-    date.getUTCFullYear(),
-    date.getUTCMonth(),
-    date.getUTCDate() + 1,
-  );
-  return Math.max(1, Math.ceil((nextMidnightMs - nowMs) / 1000));
-}
-
-export function computeDailyBilledRequests(
-  directRequests: number,
-  wsMessages: number,
-): number {
-  const cleanDirect = Math.max(0, Math.trunc(directRequests));
-  const cleanWs = Math.max(0, Math.trunc(wsMessages));
-  return cleanDirect + Math.ceil(cleanWs / WS_MESSAGES_PER_BILLED_REQUEST);
-}
 
 function resolvePositiveCap(
   configured: number | undefined,

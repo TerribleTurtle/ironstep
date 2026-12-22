@@ -47,10 +47,11 @@
   },
   "scripts": {
     "clean": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "build:room": "tsc -p tsconfig.room.json",
     "build:cloudflare": "tsc -p tsconfig.cloudflare.json",
     "build:client": "tsc -p tsconfig.client.json",
-    "build": "npm run clean && npm run build:cloudflare && npm run build:client",
-    "typecheck": "tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.cloudflare.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "build": "npm run clean && npm run build:cloudflare && npm run build:client && npm run build:room",
+    "typecheck": "tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.room.json --noEmit && tsc -p tsconfig.cloudflare.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build"
   },

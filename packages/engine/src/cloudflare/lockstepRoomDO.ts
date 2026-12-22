@@ -321,7 +321,9 @@ export class LockstepRoomDO<
     this.roomConfig = adapter.createDefaultConfig();
     this.matchStatus = adapter.activeMatchStatus;
 
-    this.store = new RoomSqlStore(this.ctx.storage.sql);
+    this.store = new RoomSqlStore(this.ctx.storage.sql, (fn) =>
+      this.ctx.storage.transactionSync(fn),
+    );
     this.peerLinkTracker = new ServerPeerLinkTracker(adapter.peerLinkThresholds);
     this.quotaTracker = new RoomQuotaTracker({
       getQuotaBinding: () => this.env.QUOTA_DO,
