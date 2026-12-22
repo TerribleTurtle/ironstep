@@ -439,6 +439,20 @@ const FORBIDDEN_BROWSER_GLOBAL_PATTERNS: readonly {
   { label: 'WebSocket', re: /\bWebSocket\b/ },
   { label: 'XMLHttpRequest', re: /\bXMLHttpRequest\b/ },
   { label: 'BroadcastChannel', re: /\bBroadcastChannel\b/ },
+  { label: 'RTCPeerConnection', re: /\bRTCPeerConnection\b/ },
+  { label: 'RTCDataChannel', re: /\bRTCDataChannel\b/ },
+];
+
+const FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS: readonly {
+  readonly label: string;
+  readonly re: RegExp;
+}[] = [
+  { label: 'RTCPeerConnection', re: /\bRTCPeerConnection\b/ },
+  { label: 'RTCDataChannel', re: /\bRTCDataChannel\b/ },
+  {
+    label: 'DOM RTC* type',
+    re: /\bRTC(?:SessionDescription\w*|IceCandidate\w*|Configuration|IceServer|PeerConnection\w*|DataChannel\w*)\b/,
+  },
 ];
 
 const FORBIDDEN_SIM_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
@@ -584,6 +598,21 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
             );
             expect(dtsSource, `${relPath} must not import node:*`).not.toContain('node:');
           }
+        }
+
+        const headlessDtsFiles = allDistFiles.filter(
+          (relPath) =>
+            relPath.endsWith('.d.ts') &&
+            !relPath.startsWith('net/') &&
+            !relPath.startsWith('runtime/'),
+        );
+        expect(headlessDtsFiles.length).toBeGreaterThan(0);
+        for (const relPath of headlessDtsFiles) {
+          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+          expect(
+            findPatternViolations(dtsSource, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS),
+            `${relPath} must not reference DOM RTC* types`,
+          ).toEqual([]);
         }
       }
     } catch {
@@ -931,11 +960,28 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       'export const x = new WebSocket("wss://example.com");',
       'export const x = new XMLHttpRequest();',
       'export const x = new BroadcastChannel("pf");',
+      'export const x = new RTCPeerConnection();',
+      'export const x: RTCDataChannel | null = null;',
     ];
     for (const snippet of browserGlobalSamples) {
       expect(
         findPatternViolations(snippet, FORBIDDEN_SIM_PATTERNS).length,
         `expected forbidden sim pattern in: ${snippet}`,
+      ).toBeGreaterThan(0);
+    }
+
+    const domRtcTypeSamples = [
+      'export type Bad = RTCSessionDescriptionInit;',
+      'export type Bad = RTCIceCandidateInit;',
+      'export type Bad = RTCConfiguration;',
+      'export type Bad = RTCIceServer;',
+      'export const pc = new RTCPeerConnection();',
+      'export type Dc = RTCDataChannel;',
+    ];
+    for (const snippet of domRtcTypeSamples) {
+      expect(
+        findPatternViolations(snippet, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS).length,
+        `expected forbidden DOM RTC* pattern in: ${snippet}`,
       ).toBeGreaterThan(0);
     }
 
@@ -1038,6 +1084,9 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       for (const label of findPatternViolations(content, FORBIDDEN_BROWSER_GLOBAL_PATTERNS)) {
         violations.push(`${relative(REPO_ROOT, file)} references forbidden browser global ${label}`);
       }
+      for (const label of findPatternViolations(content, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS)) {
+        violations.push(`${relative(REPO_ROOT, file)} references forbidden ${label}`);
+      }
     }
 
     for (const file of netFiles) {
@@ -1116,6 +1165,9 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       if (/\.setAlarm\s*\(/.test(codeOnly)) {
         violations.push(`${relative(REPO_ROOT, file)} calls forbidden setAlarm()`);
       }
+      for (const label of findPatternViolations(content, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS)) {
+        violations.push(`${relative(REPO_ROOT, file)} references forbidden ${label}`);
+      }
     }
 
     for (const file of engineRoomFiles) {
@@ -1180,6 +1232,9 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     for (const file of simFiles) {
       const content = readFileSync(file, 'utf8');
       for (const label of findPatternViolations(content, FORBIDDEN_SIM_PATTERNS)) {
+        violations.push(`${relative(REPO_ROOT, file)} uses forbidden ${label}`);
+      }
+      for (const label of findPatternViolations(content, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS)) {
         violations.push(`${relative(REPO_ROOT, file)} uses forbidden ${label}`);
       }
     }

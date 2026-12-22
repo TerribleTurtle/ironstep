@@ -35,7 +35,22 @@ const HEADLESS_FORBIDDEN_BROWSER_GLOBALS = [
   'WebSocket',
   'XMLHttpRequest',
   'BroadcastChannel',
+  'RTCPeerConnection',
+  'RTCDataChannel',
 ];
+
+const SERVER_FORBIDDEN_RTC_GLOBALS = [
+  'RTCPeerConnection',
+  'RTCDataChannel',
+];
+
+const SERVER_FORBIDDEN_RTC_GLOBAL_PROPS = ['globalThis', 'self'].flatMap((object) =>
+  SERVER_FORBIDDEN_RTC_GLOBALS.map((property) => ({
+    object,
+    property,
+    message: `Headless server modules must never reference browser WebRTC global ${object}.${property}.`,
+  })),
+);
 
 const HEADLESS_FORBIDDEN_GLOBAL_PROPS = ['globalThis', 'self'].flatMap((object) =>
   HEADLESS_FORBIDDEN_BROWSER_GLOBALS.map((property) => ({
@@ -571,6 +586,14 @@ export default tseslint.config(
           patterns: [...APP_SERVER_PROD_RESTRICTED_PATTERNS],
         },
       ],
+      'no-restricted-globals': [
+        'error',
+        ...SERVER_FORBIDDEN_RTC_GLOBALS.map((name) => ({
+          name,
+          message: `Headless server modules must never reference browser WebRTC global ${name}.`,
+        })),
+      ],
+      'no-restricted-properties': ['error', ...SERVER_FORBIDDEN_RTC_GLOBAL_PROPS],
     },
   },
   {
@@ -605,6 +628,14 @@ export default tseslint.config(
           patterns: [...SERVER_ENGINE_RESTRICTED_PATTERNS],
         },
       ],
+      'no-restricted-globals': [
+        'error',
+        ...SERVER_FORBIDDEN_RTC_GLOBALS.map((name) => ({
+          name,
+          message: `Headless /cloudflare modules must never reference browser WebRTC global ${name}.`,
+        })),
+      ],
+      'no-restricted-properties': ['error', ...SERVER_FORBIDDEN_RTC_GLOBAL_PROPS],
     },
   },
   {
@@ -623,6 +654,14 @@ export default tseslint.config(
           patterns: [...NODE_ENGINE_RESTRICTED_PATTERNS],
         },
       ],
+      'no-restricted-globals': [
+        'error',
+        ...SERVER_FORBIDDEN_RTC_GLOBALS.map((name) => ({
+          name,
+          message: `Headless /node modules must never reference browser WebRTC global ${name}.`,
+        })),
+      ],
+      'no-restricted-properties': ['error', ...SERVER_FORBIDDEN_RTC_GLOBAL_PROPS],
     },
   },
 );
