@@ -36,37 +36,49 @@ import {
   UNIT_KIND_COUNT,
   UNIT_KIND_IDS,
 } from '../sim/config.ts';
+import {
+  applyLocalPausedBlueprint,
+  computeReservedBlueprintCredits,
+} from '../net/blueprintPlanner.ts';
 import { formatShotsPerSec } from '../sim/inspect.ts';
 import {
-  TILE_PX,
   TOUCH_TAP_SLOP_PX,
-  allocateFxRingSlot,
-  applyLocalPausedBlueprint,
   classifyCanvasKeyDown,
-  computeCoreHpBarLayout,
-  computeOffscreenEdgeArrow,
-  computePlacementFlashEnvelope,
-  computeReservedBlueprintCredits,
-  computeTeammateCursorAlpha,
-  computeTraumaShakeOffset,
-  createArchetypeAtlasTextures,
   createInitialTouchGestureState,
-  createMultiArchetypeParticleContainers,
-  createPreallocatedParticleContainer,
   reduceTouchPointerDown,
   reduceTouchPointerEnd,
   reduceTouchPointerMove,
-  resolveOpeningPreviewPortalMask,
-  resolveTelegraphedPortalMask,
   shouldClearHoverOnPointerLeave,
   shouldReleasePointerHoverSuppression,
   shouldShowPlacementFeedback,
-  shouldUploadBuildingsNow,
   stepKeyboardReticleTile,
+} from './canvasInput.ts';
+import {
+  allocateFxRingSlot,
+  computeTraumaShakeOffset,
+} from './fxOverlay.ts';
+import {
+  createMultiArchetypeParticleContainers,
+  createPreallocatedParticleContainer,
   syncResizedDynamicTexture,
 } from './pixiRenderer.ts';
-import { BUILDING_SHAPE_RECTS, drawPowerLinksGraphics } from './proceduralBakers.ts';
-import { resolvePortalFrontMask } from './telegraphOverlay.ts';
+import {
+  BUILDING_SHAPE_RECTS,
+  computeCoreHpBarLayout,
+  createArchetypeAtlasTextures,
+  drawPowerLinksGraphics,
+  shouldUploadBuildingsNow,
+} from './proceduralBakers.ts';
+import {
+  computePlacementFlashEnvelope,
+  computeTeammateCursorAlpha,
+} from './tacticalOverlay.ts';
+import {
+  computeOffscreenEdgeArrow,
+  resolveOpeningPreviewPortalMask,
+  resolvePortalFrontMask,
+  resolveTelegraphedPortalMask,
+} from './telegraphOverlay.ts';
 import {
   BUILDING_THEMES,
   CAMERA_THEME,
@@ -78,6 +90,7 @@ import {
   PLAYER_SLOT_THEMES,
   RENDER_TIMING,
   TELEGRAPH_THEME,
+  TILE_PX,
   TILE_THEMES,
   UNIT_ARCHETYPE_THEMES,
   UNIT_ATLAS_THEME,

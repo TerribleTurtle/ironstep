@@ -235,7 +235,7 @@ function isRelativeEngineEscape(spec: string, target: string): boolean {
 function isBrowserNetTarget(target: string): boolean {
   return (
     matchesPrefix(target, 'packages/engine/src/net') ||
-    /^(?:apps\/[^/]+\/)?src\/game\/net\/(?:roomClient|browserSocket|tabTokenLease|jitterBuffer|roomOverlays)(?:\.[^/]+)?$/.test(
+    /^(?:apps\/[^/]+\/)?src\/game\/net\/(?:roomClient|roomOverlays)(?:\.[^/]+)?$/.test(
       target,
     )
   );
@@ -822,9 +822,6 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
       `${ENGINE_PKG}/net`,
       '../src/game/worker.ts',
       '../src/game/net/roomClient.ts',
-      '../src/game/net/browserSocket.ts',
-      '../src/game/net/tabTokenLease.ts',
-      '../src/game/net/jitterBuffer.ts',
       '../src/game/net/roomOverlays.ts',
       '../src/ui/DevHud.ts',
       '../src/game/render/pixiRenderer.ts',

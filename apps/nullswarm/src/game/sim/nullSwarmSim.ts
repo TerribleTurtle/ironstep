@@ -22,20 +22,26 @@ import type {
   StateDigest,
 } from '@terribleturtles/ironstep/sim';
 import {
-  applyDraftChoice,
-  compactDeadEnemies,
-  computeOrbitBladePos,
-  computeRunnerSpeedQ10,
   findActiveBossIndex,
+  spawnEnemyAroundSquad,
+  stepEnemies,
+} from './enemies.ts';
+import {
+  compactDeadEnemies,
+  spawnEnemyAt,
+} from './entities.ts';
+import {
+  applyDraftChoice,
+  computeRunnerSpeedQ10,
+  stepPickups,
+} from './progression.ts';
+import {
+  computeOrbitBladePos,
   getOrbitBladeCount,
   getOrbitBladeRadiusQ10,
-  spawnEnemyAroundSquad,
-  spawnEnemyAt,
-  stepEnemies,
-  stepPickups,
   stepProjectiles,
   stepRunnerWeapons,
-} from './combat.ts';
+} from './weapons.ts';
 import {
   ACTION_DASH,
   ACTION_DRAFT_MASK,

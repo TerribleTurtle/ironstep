@@ -1,3 +1,8 @@
+import {
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
+  encodeBoundedPendingCommandsBlob as encodeEngineBoundedPendingCommandsBlob,
+  hashClientIp as hashEngineClientIp,
+} from '@terribleturtles/ironstep/cloudflare';
 import { encodeTickCommands } from '../src/game/sim/codec.ts';
 import {
   BUILDING_DEF_BY_ID,
@@ -7,9 +12,6 @@ import {
   CMD_SPAWN_SWARM,
   MAP_LAYOUT_CANYON,
   MAP_LAYOUT_OPEN,
-  MATCH_STATUS_ACTIVE,
-  MATCH_STATUS_DEFEAT,
-  MATCH_STATUS_VICTORY,
   MAX_PLAYER_COUNT,
   MIN_PLAYER_COUNT,
   PRESET_STANDARD,
@@ -19,80 +21,7 @@ import {
   isCommandAllowedInConfig,
   validateSwarmConfig,
 } from '../src/game/sim/config.ts';
-import type {
-  MatchStatus,
-  SwarmCommand,
-  SwarmSimConfig,
-} from '../src/game/sim/config.ts';
-import {
-  MAX_PENDING_COMMANDS_BLOB_BYTES,
-  ROOM_ERR_TAG_CAPACITY_LIMITED,
-  ROOM_ERR_TAG_FULL,
-  ROOM_ERR_TAG_NOT_INITIALIZED,
-  ROOM_ERR_TAG_RATE_LIMITED,
-  computeMajorityVotesRequired,
-  computePeerConsensusTarget,
-  createRoomCapacityLimitedError,
-  createRoomFullError,
-  createRoomNotInitializedError,
-  createRoomRateLimitedError,
-  createSyntheticRootHashes,
-  decodeStoredPauseCode,
-  decodeStoredRole,
-  encodeBoundedPendingCommandsBlob as encodeEngineBoundedPendingCommandsBlob,
-  encodeStoredPauseCode,
-  extractBearerToken,
-  generateSeedU32,
-  generateSessionTokenHex,
-  hashClientIp as hashEngineClientIp,
-  isActivePlayerAttachment,
-  isSendableCloseCode,
-  maskToSlotSet,
-  normalizeClientIpForRateLimit,
-  parseRoomRpcError,
-  parseSocketAttachment,
-  resolvePausedBySlot,
-  sha256TokenBytes,
-  slotSetToMask,
-  timingSafeEqualBytes,
-} from '@terribleturtles/ironstep/cloudflare';
-import type {
-  ParsedRoomRpcError,
-  RoomRpcErrorCode,
-  SocketAttachment,
-} from '@terribleturtles/ironstep/cloudflare';
-
-export {
-  MAX_PENDING_COMMANDS_BLOB_BYTES,
-  ROOM_ERR_TAG_CAPACITY_LIMITED,
-  ROOM_ERR_TAG_FULL,
-  ROOM_ERR_TAG_NOT_INITIALIZED,
-  ROOM_ERR_TAG_RATE_LIMITED,
-  computeMajorityVotesRequired,
-  computePeerConsensusTarget,
-  createRoomCapacityLimitedError,
-  createRoomFullError,
-  createRoomNotInitializedError,
-  createRoomRateLimitedError,
-  createSyntheticRootHashes,
-  decodeStoredPauseCode,
-  decodeStoredRole,
-  encodeStoredPauseCode,
-  extractBearerToken,
-  generateSeedU32,
-  generateSessionTokenHex,
-  isActivePlayerAttachment,
-  isSendableCloseCode,
-  maskToSlotSet,
-  normalizeClientIpForRateLimit,
-  parseRoomRpcError,
-  parseSocketAttachment,
-  resolvePausedBySlot,
-  sha256TokenBytes,
-  slotSetToMask,
-  timingSafeEqualBytes,
-};
-export type { ParsedRoomRpcError, RoomRpcErrorCode, SocketAttachment };
+import type { SwarmCommand, SwarmSimConfig } from '../src/game/sim/config.ts';
 
 export const PYLON_IP_HASH_SALT_PREFIX = 'pylonfall-ip:' as const;
 
@@ -236,10 +165,4 @@ export function buildRoomSimConfig(
   }
   validateSwarmConfig(config);
   return config;
-}
-
-export function decodeStoredMatchStatus(raw: number): MatchStatus {
-  if (raw === MATCH_STATUS_VICTORY) return MATCH_STATUS_VICTORY;
-  if (raw === MATCH_STATUS_DEFEAT) return MATCH_STATUS_DEFEAT;
-  return MATCH_STATUS_ACTIVE;
 }

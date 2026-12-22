@@ -6,33 +6,29 @@ import {
 } from 'cloudflare:test';
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  ROOM_ERR_TAG_FULL,
+  ROOM_ERR_TAG_NOT_INITIALIZED,
+  createRoomFullError,
+  createRoomNotInitializedError,
+  parseRoomRpcError,
+} from '@terribleturtles/ironstep/cloudflare';
+import { coerceBinaryPayload } from '@terribleturtles/ironstep/protocol';
 import { Timeline } from '@terribleturtles/ironstep/sim';
 import type { StateDigest } from '@terribleturtles/ironstep/sim';
 import {
+  PYLON_PROTOCOL_CODEC,
   WS_KEEPALIVE_PING,
   WS_KEEPALIVE_PONG,
-  coerceBinaryPayload,
-  encodeClientCommandsFrame,
   encodeClientContinueSandboxFrame,
   encodeClientCursorFrame,
-  encodeClientDismissSafeSpotFrame,
-  encodeClientHeartbeatFrame,
   encodeClientHostResetFrame,
-  encodeClientLobbyConfigFrame,
-  encodeClientLobbyReadyFrame,
-  encodeClientLobbyStartFrame,
-  encodeClientPauseFrame,
-  encodeClientReturnToLobbyFrame,
-  encodeClientRewindCancelFrame,
-  encodeClientRewindVoteFrame,
-  encodeClientSnapshotUploadFrame,
 } from '../src/game/net/protocol.ts';
-import { decodeTickCommands } from '../src/game/sim/codec.ts';
-import { RoomClient } from '../src/game/net/roomClient.ts';
 import type {
   CatchupTickEntry,
   JoinRoomRequest,
 } from '../src/game/net/protocol.ts';
+import { RoomClient } from '../src/game/net/roomClient.ts';
 import type {
   OpenRoomSocketFn,
   RoomFetchFn,
@@ -40,6 +36,7 @@ import type {
   RoomSimHost,
   RoomSimTelemetryView,
 } from '../src/game/net/roomClient.ts';
+import { decodeTickCommands } from '../src/game/sim/codec.ts';
 import {
   BUILDING_PYLON,
   BUILDING_TURRET_PULSE,
@@ -66,13 +63,20 @@ import {
   RoomDO,
   encodeBoundedPendingCommandsBlob,
 } from './roomDO.ts';
-import {
-  ROOM_ERR_TAG_FULL,
-  ROOM_ERR_TAG_NOT_INITIALIZED,
-  createRoomFullError,
-  createRoomNotInitializedError,
-  parseRoomRpcError,
-} from './roomHelpers.ts';
+
+const {
+  encodeClientCommandsFrame,
+  encodeClientDismissSafeSpotFrame,
+  encodeClientHeartbeatFrame,
+  encodeClientLobbyConfigFrame,
+  encodeClientLobbyReadyFrame,
+  encodeClientLobbyStartFrame,
+  encodeClientPauseFrame,
+  encodeClientReturnToLobbyFrame,
+  encodeClientRewindCancelFrame,
+  encodeClientRewindVoteFrame,
+  encodeClientSnapshotUploadFrame,
+} = PYLON_PROTOCOL_CODEC;
 
 const DO_FIXTURES = {
   baseOrigin: 'http://relay.pylonfall.test',

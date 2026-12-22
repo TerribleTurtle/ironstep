@@ -12,6 +12,7 @@ import {
   readHudSafeFrame,
   readMinVisibleFont,
   rectsOverlap,
+  setViewport,
   waitForOverlaySettled,
   waitForSimReady,
   waitFrames,
@@ -35,12 +36,7 @@ export async function runLarge1440pScenario(cdp, url) {
     if (!cond) failures.push(msg);
   };
 
-  await cdp.send('Emulation.setDeviceMetricsOverride', {
-    width,
-    height,
-    deviceScaleFactor: dpr,
-    mobile: false,
-  });
+  await setViewport(cdp, { width, height, dpr, mobile: false });
   await cdp.send('Page.navigate', { url });
   const readyHud = await waitForSimReady(cdp, 0);
   const readyFont = await readMinVisibleFont(cdp);

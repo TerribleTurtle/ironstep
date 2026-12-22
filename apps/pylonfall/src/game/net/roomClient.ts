@@ -1,6 +1,7 @@
 import { LockstepClient } from '@terribleturtles/ironstep/net';
 import type {
   ClientDiagnosticBugBundle as EngineClientDiagnosticBugBundle,
+  CreateTabChannelFn,
   ExportedLockstepReplay,
   LockstepClientAdapter,
   LockstepClientState,
@@ -8,8 +9,14 @@ import type {
   LockstepSimExportView,
   LockstepSimHost,
   LockstepSimTelemetryView,
+  OpenRoomSocketFn,
   RoomConnectionPhase,
+  RoomFetchFn,
+  RoomSocketConnection,
+  RoomSocketHandlers,
+  TabBroadcastChannel,
 } from '@terribleturtles/ironstep/net';
+import type { RewindProposalReason } from '@terribleturtles/ironstep/protocol';
 import type { StateDigest } from '@terribleturtles/ironstep/sim';
 import { SWMR_REPLAY_CODEC } from '../sim/codec.ts';
 import {
@@ -33,12 +40,6 @@ import type {
 } from '../sim/config.ts';
 import { exportSwmrReplayFromState } from '../sim/replay.ts';
 import type {
-  OpenRoomSocketFn,
-  RoomFetchFn,
-  RoomSocketConnection,
-  RoomSocketHandlers,
-} from './browserSocket.ts';
-import type {
   BlueprintToolMode,
   PendingBlueprint,
   PlacementFlashEvent,
@@ -55,18 +56,12 @@ import type {
   JoinRoomRequest,
   PeerCursorTool,
   PylonCustomServerWsFrame,
-  RewindProposalReason,
   SwarmDigestSlotLabel,
 } from './protocol.ts';
 import { RoomOverlays } from './roomOverlays.ts';
-import {
-  TAB_SESSION_CHANNEL_NAME,
-  TAB_SESSION_MESSAGE_PREFIX,
-} from './tabTokenLease.ts';
-import type {
-  CreateTabChannelFn,
-  TabBroadcastChannel,
-} from './tabTokenLease.ts';
+
+export const TAB_SESSION_CHANNEL_NAME = 'pylonfall.room.tabs.v1' as const;
+export const TAB_SESSION_MESSAGE_PREFIX = 'pf' as const;
 
 export type {
   BlueprintToolMode,

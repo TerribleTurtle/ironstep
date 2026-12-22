@@ -3,7 +3,7 @@ import {
   MAX_DISPLAY_NAME_LEN,
   MAX_ROOM_ID_LEN,
   sanitizeDisplayName,
-} from '../game/net/protocol.ts';
+} from '@terribleturtles/ironstep/protocol';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import {
   MAP_LAYOUT_DEFS,

@@ -5,7 +5,7 @@ import {
   PLACEABLE_BUILDING_IDS,
 } from '../sim/config.ts';
 import type { PlaceableBuildingId, SwarmCommand } from '../sim/config.ts';
-import { NET_TUNING } from './protocol.ts';
+import { NET_TUNING } from '@terribleturtles/ironstep/protocol';
 import type {
   ClientCursorPayload,
   PeerCursorTool,

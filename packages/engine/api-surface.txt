@@ -291,6 +291,12 @@ function sanitizeDisplayName: (raw: string) => string | null
 function toUint8Array: (raw: ArrayBuffer | Uint8Array) => Uint8Array
 
 ## @terribleturtles/ironstep/runtime
+interface AudioBackendPort: { close: () => Promise<void> | void; createNoiseBuffer: (length: number, sampleRate: number) => AudioNoiseBufferPort; currentTime: number; playNoiseLayer: (params: AudioNoiseLayerParams) => void; playOscillatorLayer: (params: AudioOscillatorLayerParams) => void; resume: () => Promise<void> | void; sampleOutputPeak: () => number; sampleRate: number; setMasterGain: (targetGain: number, timeConstantSec: number) => void; state: "suspended" | "running" | "closed"; suspend: () => Promise<void> | void }
+type AudioBackendState = "suspended" | "running" | "closed" | "uninitialized"
+interface AudioCompressorConfig: { attack: number; knee: number; ratio: number; release: number; threshold: number }
+interface AudioNoiseBufferPort: { getChannelData: (channel: number) => Float32Array; length: number; sampleRate: number }
+interface AudioNoiseLayerParams: { buffer: AudioNoiseBufferPort; durationSec: number; endFreqHz: number; filterQ: number; filterType: "lowpass" | "highpass" | "bandpass"; peakGain: number; playbackRate: number; startFreqHz: number; startTime: number; stopTime: number }
+interface AudioOscillatorLayerParams: { attackSec: number; durationSec: number; endFreqHz: number; peakGain: number; startFreqHz: number; startTime: number; stopTime: number; type: "sine" | "triangle" | "sawtooth" | "square" }
 interface AuthoritativeBatchResult: { confirmedCount: number; didRollback: boolean; latestConfirmedTick: number; rollbackDepth: number }
 const CARDINAL_BIT_DOWN: 2
 const CARDINAL_BIT_LEFT: 4
@@ -317,6 +323,7 @@ const DEFAULT_MAX_ROLLBACK_FRAMES: 16
 const DEFAULT_MAX_SNAPSHOTS: 128
 const DEFAULT_MAX_STEPS_PER_PUMP: 4
 const DEFAULT_MIN_FRAME_DT_MS: 0.1
+const DEFAULT_PROCEDURAL_AUDIO_CONFIG: { readonly maxVoices: 14; readonly reservedCriticalVoices: 4; readonly minExpValue: 0.0001; readonly stopPaddingSec: 0.01; readonly noiseBufferDurationSec: 0.75; readonly masterGainDefault: 0.72; readonly muteRampTimeConstantSec: 0.01; readonly muteStorageKey: "ironstep.audio.muted"; readonly analyserFftSize: 256; readonly compressor: { readonly threshold: -10; readonly knee: 12; readonly ratio: 6; readonly attack: 0.003; readonly release: 0.15; }; }
 const DEFAULT_SNAPSHOT_INTERVAL_TICKS: 40
 const DEFAULT_STICK_DEADZONE_PX: 10
 const DEFAULT_STICK_MAX_RADIUS_PX: 36
@@ -352,6 +359,10 @@ interface PresentationDriverOptions<TWorldDelta, THud = undefined>: { fpsSmoothi
 interface PresentationFrameSource<TWorldDelta, THud = undefined>: { drainConfirmedEvents?: () => readonly ConfirmedTickEvent[]; getFrontFrame: () => RenderFrame<TWorldDelta, THud> | null; getInterpolationAlpha: (nowMs?: number) => number; getLastFrameKind?: () => WorkerFrameKind | null; getTelemetry?: () => WorkerTelemetry | null }
 interface PresentationRafHost: { cancelAnimationFrame: (handle: number) => void; requestAnimationFrame: (callback: (timestamp: number) => void) => number }
 interface PresentationStepInfo: { dtMs: number; dtSec: number; fps: number; nowMs: number }
+interface ProceduralAudioConfig: { analyserFftSize: number; compressor: AudioCompressorConfig; masterGainDefault: number; maxVoices: number; minExpValue: number; muteRampTimeConstantSec: number; muteStorageKey: string; noiseBufferDurationSec: number; reservedCriticalVoices: number; stopPaddingSec: number }
+class ProceduralSoundEngine<TCueId extends string>: new <TCueId extends string>(options: ProceduralSoundEngineOptions<TCueId>): ProceduralSoundEngine<TCueId> -> { advanceLiveTick: (tick: number) => boolean; dispatchFxEvents: (fxEvents: Int32Array | null | undefined, mapFxKind: (fxKind: number) => TCueId | null, fxStride?: number) => number; dispose: () => void; getActiveVoiceCount: () => number; getBackendState: () => AudioBackendState; getLastProcessedTick: () => number; isDisposed: () => boolean; isMuted: () => boolean; play: (cueId: TCueId) => boolean; resetTickWatermark: () => void; sampleOutputPeak: () => number; setMuted: (muted: boolean) => void; syncTickWatermark: (tick: number) => boolean; toggleMute: () => boolean; unlock: () => boolean }
+interface ProceduralSoundEngineOptions<TCueId extends string>: { attachVisibilityListener?: boolean; backendFactory?: () => AudioBackendPort | null; config?: ProceduralAudioConfig; isDocumentHidden?: () => boolean; nowMs?: () => number; random?: () => number; recipes: { readonly [P in keyof Record<TCueId, SfxRecipe<TCueId>>]: Record<TCueId, SfxRecipe<TCueId>>[P]; }; storage?: StorageLike | null }
+interface ProceduralSoundEngineRuntimeOptions: { attachVisibilityListener?: boolean; backendFactory?: () => AudioBackendPort | null; isDocumentHidden?: () => boolean; nowMs?: () => number; random?: () => number; storage?: StorageLike | null }
 const REGULAR_WIDTH_MAX_PX: 1024
 interface RemoteTickEntry<TCmd extends BaseSimCommand>: { commands: readonly TCmd[]; tick: number }
 type ResizeObserverFactory = (callback: () => void) => ResizeObserverInstanceLike
@@ -361,8 +372,18 @@ interface RollbackDriverOptions<TCmd extends BaseSimCommand>: { commandComparato
 interface RuntimeScheduler: { clearTimeout: (handle: RuntimeTimerHandle) => void; now: () => number; setTimeout: (callback: () => void, delayMs: number) => RuntimeTimerHandle }
 interface RuntimeTimerHandle: { id: number }
 const SHORT_LANDSCAPE_MAX_HEIGHT_PX: 500
+interface SfxBodyLayer: { attackSec: number; chordSteps?: readonly SfxChordStep[]; durationSec: number; endFreqHz: number; gain: number; oscType: "sine" | "triangle" | "sawtooth" | "square"; startFreqHz: number }
+interface SfxChordStep: { durationSec: number; freqRatio: number; gainScale: number; offsetSec: number }
+type SfxFilterType = "lowpass" | "highpass" | "bandpass"
+type SfxNoiseKind = "white" | "pink" | "brown"
+type SfxOscType = "sine" | "triangle" | "sawtooth" | "square"
+type SfxPriority = "critical" | "combat" | "ambient"
+interface SfxRecipe<TCueId extends string = string>: { body?: SfxBodyLayer; detuneJitterRatio: number; gain: number; id: TCueId; minIntervalMs: number; priority: "critical" | "combat" | "ambient"; tail?: SfxTailLayer; transient?: SfxTransientLayer }
+interface SfxTailLayer: { durationSec: number; endFreqHz: number; filterQ: number; filterType: "lowpass" | "highpass" | "bandpass"; gain: number; noise: "white" | "pink" | "brown"; startFreqHz: number }
+interface SfxTransientLayer: { durationSec: number; filterFreqHz: number; filterQ: number; filterType: "lowpass" | "highpass" | "bandpass"; gain: number; noise: "white" | "pink" | "brown" }
 interface SimHost<TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TWorldDelta, THud = undefined, TQueryReq = never, TQueryRes = never>: { bindHmrDispose: (hot: ViteHotLike | undefined) => void; branch: (targetTick: number, pause?: boolean) => void; dispose: () => void; drainConfirmedEvents: () => readonly ConfirmedTickEvent[]; enqueue: (command: TCmd, branchId?: number) => void; enqueueBatch: (commands: readonly TCmd[], branchId?: number) => void; exportState: (options?: ExportStateOptions) => Promise<ExportedWorkerState<TCmd>>; getConfirmedTick: () => number; getFrontFrame: () => RenderFrame<TWorldDelta, THud> | null; getInterpolationAlpha: (nowMs?: number) => number; getLastFrameKind: () => WorkerFrameKind | null; getTelemetry: () => WorkerTelemetry | null; init: (seed: number, config: TConfig, options?: InitSessionOptions) => number; initFromSnapshot: (seed: number, config: TConfig, options: InitFromSnapshotOptions<TCmd>) => number; isDisposed: () => boolean; pushRemoteBranch: (branchId: number, targetTick: number, pause?: boolean) => void; pushRemoteCatchup: (branchId: number, ticks: readonly RemoteTickEntry<TCmd>[]) => void; pushRemoteTick: (branchId: number, tick: number, commands: readonly TCmd[]) => void; query: (request: TQueryReq) => Promise<TQueryRes>; seek: (targetTick: number, pause?: boolean) => void; setClockDilation: (rateMultiplier: number) => void; setInputDelay: (inputDelayTicks: number) => void; setPaused: (paused: boolean) => void; stepOnce: () => void }
 type SingleFingerDragPolicy = "pan" | "suppress_on_slop"
+interface StorageLike: { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void }
 interface TouchDownInput: { activeTouchCount: number; dragPolicy: "pan" | "suppress_on_slop"; pointerId: number; x: number; y: number }
 interface TouchEndInput: { activeTouchCountAfterDelete: number; isBlocked: boolean; isCancel: boolean; pointerId: number; slopPx?: number; x: number; y: number }
 type TouchGestureAction = { readonly kind: "none"; } | { readonly kind: "enter_pinch"; } | { readonly kind: "pinch_move"; } | { readonly kind: "pan_delta"; readonly dx: number; readonly dy: number; } | { readonly kind: "tap_commit"; readonly startX: number; readonly startY: number; readonly endX: number; readonly endY: number; }
@@ -402,6 +423,7 @@ function beginVirtualStick: (state: VirtualStickState, pointerId: number, x: num
 function classifyViewportPosture: (widthPx: number, heightPx: number, isCoarsePointer?: boolean) => ViewportPosture
 function combineHeldMasks: (masks: readonly number[], validBitMask?: number) => number
 function computePinchStepInto: (ax: number, ay: number, bx: number, by: number, prevDistance: number, prevMidX: number, prevMidY: number, out: MutablePinchDelta) => boolean
+function createBrowserAudioBackend: (config?: ProceduralAudioConfig) => AudioBackendPort | null
 function createTouchGestureState: () => TouchGestureState
 function createViewportLifecycle: (options: ViewportLifecycleOptions) => ViewportLifecycleHandle
 function createVirtualStickState: (originX?: number, originY?: number) => VirtualStickState

@@ -2,7 +2,6 @@ import { DurableObject } from 'cloudflare:workers';
 import {
   CLOSE_REASON_SUPERSEDED,
   HEX_TOKEN_RE,
-  NET_TUNING,
   WS_C2S_COMMANDS,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
@@ -13,14 +12,11 @@ import {
   bytesToHex,
   coerceBinaryPayload,
   countMaskBits,
-  decodeRewindReasonCode,
-  encodeRewindReasonCode,
   extractWsSessionToken,
   formatDefaultPlayerName,
   formatDisconnectSafeSpotReason,
   resolveLockstepTickIntervals,
   sanitizeDisplayName,
-  toUint8Array,
 } from '../protocol/index.ts';
 import type {
   BaseJoinRoomRequest,
@@ -31,97 +27,54 @@ import type {
   RewindProposalReason,
   RoomBugBundle,
   RoomCatchupBundle,
-  RoomCatchupRewindProposal,
   RoomDesyncRecord,
   RoomPlayerProfile,
   RoomRole,
   RoomSafeSpotRecord,
   RoomSnapshotRecord,
-  RoomTickCommandRow,
 } from '../protocol/index.ts';
 import { MAX_COMMANDS_PER_TICK } from '../sim/replayCodec.ts';
-import {
-  DEFAULT_TICK_HZ,
-  tickHzToMs,
-  validateTickHz,
-} from '../sim/types.ts';
+import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
   StateDigest,
 } from '../sim/types.ts';
-import {
-  DEFAULT_LOBBY_POLICY,
-  evaluateLobbyLaunchPolicy,
-} from './lobbyPolicy.ts';
 import type {
   LobbyConfigValidationContext,
   LobbyLaunchPolicy,
-  LobbyPolicyEvent,
 } from './lobbyPolicy.ts';
-import type { NewRoomGateResult } from './quotaDO.ts';
 import {
-  computeMajorityVotesRequired,
   computePeerConsensusTarget,
-  createRoomCapacityLimitedError,
   createRoomFullError,
   createRoomNotInitializedError,
-  createRoomRateLimitedError,
   createSyntheticRootHashes,
-  decodeStoredPauseCode,
-  decodeStoredRole,
   encodeBoundedPendingCommandsBlob,
-  encodeStoredPauseCode,
   extractBearerToken,
   generateSeedU32,
   generateSessionTokenHex,
   isActivePlayerAttachment,
   isSendableCloseCode,
-  maskToSlotSet,
   parseSocketAttachment,
   resolvePausedBySlot,
   sha256TokenBytes,
-  slotSetToMask,
   timingSafeEqualBytes,
 } from './roomHelpers.ts';
 import type { SocketAttachment } from './roomHelpers.ts';
-import {
-  clearAllSnapshotsSync,
-  clearRoomDesyncSync,
-  deleteSnapshotAtTickSync,
-  ensureRoomMetaLobbyColumnsSync,
-  ensureRoomSchema,
-  hasRoomMetaTable,
-  promoteSoleSurvivorSnapshotsSync,
-  pruneSnapshotsSync,
-  readLatestVerifiedSnapshotSync,
-  readMaxVerifiedSnapshotTickSync,
-  readRoomDesyncSync,
-  readSnapshotVerificationSync,
-  readVerifiedSnapshotTicksSync,
-  truncateAndRebranchSnapshotsSync,
-  updateSnapshotVerificationSync,
-  upsertRoomDesyncSync,
-  upsertSnapshotSync,
-} from './roomSchema.ts';
+import { RoomLobbyController } from './roomLobbyController.ts';
+import { RoomMetronome } from './roomMetronome.ts';
+import { RoomQuotaTracker } from './roomQuotaTracker.ts';
+import type {
+  QuotaNamespaceBinding,
+  QuotaStubLike,
+} from './roomQuotaTracker.ts';
+import { RoomRewindVoteState } from './roomRewindVote.ts';
+import type { RewindVoteOutcome } from './roomRewindVote.ts';
+import { RoomSqlStore } from './roomStore.ts';
 
 const WS_READY_STATE_OPEN = 1 as const;
-const MAX_RETAINED_SPECTATORS = 64 as const;
-const QUOTA_WS_FLUSH_THRESHOLD = 200;
-const QUOTA_DIRECT_FLUSH_THRESHOLD = 20;
 
-export interface QuotaStubLike {
-  tryConsumeNewRoom(ipHash: string, nowMs?: number): Promise<NewRoomGateResult>;
-  recordRoomUsage(
-    wsMessages: number,
-    directRequests?: number,
-    nowMs?: number,
-  ): Promise<void>;
-}
-
-export interface QuotaNamespaceBinding {
-  getByName(name: string): QuotaStubLike;
-}
+export type { QuotaNamespaceBinding, QuotaStubLike };
 
 export interface LockstepRoomEnv {
   readonly QUOTA_DO?: QuotaNamespaceBinding | undefined;
@@ -269,94 +222,10 @@ export interface GameLockstepAdapter<
   onRoomReset?(config: TConfig): void;
 }
 
-interface ActiveRewindProposal {
-  readonly branchId: number;
-  readonly targetTick: number;
-  readonly proposerSlot: number;
-  pause: boolean | undefined;
-  reason: RewindProposalReason | undefined;
-  readonly votedSlots: Set<number>;
-  readonly declinedSlots: Set<number>;
-}
-
 interface PeerHeartbeatReport<TMatchStatus extends number> {
   readonly hashes: StateDigest;
   readonly matchStatus: TMatchStatus;
 }
-
-type RoomMetaRow = {
-  sim_version: string;
-  seed: number;
-  config_blob: ArrayBuffer;
-  branch_id: number;
-  current_tick: number;
-  paused: number;
-  paused_by_slot: number;
-  match_status: number;
-  sandbox_continue: number;
-  pending_commands_blob: ArrayBuffer | null;
-  in_lobby: number;
-  lobby_ready_mask: number;
-  lobby_launch_at_ms: number;
-};
-
-type MaxSlotRow = {
-  max_slot: number | null;
-};
-
-type RoomPlayerRow = {
-  slot: number;
-  player_uid: string;
-  role: string;
-  token_sha256: ArrayBuffer;
-  display_name: string;
-};
-
-type RoomPlayerProfileSqlRow = {
-  slot: number;
-  role: string;
-  display_name: string;
-};
-
-type RewindProposalSqlRow = {
-  branch_id: number;
-  target_tick: number;
-  proposer_slot: number;
-  pause_code: number;
-  reason_code: number;
-  voted_mask: number;
-  declined_mask: number;
-};
-
-type RoomSpectatorRow = {
-  player_uid: string;
-  token_sha256: ArrayBuffer;
-};
-
-type MaxTickRow = {
-  max_tick: number | null;
-};
-
-type CountRow = {
-  cnt: number;
-};
-
-type TickCommandSqlRow = {
-  tick: number;
-  commands_blob: ArrayBuffer;
-};
-
-type SafeSpotSqlRow = {
-  id: number;
-  branch_id: number;
-  tick: number;
-  reason: string;
-  created_at: number;
-};
-
-type InsertedIdRow = {
-  id: number;
-};
 
 export const CLOCK_PING_COOLDOWN_MS = 250 as const;
 
@@ -383,6 +252,12 @@ export class LockstepRoomDO<
     TCustomC2S
   >;
 
+  private readonly store: RoomSqlStore;
+  private readonly quotaTracker: RoomQuotaTracker;
+  private readonly metronome: RoomMetronome;
+  private readonly lobby: RoomLobbyController<TConfig>;
+  private readonly rewindVote: RoomRewindVoteState;
+
   private initialized = false;
   private roomIdLabel = 'room';
   private simVersion: string;
@@ -394,22 +269,9 @@ export class LockstepRoomDO<
   private pausedBySlot = 0;
   private matchStatus: TMatchStatus;
   private endedMatchContinueEnabled = false;
-  private inLobby = false;
-  private lobbyReadyMask = 0;
-  private lobbyLaunchAtMs = 0;
 
   private pendingCommands: TCmd[] = [];
   private nextPendingSeq = 0;
-
-  private metronomeTimer: ReturnType<typeof setTimeout> | null = null;
-  private lobbyCountdownTimer: ReturnType<typeof setTimeout> | null = null;
-  private tickHz: number;
-  private tickMs: number;
-  private metronomeAnchorMs = 0;
-  private metronomeStepCount = 0;
-  private nextTickDeadlineMs = 0;
-  private unreportedWsMessages = 0;
-  private unreportedDirectRequests = 0;
   private pendingRoomInit: Promise<void> | null = null;
 
   private readonly socketAttachments = new Map<WebSocket, SocketAttachment>();
@@ -419,7 +281,6 @@ export class LockstepRoomDO<
     number,
     Map<number, PeerHeartbeatReport<TMatchStatus>>
   >();
-  private rewindProposal: ActiveRewindProposal | null = null;
   private activeDesync: RoomDesyncRecord<TSlotLabel> | null = null;
 
   public constructor(
@@ -439,10 +300,101 @@ export class LockstepRoomDO<
     this.simVersion = adapter.simVersion;
     this.roomConfig = adapter.createDefaultConfig();
     this.matchStatus = adapter.activeMatchStatus;
-    this.tickHz = validateTickHz(
-      this.roomConfig.tickHz ?? adapter.defaultTickHz ?? DEFAULT_TICK_HZ,
-    );
-    this.tickMs = tickHzToMs(this.tickHz);
+
+    this.store = new RoomSqlStore(this.ctx.storage.sql);
+    this.quotaTracker = new RoomQuotaTracker({
+      getQuotaBinding: () => this.env.QUOTA_DO,
+      getRoomIdLabel: () => this.roomIdLabel,
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
+    this.metronome = new RoomMetronome({
+      resolveTickHz: () => this.resolveRoomTickHz(),
+      shouldRun: () => this.shouldRunMetronome(),
+      onStepTick: () => this.closeNextTickSync(),
+      onStop: (persistMeta) => {
+        if (persistMeta && this.initialized) {
+          this.persistRoomMetaSync();
+        }
+        this.quotaTracker.flush();
+      },
+    });
+    const validateLobby = adapter.validateLobbyConfig;
+    this.lobby = new RoomLobbyController<TConfig>({
+      isInitialized: () => this.initialized,
+      getBranchId: () => this.branchId,
+      getCurrentTick: () => this.currentTick,
+      getRoomConfig: () => this.roomConfig,
+      getPlayerCount: (cfg) => this.adapter.getPlayerCount(cfg),
+      assertValidRoomPlayerCount: (cfg) => this.assertValidRoomPlayerCount(cfg),
+      ...(validateLobby !== undefined
+        ? {
+            validateLobbyConfig: (nextConfig, validationCtx) =>
+              validateLobby.call(adapter, nextConfig, validationCtx),
+          }
+        : {}),
+      getLobbyPolicy: () => this.adapter.lobbyPolicy,
+      getMaxClaimedPlayerSlot: () => this.store.getMaxClaimedPlayerSlot(),
+      getConnectedPlayerMask: (excludeWs) =>
+        this.getConnectedPlayerMask(excludeWs),
+      getConnectedPlayerCount: (excludeWs) =>
+        this.getConnectedPlayerCount(excludeWs),
+      getDesignatedUploaderSlot: () => this.getDesignatedUploaderSlot(),
+      nowMs: () => this.nowMs(),
+      requirePlayerRole: (ws, attachment, msg) =>
+        this.requirePlayerRole(ws, attachment, msg),
+      encodeConfig: (cfg) => this.adapter.protocol.encodeConfig(cfg),
+      encodeErrorFrame: (code, msg) =>
+        this.adapter.protocol.encodeServerErrorFrame(code, msg),
+      encodeLobbyStateFrame: (payload) =>
+        this.adapter.protocol.encodeServerLobbyStateFrame(payload),
+      encodeLobbyConfigFrame: (payload) =>
+        this.adapter.protocol.encodeServerLobbyConfigFrame(payload),
+      encodePeerRosterFrame: (payload) =>
+        this.adapter.protocol.encodeServerPeerRosterFrame(payload),
+      encodePlayerDirectoryFrame: (connectedMask) =>
+        this.encodePlayerDirectoryFrameSync(connectedMask),
+      sendBinary: (ws, bytes) => this.sendBinarySafe(ws, bytes),
+      broadcastBinary: (bytes, excludeWs) =>
+        this.broadcastBinary(bytes, excludeWs),
+      persistLobbyColumns: (inLobby, readyMask, launchAtMs) =>
+        this.store.updateLobbyColumns(inLobby, readyMask, launchAtMs),
+      commitLobbyConfig: (nextSeed, validatedConfig, nextConfigBlob) => {
+        this.ctx.storage.transactionSync(() => {
+          this.store.applyLobbyConfigUpdate(nextSeed, nextConfigBlob);
+        });
+        this.seed = nextSeed;
+        this.roomConfig = validatedConfig;
+        this.tickHeartbeats.clear();
+      },
+      onMatchLaunch: (actorSlot) => {
+        this.paused = false;
+        this.pausedBySlot = 0;
+        this.ctx.storage.transactionSync(() => {
+          this.persistRoomMetaSync();
+        });
+        this.broadcastBinary(this.lobby.encodeStateFrame());
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerPauseStateFrame({
+            paused: false,
+            matchStatus: this.matchStatus,
+            actorSlot,
+            branchId: this.branchId,
+            currentTick: this.currentTick,
+          }),
+        );
+        this.syncMetronome();
+      },
+      onReturnToLobby: (actorSlot) => {
+        this.resetRoomMatchSync({
+          actorSlot,
+          seed: this.seed,
+          config: this.roomConfig,
+          paused: true,
+          enterLobby: true,
+        });
+      },
+    });
+    this.rewindVote = new RoomRewindVoteState(adapter.protocol.maxPlayers);
 
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(
@@ -487,58 +439,42 @@ export class LockstepRoomDO<
   }
 
   private rehydrateFromStorageSync(): void {
-    const sql = this.ctx.storage.sql;
     const maxPlayers = this.adapter.protocol.maxPlayers;
 
-    if (hasRoomMetaTable(sql)) {
-      ensureRoomMetaLobbyColumnsSync(sql);
-      const meta = sql
-        .exec<RoomMetaRow>(
-          `SELECT sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
-                  match_status, sandbox_continue, pending_commands_blob,
-                  in_lobby, lobby_ready_mask, lobby_launch_at_ms
-           FROM room_meta WHERE id = 1`,
-        )
-        .toArray()[0];
-      if (meta !== undefined) {
-        const config = this.adapter.protocol.decodeConfig(
-          toUint8Array(meta.config_blob),
-        );
-        const branchId = meta.branch_id >>> 0;
-        const maxCmdRow = sql
-          .exec<MaxTickRow>('SELECT MAX(tick) AS max_tick FROM tick_commands')
-          .toArray()[0];
-        const maxSnapTick = readMaxVerifiedSnapshotTickSync(sql, branchId);
-        const maxPersistedTick = Math.max(
-          meta.current_tick >>> 0,
-          (maxCmdRow?.max_tick ?? 0) >>> 0,
-          maxSnapTick,
-        ) >>> 0;
+    if (this.store.hasRoomMetaTable()) {
+      this.store.ensureMetaLobbyColumns();
+      const meta = this.store.readRoomMeta();
+      if (meta !== null) {
+        const config = this.adapter.protocol.decodeConfig(meta.configBlob);
+        const branchId = meta.branchId;
+        const maxCmdTick = this.store.readMaxCommandTick();
+        const maxSnapTick = this.store.readMaxVerifiedSnapshotTick(branchId);
+        const maxPersistedTick =
+          Math.max(meta.currentTick, maxCmdTick, maxSnapTick) >>> 0;
 
         this.initialized = true;
-        this.simVersion = meta.sim_version;
-        this.seed = meta.seed >>> 0;
+        this.simVersion = meta.simVersion;
+        this.seed = meta.seed;
         this.roomConfig = config;
         this.branchId = branchId;
         this.currentTick = maxPersistedTick;
-        this.paused = meta.paused !== 0;
+        this.paused = meta.paused;
         this.pausedBySlot = resolvePausedBySlot(
           this.paused,
-          meta.paused_by_slot >>> 0,
+          meta.pausedBySlot,
           maxPlayers,
         );
-        this.matchStatus = this.decodeStoredMatchStatus(meta.match_status);
-        this.endedMatchContinueEnabled = meta.sandbox_continue !== 0;
-        this.inLobby = meta.in_lobby !== 0 && maxPersistedTick === 0;
-        this.lobbyReadyMask = this.inLobby ? (meta.lobby_ready_mask & 0xff) : 0;
-        this.lobbyLaunchAtMs =
-          this.inLobby && meta.lobby_launch_at_ms > 0
-            ? Math.trunc(meta.lobby_launch_at_ms)
-            : 0;
+        this.matchStatus = this.decodeStoredMatchStatus(meta.matchStatus);
+        this.endedMatchContinueEnabled = meta.sandboxContinue;
+        this.lobby.hydrateFromMeta(
+          meta.inLobby && maxPersistedTick === 0,
+          meta.lobbyReadyMask,
+          meta.lobbyLaunchAtMs,
+        );
 
-        if (meta.pending_commands_blob !== null) {
+        if (meta.pendingCommandsBlob !== null) {
           const restored = this.adapter.protocol.decodeTickCommands(
-            toUint8Array(meta.pending_commands_blob),
+            meta.pendingCommandsBlob,
             (maxPersistedTick + 1) >>> 0,
             config,
           );
@@ -549,59 +485,18 @@ export class LockstepRoomDO<
           this.nextPendingSeq = 0;
         }
 
-        this.activeDesync = readRoomDesyncSync(
-          sql,
+        this.activeDesync = this.store.readRoomDesync(
           branchId,
           this.adapter.protocol.digestSlotLabels,
         );
 
-        const rewindRow = sql
-          .exec<RewindProposalSqlRow>(
-            `SELECT branch_id, target_tick, proposer_slot, pause_code, reason_code,
-                    voted_mask, declined_mask
-             FROM room_rewind_proposal WHERE id = 1`,
-          )
-          .toArray()[0];
-        if (
-          rewindRow !== undefined &&
-          (rewindRow.branch_id >>> 0) === branchId &&
-          (rewindRow.target_tick >>> 0) <= maxPersistedTick &&
-          rewindRow.proposer_slot >= 1 &&
-          rewindRow.proposer_slot <= maxPlayers
-        ) {
-          let parsedReason: RewindProposalReason | undefined;
-          try {
-            parsedReason = decodeRewindReasonCode(rewindRow.reason_code);
-          } catch {
-            parsedReason = undefined;
-          }
-          const votedSlots = maskToSlotSet(rewindRow.voted_mask, maxPlayers);
-          if (votedSlots.size === 0) {
-            this.rewindProposal = null;
-            sql.exec('DELETE FROM room_rewind_proposal');
-          } else {
-            this.rewindProposal = {
-              branchId,
-              targetTick: rewindRow.target_tick >>> 0,
-              proposerSlot: rewindRow.proposer_slot,
-              pause: decodeStoredPauseCode(rewindRow.pause_code),
-              reason: parsedReason,
-              votedSlots,
-              declinedSlots: maskToSlotSet(rewindRow.declined_mask, maxPlayers),
-            };
-          }
-        } else {
-          this.rewindProposal = null;
-          if (rewindRow !== undefined) {
-            sql.exec('DELETE FROM room_rewind_proposal');
-          }
+        const rewindRow = this.store.readRewindProposal();
+        if (this.rewindVote.rehydrate(rewindRow, branchId, maxPersistedTick)) {
+          this.store.clearRewindProposal();
         }
 
-        if (maxPersistedTick !== (meta.current_tick >>> 0)) {
-          sql.exec(
-            'UPDATE room_meta SET current_tick = ? WHERE id = 1',
-            maxPersistedTick,
-          );
+        if (maxPersistedTick !== meta.currentTick) {
+          this.store.updateCurrentTick(maxPersistedTick);
         }
       }
     }
@@ -617,34 +512,7 @@ export class LockstepRoomDO<
       }
     }
 
-    if (this.initialized && this.inLobby) {
-      const connectedMask = this.getConnectedPlayerMask();
-      const connectedCount = countMaskBits(connectedMask);
-      const maskedReady = this.lobbyReadyMask & connectedMask;
-      if (connectedCount === 0) {
-        if (this.lobbyLaunchAtMs > 0 || maskedReady !== this.lobbyReadyMask) {
-          this.lobbyReadyMask = 0;
-          this.lobbyLaunchAtMs = 0;
-          this.persistLobbyColumnsSync();
-        }
-      } else {
-        if (maskedReady !== this.lobbyReadyMask) {
-          this.lobbyReadyMask = maskedReady;
-          if (maskedReady === 0 && this.lobbyLaunchAtMs > 0) {
-            this.lobbyLaunchAtMs = 0;
-          }
-          this.persistLobbyColumnsSync();
-        }
-        if (this.lobbyLaunchAtMs > 0) {
-          const remainingMs = this.lobbyLaunchAtMs - this.nowMs();
-          if (remainingMs <= 0) {
-            this.launchLobbyMatchSync(0);
-          } else {
-            this.scheduleLobbyCountdownTimer(remainingMs);
-          }
-        }
-      }
-    }
+    this.lobby.reconcileAfterRehydrate();
   }
 
   public async createOrJoinRoom(
@@ -671,7 +539,7 @@ export class LockstepRoomDO<
         this.initialized &&
         (existing.role === 'spectator') === wantsSpectator
       ) {
-        this.recordDirectRequestForQuota();
+        this.quotaTracker.recordDirectRequest();
         if (
           existing.slot >= 1 &&
           existing.role !== 'spectator' &&
@@ -679,11 +547,7 @@ export class LockstepRoomDO<
         ) {
           const cleanName = sanitizeDisplayName(req.displayName);
           if (cleanName !== null) {
-            this.ctx.storage.sql.exec(
-              'UPDATE room_players SET display_name = ? WHERE slot = ?',
-              cleanName,
-              existing.slot,
-            );
+            this.store.updatePlayerDisplayName(existing.slot, cleanName);
           }
         }
         return this.buildJoinResponse(
@@ -718,25 +582,19 @@ export class LockstepRoomDO<
       const initialPaused = startInLobby;
 
       const initPromise = (async () => {
-        await this.assertAndConsumeNewRoomQuota(options.creatorIpHash);
+        await this.quotaTracker.assertAndConsumeNewRoom(options.creatorIpHash);
         if (this.initialized) {
           return;
         }
         this.ctx.storage.transactionSync(() => {
-          const sql = this.ctx.storage.sql;
-          ensureRoomSchema(sql);
-          sql.exec(
-            `INSERT INTO room_meta (
-               id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
-               match_status, in_lobby, lobby_ready_mask, lobby_launch_at_ms
-             ) VALUES (1, ?, ?, ?, 0, 0, ?, 0, ?, ?, 0, 0)`,
-            this.adapter.simVersion,
+          this.store.initRoomMeta({
+            simVersion: this.adapter.simVersion,
             seed,
             configBlob,
-            initialPaused ? 1 : 0,
-            activeStatus,
-            startInLobby ? 1 : 0,
-          );
+            paused: initialPaused,
+            matchStatus: activeStatus,
+            inLobby: startInLobby,
+          });
         });
 
         this.initialized = true;
@@ -750,9 +608,7 @@ export class LockstepRoomDO<
         this.pausedBySlot = 0;
         this.matchStatus = activeStatus;
         this.endedMatchContinueEnabled = false;
-        this.inLobby = startInLobby;
-        this.lobbyReadyMask = 0;
-        this.lobbyLaunchAtMs = 0;
+        this.lobby.resetState(startInLobby);
       })();
 
       this.pendingRoomInit = initPromise;
@@ -766,7 +622,7 @@ export class LockstepRoomDO<
     }
 
     if (!createdNewRoom) {
-      this.recordDirectRequestForQuota();
+      this.quotaTracker.recordDirectRequest();
     }
 
     const sessionToken = generateSessionTokenHex();
@@ -775,25 +631,13 @@ export class LockstepRoomDO<
 
     if (req?.spectator === true) {
       this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          'INSERT INTO room_spectators (player_uid, token_sha256) VALUES (?, ?)',
-          playerUid,
-          tokenHash,
-        );
-        this.pruneSpectatorsSync();
+        this.store.insertSpectatorAndPrune(playerUid, tokenHash);
       });
       return this.buildJoinResponse(roomId, 0, playerUid, sessionToken, 'spectator');
     }
 
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
-    const takenRows = this.ctx.storage.sql
-      .exec<{ slot: number }>('SELECT slot FROM room_players ORDER BY slot ASC')
-      .toArray();
-    const takenSlots = new Set<number>();
-    for (let i = 0; i < takenRows.length; i++) {
-      const s = takenRows[i]?.slot;
-      if (s !== undefined) takenSlots.add(s);
-    }
+    const takenSlots = this.store.readTakenPlayerSlots();
 
     let assignedSlot = 0;
     for (let candidate = 1; candidate <= playerCount; candidate++) {
@@ -812,15 +656,13 @@ export class LockstepRoomDO<
       (req?.displayName !== undefined
         ? sanitizeDisplayName(req.displayName)
         : null) ?? formatDefaultPlayerName(assignedSlot);
-    this.ctx.storage.sql.exec(
-      `INSERT INTO room_players (slot, player_uid, role, token_sha256, display_name)
-       VALUES (?, ?, ?, ?, ?)`,
-      assignedSlot,
+    this.store.insertPlayer({
+      slot: assignedSlot,
       playerUid,
       role,
-      tokenHash,
+      tokenSha256: tokenHash,
       displayName,
-    );
+    });
 
     return this.buildJoinResponse(roomId, assignedSlot, playerUid, sessionToken, role);
   }
@@ -828,7 +670,7 @@ export class LockstepRoomDO<
   public async getCatchupBundleBytes(
     options: CatchupQueryOptions = {},
   ): Promise<Uint8Array> {
-    this.recordDirectRequestForQuota();
+    this.quotaTracker.recordDirectRequest();
     this.assertInitialized();
     const bundle = this.readCatchupBundleSync(options);
     return this.adapter.protocol.encodeCatchupBundle(bundle);
@@ -837,7 +679,7 @@ export class LockstepRoomDO<
   public async getRoomInspection(): Promise<
     RoomInspectionSummary<TSlotLabel, TMatchStatus>
   > {
-    this.recordDirectRequestForQuota();
+    this.quotaTracker.recordDirectRequest();
     if (!this.initialized) {
       return {
         initialized: false,
@@ -847,8 +689,7 @@ export class LockstepRoomDO<
         currentTick: this.currentTick,
         paused: this.paused,
         matchStatus: this.matchStatus,
-        activeTimer:
-          this.metronomeTimer !== null || this.lobbyCountdownTimer !== null,
+        activeTimer: this.metronome.isActive || this.lobby.hasActiveTimer,
         connectedSockets: this.getOpenSockets().length,
         connectedPlayerMask: 0,
         uploaderSlot: 0,
@@ -862,11 +703,6 @@ export class LockstepRoomDO<
       };
     }
 
-    const sql = this.ctx.storage.sql;
-    const cmdCountRow = sql
-      .exec<CountRow>('SELECT COUNT(*) AS cnt FROM tick_commands')
-      .toArray()[0];
-
     return {
       initialized: this.initialized,
       simVersion: this.simVersion,
@@ -875,18 +711,17 @@ export class LockstepRoomDO<
       currentTick: this.currentTick,
       paused: this.paused,
       matchStatus: this.matchStatus,
-      activeTimer:
-        this.metronomeTimer !== null || this.lobbyCountdownTimer !== null,
+      activeTimer: this.metronome.isActive || this.lobby.hasActiveTimer,
       connectedSockets: this.getOpenSockets().length,
       connectedPlayerMask: this.getConnectedPlayerMask(),
       uploaderSlot: this.getDesignatedUploaderSlot(),
-      tickCommandRowCount: cmdCountRow?.cnt ?? 0,
-      snapshotTicks: readVerifiedSnapshotTicksSync(sql),
-      safeSpots: this.readSafeSpotsSync(),
+      tickCommandRowCount: this.store.readTickCommandCount(),
+      snapshotTicks: this.store.readVerifiedSnapshotTicks(),
+      safeSpots: this.store.readSafeSpots(),
       desync: this.activeDesync,
-      inLobby: this.inLobby,
-      lobbyReadyMask: this.lobbyReadyMask,
-      lobbyCountdownMs: this.getCurrentLobbyCountdownMs(),
+      inLobby: this.lobby.inLobby,
+      lobbyReadyMask: this.lobby.readyMask,
+      lobbyCountdownMs: this.lobby.getCountdownMs(),
     };
   }
 
@@ -903,7 +738,7 @@ export class LockstepRoomDO<
     if (auth === null || !isActivePlayerAttachment(auth, playerCount)) {
       return { accepted: false, reason: 'Unauthorized snapshot uploader' };
     }
-    if (this.inLobby) {
+    if (this.lobby.inLobby) {
       return { accepted: false, reason: 'Room is in waiting room' };
     }
     return this.acceptPeerSnapshotSync(auth.slot, branchId, tick, rootHash, stateBlob);
@@ -913,20 +748,15 @@ export class LockstepRoomDO<
     roomId = this.roomIdLabel,
   ): Promise<RoomBugBundle<TSlotLabel>> {
     this.assertInitialized();
-    const rows = this.ctx.storage.sql
-      .exec<TickCommandSqlRow>(
-        'SELECT tick, commands_blob FROM tick_commands WHERE tick <= ? ORDER BY tick ASC',
-        this.currentTick,
-      )
-      .toArray();
+    const rows = this.store.readTickCommandsUpTo(this.currentTick);
 
     const allCommands: TCmd[] = [];
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (row === undefined) continue;
       const decoded = this.adapter.protocol.decodeTickCommands(
-        toUint8Array(row.commands_blob),
-        row.tick >>> 0,
+        row.commandsBlob,
+        row.tick,
         this.roomConfig,
       );
       for (let c = 0; c < decoded.length; c++) {
@@ -950,7 +780,7 @@ export class LockstepRoomDO<
       currentTick: this.currentTick,
       replayStreamHex: bytesToHex(replayStream),
       desync: this.activeDesync,
-      safeSpots: this.readSafeSpotsSync(),
+      safeSpots: this.store.readSafeSpots(),
     };
   }
 
@@ -1051,24 +881,14 @@ export class LockstepRoomDO<
     );
 
     this.broadcastBinary(this.encodePlayerDirectoryFrameSync(connectedMask));
+    this.lobby.onSocketConnected(server, identity.slot);
 
-    if (this.inLobby) {
-      if (identity.slot >= 1) {
-        this.applyLobbyPolicySync('join', identity.slot);
-      } else {
-        this.sendBinarySafe(server, this.encodeLobbyStateFrameSync());
-      }
-    } else {
-      this.sendBinarySafe(server, this.encodeLobbyStateFrameSync());
-    }
-
-    if (
-      this.rewindProposal !== null &&
-      this.rewindProposal.branchId === this.branchId
-    ) {
+    if (this.rewindVote.hasActiveOnBranch(this.branchId)) {
       this.sendBinarySafe(
         server,
-        this.encodeActiveRewindProposalFrameSync(this.getConnectedPlayerCount()),
+        this.adapter.protocol.encodeServerRewindProposalFrame(
+          this.rewindVote.buildActivePayload(this.getConnectedPlayerCount()),
+        ),
       );
     }
 
@@ -1119,10 +939,7 @@ export class LockstepRoomDO<
     if (!this.initialized) {
       return;
     }
-    this.unreportedWsMessages++;
-    if (this.unreportedWsMessages >= QUOTA_WS_FLUSH_THRESHOLD) {
-      this.flushPendingQuotaUsage();
-    }
+    this.quotaTracker.recordWsMessage();
     if (typeof message === 'string') {
       if (message === this.adapter.protocol.keepalivePing) {
         try {
@@ -1239,7 +1056,7 @@ export class LockstepRoomDO<
         ) {
           return;
         }
-        if (this.inLobby) {
+        if (this.lobby.inLobby) {
           this.sendBinarySafe(
             ws,
             this.adapter.protocol.encodeServerErrorFrame(
@@ -1282,7 +1099,7 @@ export class LockstepRoomDO<
         ) {
           return;
         }
-        if (this.inLobby) {
+        if (this.lobby.inLobby) {
           this.sendBinarySafe(
             ws,
             this.adapter.protocol.encodeServerErrorFrame(
@@ -1314,7 +1131,7 @@ export class LockstepRoomDO<
         ) {
           return;
         }
-        if (this.inLobby) {
+        if (this.lobby.inLobby) {
           this.sendBinarySafe(
             ws,
             this.adapter.protocol.encodeServerErrorFrame(
@@ -1353,7 +1170,7 @@ export class LockstepRoomDO<
         ) {
           return;
         }
-        if (this.inLobby) {
+        if (this.lobby.inLobby) {
           this.sendBinarySafe(
             ws,
             this.adapter.protocol.encodeServerErrorFrame(
@@ -1404,7 +1221,7 @@ export class LockstepRoomDO<
         ) {
           return;
         }
-        if (this.inLobby) {
+        if (this.lobby.inLobby) {
           this.sendBinarySafe(
             ws,
             this.adapter.protocol.encodeServerErrorFrame(
@@ -1470,125 +1287,28 @@ export class LockstepRoomDO<
       }
 
       case 'lobbyReady': {
-        if (
-          !this.requirePlayerRole(
-            ws,
-            attachment,
-            'Spectators cannot toggle waiting-room ready state',
-          )
-        ) {
-          return;
-        }
-        if (!this.inLobby) {
-          this.sendBinarySafe(
-            ws,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Room is not in waiting room',
-            ),
-          );
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        const slotBit = 1 << (attachment.slot - 1);
-        this.lobbyReadyMask = decoded.ready
-          ? (this.lobbyReadyMask | slotBit) & 0xff
-          : this.lobbyReadyMask & ~slotBit & 0xff;
-        this.applyLobbyPolicySync('ready', attachment.slot);
+        this.lobby.handleReadyFrame(ws, attachment, decoded.branchId, decoded.ready);
         return;
       }
 
       case 'lobbyConfig': {
-        if (attachment.slot !== 1 || attachment.role !== 'host') {
-          this.sendBinarySafe(
-            ws,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Only the room host can update waiting-room settings',
-            ),
-          );
-          return;
-        }
-        if (!this.inLobby) {
-          this.sendBinarySafe(
-            ws,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Waiting-room settings can only be edited before launch',
-            ),
-          );
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        this.handleLobbyConfigUpdateSync(ws, attachment.slot, decoded.seed, decoded.config);
+        this.lobby.handleConfigFrame(
+          ws,
+          attachment,
+          decoded.branchId,
+          decoded.seed,
+          decoded.config,
+        );
         return;
       }
 
       case 'lobbyStart': {
-        if (attachment.slot !== 1 || attachment.role !== 'host') {
-          this.sendBinarySafe(
-            ws,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Only the room host can launch the match',
-            ),
-          );
-          return;
-        }
-        if (!this.inLobby) {
-          this.sendBinarySafe(
-            ws,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Room is not in waiting room',
-            ),
-          );
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        const launched = this.applyLobbyPolicySync('host_start', attachment.slot);
-        if (!launched) {
-          this.sendBinarySafe(
-            ws,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Waiting for players to ready up before launching',
-            ),
-          );
-        }
+        this.lobby.handleStartFrame(ws, attachment, decoded.branchId);
         return;
       }
 
       case 'returnToLobby': {
-        if (attachment.slot !== 1 || attachment.role !== 'host') {
-          this.sendBinarySafe(
-            ws,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_UNAUTHORIZED,
-              'Only the room host can return to the waiting room',
-            ),
-          );
-          return;
-        }
-        if (this.inLobby) {
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        this.resetRoomMatchSync({
-          actorSlot: attachment.slot,
-          seed: this.seed,
-          config: this.roomConfig,
-          paused: true,
-          enterLobby: true,
-        });
+        this.lobby.handleReturnToLobbyFrame(ws, attachment, decoded.branchId);
         return;
       }
 
@@ -1648,11 +1368,9 @@ export class LockstepRoomDO<
     }
 
     if (!this.initialized) {
-      this.stopMetronome(false);
+      this.metronome.stop(false);
       return;
     }
-
-    const maxPlayers = this.adapter.protocol.maxPlayers;
 
     if (!wasSuperseded && attachment !== null && attachment.slot >= 1) {
       this.adapter.onPeerDisconnect?.({
@@ -1665,82 +1383,27 @@ export class LockstepRoomDO<
           this.broadcastBinary(bytes, excludeWs),
       });
 
-      if (this.rewindProposal !== null) {
-        const prop = this.rewindProposal;
-        prop.votedSlots.delete(attachment.slot);
-        prop.declinedSlots.delete(attachment.slot);
-        const remainingPlayers = this.getConnectedPlayerCount(ws);
-        const remainingMask = this.getConnectedPlayerMask(ws);
-        const votesRequired = computeMajorityVotesRequired(remainingPlayers);
-        const declinedRemaining = countMaskBits(
-          remainingMask & slotSetToMask(prop.declinedSlots, maxPlayers),
-        );
-        const possibleYesVotes = remainingPlayers - declinedRemaining;
+      const rewindOutcome = this.rewindVote.onPlayerDisconnect({
+        disconnectedSlot: attachment.slot,
+        currentBranchId: this.branchId,
+        remainingPlayerCount: this.getConnectedPlayerCount(ws),
+        remainingPlayerMask: this.getConnectedPlayerMask(ws),
+      });
+      this.applyRewindVoteOutcomeSync(rewindOutcome, ws);
 
-        if (
-          remainingPlayers === 0 ||
-          prop.votedSlots.size === 0 ||
-          possibleYesVotes < votesRequired
-        ) {
-          this.rewindProposal = null;
-          this.persistRewindProposalSync();
-          if (remainingPlayers > 0) {
-            this.broadcastBinary(
-              this.adapter.protocol.encodeServerRewindProposalFrame({
-                proposerSlot: prop.proposerSlot,
-                votesRequired,
-                votedMask: slotSetToMask(prop.votedSlots, maxPlayers),
-                ...(prop.declinedSlots.size > 0
-                  ? { declinedMask: slotSetToMask(prop.declinedSlots, maxPlayers) }
-                  : {}),
-                ...(prop.pause !== undefined ? { pause: prop.pause } : {}),
-                ...(prop.reason !== undefined ? { reason: prop.reason } : {}),
-                cancelled: true,
-                branchId: this.branchId,
-                targetTick: prop.targetTick,
-              }),
-              ws,
-            );
-          }
-        } else if (prop.votedSlots.size >= votesRequired) {
-          this.commitRewindSync(
-            prop.targetTick,
-            prop.pause ?? true,
-            prop.proposerSlot,
-            ws,
-          );
-        } else {
-          this.persistRewindProposalSync();
-          this.broadcastBinary(
-            this.encodeActiveRewindProposalFrameSync(remainingPlayers),
-            ws,
-          );
-        }
-      }
-
-      if (this.inLobby) {
-        const slotBit = 1 << (attachment.slot - 1);
-        this.lobbyReadyMask = this.lobbyReadyMask & ~slotBit & 0xff;
-        this.applyLobbyPolicySync('disconnect', attachment.slot, ws);
+      if (this.lobby.inLobby) {
+        this.lobby.onPlayerDisconnect(attachment.slot, ws);
       } else {
-        const inserted = this.ctx.storage.sql
-          .exec<InsertedIdRow>(
-            `INSERT INTO safe_spots (branch_id, tick, reason, created_at)
-             VALUES (?, ?, ?, ?)
-             RETURNING id`,
-            this.branchId,
-            this.currentTick,
-            formatDisconnectSafeSpotReason(attachment.slot),
-            this.nowMs(),
-          )
-          .one();
-
-        this.pruneSafeSpotsSync();
-
+        const safeSpotId = this.store.insertSafeSpotAndPrune(
+          this.branchId,
+          this.currentTick,
+          formatDisconnectSafeSpotReason(attachment.slot),
+          this.nowMs(),
+        );
         this.broadcastBinary(
           this.adapter.protocol.encodeServerSafeSpotFrame({
             disconnectedSlot: attachment.slot,
-            safeSpotId: inserted.id >>> 0,
+            safeSpotId,
             branchId: this.branchId,
             tick: this.currentTick,
           }),
@@ -1751,7 +1414,7 @@ export class LockstepRoomDO<
 
     const connectedMask = this.getConnectedPlayerMask(ws);
     if (countMaskBits(connectedMask) === 1) {
-      promoteSoleSurvivorSnapshotsSync(this.ctx.storage.sql, connectedMask);
+      this.store.promoteSoleSurvivorSnapshots(connectedMask);
     }
     const uploaderSlot = this.getDesignatedUploaderSlot(ws);
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
@@ -1779,12 +1442,16 @@ export class LockstepRoomDO<
     await this.webSocketClose(ws, 1011, 'WebSocket transport error', false);
   }
 
-  // --- Internal Synchronous Room Coordination & SQLite Helpers ---
+  // --- Internal Synchronous Room Coordination Helpers ---
 
   private assertInitialized(): void {
     if (!this.initialized) {
       throw createRoomNotInitializedError();
     }
+  }
+
+  private nowMs(): number {
+    return this.adapter.nowMs !== undefined ? this.adapter.nowMs() : Date.now();
   }
 
   private requirePlayerRole(
@@ -1826,7 +1493,7 @@ export class LockstepRoomDO<
       currentTick: this.currentTick,
       paused: this.paused,
       matchStatus: this.matchStatus,
-      ...(this.inLobby ? { inLobby: true } : {}),
+      ...(this.lobby.inLobby ? { inLobby: true } : {}),
     };
   }
 
@@ -1842,36 +1509,27 @@ export class LockstepRoomDO<
     }
     const candidateHash = await sha256TokenBytes(normalized);
 
-    const playerRows = this.ctx.storage.sql
-      .exec<RoomPlayerRow>(
-        'SELECT slot, player_uid, role, token_sha256, display_name FROM room_players ORDER BY slot ASC',
-      )
-      .toArray();
+    const playerRows = this.store.readPlayerAuthRows();
     for (let i = 0; i < playerRows.length; i++) {
       const row = playerRows[i];
       if (row === undefined) continue;
-      if (timingSafeEqualBytes(candidateHash, toUint8Array(row.token_sha256))) {
+      if (timingSafeEqualBytes(candidateHash, row.tokenSha256)) {
         return {
           slot: row.slot,
-          playerUid: row.player_uid,
-          role: decodeStoredRole(row.role),
+          playerUid: row.playerUid,
+          role: row.role,
         };
       }
     }
 
-    const spectatorRow = this.ctx.storage.sql
-      .exec<RoomSpectatorRow>(
-        'SELECT player_uid, token_sha256 FROM room_spectators WHERE token_sha256 = ? LIMIT 1',
-        candidateHash,
-      )
-      .toArray()[0];
+    const spectatorRow = this.store.findSpectatorByTokenHash(candidateHash);
     if (
-      spectatorRow !== undefined &&
-      timingSafeEqualBytes(candidateHash, toUint8Array(spectatorRow.token_sha256))
+      spectatorRow !== null &&
+      timingSafeEqualBytes(candidateHash, spectatorRow.tokenSha256)
     ) {
       return {
         slot: 0,
-        playerUid: spectatorRow.player_uid,
+        playerUid: spectatorRow.playerUid,
         role: 'spectator',
       };
     }
@@ -1961,26 +1619,10 @@ export class LockstepRoomDO<
   }
 
   private readPlayerProfilesSync(connectedMask: number): RoomPlayerProfile[] {
-    const playerCount = this.adapter.getPlayerCount(this.roomConfig);
-    const rows = this.ctx.storage.sql
-      .exec<RoomPlayerProfileSqlRow>(
-        'SELECT slot, role, display_name FROM room_players ORDER BY slot ASC',
-      )
-      .toArray();
-    const out: RoomPlayerProfile[] = [];
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row === undefined) continue;
-      if (row.slot < 1 || row.slot > playerCount) continue;
-      out.push({
-        slot: row.slot,
-        role: row.role === 'host' ? 'host' : 'guest',
-        displayName:
-          sanitizeDisplayName(row.display_name) ?? formatDefaultPlayerName(row.slot),
-        connected: (connectedMask & (1 << (row.slot - 1))) !== 0,
-      });
-    }
-    return out;
+    return this.store.readPlayerProfiles(
+      this.adapter.getPlayerCount(this.roomConfig),
+      connectedMask,
+    );
   }
 
   private encodePlayerDirectoryFrameSync(
@@ -2099,10 +1741,7 @@ export class LockstepRoomDO<
         },
         this.roomConfig,
       );
-      this.ctx.storage.sql.exec(
-        'UPDATE room_meta SET pending_commands_blob = ? WHERE id = 1',
-        pendingBlob,
-      );
+      this.store.updatePendingCommandsBlob(pendingBlob);
       this.pendingCommands = canonicalNext;
       this.nextPendingSeq = canonicalNext.length >>> 0;
       this.broadcastBinary(pendingFrame);
@@ -2138,20 +1777,10 @@ export class LockstepRoomDO<
     if (commandsForTick.length > 0 || shouldPersistMetaTick) {
       this.ctx.storage.transactionSync(() => {
         if (commandsForTick.length > 0) {
-          this.ctx.storage.sql.exec(
-            'INSERT INTO tick_commands (tick, commands_blob) VALUES (?, ?)',
-            closedTick,
-            commandsBlob,
-          );
-          this.ctx.storage.sql.exec(
-            'UPDATE room_meta SET pending_commands_blob = NULL WHERE id = 1',
-          );
+          this.store.insertTickCommandsAndClearPending(closedTick, commandsBlob);
         }
         if (shouldPersistMetaTick) {
-          this.ctx.storage.sql.exec(
-            'UPDATE room_meta SET current_tick = ? WHERE id = 1',
-            closedTick,
-          );
+          this.store.updateCurrentTick(closedTick);
         }
       });
     }
@@ -2165,7 +1794,7 @@ export class LockstepRoomDO<
   private shouldRunMetronome(excludeWs?: WebSocket): boolean {
     if (
       !this.initialized ||
-      this.inLobby ||
+      this.lobby.inLobby ||
       this.paused ||
       this.activeDesync !== null
     ) {
@@ -2181,138 +1810,7 @@ export class LockstepRoomDO<
   }
 
   private syncMetronome(excludeWs?: WebSocket): void {
-    if (this.shouldRunMetronome(excludeWs)) {
-      this.ensureMetronome();
-    } else {
-      this.stopMetronome(true);
-    }
-  }
-
-  private ensureMetronome(): void {
-    if (this.metronomeTimer !== null) {
-      return;
-    }
-    this.tickHz = this.resolveRoomTickHz();
-    this.tickMs = tickHzToMs(this.tickHz);
-    this.metronomeAnchorMs = performance.now();
-    this.metronomeStepCount = 1;
-    this.nextTickDeadlineMs = this.metronomeAnchorMs + 1000 / this.tickHz;
-    this.scheduleNextMetronomeWake(Math.max(1, Math.ceil(this.tickMs)));
-  }
-
-  private scheduleNextMetronomeWake(delayMs: number): void {
-    const maxStepsPerWake = 4;
-    this.metronomeTimer = setTimeout(() => {
-      this.metronomeTimer = null;
-      if (!this.shouldRunMetronome()) {
-        this.stopMetronome(true);
-        return;
-      }
-
-      const wakeNow = performance.now();
-      let steps = 0;
-      do {
-        this.closeNextTickSync();
-        this.metronomeStepCount++;
-        this.nextTickDeadlineMs =
-          this.metronomeAnchorMs + (this.metronomeStepCount * 1000) / this.tickHz;
-        steps++;
-      } while (
-        this.shouldRunMetronome() &&
-        steps < maxStepsPerWake &&
-        wakeNow >= this.nextTickDeadlineMs
-      );
-
-      if (!this.shouldRunMetronome()) {
-        this.stopMetronome(true);
-        return;
-      }
-
-      const now = performance.now();
-      if (now - this.nextTickDeadlineMs > this.tickMs * maxStepsPerWake) {
-        this.metronomeAnchorMs = now;
-        this.metronomeStepCount = 1;
-        this.nextTickDeadlineMs = now + 1000 / this.tickHz;
-      }
-      const nextDelay = Math.max(1, Math.ceil(this.nextTickDeadlineMs - now));
-      this.scheduleNextMetronomeWake(nextDelay);
-    }, delayMs);
-  }
-
-  private stopMetronome(persistMeta: boolean): void {
-    if (this.metronomeTimer !== null) {
-      clearTimeout(this.metronomeTimer);
-      this.metronomeTimer = null;
-    }
-    if (persistMeta && this.initialized) {
-      this.persistRoomMetaSync();
-    }
-    this.flushPendingQuotaUsage();
-  }
-
-  private async assertAndConsumeNewRoomQuota(
-    creatorIpHash: string | undefined,
-  ): Promise<void> {
-    if (
-      creatorIpHash === undefined ||
-      creatorIpHash.length === 0 ||
-      this.env.QUOTA_DO === undefined
-    ) {
-      return;
-    }
-    let gate;
-    try {
-      gate = await this.env.QUOTA_DO.getByName('global').tryConsumeNewRoom(
-        creatorIpHash,
-      );
-    } catch (err: unknown) {
-      console.error({
-        event: 'quota_gate_check_failed',
-        roomId: this.roomIdLabel,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return;
-    }
-    if (!gate.allowed) {
-      if (gate.reason === 'ip_daily_limit') {
-        throw createRoomRateLimitedError();
-      }
-      if (gate.reason === 'global_daily_budget') {
-        throw createRoomCapacityLimitedError();
-      }
-    }
-  }
-
-  private recordDirectRequestForQuota(): void {
-    this.unreportedDirectRequests++;
-    if (this.unreportedDirectRequests >= QUOTA_DIRECT_FLUSH_THRESHOLD) {
-      this.flushPendingQuotaUsage();
-    }
-  }
-
-  private flushPendingQuotaUsage(): void {
-    const wsDelta = this.unreportedWsMessages;
-    const directDelta = this.unreportedDirectRequests;
-    if (wsDelta <= 0 && directDelta <= 0) {
-      return;
-    }
-    this.unreportedWsMessages = 0;
-    this.unreportedDirectRequests = 0;
-    if (this.env.QUOTA_DO === undefined) {
-      return;
-    }
-    const quotaStub = this.env.QUOTA_DO.getByName('global');
-    this.ctx.waitUntil(
-      quotaStub.recordRoomUsage(wsDelta, directDelta).catch((err: unknown) => {
-        console.error({
-          event: 'quota_usage_report_failed',
-          roomId: this.roomIdLabel,
-          wsMessages: wsDelta,
-          directRequests: directDelta,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }),
-    );
+    this.metronome.sync(this.shouldRunMetronome(excludeWs));
   }
 
   private persistRoomMetaSync(): void {
@@ -2324,275 +1822,18 @@ export class LockstepRoomDO<
         (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
       );
     }
-    this.ctx.storage.sql.exec(
-      `UPDATE room_meta
-       SET branch_id = ?, current_tick = ?, paused = ?, paused_by_slot = ?,
-           match_status = ?, sandbox_continue = ?, pending_commands_blob = ?,
-           in_lobby = ?, lobby_ready_mask = ?, lobby_launch_at_ms = ?
-       WHERE id = 1`,
-      this.branchId,
-      this.currentTick,
-      this.paused ? 1 : 0,
-      this.paused ? this.pausedBySlot : 0,
-      this.matchStatus,
-      this.endedMatchContinueEnabled ? 1 : 0,
-      pendingBlob,
-      this.inLobby ? 1 : 0,
-      this.lobbyReadyMask & 0xff,
-      this.lobbyLaunchAtMs,
-    );
-  }
-
-  private nowMs(): number {
-    return this.adapter.nowMs !== undefined ? this.adapter.nowMs() : Date.now();
-  }
-
-  private getCurrentLobbyCountdownMs(): number {
-    if (!this.inLobby || this.lobbyLaunchAtMs <= 0) {
-      return 0;
-    }
-    return Math.max(0, Math.ceil(this.lobbyLaunchAtMs - this.nowMs())) >>> 0;
-  }
-
-  private clearLobbyCountdownTimer(): void {
-    if (this.lobbyCountdownTimer !== null) {
-      clearTimeout(this.lobbyCountdownTimer);
-      this.lobbyCountdownTimer = null;
-    }
-  }
-
-  private scheduleLobbyCountdownTimer(delayMs: number): void {
-    this.clearLobbyCountdownTimer();
-    const clampedDelay = Math.max(1, Math.min(3_600_000, Math.ceil(delayMs)));
-    this.lobbyCountdownTimer = setTimeout(() => {
-      this.lobbyCountdownTimer = null;
-      if (!this.initialized || !this.inLobby || this.lobbyLaunchAtMs <= 0) {
-        return;
-      }
-      if (this.getConnectedPlayerCount() === 0) {
-        this.lobbyReadyMask = 0;
-        this.lobbyLaunchAtMs = 0;
-        this.persistLobbyColumnsSync();
-        return;
-      }
-      const remaining = this.lobbyLaunchAtMs - this.nowMs();
-      if (remaining > 25) {
-        this.scheduleLobbyCountdownTimer(remaining);
-        return;
-      }
-      this.launchLobbyMatchSync(0);
-    }, clampedDelay);
-  }
-
-  private persistLobbyColumnsSync(): void {
-    if (!this.initialized) {
-      return;
-    }
-    this.ctx.storage.sql.exec(
-      `UPDATE room_meta
-       SET in_lobby = ?, lobby_ready_mask = ?, lobby_launch_at_ms = ?
-       WHERE id = 1`,
-      this.inLobby ? 1 : 0,
-      this.lobbyReadyMask & 0xff,
-      this.lobbyLaunchAtMs,
-    );
-  }
-
-  private encodeLobbyStateFrameSync(): Uint8Array {
-    return this.adapter.protocol.encodeServerLobbyStateFrame({
+    this.store.updateRoomMeta({
       branchId: this.branchId,
-      inLobby: this.inLobby,
-      readyMask: this.lobbyReadyMask & 0xff,
-      countdownMs: this.getCurrentLobbyCountdownMs(),
+      currentTick: this.currentTick,
+      paused: this.paused,
+      pausedBySlot: this.paused ? this.pausedBySlot : 0,
+      matchStatus: this.matchStatus,
+      sandboxContinue: this.endedMatchContinueEnabled,
+      pendingCommandsBlob: pendingBlob,
+      inLobby: this.lobby.inLobby,
+      lobbyReadyMask: this.lobby.readyMask,
+      lobbyLaunchAtMs: this.lobby.launchAtMs,
     });
-  }
-
-  private getMaxClaimedPlayerSlotSync(): number {
-    const row = this.ctx.storage.sql
-      .exec<MaxSlotRow>('SELECT MAX(slot) AS max_slot FROM room_players')
-      .toArray()[0];
-    return row?.max_slot ?? 0;
-  }
-
-  private handleLobbyConfigUpdateSync(
-    ws: WebSocket,
-    actorSlot: number,
-    rawSeed: number,
-    incomingConfig: TConfig,
-  ): void {
-    const maxClaimedSlot = this.getMaxClaimedPlayerSlotSync();
-    const connectedMask = this.getConnectedPlayerMask();
-    let validatedConfig: TConfig;
-    try {
-      validatedConfig =
-        this.adapter.validateLobbyConfig !== undefined
-          ? this.adapter.validateLobbyConfig(incomingConfig, {
-              currentConfig: this.roomConfig,
-              maxClaimedSlot,
-              connectedMask,
-            })
-          : incomingConfig;
-      const nextPlayerCount = this.assertValidRoomPlayerCount(validatedConfig);
-      if (nextPlayerCount < maxClaimedSlot) {
-        throw new RangeError(
-          `Cannot shrink playerCount to ${nextPlayerCount} while seat #${maxClaimedSlot} is claimed`,
-        );
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.sendBinarySafe(
-        ws,
-        this.adapter.protocol.encodeServerErrorFrame(WS_ERR_INVALID_LOBBY, msg),
-      );
-      return;
-    }
-
-    const prevPlayerCount = this.adapter.getPlayerCount(this.roomConfig);
-    const nextPlayerCount = this.adapter.getPlayerCount(validatedConfig);
-    const nextSeed = (rawSeed >>> 0) !== 0 ? rawSeed >>> 0 : generateSeedU32();
-    const nextConfigBlob = this.adapter.protocol.encodeConfig(validatedConfig);
-
-    this.clearLobbyCountdownTimer();
-    this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      sql.exec(
-        `UPDATE room_meta
-         SET seed = ?, config_blob = ?, lobby_ready_mask = 0, lobby_launch_at_ms = 0
-         WHERE id = 1`,
-        nextSeed,
-        nextConfigBlob,
-      );
-      clearAllSnapshotsSync(sql);
-    });
-
-    this.seed = nextSeed;
-    this.roomConfig = validatedConfig;
-    this.tickHz = this.resolveRoomTickHz(validatedConfig);
-    this.tickMs = tickHzToMs(this.tickHz);
-    this.tickHeartbeats.clear();
-    this.lobbyReadyMask = 0;
-    this.lobbyLaunchAtMs = 0;
-
-    this.broadcastBinary(
-      this.adapter.protocol.encodeServerLobbyConfigFrame({
-        actorSlot,
-        branchId: this.branchId,
-        seed: this.seed,
-        config: this.roomConfig,
-      }),
-    );
-    this.applyLobbyPolicySync('config', actorSlot);
-
-    if (nextPlayerCount !== prevPlayerCount) {
-      const uploaderSlot = this.getDesignatedUploaderSlot();
-      this.broadcastBinary(
-        this.adapter.protocol.encodeServerPeerRosterFrame({
-          connectedMask,
-          uploaderSlot,
-          playerCount: nextPlayerCount,
-          branchId: this.branchId,
-          currentTick: this.currentTick,
-        }),
-      );
-      this.broadcastBinary(this.encodePlayerDirectoryFrameSync(connectedMask));
-    }
-  }
-
-  /**
-   * Evaluates the adapter's pluggable `LobbyLaunchPolicy` and returns `true` when the
-   * waiting room transitioned to active match playback (`launch`) or updated cleanly.
-   */
-  private applyLobbyPolicySync(
-    event: LobbyPolicyEvent,
-    actorSlot: number,
-    excludeWs?: WebSocket,
-  ): boolean {
-    if (!this.inLobby) {
-      return false;
-    }
-    const connectedMask = this.getConnectedPlayerMask(excludeWs);
-    const connectedCount = countMaskBits(connectedMask);
-    this.lobbyReadyMask = this.lobbyReadyMask & connectedMask & 0xff;
-
-    if (connectedCount === 0) {
-      this.clearLobbyCountdownTimer();
-      this.lobbyReadyMask = 0;
-      this.lobbyLaunchAtMs = 0;
-      this.persistLobbyColumnsSync();
-      return false;
-    }
-
-    const playerCount = this.adapter.getPlayerCount(this.roomConfig);
-    const readyCount = countMaskBits(this.lobbyReadyMask);
-    const allConnectedReady =
-      connectedCount > 0 && (this.lobbyReadyMask & connectedMask) === connectedMask;
-    const allSeatsFilledAndReady =
-      connectedCount >= playerCount && allConnectedReady;
-    const currentCountdownMs = this.getCurrentLobbyCountdownMs();
-    const policy = this.adapter.lobbyPolicy ?? DEFAULT_LOBBY_POLICY;
-
-    const decision = evaluateLobbyLaunchPolicy(policy, {
-      config: this.roomConfig,
-      playerCount,
-      connectedMask,
-      connectedCount,
-      readyMask: this.lobbyReadyMask,
-      readyCount,
-      allConnectedReady,
-      allSeatsFilledAndReady,
-      currentCountdownMs,
-      event,
-      actorSlot,
-    });
-
-    if (decision.action === 'launch') {
-      this.launchLobbyMatchSync(actorSlot);
-      return true;
-    }
-
-    if (decision.action === 'countdown') {
-      const nextCountdownMs = Math.max(
-        1,
-        Math.min(3_600_000, Math.trunc(decision.countdownMs ?? 1)),
-      );
-      this.lobbyLaunchAtMs = this.nowMs() + nextCountdownMs;
-      this.scheduleLobbyCountdownTimer(nextCountdownMs);
-      this.persistLobbyColumnsSync();
-      this.broadcastBinary(this.encodeLobbyStateFrameSync(), excludeWs);
-      return event !== 'host_start';
-    }
-
-    this.clearLobbyCountdownTimer();
-    this.lobbyLaunchAtMs = 0;
-    this.persistLobbyColumnsSync();
-    this.broadcastBinary(this.encodeLobbyStateFrameSync(), excludeWs);
-    return event !== 'host_start';
-  }
-
-  private launchLobbyMatchSync(actorSlot: number): void {
-    if (!this.inLobby) {
-      return;
-    }
-    this.clearLobbyCountdownTimer();
-    this.inLobby = false;
-    this.lobbyReadyMask = 0;
-    this.lobbyLaunchAtMs = 0;
-    this.paused = false;
-    this.pausedBySlot = 0;
-    this.ctx.storage.transactionSync(() => {
-      this.persistRoomMetaSync();
-    });
-    this.broadcastBinary(this.encodeLobbyStateFrameSync());
-    this.broadcastBinary(
-      this.adapter.protocol.encodeServerPauseStateFrame({
-        paused: false,
-        matchStatus: this.matchStatus,
-        actorSlot,
-        branchId: this.branchId,
-        currentTick: this.currentTick,
-      }),
-    );
-    this.syncMetronome();
   }
 
   protected setPausedStateSync(nextPaused: boolean, actorSlot: number): void {
@@ -2649,10 +1890,10 @@ export class LockstepRoomDO<
     this.paused = true;
     this.pausedBySlot = 0;
     this.ctx.storage.transactionSync(() => {
-      upsertRoomDesyncSync(this.ctx.storage.sql, desyncRecord);
+      this.store.upsertRoomDesync(desyncRecord);
       this.persistRoomMetaSync();
     });
-    this.stopMetronome(false);
+    this.metronome.stop(false);
     this.broadcastBinary(
       this.adapter.protocol.encodeServerDesyncAlertFrame({
         slotA,
@@ -2681,7 +1922,6 @@ export class LockstepRoomDO<
     hashes: StateDigest,
     reportedStatus: TMatchStatus,
   ): void {
-    const sql = this.ctx.storage.sql;
     let reportsAtTick = this.tickHeartbeats.get(tick);
     if (reportsAtTick === undefined) {
       reportsAtTick = new Map<number, PeerHeartbeatReport<TMatchStatus>>();
@@ -2701,7 +1941,7 @@ export class LockstepRoomDO<
         hashes,
       );
       if (diff !== null) {
-        deleteSnapshotAtTickSync(sql, tick);
+        this.store.deleteSnapshotAtTick(tick);
         this.recordDesyncAndHaltSync(
           tick,
           otherSlot,
@@ -2716,12 +1956,12 @@ export class LockstepRoomDO<
       }
     }
 
-    const snapRow = readSnapshotVerificationSync(sql, this.branchId, tick);
+    const snapRow = this.store.readSnapshotVerification(this.branchId, tick);
     if (snapRow !== null) {
       const snapRoot = snapRow.rootHash;
       const peerRoot = hashes.root >>> 0;
       if (snapRoot !== peerRoot) {
-        deleteSnapshotAtTickSync(sql, tick);
+        this.store.deleteSnapshotAtTick(tick);
         const uploaderRep = reportsAtTick.get(snapRow.uploaderSlot);
         if (uploaderRep !== undefined) {
           const diff = this.adapter.protocol.findFirstDivergingSubsystem(
@@ -2760,7 +2000,7 @@ export class LockstepRoomDO<
       const nextVerified =
         snapRow.verified !== 0 || countMaskBits(nextMask) >= neededVotes ? 1 : 0;
       if (nextMask !== snapRow.voterMask || nextVerified !== snapRow.verified) {
-        updateSnapshotVerificationSync(sql, tick, nextMask, nextVerified);
+        this.store.updateSnapshotVerification(tick, nextMask, nextVerified);
       }
     }
 
@@ -2785,7 +2025,7 @@ export class LockstepRoomDO<
         this.matchStatus = reportedStatus;
         this.paused = true;
         this.pausedBySlot = 0;
-        this.stopMetronome(true);
+        this.metronome.stop(true);
         this.broadcastBinary(
           this.adapter.protocol.encodeServerPauseStateFrame({
             paused: true,
@@ -2806,7 +2046,6 @@ export class LockstepRoomDO<
     rootHash: number,
     stateBlob: Uint8Array,
   ): UploadSnapshotRpcResult {
-    const sql = this.ctx.storage.sql;
     if ((branchId >>> 0) !== this.branchId) {
       return { accepted: false, reason: 'stale_branch' };
     }
@@ -2861,7 +2100,7 @@ export class LockstepRoomDO<
       for (const [peerSlot, rep] of reportsAtTick.entries()) {
         if ((rep.hashes.root >>> 0) !== (rootHash >>> 0)) {
           if (peerSlot !== uploaderSlot) {
-            deleteSnapshotAtTickSync(sql, targetTick);
+            this.store.deleteSnapshotAtTick(targetTick);
             this.recordDesyncAndHaltSync(
               targetTick,
               peerSlot,
@@ -2886,7 +2125,7 @@ export class LockstepRoomDO<
     const verified = countMaskBits(voterMask) >= neededVotes ? 1 : 0;
 
     this.ctx.storage.transactionSync(() => {
-      upsertSnapshotSync(sql, {
+      this.store.upsertSnapshot({
         tick: targetTick,
         branchId: this.branchId,
         uploaderSlot,
@@ -2895,11 +2134,8 @@ export class LockstepRoomDO<
         rootHash: rootHash >>> 0,
         stateBlob,
       });
-      sql.exec(
-        'UPDATE room_meta SET current_tick = ? WHERE id = 1',
-        this.currentTick,
-      );
-      pruneSnapshotsSync(sql);
+      this.store.updateCurrentTick(this.currentTick);
+      this.store.pruneSnapshots();
     });
 
     if (verified === 0) {
@@ -2912,46 +2148,50 @@ export class LockstepRoomDO<
 
   private persistRewindProposalSync(): void {
     if (!this.initialized) return;
-    const prop = this.rewindProposal;
-    if (prop === null) {
-      this.ctx.storage.sql.exec('DELETE FROM room_rewind_proposal');
+    const row = this.rewindVote.toStorageRow();
+    if (row === null) {
+      this.store.clearRewindProposal();
       return;
     }
-    const maxPlayers = this.adapter.protocol.maxPlayers;
-    this.ctx.storage.sql.exec(
-      `INSERT OR REPLACE INTO room_rewind_proposal (
-         id, branch_id, target_tick, proposer_slot, pause_code, reason_code,
-         voted_mask, declined_mask
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
-      prop.branchId,
-      prop.targetTick,
-      prop.proposerSlot,
-      encodeStoredPauseCode(prop.pause),
-      encodeRewindReasonCode(prop.reason),
-      slotSetToMask(prop.votedSlots, maxPlayers),
-      slotSetToMask(prop.declinedSlots, maxPlayers),
-    );
+    this.store.upsertRewindProposal(row);
   }
 
-  private encodeActiveRewindProposalFrameSync(activePlayers: number): Uint8Array {
-    const prop = this.rewindProposal;
-    if (prop === null) {
-      throw new Error('No active rewindProposal');
+  private applyRewindVoteOutcomeSync(
+    outcome: RewindVoteOutcome,
+    excludeWs?: WebSocket,
+  ): void {
+    switch (outcome.kind) {
+      case 'noop':
+        return;
+      case 'updated':
+        this.persistRewindProposalSync();
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerRewindProposalFrame(
+            outcome.proposalPayload,
+          ),
+          excludeWs,
+        );
+        return;
+      case 'cancelled':
+        this.persistRewindProposalSync();
+        if (outcome.shouldBroadcast) {
+          this.broadcastBinary(
+            this.adapter.protocol.encodeServerRewindProposalFrame(
+              outcome.proposalPayload,
+            ),
+            excludeWs,
+          );
+        }
+        return;
+      case 'commit':
+        this.commitRewindSync(
+          outcome.targetTick,
+          outcome.nextPaused,
+          outcome.actorSlot,
+          excludeWs,
+        );
+        return;
     }
-    const maxPlayers = this.adapter.protocol.maxPlayers;
-    const votesRequired = computeMajorityVotesRequired(activePlayers);
-    const votedMask = slotSetToMask(prop.votedSlots, maxPlayers);
-    const declinedMask = slotSetToMask(prop.declinedSlots, maxPlayers);
-    return this.adapter.protocol.encodeServerRewindProposalFrame({
-      proposerSlot: prop.proposerSlot,
-      votesRequired,
-      votedMask,
-      ...(declinedMask !== 0 ? { declinedMask } : {}),
-      ...(prop.pause !== undefined ? { pause: prop.pause } : {}),
-      ...(prop.reason !== undefined ? { reason: prop.reason } : {}),
-      branchId: prop.branchId,
-      targetTick: prop.targetTick,
-    });
   }
 
   private processRewindVoteSync(
@@ -2961,122 +2201,33 @@ export class LockstepRoomDO<
     pause?: boolean,
     reason?: RewindProposalReason,
   ): void {
-    if ((branchId >>> 0) !== this.branchId) {
-      return;
-    }
-    if (
-      !Number.isInteger(rawTargetTick) ||
-      rawTargetTick < 0 ||
-      rawTargetTick > this.currentTick
-    ) {
-      throw new RangeError(
-        `Invalid rewind targetTick ${rawTargetTick} (valid range 0..${this.currentTick})`,
-      );
-    }
-
-    const targetTick = rawTargetTick >>> 0;
-    const activePlayers = Math.max(1, this.getConnectedPlayerCount());
-    const votesRequired = computeMajorityVotesRequired(activePlayers);
-
-    if (
-      this.rewindProposal === null ||
-      this.rewindProposal.branchId !== this.branchId ||
-      this.rewindProposal.targetTick !== targetTick
-    ) {
-      this.rewindProposal = {
-        branchId: this.branchId,
-        targetTick,
-        proposerSlot: voterSlot,
-        pause,
-        reason,
-        votedSlots: new Set<number>([voterSlot]),
-        declinedSlots: new Set<number>(),
-      };
-    } else {
-      this.rewindProposal.declinedSlots.delete(voterSlot);
-      this.rewindProposal.votedSlots.add(voterSlot);
-      if (pause !== undefined) {
-        this.rewindProposal.pause = pause;
-      }
-      if (reason !== undefined && this.rewindProposal.reason === undefined) {
-        this.rewindProposal.reason = reason;
-      }
-    }
-
-    if (this.rewindProposal.votedSlots.size < votesRequired) {
-      this.persistRewindProposalSync();
-      this.broadcastBinary(this.encodeActiveRewindProposalFrameSync(activePlayers));
-      return;
-    }
-
-    const nextPaused = this.rewindProposal.pause ?? true;
-    this.commitRewindSync(targetTick, nextPaused, voterSlot);
+    const outcome = this.rewindVote.recordVote({
+      voterSlot,
+      branchId,
+      currentBranchId: this.branchId,
+      rawTargetTick,
+      currentTick: this.currentTick,
+      connectedPlayerCount: this.getConnectedPlayerCount(),
+      ...(pause !== undefined ? { pause } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    });
+    this.applyRewindVoteOutcomeSync(outcome);
   }
 
   private processRewindCancelSync(actorSlot: number, branchId: number): void {
-    if (
-      (branchId >>> 0) !== this.branchId ||
-      this.rewindProposal === null ||
-      this.rewindProposal.branchId !== this.branchId
-    ) {
-      return;
-    }
-    const prop = this.rewindProposal;
-    const maxPlayers = this.adapter.protocol.maxPlayers;
-    const activePlayers = Math.max(1, this.getConnectedPlayerCount());
-    const votesRequired = computeMajorityVotesRequired(activePlayers);
-
-    if (actorSlot === prop.proposerSlot) {
-      this.rewindProposal = null;
-      this.persistRewindProposalSync();
-      this.broadcastBinary(
-        this.adapter.protocol.encodeServerRewindProposalFrame({
-          proposerSlot: prop.proposerSlot,
-          votesRequired,
-          votedMask: 0,
-          ...(prop.pause !== undefined ? { pause: prop.pause } : {}),
-          ...(prop.reason !== undefined ? { reason: prop.reason } : {}),
-          cancelled: true,
-          branchId: this.branchId,
-          targetTick: prop.targetTick,
-        }),
-      );
-      return;
-    }
-
-    prop.votedSlots.delete(actorSlot);
-    prop.declinedSlots.add(actorSlot);
-    const connectedMask = this.getConnectedPlayerMask();
-    const declinedMask = slotSetToMask(prop.declinedSlots, maxPlayers);
-    const declinedConnected = countMaskBits(connectedMask & declinedMask);
-    const possibleYesVotes = activePlayers - declinedConnected;
-
-    if (prop.votedSlots.size === 0 || possibleYesVotes < votesRequired) {
-      this.rewindProposal = null;
-      this.persistRewindProposalSync();
-      this.broadcastBinary(
-        this.adapter.protocol.encodeServerRewindProposalFrame({
-          proposerSlot: prop.proposerSlot,
-          votesRequired,
-          votedMask: slotSetToMask(prop.votedSlots, maxPlayers),
-          ...(declinedMask !== 0 ? { declinedMask } : {}),
-          ...(prop.pause !== undefined ? { pause: prop.pause } : {}),
-          ...(prop.reason !== undefined ? { reason: prop.reason } : {}),
-          cancelled: true,
-          branchId: this.branchId,
-          targetTick: prop.targetTick,
-        }),
-      );
-      return;
-    }
-
-    this.persistRewindProposalSync();
-    this.broadcastBinary(this.encodeActiveRewindProposalFrameSync(activePlayers));
+    const outcome = this.rewindVote.recordCancelOrDecline({
+      actorSlot,
+      branchId,
+      currentBranchId: this.branchId,
+      connectedPlayerCount: this.getConnectedPlayerCount(),
+      connectedPlayerMask: this.getConnectedPlayerMask(),
+    });
+    this.applyRewindVoteOutcomeSync(outcome);
   }
 
   private dismissSafeSpotSync(safeSpotId: number): void {
     const cleanId = safeSpotId >>> 0;
-    this.ctx.storage.sql.exec('DELETE FROM safe_spots WHERE id = ?', cleanId);
+    this.store.deleteSafeSpot(cleanId);
     this.broadcastBinary(
       this.adapter.protocol.encodeServerSafeSpotDismissedFrame({
         branchId: this.branchId,
@@ -3108,29 +2259,17 @@ export class LockstepRoomDO<
     const nextConfigBlob = this.adapter.protocol.encodeConfig(input.config);
     const activeStatus = this.adapter.activeMatchStatus;
 
-    this.clearLobbyCountdownTimer();
+    this.lobby.clearCountdownTimer();
     this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      sql.exec(
-        `UPDATE room_meta
-         SET seed = ?, config_blob = ?, branch_id = ?, current_tick = 0,
-            paused = ?, paused_by_slot = ?, match_status = ?,
-            sandbox_continue = 0, pending_commands_blob = NULL,
-            in_lobby = ?, lobby_ready_mask = 0, lobby_launch_at_ms = 0
-         WHERE id = 1`,
-        nextSeed,
-        nextConfigBlob,
+      this.store.applyRoomReset({
+        seed: nextSeed,
+        configBlob: nextConfigBlob,
         nextBranchId,
-        nextPaused ? 1 : 0,
-        nextPausedBySlot,
-        activeStatus,
-        enterLobby ? 1 : 0,
-      );
-      clearRoomDesyncSync(sql);
-      sql.exec('DELETE FROM room_rewind_proposal');
-      sql.exec('DELETE FROM tick_commands');
-      clearAllSnapshotsSync(sql);
-      sql.exec('DELETE FROM safe_spots');
+        paused: nextPaused,
+        pausedBySlot: nextPausedBySlot,
+        matchStatus: activeStatus,
+        enterLobby,
+      });
     });
 
     this.seed = nextSeed;
@@ -3141,22 +2280,16 @@ export class LockstepRoomDO<
     this.pausedBySlot = nextPausedBySlot;
     this.matchStatus = activeStatus;
     this.endedMatchContinueEnabled = false;
-    this.inLobby = enterLobby;
-    this.lobbyReadyMask = 0;
-    this.lobbyLaunchAtMs = 0;
+    this.lobby.resetState(enterLobby);
     this.activeDesync = null;
     this.pendingCommands = [];
     this.nextPendingSeq = 0;
-    this.rewindProposal = null;
+    this.rewindVote.clear();
     this.tickHeartbeats.clear();
     this.adapter.onRoomReset?.(input.config);
 
     // Restart metronome if needed so any tickHz change takes effect immediately
-    if (this.metronomeTimer !== null) {
-      clearTimeout(this.metronomeTimer);
-      this.metronomeTimer = null;
-    }
-    this.syncMetronome();
+    this.metronome.restart(this.shouldRunMetronome());
 
     this.broadcastBinary(
       this.adapter.protocol.encodeServerRoomResetFrame({
@@ -3168,7 +2301,7 @@ export class LockstepRoomDO<
       }),
     );
     if (enterLobby) {
-      this.broadcastBinary(this.encodeLobbyStateFrameSync());
+      this.broadcastBinary(this.lobby.encodeStateFrame());
     }
   }
 
@@ -3187,28 +2320,13 @@ export class LockstepRoomDO<
     const activeStatus = this.adapter.activeMatchStatus;
 
     this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      sql.exec(
-        `UPDATE room_meta
-         SET branch_id = ?, current_tick = ?, paused = ?, paused_by_slot = ?,
-             match_status = ?, sandbox_continue = 0, pending_commands_blob = NULL
-         WHERE id = 1`,
+      this.store.applyRewindCommit({
         nextBranchId,
         targetTick,
-        nextPaused ? 1 : 0,
-        nextPausedBySlot,
-        activeStatus,
-      );
-      clearRoomDesyncSync(sql);
-      sql.exec('DELETE FROM room_rewind_proposal');
-      sql.exec('DELETE FROM tick_commands WHERE tick > ?', targetTick);
-      truncateAndRebranchSnapshotsSync(sql, targetTick, nextBranchId);
-      sql.exec('DELETE FROM safe_spots WHERE tick >= ?', targetTick);
-      sql.exec(
-        'UPDATE safe_spots SET branch_id = ? WHERE tick < ?',
-        nextBranchId,
-        targetTick,
-      );
+        paused: nextPaused,
+        pausedBySlot: nextPausedBySlot,
+        matchStatus: activeStatus,
+      });
     });
 
     this.branchId = nextBranchId;
@@ -3220,7 +2338,7 @@ export class LockstepRoomDO<
     this.activeDesync = null;
     this.pendingCommands = [];
     this.nextPendingSeq = 0;
-    this.rewindProposal = null;
+    this.rewindVote.clear();
     this.tickHeartbeats.clear();
 
     this.syncMetronome(excludeWs);
@@ -3241,11 +2359,9 @@ export class LockstepRoomDO<
   private readCatchupBundleSync(
     options: CatchupQueryOptions,
   ): RoomCatchupBundle<TConfig, TCmd, TMatchStatus> {
-    const sql = this.ctx.storage.sql;
-    const maxPlayers = this.adapter.protocol.maxPlayers;
     const snapshot: RoomSnapshotRecord | null =
       options.ignoreSnapshots !== true && options.fromTick !== 0
-        ? readLatestVerifiedSnapshotSync(sql, this.currentTick)
+        ? this.store.readLatestVerifiedSnapshot(this.currentTick)
         : null;
 
     const startAfterTick =
@@ -3255,44 +2371,17 @@ export class LockstepRoomDO<
           ? snapshot.tick
           : 0;
 
-    const cmdRows = sql
-      .exec<TickCommandSqlRow>(
-        `SELECT tick, commands_blob
-         FROM tick_commands
-         WHERE tick > ? AND tick <= ?
-         ORDER BY tick ASC`,
-        startAfterTick,
-        this.currentTick,
-      )
-      .toArray();
-
-    const tickCommands: RoomTickCommandRow[] = cmdRows.map((row) => ({
-      tick: row.tick >>> 0,
-      commandsBlob: toUint8Array(row.commands_blob),
-    }));
+    const tickCommands = this.store.readTickCommandsRange(
+      startAfterTick,
+      this.currentTick,
+    );
 
     const connectedMask = this.getConnectedPlayerMask();
     const activePlayers = Math.max(1, countMaskBits(connectedMask));
-    let rewindProposal: RoomCatchupRewindProposal | null = null;
-    if (
-      this.rewindProposal !== null &&
-      this.rewindProposal.branchId === this.branchId
-    ) {
-      rewindProposal = {
-        proposerSlot: this.rewindProposal.proposerSlot,
-        votesRequired: computeMajorityVotesRequired(activePlayers),
-        votedMask: slotSetToMask(this.rewindProposal.votedSlots, maxPlayers),
-        declinedMask: slotSetToMask(this.rewindProposal.declinedSlots, maxPlayers),
-        ...(this.rewindProposal.pause !== undefined
-          ? { pause: this.rewindProposal.pause }
-          : {}),
-        ...(this.rewindProposal.reason !== undefined
-          ? { reason: this.rewindProposal.reason }
-          : {}),
-        branchId: this.rewindProposal.branchId,
-        targetTick: this.rewindProposal.targetTick,
-      };
-    }
+    const rewindProposal = this.rewindVote.buildCatchupProposal(
+      this.branchId,
+      activePlayers,
+    );
 
     return {
       simVersion: this.simVersion,
@@ -3307,7 +2396,7 @@ export class LockstepRoomDO<
       matchStatus: this.matchStatus,
       snapshot,
       tickCommands,
-      safeSpots: this.readSafeSpotsSync(),
+      safeSpots: this.store.readSafeSpots(),
       rewindProposal,
       pendingCommands: !this.shouldRunMetronome()
         ? this.getCanonicalPendingCommandsSync()
@@ -3315,49 +2404,6 @@ export class LockstepRoomDO<
       players: this.readPlayerProfilesSync(connectedMask),
       spectatorCount: Math.min(255, this.getConnectedSpectatorCount()),
     };
-  }
-
-  private readSafeSpotsSync(): RoomSafeSpotRecord[] {
-    const rows = this.ctx.storage.sql
-      .exec<SafeSpotSqlRow>(
-        `SELECT id, branch_id, tick, reason, created_at
-         FROM safe_spots
-         ORDER BY id DESC
-         LIMIT ?`,
-        NET_TUNING.maxSafeSpots,
-      )
-      .toArray();
-    return rows.map((row) => ({
-      id: row.id >>> 0,
-      branchId: row.branch_id >>> 0,
-      tick: row.tick >>> 0,
-      reason: row.reason,
-      createdAt: row.created_at,
-    }));
-  }
-
-  private pruneSafeSpotsSync(): void {
-    this.ctx.storage.sql.exec(
-      `DELETE FROM safe_spots
-       WHERE id NOT IN (
-         SELECT id FROM safe_spots
-         ORDER BY id DESC
-         LIMIT ?
-       )`,
-      NET_TUNING.maxSafeSpots,
-    );
-  }
-
-  private pruneSpectatorsSync(): void {
-    this.ctx.storage.sql.exec(
-      `DELETE FROM room_spectators
-       WHERE rowid NOT IN (
-         SELECT rowid FROM room_spectators
-         ORDER BY rowid DESC
-         LIMIT ?
-       )`,
-      MAX_RETAINED_SPECTATORS,
-    );
   }
 
   protected sendBinarySafe(ws: WebSocket, bytes: Uint8Array): void {

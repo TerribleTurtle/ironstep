@@ -3,10 +3,12 @@ import {
   capturePng,
   clickButtonByPrefix,
   dispatchTouch,
+  dispatchVisibilityHidden,
   ensurePaused,
   evalJs,
   readHud,
   readHudSafeFrame,
+  setViewport,
   stepTicks,
   waitForSimReady,
   waitFrames,
@@ -34,10 +36,10 @@ export async function runMobileLandscapeScenario(cdp, url) {
       enabled: true,
       maxTouchPoints: 5,
     });
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
+    await setViewport(cdp, {
       width,
       height,
-      deviceScaleFactor: dpr,
+      dpr,
       mobile: true,
       screenOrientation: { type: 'landscapePrimary', angle: 90 },
     });
@@ -161,10 +163,10 @@ export async function runMobileLandscapeScenario(cdp, url) {
     );
 
     // 2. Rotate to portrait (390x844) -> verify dismissible portrait nudge -> dismiss -> rotate back to 844x390
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
+    await setViewport(cdp, {
       width: height,
       height: width,
-      deviceScaleFactor: dpr,
+      dpr,
       mobile: true,
       screenOrientation: { type: 'portraitPrimary', angle: 0 },
     });
@@ -207,10 +209,10 @@ export async function runMobileLandscapeScenario(cdp, url) {
     );
 
     // Rotate back to 844x390 landscape and confirm refit
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
+    await setViewport(cdp, {
       width,
       height,
-      deviceScaleFactor: dpr,
+      dpr,
       mobile: true,
       screenOrientation: { type: 'landscapePrimary', angle: 90 },
     });
@@ -527,17 +529,7 @@ export async function runMobileLandscapeScenario(cdp, url) {
       liveBeforeHide.matchState === 'live' || liveBeforeHide.matchState === 'combat',
       `Expected solo match live before visibilitychange test, got matchState="${liveBeforeHide.matchState}"`,
     );
-    await evalJs(
-      cdp,
-      `(() => {
-        Object.defineProperty(document, 'visibilityState', {
-          configurable: true,
-          get: () => 'hidden',
-        });
-        document.dispatchEvent(new Event('visibilitychange'));
-        delete document.visibilityState;
-      })()`,
-    );
+    await dispatchVisibilityHidden(cdp);
     await waitFrames(cdp, 6);
     const pausedAfterHide = await readHud(cdp);
     check(
@@ -625,10 +617,10 @@ export async function runMobileLandscapeScenario(cdp, url) {
     );
 
     const tightHeight = 240;
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
+    await setViewport(cdp, {
       width,
       height: tightHeight,
-      deviceScaleFactor: dpr,
+      dpr,
       mobile: true,
       screenOrientation: { type: 'landscapePrimary', angle: 90 },
     });

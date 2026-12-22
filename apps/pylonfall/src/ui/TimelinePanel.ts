@@ -4,7 +4,7 @@ import {
   trySetPointerCapture,
 } from '@terribleturtles/ironstep/runtime';
 import type { WorkerTelemetry } from '@terribleturtles/ironstep/runtime';
-import type { RewindProposalReason } from '../game/net/protocol.ts';
+import type { RewindProposalReason } from '@terribleturtles/ironstep/protocol';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import { formatMatchClock } from '../game/sim/hudFormat.ts';
 import {

@@ -28,6 +28,11 @@ import {
   startHeadlessChrome,
   startViteServer,
 } from './browser/cdpHarness.mjs';
+import {
+  parseCliUrl,
+  reportScenarioFailures,
+  withPinnedSeed,
+} from './browser/pageHelpers.mjs';
 import { runCoopMultiTabScenario } from './browser/scenarios/coopMultiTabScenario.mjs';
 import { runDesktopScenario } from './browser/scenarios/desktopScenario.mjs';
 import { runLarge1440pScenario } from './browser/scenarios/large1440pScenario.mjs';
@@ -53,34 +58,6 @@ const DESKTOP_SCENARIOS = [
     testResize: true,
   },
 ];
-
-const PINNED_VERIFY_SEED = '1337';
-
-function withPinnedSeed(rawUrl, seed = PINNED_VERIFY_SEED) {
-  const parsed = new URL(rawUrl);
-  if (!parsed.searchParams.has('seed')) {
-    parsed.searchParams.set('seed', seed);
-  }
-  return parsed.toString();
-}
-
-function parseCliUrl(argv) {
-  let externalUrl = null;
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--url' && argv[i + 1]) {
-      externalUrl = argv[i + 1];
-      i++;
-    }
-  }
-  return externalUrl;
-}
-
-function reportScenarioFailures(failures) {
-  for (const f of failures) {
-    console.error(`   - ${f}`);
-  }
-  return failures.length;
-}
 
 async function main() {
   const externalUrl = parseCliUrl(process.argv.slice(2));

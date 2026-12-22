@@ -4,12 +4,12 @@ import {
   formatDefaultPlayerName,
   hasSlotInMask,
   parseDisconnectSafeSpotSlot,
-} from '../game/net/protocol.ts';
+} from '@terribleturtles/ironstep/protocol';
 import type {
   RewindProposalReason,
   RoomSafeSpotRecord,
   ServerRewindProposalPayload,
-} from '../game/net/protocol.ts';
+} from '@terribleturtles/ironstep/protocol';
 import type { RoomClientState } from '../game/net/roomClient.ts';
 import { getUnitDef } from '../game/sim/config.ts';
 import type { SpawnFrontId, WaveBurstDef } from '../game/sim/config.ts';

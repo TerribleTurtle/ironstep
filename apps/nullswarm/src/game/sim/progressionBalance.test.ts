@@ -31,7 +31,7 @@ import {
   createInputDeltaCmd,
 } from './config.ts';
 import type { MatchStatus, ResolvedStageLayoutId } from './config.ts';
-import { damageEnemy, spawnEnemyAt, spawnPickup } from './combat.ts';
+import { damageEnemy, spawnEnemyAt, spawnPickup } from './entities.ts';
 import { generateDraftCardIds } from './draft.ts';
 import { createNullSwarmSim } from './nullSwarmSim.ts';
 

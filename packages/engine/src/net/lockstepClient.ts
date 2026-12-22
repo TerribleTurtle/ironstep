@@ -13,10 +13,7 @@ import type {
   BaseJoinRoomRequest,
   CatchupTickEntry,
   DefaultDigestSlotLabel,
-  DigestSubsystemName,
-  LockstepProtocolCodec,
   RewindProposalReason,
-  RoomBugBundle,
   RoomCatchupBundle,
   RoomPlayerProfile,
   RoomRole,
@@ -34,7 +31,6 @@ import type {
   PeerLinkStatus,
   RollbackConfig,
   RollbackNetMetrics,
-  RollbackTelemetry,
   StateDigest,
 } from '../sim/types.ts';
 import {
@@ -48,321 +44,51 @@ import type {
   RoomFetchFn,
   RoomSocketConnection,
 } from './browserSocket.ts';
+import { buildDesyncBugBundle, buildFullReplay } from './clientDiagnostics.ts';
+import {
+  HydrationGate,
+  deduplicateSafeSpots,
+  fetchCatchupBundle as fetchCatchupBundleRequest,
+  hydrateCatchupBundle,
+  normalizeCatchupRewindProposal,
+} from './hydrationGate.ts';
 import { TickJitterBuffer } from './jitterBuffer.ts';
 import { RollbackClockController } from './rollbackClock.ts';
 import { TabTokenLease } from './tabTokenLease.ts';
-import type { CreateTabChannelFn } from './tabTokenLease.ts';
+import { isRollbackSimHost } from './types.ts';
+import type {
+  ClientDiagnosticBugBundle,
+  ExportedLockstepReplay,
+  LockstepClientAdapter,
+  LockstepClientOptions,
+  LockstepClientState,
+  LockstepOverlayClearScope,
+  LockstepSimHost,
+  LockstepSyncMode,
+  RollbackSimHost,
+  RoomConnectionPhase,
+  VerifiedHashSample,
+} from './types.ts';
+
+export type {
+  ClientDiagnosticBugBundle,
+  ExportedLockstepReplay,
+  LockstepClientAdapter,
+  LockstepClientOptions,
+  LockstepClientState,
+  LockstepLobbyState,
+  LockstepOverlayClearScope,
+  LockstepSimExportView,
+  LockstepSimHost,
+  LockstepSimTelemetryView,
+  LockstepSyncMode,
+  RollbackSimHost,
+  RoomConnectionPhase,
+} from './types.ts';
 
 export const DEFAULT_CLOCK_PING_INTERVAL_MS = 500 as const;
 export const MIN_CLOCK_PING_INTERVAL_MS = 250 as const;
 const CONFIRMED_HASH_RING_SIZE = 64 as const;
-
-export type LockstepSyncMode = 'lockstep' | 'rollback';
-
-export interface LockstepSimTelemetryView {
-  readonly sessionId: number;
-  readonly tick: number;
-  readonly minReplayableTick: number;
-  readonly maxRecordedTick: number;
-  readonly branchId: number;
-  readonly paused: boolean;
-  readonly clockMode: ClockMode;
-  readonly confirmedTick?: number;
-  readonly rollback?: RollbackTelemetry;
-}
-
-export interface LockstepSimExportView<TCmd extends BaseSimCommand> {
-  readonly sessionId: number;
-  readonly requestId: number;
-  readonly tick: number;
-  readonly branchId: number;
-  readonly minReplayableTick: number;
-  readonly maxRecordedTick: number;
-  readonly hashes: StateDigest;
-  readonly snapshot: Uint8Array;
-  readonly commands?: readonly TCmd[];
-}
-
-/**
- * Structural subset of `WorkerHost` used by `LockstepClient`, keeping `/net`
- * free of DOM/WebWorker global dependencies so both browser builds and `workerd`
- * multi-client test suites run the exact same production `LockstepClient`.
- */
-export interface LockstepSimHost<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-> {
-  init(
-    seed: number,
-    config: TConfig,
-    options?: { readonly clockMode?: 'local' | 'remote'; readonly paused?: boolean },
-  ): number;
-  initFromSnapshot(
-    seed: number,
-    config: TConfig,
-    options: {
-      readonly snapshotTick: number;
-      readonly snapshot: Uint8Array;
-      readonly expectedRootHash: number;
-      readonly branchId?: number;
-      readonly catchupTicks?: readonly CatchupTickEntry<TCmd>[];
-      readonly clockMode?: 'local' | 'remote';
-      readonly paused?: boolean;
-      readonly transferSnapshot?: boolean;
-    },
-  ): number;
-  setPaused(paused: boolean): void;
-  pushRemoteTick(
-    branchId: number,
-    tick: number,
-    commands: readonly TCmd[],
-  ): void;
-  pushRemoteCatchup(branchId: number, ticks: readonly CatchupTickEntry<TCmd>[]): void;
-  pushRemoteBranch(branchId: number, targetTick: number, pause?: boolean): void;
-  exportState(options?: {
-    readonly includeCommands?: boolean;
-  }): Promise<LockstepSimExportView<TCmd>>;
-  getTelemetry(): LockstepSimTelemetryView | null;
-}
-
-/**
- * Additive rollback-capable simulation host sub-interface satisfied by `WorkerHost`
- * and `DirectSimHost`. Existing lockstep-only `LockstepSimHost` mocks remain unchanged.
- */
-export interface RollbackSimHost<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-> extends Omit<LockstepSimHost<TConfig, TCmd>, 'init' | 'initFromSnapshot'> {
-  init(
-    seed: number,
-    config: TConfig,
-    options?: {
-      readonly clockMode?: ClockMode;
-      readonly paused?: boolean;
-      readonly rollback?: RollbackConfig;
-    },
-  ): number;
-  initFromSnapshot(
-    seed: number,
-    config: TConfig,
-    options: {
-      readonly snapshotTick: number;
-      readonly snapshot: Uint8Array;
-      readonly expectedRootHash: number;
-      readonly branchId?: number;
-      readonly catchupTicks?: readonly CatchupTickEntry<TCmd>[];
-      readonly clockMode?: ClockMode;
-      readonly paused?: boolean;
-      readonly transferSnapshot?: boolean;
-      readonly rollback?: RollbackConfig;
-    },
-  ): number;
-  enqueue(command: TCmd, branchId?: number): void;
-  enqueueBatch(commands: readonly TCmd[], branchId?: number): void;
-  setClockDilation(rateMultiplier: number): void;
-  setInputDelay(inputDelayTicks: number): void;
-}
-
-function isRollbackSimHost<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
->(
-  host: LockstepSimHost<TConfig, TCmd> | RollbackSimHost<TConfig, TCmd>,
-): host is RollbackSimHost<TConfig, TCmd> {
-  return (
-    'enqueue' in host &&
-    'enqueueBatch' in host &&
-    'setClockDilation' in host &&
-    'setInputDelay' in host &&
-    typeof host.enqueue === 'function' &&
-    typeof host.enqueueBatch === 'function' &&
-    typeof host.setClockDilation === 'function' &&
-    typeof host.setInputDelay === 'function'
-  );
-}
-
-export type RoomConnectionPhase =
-  | 'disconnected'
-  | 'connecting'
-  | 'connected'
-  | 'error';
-
-export interface LockstepLobbyState {
-  readonly inLobby: boolean;
-  readonly readyMask: number;
-  readonly countdownMs: number;
-  readonly countdownSyncedAtMs: number;
-}
-
-export interface LockstepClientState<
-  TConfig extends BaseSimConfig,
-  TSlotLabel extends string = DefaultDigestSlotLabel,
-  TMatchStatus extends number = number,
-> {
-  readonly phase: RoomConnectionPhase;
-  readonly roomId: string | null;
-  readonly slot: number;
-  readonly role: RoomRole | null;
-  readonly playerUid: string | null;
-  readonly connectedPlayerCount: number;
-  readonly connectedMask: number;
-  readonly uploaderSlot: number;
-  readonly seed: number;
-  readonly config: TConfig;
-  readonly branchId: number;
-  readonly serverTick: number;
-  readonly appliedTick: number;
-  readonly paused: boolean;
-  readonly pausedBySlot: number;
-  readonly matchStatus: TMatchStatus;
-  readonly spectatorCount: number;
-  readonly players: readonly RoomPlayerProfile[];
-  readonly usedSnapshotFallback: boolean;
-  readonly hydratedSnapshotTick: number | null;
-  readonly latestSafeSpots: readonly RoomSafeSpotRecord[];
-  readonly rewindProposal: ServerRewindProposalPayload | null;
-  readonly desyncAlert: ServerDesyncAlertPayload<TSlotLabel> | null;
-  readonly lobby: LockstepLobbyState;
-  readonly lastError: string | null;
-}
-
-export interface ClientDiagnosticBugBundle<
-  TSlotLabel extends string = DefaultDigestSlotLabel,
-> {
-  readonly exportedAtIso: string;
-  readonly clientSlot: number;
-  readonly clientTick: number;
-  readonly clientBranchId: number;
-  readonly clientHashes: StateDigest | null;
-  readonly desyncSubsystem: DigestSubsystemName<TSlotLabel> | null;
-  readonly serverBundle: RoomBugBundle<TSlotLabel>;
-}
-
-export interface ExportedLockstepReplay {
-  readonly bytes: Uint8Array;
-  readonly seed: number;
-  readonly tick: number;
-  readonly branchId: number;
-  readonly usedCatchupHistory: boolean;
-}
-
-export type LockstepOverlayClearScope = 'pending_only' | 'hydration' | 'all';
-
-export interface LockstepClientAdapter<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TSlotLabel extends string = DefaultDigestSlotLabel,
-  TMatchStatus extends number = number,
-  TCustomS2C = never,
-> {
-  readonly protocol: LockstepProtocolCodec<
-    TConfig,
-    TCmd,
-    TSlotLabel,
-    TMatchStatus,
-    unknown,
-    TCustomS2C
-  >;
-  readonly activeMatchStatus: TMatchStatus;
-  readonly clientName?: string;
-  readonly simVersion?: string;
-  readonly defaultTickHz?: number;
-  readonly tabChannelName?: string;
-  readonly tabMessagePrefix?: string;
-  readonly replayCodec?: ReplayCodec<TConfig, TCmd>;
-  createDefaultConfig(): TConfig;
-  exportReplayFromLocalState?(exported: LockstepSimExportView<TCmd>): Uint8Array;
-}
-
-export interface LockstepClientOptions<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TSlotLabel extends string = DefaultDigestSlotLabel,
-  TMatchStatus extends number = number,
-  TCustomS2C = never,
-> {
-  readonly baseOrigin?: string | undefined;
-  readonly fetchFn?: RoomFetchFn | undefined;
-  readonly openSocketFn?: OpenRoomSocketFn | undefined;
-  readonly jitterBufferTicks?: number | undefined;
-  readonly tickHz?: number | undefined;
-  readonly heartbeatIntervalTicks?: number | undefined;
-  readonly snapshotUploadIntervalTicks?: number | undefined;
-  readonly autoUploadSnapshots?: boolean | undefined;
-  /** Opt-in sync mode (`'lockstep'` default; `'rollback'` requires a `RollbackSimHost`). */
-  readonly syncMode?: LockstepSyncMode | undefined;
-  /** Rollback tuning forwarded when `syncMode === 'rollback'`. */
-  readonly rollback?: RollbackConfig | undefined;
-  /** Interval in ms between gated `CLOCK_PING` probes in rollback mode (`>= 250`, defaults to `500`). */
-  readonly clockPingIntervalMs?: number | undefined;
-  /** Enable conservative auto-delay with hysteresis in rollback mode (defaults to `false`). */
-  readonly autoInputDelay?: boolean | undefined;
-  /** Monotonic millisecond clock override for deterministic tests. */
-  readonly now?: (() => number) | undefined;
-  /** Interval timer scheduler override for deterministic tests. */
-  readonly scheduleInterval?: ((cb: () => void, intervalMs: number) => () => void) | undefined;
-  /** Fires whenever a peer's link status (`nominal`/`degraded`/`stalled`/`disconnected`) changes. */
-  readonly onPeerLinkStateChange?:
-    | ((peer: PeerLinkState, allPeers: readonly PeerLinkState[]) => void)
-    | undefined;
-  readonly readStoredToken?: ((roomId: string) => string | null) | undefined;
-  readonly writeStoredToken?: ((roomId: string, token: string) => void) | undefined;
-  readonly createTabChannel?: CreateTabChannelFn | undefined;
-  readonly tabProbeTimeoutMs?: number | undefined;
-  readonly onStateChange?:
-    | ((state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>) => void)
-    | undefined;
-  readonly onSessionConfig?: ((seed: number, config: TConfig) => void) | undefined;
-  readonly onError?: ((message: string) => void) | undefined;
-  readonly onDrainedTickCommands?: ((commands: readonly TCmd[]) => void) | undefined;
-  readonly onSimFrameApplied?: ((appliedTick: number) => void) | undefined;
-  readonly onAuthoritativePausedCommands?:
-    | ((commands: readonly TCmd[], appliedTick: number) => void)
-    | undefined;
-  readonly onPauseTransition?:
-    | ((paused: boolean, appliedTick: number) => void)
-    | undefined;
-  readonly onPlayerDirectoryUpdated?:
-    | ((players: readonly RoomPlayerProfile[]) => void)
-    | undefined;
-  readonly onClearOverlays?:
-    | ((scope: LockstepOverlayClearScope) => void)
-    | undefined;
-  readonly onCustomServerFrame?:
-    | ((
-        frame: TCustomS2C,
-        state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
-      ) => void)
-    | undefined;
-}
-
-interface PendingHydrationGate {
-  readonly expectedSessionId: number;
-  settled: boolean;
-  readonly resolve: () => void;
-  readonly reject: (err: Error) => void;
-}
-
-interface VerifiedHashSample {
-  readonly branchId: number;
-  readonly tick: number;
-  readonly hashes: StateDigest;
-}
-
-function deduplicateSafeSpots(
-  spots: readonly RoomSafeSpotRecord[],
-): RoomSafeSpotRecord[] {
-  const seen = new Set<number>();
-  const out: RoomSafeSpotRecord[] = [];
-  for (let i = 0; i < spots.length; i++) {
-    const spot = spots[i];
-    if (spot === undefined || seen.has(spot.id)) continue;
-    seen.add(spot.id);
-    out.push(spot);
-    if (out.length >= NET_TUNING.maxSafeSpots) break;
-  }
-  return out;
-}
 
 function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
@@ -482,7 +208,7 @@ export class LockstepClient<
 
   private socket: RoomSocketConnection | null = null;
   private hydrating = false;
-  private hydrationGate: PendingHydrationGate | null = null;
+  private readonly hydrationGate = new HydrationGate();
   private preHydrationFrames: Uint8Array[] = [];
 
   private lastHeartbeatTick = -1;
@@ -974,12 +700,7 @@ export class LockstepClient<
           if (connectInFlight) {
             closedDuringConnectError = message;
             this.socket = null;
-            if (this.hydrationGate !== null && !this.hydrationGate.settled) {
-              this.hydrationGate.settled = true;
-              const gate = this.hydrationGate;
-              this.hydrationGate = null;
-              gate.reject(new Error(message));
-            }
+            this.hydrationGate.reject(message);
             return;
           }
           if (this.phase !== 'disconnected') {
@@ -1072,7 +793,7 @@ export class LockstepClient<
   ): void {
     if (this.disposed) return;
 
-    this.settleHydrationGate(sessionId);
+    this.hydrationGate.settle(sessionId);
 
     if (this.phase !== 'connected' && !this.hydrating) {
       return;
@@ -1102,24 +823,11 @@ export class LockstepClient<
     matchStatus: TMatchStatus,
   ): void {
     if (this.disposed) return;
-    this.settleHydrationGate(sessionId);
+    this.hydrationGate.settle(sessionId);
     if (this.phase !== 'connected' && !this.hydrating) {
       return;
     }
     this.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
-  }
-
-  private settleHydrationGate(sessionId: number): void {
-    if (
-      this.hydrationGate !== null &&
-      !this.hydrationGate.settled &&
-      sessionId === this.hydrationGate.expectedSessionId
-    ) {
-      this.hydrationGate.settled = true;
-      const gate = this.hydrationGate;
-      this.hydrationGate = null;
-      gate.resolve();
-    }
   }
 
   private recordConfirmedHash(branchId: number, tick: number, hashes: StateDigest): void {
@@ -1238,14 +946,7 @@ export class LockstepClient<
   }
 
   public notifySimError(message: string): boolean {
-    if (this.hydrationGate !== null && !this.hydrationGate.settled) {
-      this.hydrationGate.settled = true;
-      const gate = this.hydrationGate;
-      this.hydrationGate = null;
-      gate.reject(new Error(message));
-      return true;
-    }
-    return false;
+    return this.hydrationGate.reject(message);
   }
 
   public sendCommands(commands: readonly TCmd[]): boolean {
@@ -1462,146 +1163,48 @@ export class LockstepClient<
   public async exportFullReplay(
     explicitReplayCodec?: ReplayCodec<TConfig, TCmd>,
   ): Promise<ExportedLockstepReplay> {
-    const activeRoomId = this.roomId;
-    if (activeRoomId === null) {
-      throw new Error('Not connected to a room');
-    }
-    const replayCodec = explicitReplayCodec ?? this.adapter.replayCodec;
-    if (replayCodec === undefined) {
-      throw new Error('No ReplayCodec configured on LockstepClient');
-    }
-
-    const exported = await this.host.exportState({ includeCommands: true });
-    const finalTick = exported.tick >>> 0;
-    const exportedBranch = exported.branchId >>> 0;
-    if (exportedBranch !== this.branchId) {
-      throw new Error(
-        `Room branched during replay export (exported branch #${exportedBranch} vs active branch #${this.branchId}); retry export.`,
-      );
-    }
-
-    if (exported.minReplayableTick === 0) {
-      let bytes: Uint8Array;
-      if (this.adapter.exportReplayFromLocalState !== undefined) {
-        bytes = this.adapter.exportReplayFromLocalState(exported);
-      } else {
-        const localCommands = (exported.commands ?? []).filter((cmd) => {
-          const t = cmd.tick >>> 0;
-          return t >= 1 && t <= finalTick;
-        });
-        bytes = replayCodec.encode({
+    const exportLocal = this.adapter.exportReplayFromLocalState;
+    return buildFullReplay(
+      {
+        roomId: this.roomId,
+        host: this.host,
+        replayCodec: this.adapter.replayCodec,
+        exportReplayFromLocalState:
+          exportLocal !== undefined
+            ? (exported) => exportLocal.call(this.adapter, exported)
+            : undefined,
+        decodeTickCommands: (bytes, tick, config) =>
+          this.adapter.protocol.decodeTickCommands(bytes, tick, config),
+        fetchCatchupBundle: (roomId, ignoreSnapshots) =>
+          this.fetchCatchupBundle(roomId, ignoreSnapshots),
+        getLiveSession: () => ({
           simVersion: this.simVersion,
-          seed: this.seed >>> 0,
+          seed: this.seed,
           config: this.config,
-          branchId: exportedBranch,
-          finalTick,
-          claimedRootHash: exported.hashes.root,
-          commands: localCommands,
-        });
-      }
-      return {
-        bytes,
-        seed: this.seed >>> 0,
-        tick: finalTick,
-        branchId: exportedBranch,
-        usedCatchupHistory: false,
-      };
-    }
-
-    const bundle = await this.fetchCatchupBundle(activeRoomId, true);
-    const bundleBranch = bundle.branchId >>> 0;
-    if (bundleBranch !== exportedBranch) {
-      throw new Error(
-        `Room branched during replay export (local branch #${exportedBranch} vs server branch #${bundleBranch}); retry export.`,
-      );
-    }
-    if ((bundle.currentTick >>> 0) < finalTick) {
-      throw new Error(
-        `Server command history (tick ${bundle.currentTick}) is behind local replay tick (${finalTick}); retry export.`,
-      );
-    }
-
-    const commands: TCmd[] = [];
-    for (let i = 0; i < bundle.tickCommands.length; i++) {
-      const row = bundle.tickCommands[i];
-      if (row === undefined) continue;
-      const tick = row.tick >>> 0;
-      if (tick < 1 || tick > finalTick) {
-        continue;
-      }
-      const tickCmds = this.adapter.protocol.decodeTickCommands(
-        row.commandsBlob,
-        tick,
-        bundle.config,
-      );
-      for (let j = 0; j < tickCmds.length; j++) {
-        const cmd = tickCmds[j];
-        if (cmd !== undefined) {
-          commands.push(cmd);
-        }
-      }
-    }
-
-    const bytes = replayCodec.encode({
-      simVersion: bundle.simVersion,
-      seed: bundle.seed,
-      config: bundle.config,
-      branchId: exportedBranch,
-      finalTick,
-      claimedRootHash: exported.hashes.root,
-      commands,
-    });
-
-    return {
-      bytes,
-      seed: bundle.seed >>> 0,
-      tick: finalTick,
-      branchId: exportedBranch,
-      usedCatchupHistory: true,
-    };
+          branchId: this.branchId,
+        }),
+      },
+      explicitReplayCodec,
+    );
   }
 
   public async exportDesyncBugBundle(): Promise<
     ClientDiagnosticBugBundle<TSlotLabel>
   > {
-    if (this.roomId === null) {
-      throw new Error('Not connected to a room');
-    }
-    const res = await this.fetchFn(
-      `${this.baseOrigin}/api/rooms/${encodeURIComponent(this.roomId)}/bug-bundle`,
-    );
-    if (!res.ok) {
-      throw new Error(`Failed to fetch room bug bundle (${res.status})`);
-    }
-    const serverBundle = this.adapter.protocol.parseRoomBugBundle(await res.json());
-
-    const sample = this.latestHashes;
-    let localHashes =
-      sample !== null && sample.branchId === this.branchId ? sample.hashes : null;
-    let localTick =
-      sample !== null && sample.branchId === this.branchId
-        ? sample.tick
-        : this.appliedTick;
-    let localBranch = this.branchId;
-    try {
-      const exported = await this.host.exportState();
-      localHashes = exported.hashes;
-      localTick = exported.tick;
-      localBranch = exported.branchId;
-    } catch {
-      // Fall back to latest observed frame telemetry if Worker is mid-reset
-    }
-
-    return {
-      exportedAtIso: new Date().toISOString(),
-      clientSlot: this.slot,
-      clientTick: localTick,
-      clientBranchId: localBranch,
-      clientHashes: localHashes,
-      desyncSubsystem:
-        this.desyncAlert?.subsystem ?? serverBundle.desync?.subsystem ?? null,
-      serverBundle,
-    };
+    return buildDesyncBugBundle({
+      roomId: this.roomId,
+      baseOrigin: this.baseOrigin,
+      fetchFn: this.fetchFn,
+      host: this.host,
+      parseRoomBugBundle: (raw) => this.adapter.protocol.parseRoomBugBundle(raw),
+      getLiveDiagnostics: () => ({
+        slot: this.slot,
+        branchId: this.branchId,
+        appliedTick: this.appliedTick,
+        latestHashes: this.latestHashes,
+        desyncAlert: this.desyncAlert,
+      }),
+    });
   }
 
   // --- Internal Hydration, Guards & Frame Handlers ---
@@ -1619,26 +1222,20 @@ export class LockstepClient<
     return this.socket;
   }
 
-  private async fetchCatchupBundle(
+  private fetchCatchupBundle(
     roomId: string,
     ignoreSnapshots: boolean,
     fromTick?: number,
   ): Promise<RoomCatchupBundle<TConfig, TCmd, TMatchStatus>> {
-    const url = new URL(
-      `${this.baseOrigin}/api/rooms/${encodeURIComponent(roomId)}/catchup`,
-    );
-    if (ignoreSnapshots) {
-      url.searchParams.set('ignoreSnapshots', '1');
-    }
-    if (fromTick !== undefined) {
-      url.searchParams.set('fromTick', String(fromTick));
-    }
-    const res = await this.fetchFn(url.toString());
-    if (!res.ok) {
-      throw new Error(`Failed to fetch catch-up bundle (${res.status})`);
-    }
-    const buf = await res.arrayBuffer();
-    return this.adapter.protocol.decodeCatchupBundle(new Uint8Array(buf));
+    return fetchCatchupBundleRequest({
+      baseOrigin: this.baseOrigin,
+      fetchFn: this.fetchFn,
+      decodeCatchupBundle: (bytes) =>
+        this.adapter.protocol.decodeCatchupBundle(bytes),
+      roomId,
+      ignoreSnapshots,
+      fromTick,
+    });
   }
 
   private async hydrateWorkerFromBundle(
@@ -1663,25 +1260,7 @@ export class LockstepClient<
       this.spectatorCount = bundle.spectatorCount;
     }
     if (bundle.rewindProposal !== undefined) {
-      this.rewindProposal =
-        bundle.rewindProposal === null
-          ? null
-          : {
-              proposerSlot: bundle.rewindProposal.proposerSlot,
-              votesRequired: bundle.rewindProposal.votesRequired,
-              votedMask: bundle.rewindProposal.votedMask,
-              ...(bundle.rewindProposal.declinedMask !== 0
-                ? { declinedMask: bundle.rewindProposal.declinedMask }
-                : {}),
-              ...(bundle.rewindProposal.pause !== undefined
-                ? { pause: bundle.rewindProposal.pause }
-                : {}),
-              ...(bundle.rewindProposal.reason !== undefined
-                ? { reason: bundle.rewindProposal.reason }
-                : {}),
-              branchId: bundle.rewindProposal.branchId,
-              targetTick: bundle.rewindProposal.targetTick,
-            };
+      this.rewindProposal = normalizeCatchupRewindProposal(bundle.rewindProposal);
     }
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
@@ -1692,144 +1271,40 @@ export class LockstepClient<
 
     this.onSessionConfig?.(bundle.seed, bundle.config);
 
-    if (bundle.snapshot !== null) {
-      const snap = bundle.snapshot;
-      const catchupTicks = this.adapter.protocol.expandCatchupTickEntries(
-        bundle,
-        snap.tick,
-      );
-      try {
-        await this.runGatedHydration(() =>
-          this.initHostFromSnapshotSession(bundle.seed, bundle.config, {
-            snapshotTick: snap.tick,
-            snapshot: snap.stateBlob,
-            expectedRootHash: snap.rootHash,
-            branchId: bundle.branchId,
-            catchupTicks,
-            paused: bundle.paused,
-          }),
-        );
-        this.hydratedSnapshotTick = snap.tick;
-        this.appliedTick = bundle.currentTick;
-        if (bundle.paused && (bundle.pendingCommands?.length ?? 0) > 0) {
-          this.onAuthoritativePausedCommands?.(
-            bundle.pendingCommands ?? [],
-            this.appliedTick,
-          );
-        }
-        return;
-      } catch (snapErr: unknown) {
-        if (epoch !== this.connectionEpoch) return;
-        if (this.socket === null) {
-          throw snapErr;
-        }
+    const result = await hydrateCatchupBundle(this.hydrationGate, bundle, {
+      getPreviousSessionId: () => this.host.getTelemetry()?.sessionId ?? 0,
+      initHostSession: (seed, config, paused) =>
+        this.initHostSession(seed, config, paused),
+      initHostFromSnapshotSession: (seed, config, options) =>
+        this.initHostFromSnapshotSession(seed, config, options),
+      pushRemoteBranch: (branchId, targetTick, paused) =>
+        this.host.pushRemoteBranch(branchId, targetTick, paused),
+      pushRemoteCatchup: (branchId, entries) =>
+        this.host.pushRemoteCatchup(branchId, entries),
+      expandCatchupTickEntries: (targetBundle, startAfterTick) =>
+        this.adapter.protocol.expandCatchupTickEntries(targetBundle, startAfterTick),
+      onClearConfirmedHashes: () => this.clearConfirmedHashes(),
+      onClearLatestHashes: () => {
+        this.latestHashes = null;
+      },
+      isEpochCurrent: () => epoch === this.connectionEpoch,
+      hasActiveSocket: () => this.socket !== null,
+      onSnapshotFallback: () => {
         this.usedSnapshotFallback = true;
-        const fallbackBundle = await this.fetchCatchupBundle(roomId, true);
-        if (epoch !== this.connectionEpoch || this.socket === null) return;
-        await this.hydrateFromTickZero(fallbackBundle);
-        if (
-          fallbackBundle.paused &&
-          (fallbackBundle.pendingCommands?.length ?? 0) > 0
-        ) {
-          this.onAuthoritativePausedCommands?.(
-            fallbackBundle.pendingCommands ?? [],
-            this.appliedTick,
-          );
-        }
-        return;
-      }
-    }
-
-    await this.hydrateFromTickZero(bundle);
-    if (bundle.paused && (bundle.pendingCommands?.length ?? 0) > 0) {
-      this.onAuthoritativePausedCommands?.(
-        bundle.pendingCommands ?? [],
-        this.appliedTick,
-      );
-    }
-  }
-
-  private async hydrateFromTickZero(
-    bundle: RoomCatchupBundle<TConfig, TCmd, TMatchStatus>,
-  ): Promise<void> {
-    this.clearConfirmedHashes();
-    await this.runGatedHydration(() =>
-      this.initHostSession(bundle.seed, bundle.config, bundle.paused),
-    );
-    if (bundle.branchId > 0) {
-      this.latestHashes = null;
-      this.host.pushRemoteBranch(bundle.branchId, 0, bundle.paused);
-    }
-    if (bundle.currentTick > 0) {
-      this.latestHashes = null;
-      const entries = this.adapter.protocol.expandCatchupTickEntries(bundle, 0);
-      this.host.pushRemoteCatchup(bundle.branchId, entries);
-    }
-    this.hydratedSnapshotTick = null;
-    this.appliedTick = bundle.currentTick;
-  }
-
-  private runGatedHydration(startSessionFn: () => number): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      const outcome: {
-        state: 'pending' | 'resolved' | 'rejected';
-        error: Error | null;
-      } = {
-        state: 'pending',
-        error: null,
-      };
-      let gateRef: PendingHydrationGate | null = null;
-
-      const prevSession = this.host.getTelemetry()?.sessionId ?? 0;
-      const predictedSession = ((prevSession + 1) >>> 0) || 1;
-      const activeGate: PendingHydrationGate = {
-        expectedSessionId: predictedSession,
-        settled: false,
-        resolve: () => {
-          if (gateRef !== null) {
-            resolve();
-          } else {
-            outcome.state = 'resolved';
-          }
-        },
-        reject: (err) => {
-          if (gateRef !== null) {
-            reject(err);
-          } else {
-            outcome.state = 'rejected';
-            outcome.error = err;
-          }
-        },
-      };
-      this.hydrationGate = activeGate;
-
-      let actualSessionId: number;
-      try {
-        actualSessionId = startSessionFn();
-      } catch (err: unknown) {
-        this.hydrationGate = null;
-        reject(err instanceof Error ? err : new Error(String(err)));
-        return;
-      }
-
-      if (activeGate.settled) {
-        this.hydrationGate = null;
-        if (outcome.state === 'resolved') {
-          resolve();
-        } else if (outcome.error !== null) {
-          reject(outcome.error);
-        }
-        return;
-      }
-
-      gateRef = {
-        expectedSessionId: actualSessionId,
-        settled: false,
-        resolve,
-        reject,
-      };
-      this.hydrationGate = gateRef;
+      },
+      fetchFallbackBundle: () => this.fetchCatchupBundle(roomId, true),
     });
+
+    if (result.status === 'hydrated') {
+      this.hydratedSnapshotTick = result.hydratedSnapshotTick;
+      this.appliedTick = result.appliedTick;
+      if (result.pausedPendingCommands !== null) {
+        this.onAuthoritativePausedCommands?.(
+          result.pausedPendingCommands,
+          this.appliedTick,
+        );
+      }
+    }
   }
 
   private handleRawSocketMessage(data: ArrayBuffer | Uint8Array | string): void {
@@ -2310,16 +1785,7 @@ export class LockstepClient<
     this.clearConfirmedHashes();
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
-    if (this.hydrationGate !== null && !this.hydrationGate.settled) {
-      this.hydrationGate.settled = true;
-      const gate = this.hydrationGate;
-      this.hydrationGate = null;
-      if (options.gateRejectMessage !== undefined) {
-        gate.reject(new Error(options.gateRejectMessage));
-      }
-    } else {
-      this.hydrationGate = null;
-    }
+    this.hydrationGate.cancel(options.gateRejectMessage);
     if (this.socket !== null) {
       const sock = this.socket;
       this.socket = null;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { TickJitterBuffer } from '@terribleturtles/ironstep/net';
+import type { SwarmCommand } from '../sim/config.ts';
 import type { CatchupTickEntry } from './protocol.ts';
-import { TickJitterBuffer } from './jitterBuffer.ts';
 
 class ManualTimeoutClock {
   public nowMs = 0;
@@ -54,7 +55,7 @@ describe('TickJitterBuffer drift-corrected 20-60 Hz drain', () => {
     const clock = new ManualTimeoutClock();
     const drained: number[] = [];
 
-    const buffer = new TickJitterBuffer(
+    const buffer = new TickJitterBuffer<SwarmCommand>(
       2,
       {
         isDisposed: () => false,
@@ -96,7 +97,7 @@ describe('TickJitterBuffer drift-corrected 20-60 Hz drain', () => {
     const clock = new ManualTimeoutClock();
     const batches: number[][] = [];
 
-    const buffer = new TickJitterBuffer(
+    const buffer = new TickJitterBuffer<SwarmCommand>(
       3,
       {
         isDisposed: () => false,

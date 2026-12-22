@@ -24,6 +24,7 @@ import {
   scrubRewindToTick,
   setMenuPopover,
   setTimelinePanel,
+  setViewport,
   waitForSimReady,
   waitFrames,
 } from '../pageHelpers.mjs';
@@ -53,12 +54,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
   let specTab = null;
 
   try {
-    await hostCdp.send('Emulation.setDeviceMetricsOverride', {
-      width,
-      height,
-      deviceScaleFactor: dpr,
-      mobile: false,
-    });
+    await setViewport(hostCdp, { width, height, dpr, mobile: false });
     await hostCdp.send('Page.navigate', { url });
     await waitForSimReady(hostCdp, 0);
 
@@ -117,12 +113,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     // 2. Guest ("Lyra") joins Slot #2 and Spectator joins via ?room=<id>&spectator=1 into the Waiting Room
     guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
     await installWebSocketJitterHook(guestTab.cdp);
-    await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
-      width,
-      height,
-      deviceScaleFactor: dpr,
-      mobile: false,
-    });
+    await setViewport(guestTab.cdp, { width, height, dpr, mobile: false });
     await guestTab.cdp.send('Page.navigate', { url });
     await waitForSimReady(guestTab.cdp, 0);
     await setMenuPopover(guestTab.cdp, true);
@@ -146,12 +137,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await clickButtonByPrefix(guestTab.cdp, 'Join Co-op', '#pf-player-menu');
 
     specTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
-    await specTab.cdp.send('Emulation.setDeviceMetricsOverride', {
-      width,
-      height,
-      deviceScaleFactor: dpr,
-      mobile: false,
-    });
+    await setViewport(specTab.cdp, { width, height, dpr, mobile: false });
     const sep = url.includes('?') ? '&' : '?';
     await specTab.cdp.send('Page.navigate', {
       url: `${url}${sep}room=${encodeURIComponent(roomId)}&spectator=1`,

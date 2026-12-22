@@ -14,27 +14,51 @@ import {
   createSpawnSwarmCmd,
 } from '../sim/config.ts';
 import { createSwarmSim } from '../sim/swarmSim.ts';
-import * as protocolBarrel from './protocol.ts';
 import {
-  CATCHUP_BUNDLE_MAGIC,
   CLOSE_REASON_SUPERSEDED,
   HEX_TOKEN_RE,
   MAX_ROOM_ID_LEN,
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
-  WS_SUBPROTOCOL_V1,
-  buildClientWsProtocols,
   countMaskBits,
-  decodeCatchupBundle,
-  decodeClientWsFrame,
-  decodeServerWsFrame,
-  encodeCatchupBundle,
-  encodeClientCommandsFrame,
+  extractWsSessionToken,
+  formatDefaultPlayerName,
+  formatDisconnectSafeSpotReason,
+  hasSlotInMask,
+  isPlainRecord,
+  isValidRoomId,
+  parseDisconnectSafeSpotSlot,
+  sanitizeDisplayName,
+} from '@terribleturtles/ironstep/protocol';
+import * as protocolBarrel from './protocol.ts';
+import {
+  CATCHUP_BUNDLE_MAGIC,
+  PYLON_PROTOCOL_CODEC,
+  WS_SUBPROTOCOL_V1,
   encodeClientContinueSandboxFrame,
   encodeClientCursorFrame,
+  encodeClientHostResetFrame,
+  encodeServerPeerCursorFrame,
+  parseJoinRoomRequest,
+} from './protocol.ts';
+import { writeSwarmConfigLE } from '../sim/codec.ts';
+
+const decodeClientWsFrame: typeof PYLON_PROTOCOL_CODEC.decodeClientWsFrame = (
+  bytes,
+  config,
+) => PYLON_PROTOCOL_CODEC.decodeClientWsFrame(bytes, config);
+const decodeServerWsFrame: typeof PYLON_PROTOCOL_CODEC.decodeServerWsFrame = (
+  bytes,
+  config,
+) => PYLON_PROTOCOL_CODEC.decodeServerWsFrame(bytes, config);
+
+const {
+  buildClientWsProtocols,
+  decodeCatchupBundle,
+  encodeCatchupBundle,
+  encodeClientCommandsFrame,
   encodeClientDismissSafeSpotFrame,
   encodeClientHeartbeatFrame,
-  encodeClientHostResetFrame,
   encodeClientPauseFrame,
   encodeClientRewindCancelFrame,
   encodeClientRewindVoteFrame,
@@ -43,7 +67,6 @@ import {
   encodeServerErrorFrame,
   encodeServerHashCheckFrame,
   encodeServerPauseStateFrame,
-  encodeServerPeerCursorFrame,
   encodeServerPeerRosterFrame,
   encodeServerPendingCommandsFrame,
   encodeServerPlayerDirectoryFrame,
@@ -55,19 +78,9 @@ import {
   encodeServerTickFrame,
   encodeServerWelcomeFrame,
   expandCatchupTickEntries,
-  extractWsSessionToken,
   findFirstDivergingSubsystem,
-  formatDefaultPlayerName,
-  formatDisconnectSafeSpotReason,
-  hasSlotInMask,
-  isPlainRecord,
-  isValidRoomId,
-  parseDisconnectSafeSpotSlot,
-  parseJoinRoomRequest,
   parseRoomBugBundle,
-  sanitizeDisplayName,
-} from './protocol.ts';
-import { writeSwarmConfigLE } from '../sim/codec.ts';
+} = PYLON_PROTOCOL_CODEC;
 
 const TEST_FIXTURES = {
   seed: 4242,

@@ -1,3 +1,15 @@
+import type {
+  ProceduralAudioConfig,
+  SfxBodyLayer,
+  SfxChordStep,
+  SfxFilterType,
+  SfxNoiseKind,
+  SfxOscType,
+  SfxPriority,
+  SfxRecipe as EngineSfxRecipe,
+  SfxTailLayer,
+  SfxTransientLayer,
+} from '@terribleturtles/ironstep/runtime';
 import {
   FX_KIND_ARC,
   FX_KIND_BEAM,
@@ -17,6 +29,17 @@ import {
 } from '../sim/config.ts';
 import type { FxKindId } from '../sim/config.ts';
 
+export type {
+  SfxBodyLayer,
+  SfxChordStep,
+  SfxFilterType,
+  SfxNoiseKind,
+  SfxOscType,
+  SfxPriority,
+  SfxTailLayer,
+  SfxTransientLayer,
+};
+
 export type NullSwarmSfxCueId =
   | 'pulse'
   | 'arc'
@@ -35,55 +58,7 @@ export type NullSwarmSfxCueId =
   | 'victory'
   | 'defeat';
 
-export type SfxPriority = 'critical' | 'combat' | 'ambient';
-export type SfxNoiseKind = 'white' | 'pink' | 'brown';
-export type SfxOscType = 'sine' | 'triangle' | 'sawtooth' | 'square';
-export type SfxFilterType = 'lowpass' | 'highpass' | 'bandpass';
-
-export interface SfxTransientLayer {
-  readonly noise: SfxNoiseKind;
-  readonly filterType: SfxFilterType;
-  readonly filterFreqHz: number;
-  readonly filterQ: number;
-  readonly durationSec: number;
-  readonly gain: number;
-}
-
-export interface SfxBodyLayer {
-  readonly oscType: SfxOscType;
-  readonly startFreqHz: number;
-  readonly endFreqHz: number;
-  readonly durationSec: number;
-  readonly gain: number;
-  readonly attackSec: number;
-  readonly chordSteps?: readonly {
-    readonly offsetSec: number;
-    readonly freqRatio: number;
-    readonly durationSec: number;
-    readonly gainScale: number;
-  }[];
-}
-
-export interface SfxTailLayer {
-  readonly noise: SfxNoiseKind;
-  readonly filterType: SfxFilterType;
-  readonly startFreqHz: number;
-  readonly endFreqHz: number;
-  readonly filterQ: number;
-  readonly durationSec: number;
-  readonly gain: number;
-}
-
-export interface SfxRecipe {
-  readonly id: NullSwarmSfxCueId;
-  readonly priority: SfxPriority;
-  readonly minIntervalMs: number;
-  readonly gain: number;
-  readonly detuneJitterRatio: number;
-  readonly transient?: SfxTransientLayer;
-  readonly body?: SfxBodyLayer;
-  readonly tail?: SfxTailLayer;
-}
+export type SfxRecipe = EngineSfxRecipe<NullSwarmSfxCueId>;
 
 export const NULLSWARM_AUDIO_CONFIG = {
   /** Global concurrent voice cap (`14` voices). */
@@ -112,7 +87,7 @@ export const NULLSWARM_AUDIO_CONFIG = {
     attack: 0.003,
     release: 0.15,
   },
-} as const;
+} as const satisfies ProceduralAudioConfig;
 
 export const NULLSWARM_SFX_CONFIG = {
   pulse: {

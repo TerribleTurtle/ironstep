@@ -1,7 +1,9 @@
 import {
-  PYLON_PROTOCOL_CODEC,
   WS_ERR_BAD_FRAME,
   WS_ERR_UNAUTHORIZED,
+} from '@terribleturtles/ironstep/protocol';
+import {
+  PYLON_PROTOCOL_CODEC,
   encodeServerPeerCursorFrame,
 } from '../src/game/net/protocol.ts';
 import type {
@@ -29,22 +31,24 @@ import type {
   SwarmSimConfig,
 } from '../src/game/sim/config.ts';
 import { inspectSnapshotHeader } from '../src/game/sim/swarmSim.ts';
-import { LockstepRoomDO } from '@terribleturtles/ironstep/cloudflare';
+import {
+  LockstepRoomDO,
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
+} from '@terribleturtles/ironstep/cloudflare';
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
   GameLockstepAdapter,
   LockstepCustomFrameContext,
   RoomInspectionSummary as EngineRoomInspectionSummary,
+  SocketAttachment,
   UploadSnapshotRpcResult,
 } from '@terribleturtles/ironstep/cloudflare';
 import {
-  MAX_PENDING_COMMANDS_BLOB_BYTES,
   assertValidIngressCommand,
   buildRoomSimConfig,
   encodeBoundedPendingCommandsBlob,
 } from './roomHelpers.ts';
-import type { SocketAttachment } from './roomHelpers.ts';
 
 export { MAX_PENDING_COMMANDS_BLOB_BYTES, encodeBoundedPendingCommandsBlob };
 export type {
