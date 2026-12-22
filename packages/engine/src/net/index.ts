@@ -36,7 +36,7 @@ export type {
   LockstepSyncMode,
   RollbackSimHost,
   RoomConnectionPhase,
-} from './lockstepClient.ts';
+} from './types.ts';
 
 export {
   DEFAULT_AUTO_DELAY_DECREASE_SAMPLES,

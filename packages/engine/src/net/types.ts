@@ -1,0 +1,310 @@
+import type {
+  CatchupTickEntry,
+  DefaultDigestSlotLabel,
+  DigestSubsystemName,
+  LockstepProtocolCodec,
+  RoomBugBundle,
+  RoomPlayerProfile,
+  RoomRole,
+  RoomSafeSpotRecord,
+  ServerDesyncAlertPayload,
+  ServerRewindProposalPayload,
+} from '../protocol/index.ts';
+import type { ReplayCodec } from '../sim/replayCodec.ts';
+import type {
+  BaseSimCommand,
+  BaseSimConfig,
+  ClockMode,
+  PeerLinkState,
+  RollbackConfig,
+  RollbackTelemetry,
+  StateDigest,
+} from '../sim/types.ts';
+import type { OpenRoomSocketFn, RoomFetchFn } from './browserSocket.ts';
+import type { CreateTabChannelFn } from './tabTokenLease.ts';
+
+export type LockstepSyncMode = 'lockstep' | 'rollback';
+
+export interface LockstepSimTelemetryView {
+  readonly sessionId: number;
+  readonly tick: number;
+  readonly minReplayableTick: number;
+  readonly maxRecordedTick: number;
+  readonly branchId: number;
+  readonly paused: boolean;
+  readonly clockMode: ClockMode;
+  readonly confirmedTick?: number;
+  readonly rollback?: RollbackTelemetry;
+}
+
+export interface LockstepSimExportView<TCmd extends BaseSimCommand> {
+  readonly sessionId: number;
+  readonly requestId: number;
+  readonly tick: number;
+  readonly branchId: number;
+  readonly minReplayableTick: number;
+  readonly maxRecordedTick: number;
+  readonly hashes: StateDigest;
+  readonly snapshot: Uint8Array;
+  readonly commands?: readonly TCmd[];
+}
+
+/**
+ * Structural subset of `WorkerHost` used by `LockstepClient`, keeping `/net`
+ * free of DOM/WebWorker global dependencies so both browser builds and `workerd`
+ * multi-client test suites run the exact same production `LockstepClient`.
+ */
+export interface LockstepSimHost<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+> {
+  init(
+    seed: number,
+    config: TConfig,
+    options?: { readonly clockMode?: 'local' | 'remote'; readonly paused?: boolean },
+  ): number;
+  initFromSnapshot(
+    seed: number,
+    config: TConfig,
+    options: {
+      readonly snapshotTick: number;
+      readonly snapshot: Uint8Array;
+      readonly expectedRootHash: number;
+      readonly branchId?: number;
+      readonly catchupTicks?: readonly CatchupTickEntry<TCmd>[];
+      readonly clockMode?: 'local' | 'remote';
+      readonly paused?: boolean;
+      readonly transferSnapshot?: boolean;
+    },
+  ): number;
+  setPaused(paused: boolean): void;
+  pushRemoteTick(
+    branchId: number,
+    tick: number,
+    commands: readonly TCmd[],
+  ): void;
+  pushRemoteCatchup(branchId: number, ticks: readonly CatchupTickEntry<TCmd>[]): void;
+  pushRemoteBranch(branchId: number, targetTick: number, pause?: boolean): void;
+  exportState(options?: {
+    readonly includeCommands?: boolean;
+  }): Promise<LockstepSimExportView<TCmd>>;
+  getTelemetry(): LockstepSimTelemetryView | null;
+}
+
+/**
+ * Additive rollback-capable simulation host sub-interface satisfied by `WorkerHost`
+ * and `DirectSimHost`. Existing lockstep-only `LockstepSimHost` mocks remain unchanged.
+ */
+export interface RollbackSimHost<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+> extends Omit<LockstepSimHost<TConfig, TCmd>, 'init' | 'initFromSnapshot'> {
+  init(
+    seed: number,
+    config: TConfig,
+    options?: {
+      readonly clockMode?: ClockMode;
+      readonly paused?: boolean;
+      readonly rollback?: RollbackConfig;
+    },
+  ): number;
+  initFromSnapshot(
+    seed: number,
+    config: TConfig,
+    options: {
+      readonly snapshotTick: number;
+      readonly snapshot: Uint8Array;
+      readonly expectedRootHash: number;
+      readonly branchId?: number;
+      readonly catchupTicks?: readonly CatchupTickEntry<TCmd>[];
+      readonly clockMode?: ClockMode;
+      readonly paused?: boolean;
+      readonly transferSnapshot?: boolean;
+      readonly rollback?: RollbackConfig;
+    },
+  ): number;
+  enqueue(command: TCmd, branchId?: number): void;
+  enqueueBatch(commands: readonly TCmd[], branchId?: number): void;
+  setClockDilation(rateMultiplier: number): void;
+  setInputDelay(inputDelayTicks: number): void;
+}
+
+export function isRollbackSimHost<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+>(
+  host: LockstepSimHost<TConfig, TCmd> | RollbackSimHost<TConfig, TCmd>,
+): host is RollbackSimHost<TConfig, TCmd> {
+  return (
+    'enqueue' in host &&
+    'enqueueBatch' in host &&
+    'setClockDilation' in host &&
+    'setInputDelay' in host &&
+    typeof host.enqueue === 'function' &&
+    typeof host.enqueueBatch === 'function' &&
+    typeof host.setClockDilation === 'function' &&
+    typeof host.setInputDelay === 'function'
+  );
+}
+
+export type RoomConnectionPhase =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'error';
+
+export interface LockstepLobbyState {
+  readonly inLobby: boolean;
+  readonly readyMask: number;
+  readonly countdownMs: number;
+  readonly countdownSyncedAtMs: number;
+}
+
+export interface LockstepClientState<
+  TConfig extends BaseSimConfig,
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+  TMatchStatus extends number = number,
+> {
+  readonly phase: RoomConnectionPhase;
+  readonly roomId: string | null;
+  readonly slot: number;
+  readonly role: RoomRole | null;
+  readonly playerUid: string | null;
+  readonly connectedPlayerCount: number;
+  readonly connectedMask: number;
+  readonly uploaderSlot: number;
+  readonly seed: number;
+  readonly config: TConfig;
+  readonly branchId: number;
+  readonly serverTick: number;
+  readonly appliedTick: number;
+  readonly paused: boolean;
+  readonly pausedBySlot: number;
+  readonly matchStatus: TMatchStatus;
+  readonly spectatorCount: number;
+  readonly players: readonly RoomPlayerProfile[];
+  readonly usedSnapshotFallback: boolean;
+  readonly hydratedSnapshotTick: number | null;
+  readonly latestSafeSpots: readonly RoomSafeSpotRecord[];
+  readonly rewindProposal: ServerRewindProposalPayload | null;
+  readonly desyncAlert: ServerDesyncAlertPayload<TSlotLabel> | null;
+  readonly lobby: LockstepLobbyState;
+  readonly lastError: string | null;
+}
+
+export interface ClientDiagnosticBugBundle<
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+> {
+  readonly exportedAtIso: string;
+  readonly clientSlot: number;
+  readonly clientTick: number;
+  readonly clientBranchId: number;
+  readonly clientHashes: StateDigest | null;
+  readonly desyncSubsystem: DigestSubsystemName<TSlotLabel> | null;
+  readonly serverBundle: RoomBugBundle<TSlotLabel>;
+}
+
+export interface ExportedLockstepReplay {
+  readonly bytes: Uint8Array;
+  readonly seed: number;
+  readonly tick: number;
+  readonly branchId: number;
+  readonly usedCatchupHistory: boolean;
+}
+
+export type LockstepOverlayClearScope = 'pending_only' | 'hydration' | 'all';
+
+export interface LockstepClientAdapter<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+  TMatchStatus extends number = number,
+  TCustomS2C = never,
+> {
+  readonly protocol: LockstepProtocolCodec<
+    TConfig,
+    TCmd,
+    TSlotLabel,
+    TMatchStatus,
+    unknown,
+    TCustomS2C
+  >;
+  readonly activeMatchStatus: TMatchStatus;
+  readonly clientName?: string;
+  readonly simVersion?: string;
+  readonly defaultTickHz?: number;
+  readonly tabChannelName?: string;
+  readonly tabMessagePrefix?: string;
+  readonly replayCodec?: ReplayCodec<TConfig, TCmd>;
+  createDefaultConfig(): TConfig;
+  exportReplayFromLocalState?(exported: LockstepSimExportView<TCmd>): Uint8Array;
+}
+
+export interface LockstepClientOptions<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+  TMatchStatus extends number = number,
+  TCustomS2C = never,
+> {
+  readonly baseOrigin?: string | undefined;
+  readonly fetchFn?: RoomFetchFn | undefined;
+  readonly openSocketFn?: OpenRoomSocketFn | undefined;
+  readonly jitterBufferTicks?: number | undefined;
+  readonly tickHz?: number | undefined;
+  readonly heartbeatIntervalTicks?: number | undefined;
+  readonly snapshotUploadIntervalTicks?: number | undefined;
+  readonly autoUploadSnapshots?: boolean | undefined;
+  /** Opt-in sync mode (`'lockstep'` default; `'rollback'` requires a `RollbackSimHost`). */
+  readonly syncMode?: LockstepSyncMode | undefined;
+  /** Rollback tuning forwarded when `syncMode === 'rollback'`. */
+  readonly rollback?: RollbackConfig | undefined;
+  /** Interval in ms between gated `CLOCK_PING` probes in rollback mode (`>= 250`, defaults to `500`). */
+  readonly clockPingIntervalMs?: number | undefined;
+  /** Enable conservative auto-delay with hysteresis in rollback mode (defaults to `false`). */
+  readonly autoInputDelay?: boolean | undefined;
+  /** Monotonic millisecond clock override for deterministic tests. */
+  readonly now?: (() => number) | undefined;
+  /** Interval timer scheduler override for deterministic tests. */
+  readonly scheduleInterval?: ((cb: () => void, intervalMs: number) => () => void) | undefined;
+  /** Fires whenever a peer's link status (`nominal`/`degraded`/`stalled`/`disconnected`) changes. */
+  readonly onPeerLinkStateChange?:
+    | ((peer: PeerLinkState, allPeers: readonly PeerLinkState[]) => void)
+    | undefined;
+  readonly readStoredToken?: ((roomId: string) => string | null) | undefined;
+  readonly writeStoredToken?: ((roomId: string, token: string) => void) | undefined;
+  readonly createTabChannel?: CreateTabChannelFn | undefined;
+  readonly tabProbeTimeoutMs?: number | undefined;
+  readonly onStateChange?:
+    | ((state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>) => void)
+    | undefined;
+  readonly onSessionConfig?: ((seed: number, config: TConfig) => void) | undefined;
+  readonly onError?: ((message: string) => void) | undefined;
+  readonly onDrainedTickCommands?: ((commands: readonly TCmd[]) => void) | undefined;
+  readonly onSimFrameApplied?: ((appliedTick: number) => void) | undefined;
+  readonly onAuthoritativePausedCommands?:
+    | ((commands: readonly TCmd[], appliedTick: number) => void)
+    | undefined;
+  readonly onPauseTransition?:
+    | ((paused: boolean, appliedTick: number) => void)
+    | undefined;
+  readonly onPlayerDirectoryUpdated?:
+    | ((players: readonly RoomPlayerProfile[]) => void)
+    | undefined;
+  readonly onClearOverlays?:
+    | ((scope: LockstepOverlayClearScope) => void)
+    | undefined;
+  readonly onCustomServerFrame?:
+    | ((
+        frame: TCustomS2C,
+        state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
+      ) => void)
+    | undefined;
+}
+
+/** Internal confirmed-hash record shared between `LockstepClient` and diagnostic export helpers. */
+export interface VerifiedHashSample {
+  readonly branchId: number;
+  readonly tick: number;
+  readonly hashes: StateDigest;
+}
