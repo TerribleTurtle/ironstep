@@ -11,7 +11,7 @@ npm install
 npm run dev
 ```
 
-Open the local Vite URL in your browser to tune map setup (`Seed` — randomized on load or pinned via `?seed=<u32>`, **Randomize**, map size, and `Canyon` / `Open` layout) in the centered **Sector Ready** gate before starting a 5-minute solo defense match (click **Start Wave Timer** or press `Space`), or join a live lockstep co-op room via `?room=<room-code>` (add `&spectator=1` to watch read-only, or configure **Callsign**, **Team Size** `2–8`, and **Join Co-op** in **Menu**, which pre-fills a randomized `<word>-<4char>` room ID).
+Open the local Vite URL in your browser to tune map setup (`Seed`, randomized on load or pinned via `?seed=<u32>`, **Randomize**, map size, and `Canyon` / `Open` layout) in the centered **Sector Ready** card with zero network calls before starting a 5-minute solo defense match (click **Start Wave Timer** or press `Space`). Click **Invite Friends** right on that same card (or open a `?room=<room-code>` link; add `&spectator=1` to watch read-only, or use **Join Room...** / **Menu**) to switch it into a live co-op waiting room with synced Host settings, `2–8` squad sizing, `60 s` first-ready / `5 s` all-ready countdown, **Ready** toggles, and Host **Launch Now**.
 
 ### Verification & Build Gates
 
@@ -44,7 +44,7 @@ npm run verify:live              # post-deploy HTTPS headers, CSP, CSRF, R2 sim 
 - **Center camera on Core:** `C` (pans back onto the Core inside the HUD-safe arena while preserving your current zoom level)
 - **Linear Timeline & Replays:** Click the top-right **Timeline · M:SS · Branch #N** pill to expand the player-facing linear rewind scrubber, pin local tick bookmarks (`+ Bookmark`) or click co-op Safe-Spot pins, **Branch Here** (all rewinds land paused so you can react), **Jump Live**, and **Export / Import `.swmr`** (importing auto-expands the Timeline)
 - **Developer telemetry & sandbox spawners:** Press `` ` `` (Backquote) or open **Menu** -> **Dev Tools** to expand renderer backend/FPS/sim/tick/branch/units/walls/hash metrics, **Step +1**, and swarm spawners (`+1k`/`+5k`/`+10k`, disabled automatically in competitive co-op rooms)
-- **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`), grab paste-ready telemetry via one-click **Copy Run Summary** (with clipboard fallback), and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, or **Continue Sandbox**
+- **Victory / Defeat scorecard:** Hold the Core for `5:00` (`6,000` ticks) to win; review full run metrics (`Time Survived`, `Wave Reached`, `Core HP Left`, `Enemies Defeated`, `Peak Income/s`, `Buildings / Pylons Lost`, `Map Seed`), grab paste-ready telemetry via one-click **Copy Run Summary** (with clipboard fallback), and jump back in via **Retry Same Seed**, **New Seed**, **Rewind 15s & Retry**, **Continue Sandbox**, or Host-only **Return to Lobby** in co-op
 
 ## App Architecture (`apps/pylonfall`)
 
@@ -73,13 +73,13 @@ server/
 └── simArchive.ts     # Immutable Workers Static Assets + R2 headless sim archive hosting & UTC challenges
 src/
 ├── game/
-│   ├── audio/        # Zero-asset procedural Web Audio synth (sfxConfig.ts, SoundEngine over @terribleturtles/ironstep/runtime)
-│   ├── net/          # Pylon Fall wire & overlay adapters (PYLON_PROTOCOL_CODEC, RoomClient, RoomOverlays)
-│   ├── sim/          # Acyclic sim modules (SIM_VERSION = '0.4.0', SIM_TICK_HZ = 20, Snapshot v7, SWMR v1)
-│   ├── render/       # PixiJS v8 renderer facade (camera, theme, canvasInput, proceduralBakers, overlays)
+│   ├── audio/        # Zero-asset procedural Web Audio synth (sfxConfig.ts, SoundEngine over ProceduralSoundEngine)
+│   ├── net/          # Pylon Fall wire & overlay adapters (protocol.ts, RoomClient, RoomOverlays, blueprintPlanner.ts)
+│   ├── sim/          # Acyclic sim modules (SIM_VERSION = '0.4.0', SIM_TICK_HZ = 20, Snapshot v7, SWMR v1, runDeterminismCheck)
+│   ├── render/       # PixiJS v8 renderer facade (camera, theme, canvasInput, CanvasInputController, proceduralBakers, overlays)
 │   └── worker.ts     # Thin Web Worker bootstrap calling startSimWorker(createInspectableSwarmSim())
-├── ui/               # External hud.css + DevHud facade delegating to 6 accessible HUD sub-modules
-└── main.ts           # App composition root & lifecycle (mountApp(), Escape routing, RAF & HMR)
+├── ui/               # External hud.css + DevHud facade delegating to 9 src/ui/*.ts modules (PreMatchStagingCard, BuildDeckDock, etc.)
+└── main.ts           # App composition root & lifecycle (mountApp(), PresentationDriver, Escape routing & HMR)
 ```
 
 ### Core Guarantees

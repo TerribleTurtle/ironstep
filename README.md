@@ -12,14 +12,17 @@ packages/
 └── engine/           # @terribleturtles/ironstep (MIT, "files": ["dist"], zero root barrel)
     └── src/
         ├── sim/        # Pure deterministic Q10 math, PRNG + deriveSeed, 24 B StateDigest, 20–60 Hz BaseSimConfig,
-        │               # optional read-only SimModule.query?, u32 entityHandle, 1 B InputDeltaTracker, Timeline & ReplayCodec
+        │               # SimModule.query?, u32 entityHandle, 1 B InputDeltaTracker, RollbackSnapshotRing,
+        │               # InputPredictor, SyncTestReproBundle, Timeline & ReplayCodec
         ├── spatial/    # Optional deterministic octile FlowField & 0-GC SpatialGrid (/sim only)
-        ├── protocol/   # Headless binary WS & Catchup v3 framing (u16 configByteLength, custom opcodes)
-        ├── runtime/    # Shared SimHost, Web Worker host/runtime (async query() RPC), zero-Worker DirectSimHost,
-        │               # PresentationDriver, 3-buffer Transferable bridge, frameKind/onLiveTick guard & mobile input (/sim only)
-        ├── net/        # Browser LockstepClient, browserSocket, TabTokenLease, TickJitterBuffer
-        └── cloudflare/ # Hibernating SQLite LockstepRoomDO (GameLockstepAdapter), QuotaDO (0 setAlarm())
-                        # & reusable /api/rooms/* edge router + security guards (roomEdgeRouter, 0 ambient Env)
+        ├── protocol/   # Headless binary WS & Catchup v3 framing (u16 configByteLength, waiting-room frames, custom opcodes)
+        ├── runtime/    # Shared SimHost, WorkerHost/WorkerRuntime (query() RPC), DirectSimHost, PresentationDriver,
+        │               # RollbackDriver + VisualErrorSmoother, ProceduralSoundEngine, desync repro/determinism kit
+        │               # (replayBugBundle, runDeterminismCheck), 3-buffer Transferable bridge & mobile input (/sim only)
+        ├── net/        # Browser LockstepClient (pre-match lobby + live config sync + auto-frozen desync bundles),
+        │               # RollbackClockController, browserSocket, TabTokenLease & TickJitterBuffer
+        └── cloudflare/ # Hibernating SQLite LockstepRoomDO (GameLockstepAdapter, LobbyLaunchPolicy, peerLinkTracker
+                        # room policies), QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
 scripts/
 ├── browser/              # Shared zero-dep Chrome CDP, ~150 ms jitter emulation & PNG pixel-sampling harness
 └── verify-live-smoke.mjs # Post-deploy HTTPS security, CSP, CSRF, R2 sim archive & 0-.js.map smoke verifier
@@ -35,8 +38,9 @@ apps/
     ├── vite.config.ts           # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
     ├── vitest.workers.config.ts # Isolated workerd Vitest project (workers:nullswarm) wired into root vitest.config.ts
     ├── scripts/                 # Real-Chrome CDP verification wrapper (DPR 1.0/2.0, 2P co-op stage sync & ~150 ms jitter, audio, portrait + landscape touch)
-    ├── server/                  # Null Swarm Worker router (roomEdgeRouter), RoomDO adapter (30 Hz), & QuotaDO
-    └── src/                     # Pure 30 Hz NullSwarmSim, PixiJS v8 neon atlas/juice, 14-voice Web Audio synth & touch HUD
+    ├── server/                  # Null Swarm Worker router (roomEdgeRouter), RoomDO adapter (30 Hz, Lag-Shield policy) & QuotaDO
+    └── src/                     # Pure 30 Hz NullSwarmSim (rollback + cold-chunk cache), PixiJS v8 neon atlas/juice,
+                                 # ProceduralSoundEngine cyber synth & modular touch HUD
 ```
 
 ## Quick Start
@@ -80,9 +84,9 @@ GitHub Actions (`https://github.com/TerribleTurtle/ironstep`, `permissions: { co
 
 ## Showcase Games & Roadmap
 
-- **[Pylon Fall](apps/pylonfall/README.md)** (`apps/pylonfall` · live at **https://pylonfall.terribleturtles.dev**): `20 Hz` `1–8` player co-op swarm-defense game with sculpted `80×80`–`192×192` canyon flow fields, BFS Relay Pylon power networks, shared paused blueprints, compact `SWMR` binary replays, immutable R2 headless sim archives (`40,000`/day `QuotaDO` cap), one-click Copy Run Summary, beginner balance sweeps, and `~150 ms` jitter co-op browser checks.
-- **[Null Swarm](apps/nullswarm/README.md)** (`apps/nullswarm` · live at **https://nullswarm.terribleturtles.dev**): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta lockstep streams, host-selected co-op stage layouts, `6` cyber weapons (with generational `(slot, gen)` `u32` handles), `4` enemy archetypes + *Kernel Warden* boss, Q10 magnet shards, isolated `deriveSeed` drafts (`1P` instant pause / `2–4P` non-blocking `1`/`2`/`3` strip), Snapshot v2 (`NSS2`), `Int32`-clamped endless scaling, isolated `RoomDO`/`QuotaDO` (`40,000`/day cap), cheat-proof **Smart System Rollback** (`< 96 KB` `SystemRestoreRing` with scanline/EMP FX and `1.5 s` Reboot Shield keeping XP/upgrades), procedural PixiJS v8 neon sprite atlas & trauma-squared shake, `14`-voice zero-asset Web Audio synth, first-class portrait and landscape mobile touch play (floating leash-follow stick), one-click Copy Run Summary + `.nswm` cyber scorecard verifier, beginner balance sweeps, and real-Chrome WebGPU CDP verification (including `~150 ms` jitter co-op).
-- **Post-Showcase Engine Tracks:** Opt-in speculative rollback & local forced-rollback sync-test driver, optional WebRTC P2P DataChannel transport, self-hosted Node/Bun (`/node`) WebSocket + SQLite room adapter, public starter kit + determinism ESLint preset, and companion `no_std`/`wasm32` Rust simulation core.
+- **[Pylon Fall](apps/pylonfall/README.md)** (`apps/pylonfall` · live at **https://pylonfall.terribleturtles.dev**): `20 Hz` `1–8` player co-op swarm-defense game with sculpted `80×80`–`192×192` canyon flow fields, BFS Relay Pylon power networks, unified solo-to-co-op staging lobby (live Host settings, `60 s`/`5 s` Ready countdown, post-match Return to Lobby), shared paused blueprints, compact `SWMR` binary replays, immutable R2 headless sim archives (`40,000`/day `QuotaDO` cap), one-click Copy Run Summary, beginner balance sweeps, `runDeterminismCheck()` verification, and `~150 ms` jitter co-op browser checks with automatic repro-bundle failure dumps.
+- **[Null Swarm](apps/nullswarm/README.md)** (`apps/nullswarm` · live at **https://nullswarm.terribleturtles.dev**): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta streams, opt-in `30 Hz` rollback netcode with adaptive auto-delay and speculative vs. confirmed audio/FX, server-authoritative **Lag-Shield** on peer stalls/disconnects, unified solo-to-co-op Stage Picker waiting room (live Host stage/seed/squad sync and post-match Return to Lobby), `6` cyber weapons (with generational `(slot, gen)` `u32` handles), `4` enemy archetypes + *Kernel Warden* boss, Q10 magnet shards, isolated `deriveSeed` drafts (`1P` instant pause / `2–4P` non-blocking `1`/`2`/`3` strip), Snapshot v2 (`NSS2`), `Int32`-clamped endless scaling, isolated `RoomDO`/`QuotaDO` (`40,000`/day cap), cheat-proof **Smart System Rollback** (`< 96 KB` cold-chunk cached `SystemRestoreRing` with scanline/EMP FX and `1.5 s` Reboot Shield keeping XP/upgrades), procedural PixiJS v8 neon sprite atlas & trauma-squared shake, `14`-voice zero-asset Web Audio synth (`ProceduralSoundEngine`), first-class portrait and landscape mobile touch play (floating leash-follow stick), one-click Copy Run Summary + `.nswm` cyber scorecard verifier, HUD desync bug bundle export, beginner balance sweeps, and real-Chrome WebGPU CDP verification (including `~150 ms` jitter co-op).
+- **Next Engine Tracks:** Host-agnostic `LockstepRoomCore` + self-hosted Node/Bun (`/node`) WebSocket and SQLite room adapter, optional WebRTC P2P DataChannel transport with redundant input bundles, public starter kit + standalone determinism ESLint preset + interactive lag/desync lab, and demand-triggered `no_std`/`wasm32` Rust simulation core.
 
 ## Documentation
 
