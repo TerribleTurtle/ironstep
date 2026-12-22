@@ -2,6 +2,7 @@ export type {
   ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
+  PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
   WorkerTelemetry,
@@ -57,6 +58,7 @@ export {
 export type {
   AuthoritativeBatchResult,
   ConfirmedTickSnapshot,
+  PeerInputHintResult,
   RollbackDriverOptions,
   RollbackReproContext,
 } from './rollbackDriver.ts';

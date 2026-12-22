@@ -19,6 +19,7 @@ export type {
   PackedFrameMeta,
   PeerLinkState,
   PeerLinkStatus,
+  PeerLinkTransport,
   RenderFrame,
   RendererModule,
   RollbackConfig,

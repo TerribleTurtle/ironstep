@@ -26,7 +26,7 @@ import type {
   StateDigest,
   SyncTestReproBundle,
 } from '../sim/types.ts';
-import type { RemoteTickEntry } from './workerProtocol.ts';
+import type { PeerInputHintEntry, RemoteTickEntry } from './workerProtocol.ts';
 
 export const DEFAULT_MAX_ROLLBACK_FRAMES = 16 as const;
 export const MIN_ROLLBACK_FRAMES = 1 as const;
@@ -82,6 +82,12 @@ export interface AuthoritativeBatchResult {
   readonly didRollback: boolean;
   readonly rollbackDepth: number;
   readonly latestConfirmedTick: number;
+}
+
+export interface PeerInputHintResult {
+  readonly acceptedCount: number;
+  readonly didRollback: boolean;
+  readonly rollbackDepth: number;
 }
 
 export interface ConfirmedTickSnapshot {
@@ -179,6 +185,14 @@ export class RollbackDriver<
   private readonly lastConfirmedBySlot: (readonly TCmd[])[];
   private readonly lastConfirmedTickBySlot: Int32Array;
 
+  /**
+   * Flat pre-allocated early remote peer-input hint ring (`slots 0..8 x ringCapacity`),
+   * populated exclusively by speculative P2P hints for `confirmedTick < t <= confirmedTick + maxRollbackFrames`.
+   * Never mutates `Timeline` or advances `confirmedTick`.
+   */
+  private readonly peerHintTicks: Int32Array;
+  private readonly peerHintCmds: (readonly TCmd[])[];
+
   // Telemetry counters
   private rollbackCount = 0;
   private totalResimulatedTicks = 0;
@@ -239,6 +253,10 @@ export class RollbackDriver<
       EMPTY_COMMANDS,
     );
     this.lastConfirmedTickBySlot = new Int32Array(MAX_TRACKED_PLAYER_SLOTS).fill(-1);
+
+    const hintRingSize = MAX_TRACKED_PLAYER_SLOTS * this.ringCapacity;
+    this.peerHintTicks = new Int32Array(hintRingSize).fill(-1);
+    this.peerHintCmds = new Array<readonly TCmd[]>(hintRingSize).fill(EMPTY_COMMANDS);
   }
 
   public isSyncTestEnabled(): boolean {
@@ -314,6 +332,7 @@ export class RollbackDriver<
     this.seenRemoteSlot.fill(0);
     this.lastConfirmedBySlot.fill(EMPTY_COMMANDS);
     this.lastConfirmedTickBySlot.fill(-1);
+    this.clearAllPeerHints();
     this.predictor.reset?.();
     this.chaosPrng.reseed(this.chaosSeed);
 
@@ -348,6 +367,7 @@ export class RollbackDriver<
     this.seenRemoteSlot.fill(0);
     this.lastConfirmedBySlot.fill(EMPTY_COMMANDS);
     this.lastConfirmedTickBySlot.fill(-1);
+    this.clearAllPeerHints();
     this.predictor.reset?.();
   }
 
@@ -448,6 +468,7 @@ export class RollbackDriver<
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
   ): boolean {
     this.pendingLocal.length = 0;
+    this.clearAllPeerHints();
     if (this.predictedTick <= this.confirmedTick) {
       return false;
     }
@@ -487,6 +508,127 @@ export class RollbackDriver<
       snapshot: copy,
       hashes: sim.hash(),
     };
+  }
+
+  /**
+   * Ingest speculative early peer input hints for `confirmedTick < t <= confirmedTick + maxRollbackFrames`.
+   * Never mutates `Timeline` or advances `confirmedTick`. When an arriving hint changes an
+   * already-speculated tick `confirmedTick < t <= predictedTick`, immediately rolls back to `t - 1`
+   * and speculatively resimulates to `predictedTick`, keeping `executedCmds` aligned for Sync-Test
+   * and exact-hit WS confirmation.
+   */
+  public applyPeerInputHints(
+    senderSlot: number,
+    entries: readonly PeerInputHintEntry<TCmd>[],
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    nowMs: () => number,
+  ): PeerInputHintResult {
+    if (
+      !Number.isInteger(senderSlot) ||
+      senderSlot < 1 ||
+      senderSlot >= MAX_TRACKED_PLAYER_SLOTS ||
+      this.isLocalPlayerSlot(senderSlot) ||
+      entries.length === 0
+    ) {
+      return { acceptedCount: 0, didRollback: false, rollbackDepth: 0 };
+    }
+
+    const minTick = (this.confirmedTick + 1) >>> 0;
+    const maxTick = (this.confirmedTick + this.maxRollbackFrames) >>> 0;
+    let acceptedCount = 0;
+    let earliestSpeculativeCandidate = -1;
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry === undefined) continue;
+      if (!Number.isInteger(entry.tick) || entry.tick < 0 || entry.tick > 0xffffffff) {
+        continue;
+      }
+      const uTick = entry.tick >>> 0;
+      if (uTick < minTick || uTick > maxTick) {
+        continue;
+      }
+
+      let normalized: readonly TCmd[];
+      if (entry.commands.length === 0) {
+        normalized = EMPTY_COMMANDS;
+      } else {
+        const filtered: TCmd[] = [];
+        for (let c = 0; c < entry.commands.length; c += 1) {
+          const cmd = entry.commands[c];
+          if (cmd === undefined || (cmd.playerId >>> 0) !== senderSlot) {
+            continue;
+          }
+          filtered.push(cmd.tick === uTick ? cmd : { ...cmd, tick: uTick });
+        }
+        normalized = filtered.length === 0 ? EMPTY_COMMANDS : sortCommandsIfNeeded(filtered);
+      }
+
+      const existing = this.getPeerHintForTick(senderSlot, uTick);
+      if (
+        existing !== null &&
+        commandListsEqual(existing, normalized, this.comparator)
+      ) {
+        continue;
+      }
+
+      this.storePeerHint(senderSlot, uTick, normalized);
+      acceptedCount += 1;
+      if (
+        uTick <= this.predictedTick &&
+        (earliestSpeculativeCandidate === -1 || uTick < earliestSpeculativeCandidate)
+      ) {
+        earliestSpeculativeCandidate = uTick;
+      }
+    }
+
+    if (acceptedCount === 0 || earliestSpeculativeCandidate === -1) {
+      return { acceptedCount, didRollback: false, rollbackDepth: 0 };
+    }
+
+    let firstChangedTick = -1;
+    for (let t = earliestSpeculativeCandidate; t <= this.predictedTick; t += 1) {
+      const prevCmds = this.getExecutedCommandsForTick(t);
+      const nextCmds = this.buildSpeculativeCommandsForTick(t);
+      if (!commandListsEqual(prevCmds, nextCmds, this.comparator)) {
+        firstChangedTick = t;
+        break;
+      }
+    }
+
+    if (firstChangedTick === -1) {
+      return { acceptedCount, didRollback: false, rollbackDepth: 0 };
+    }
+
+    const rollbackBaseTick = (firstChangedTick - 1) >>> 0;
+    const t0 = nowMs();
+    if (!this.ring.restoreIntoSim(rollbackBaseTick, sim)) {
+      return { acceptedCount, didRollback: false, rollbackDepth: 0 };
+    }
+
+    const targetPredictedTick = this.predictedTick;
+    this.ring.invalidateAfter(rollbackBaseTick);
+    this.clearExecutedAfter(rollbackBaseTick);
+
+    for (let t = firstChangedTick; t <= targetPredictedTick; t += 1) {
+      const specCmds = this.buildSpeculativeCommandsForTick(t);
+      this.storeExecutedCommands(t, specCmds);
+      sim.step(t, specCmds);
+      this.ring.saveFromSim(t, sim, sim.hash());
+    }
+
+    const elapsedMs = Math.max(0, nowMs() - t0);
+    const rollbackDepth = Math.max(1, targetPredictedTick - rollbackBaseTick);
+    this.rollbackCount = (this.rollbackCount + 1) >>> 0;
+    this.mispredictionCount = (this.mispredictionCount + 1) >>> 0;
+    this.totalResimulatedTicks = (this.totalResimulatedTicks + rollbackDepth) >>> 0;
+    this.lastRollbackDepth = rollbackDepth;
+    if (rollbackDepth > this.maxRollbackDepth) {
+      this.maxRollbackDepth = rollbackDepth;
+    }
+    this.lastRollbackMs = elapsedMs;
+
+    return { acceptedCount, didRollback: true, rollbackDepth };
   }
 
   /**
@@ -573,6 +715,7 @@ export class RollbackDriver<
       targetConfirmedTick,
       oldPredictedTick,
     );
+    this.prunePeerHintsThrough(targetConfirmedTick);
     if (
       firstMispredictedTick === -1 &&
       slidIntoSpeculative &&
@@ -798,8 +941,25 @@ export class RollbackDriver<
       assembled.push(cmd.tick === targetTick ? cmd : { ...cmd, tick: targetTick });
     }
 
-    // 2. Remote player predictions via pluggable InputPredictor
+    // 2. Remote player inputs: early P2P peer hints first, falling back to pluggable InputPredictor
     for (let slot = 1; slot < MAX_TRACKED_PLAYER_SLOTS; slot += 1) {
+      if (this.localPlayerSlot > 0 && slot === this.localPlayerSlot) continue;
+      const hinted = this.getPeerHintForTick(slot, targetTick);
+      if (hinted !== null) {
+        if (hinted.length > 0) {
+          if (assembled === null) assembled = [];
+          for (let j = 0; j < hinted.length; j += 1) {
+            const hCmd = hinted[j];
+            if (hCmd !== undefined) {
+              assembled.push(
+                hCmd.tick === targetTick ? hCmd : { ...hCmd, tick: targetTick },
+              );
+            }
+          }
+        }
+        continue;
+      }
+
       if (this.seenRemoteSlot[slot] === 0) continue;
       const lastCmds = this.lastConfirmedBySlot[slot] ?? EMPTY_COMMANDS;
       const lastTick = this.lastConfirmedTickBySlot[slot] ?? -1;
@@ -850,6 +1010,37 @@ export class RollbackDriver<
         this.executedCmds[i] = EMPTY_COMMANDS;
       }
     }
+  }
+
+  private storePeerHint(slot: number, tick: number, cmds: readonly TCmd[]): void {
+    const idx = slot * this.ringCapacity + ((tick >>> 0) % this.ringCapacity);
+    this.peerHintTicks[idx] = tick | 0;
+    this.peerHintCmds[idx] = cmds;
+  }
+
+  private getPeerHintForTick(slot: number, tick: number): readonly TCmd[] | null {
+    const idx = slot * this.ringCapacity + ((tick >>> 0) % this.ringCapacity);
+    if (this.peerHintTicks[idx] === (tick | 0)) {
+      return this.peerHintCmds[idx] ?? EMPTY_COMMANDS;
+    }
+    return null;
+  }
+
+  private prunePeerHintsThrough(tickInclusive: number): void {
+    const uLimit = tickInclusive >>> 0;
+    const total = this.peerHintTicks.length;
+    for (let i = 0; i < total; i += 1) {
+      const stored = this.peerHintTicks[i] ?? -1;
+      if (stored !== -1 && (stored >>> 0) <= uLimit) {
+        this.peerHintTicks[i] = -1;
+        this.peerHintCmds[i] = EMPTY_COMMANDS;
+      }
+    }
+  }
+
+  private clearAllPeerHints(): void {
+    this.peerHintTicks.fill(-1);
+    this.peerHintCmds.fill(EMPTY_COMMANDS);
   }
 
   private collectReproCommandsUpTo(

@@ -30,6 +30,7 @@ export type {
   LockstepClientState,
   LockstepLobbyState,
   LockstepOverlayClearScope,
+  LockstepP2pOptions,
   LockstepSimExportView,
   LockstepSimHost,
   LockstepSimTelemetryView,
@@ -50,6 +51,27 @@ export type {
   RollbackClockControllerOptions,
   RollbackClockSample,
 } from './rollbackClock.ts';
+
+export {
+  DEFAULT_RTC_CONNECT_TIMEOUT_MS,
+  DEFAULT_RTC_DATA_CHANNEL_LABEL,
+  DEFAULT_RTC_MAX_PLAYERS,
+  DEFAULT_RTC_PING_INTERVAL_MS,
+  DEFAULT_RTC_STUN_SERVERS,
+  RtcPeerMesh,
+  defaultCreateRtcPeerConnection,
+} from './rtcPeerMesh.ts';
+export type {
+  CreateRtcPeerConnectionFn,
+  RtcDataChannelInitLike,
+  RtcDataChannelLike,
+  RtcIceCandidateLike,
+  RtcIceServerConfig,
+  RtcPeerConnectionLike,
+  RtcPeerMeshOptions,
+  RtcPeerMetrics,
+  RtcSessionDescriptionLike,
+} from './rtcPeerMesh.ts';
 
 export {
   DEFAULT_TAB_MESSAGE_PREFIX,
