@@ -164,11 +164,18 @@ export async function readHud(cdp) {
       const themeBtn = document.querySelector('button.ns-btn-theme');
       const xpBar = document.getElementById('ns-xp-progress');
       const stageDialog = document.querySelector('dialog.ns-stage-picker-dialog');
+      const lobbyStrip = stageDialog?.querySelector('.ns-lobby-strip');
+      const lobbyCopyBtn = lobbyStrip?.querySelector('.ns-lobby-copy-btn');
+      const lobbyCopyStatus = lobbyStrip?.querySelector('.ns-lobby-copy-status');
+      const lobbyCountdown = lobbyStrip?.querySelector('.ns-lobby-countdown');
+      const lobbyReadyBtn = stageDialog?.querySelector('button.ns-lobby-ready-btn');
+      const lobbyLaunchBtn = stageDialog?.querySelector('button.ns-lobby-launch-btn');
       const pauseDialog = document.querySelector('dialog.ns-pause-dialog');
       const crateDialog = document.querySelector('dialog.ns-crate-dialog');
       const soloDialog = document.querySelector('dialog.ns-draft-dialog');
       const coopStrip = document.querySelector('.ns-draft-strip');
       const scorecard = document.querySelector('dialog.ns-scorecard-dialog');
+      const scorecardReturnLobbyBtn = scorecard?.querySelector('button.ns-scorecard-lobby-btn');
       const scorecardStats = {};
       if (scorecard) {
         for (const row of scorecard.querySelectorAll('.ns-scorecard-stat')) {
@@ -237,9 +244,32 @@ export async function readHud(cdp) {
         safeSpotVisible: safeSpotBtn instanceof HTMLElement ? !safeSpotBtn.hidden : false,
         safeSpotText: (safeSpotBtn?.textContent ?? '').trim(),
         stagePickerOpen: stageDialog instanceof HTMLDialogElement ? stageDialog.open : false,
+        stagePickerMode: stageDialog?.getAttribute('data-mode') ?? '',
+        stageSelectedId:
+          stageDialog
+            ?.querySelector('.ns-stage-card[role="radio"][aria-checked="true"]')
+            ?.getAttribute('data-stage-id') ?? '',
         stageOptionCount: stageDialog
           ? stageDialog.querySelectorAll('.ns-stage-card[role="radio"]').length
           : 0,
+        lobbyStripVisible: lobbyStrip instanceof HTMLElement ? !lobbyStrip.hidden : false,
+        lobbyRoomTag: lobbyStrip?.querySelector('.ns-lobby-room-tag')?.textContent?.trim() ?? '',
+        lobbyCopyLastUrl: lobbyCopyBtn?.getAttribute('data-last-copied-url') ?? '',
+        lobbyCopyStatus:
+          lobbyCopyStatus instanceof HTMLElement && !lobbyCopyStatus.hidden
+            ? (lobbyCopyStatus.textContent ?? '').trim()
+            : '',
+        lobbyCountdownText: lobbyCountdown?.textContent?.trim() ?? '',
+        lobbyCountdownActive: lobbyCountdown?.getAttribute('data-active') === 'true',
+        lobbyCountdownSec:
+          Number.parseInt(lobbyCountdown?.getAttribute('data-remaining-sec') ?? '0', 10) || 0,
+        lobbySeatCount: lobbyStrip ? lobbyStrip.querySelectorAll('.ns-lobby-seat').length : 0,
+        lobbyReadyCount: lobbyStrip
+          ? lobbyStrip.querySelectorAll('.ns-lobby-seat-status[data-state="ready"]').length
+          : 0,
+        lobbyReadyPressed: lobbyReadyBtn?.getAttribute('aria-pressed') === 'true',
+        lobbyLaunchVisible:
+          lobbyLaunchBtn instanceof HTMLElement ? !lobbyLaunchBtn.hidden : false,
         pauseMenuOpen: pauseDialog instanceof HTMLDialogElement ? pauseDialog.open : false,
         crateDialogExists: crateDialog instanceof HTMLDialogElement,
         crateDialogClosedBy: crateDialog?.getAttribute('closedby') ?? '',
@@ -247,6 +277,8 @@ export async function readHud(cdp) {
         soloDraftOpen: soloDialog instanceof HTMLDialogElement ? soloDialog.open : false,
         coopDraftVisible: coopStrip instanceof HTMLElement ? !coopStrip.hidden : false,
         scorecardOpen: scorecard instanceof HTMLDialogElement ? scorecard.open : false,
+        scorecardReturnLobbyVisible:
+          scorecardReturnLobbyBtn instanceof HTMLElement ? !scorecardReturnLobbyBtn.hidden : false,
         scorecardOutcome: scorecard?.getAttribute('data-outcome') ?? '',
         scorecardTitle: scorecard?.querySelector('.ns-scorecard-title')?.textContent?.trim() ?? '',
         scorecardStats,

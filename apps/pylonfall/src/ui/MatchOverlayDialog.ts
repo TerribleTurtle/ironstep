@@ -97,6 +97,7 @@ export interface MatchOverlayDialogCallbacks {
   readonly onNewSeedMatch: () => void;
   readonly onRewindRetry: (targetTick: number) => void;
   readonly onContinueSandbox?: () => void;
+  readonly onReturnToLobby?: () => void;
   readonly onBeforeShowModal: () => void;
   readonly getRewindContext: () => {
     readonly isRemote: boolean;
@@ -123,6 +124,7 @@ export class MatchOverlayDialog {
   private readonly retrySameSeedBtn: HTMLButtonElement;
   private readonly newSeedBtn: HTMLButtonElement;
   private readonly rewindRetryBtn: HTMLButtonElement;
+  private readonly returnToLobbyBtn: HTMLButtonElement;
   private readonly continueBtn: HTMLButtonElement;
   private dismissedOutcome: MatchStatus = MATCH_STATUS_ACTIVE;
   private lastSyncInput: MatchOverlaySyncInput | null = null;
@@ -225,6 +227,15 @@ export class MatchOverlayDialog {
     this.rewindRetryBtn.type = 'submit';
     this.rewindRetryBtn.value = 'rewind-retry';
 
+    this.returnToLobbyBtn = createEl(
+      'button',
+      'pf-btn pf-match-btn pf-match-lobby-btn',
+      'Return to Lobby',
+    );
+    this.returnToLobbyBtn.type = 'submit';
+    this.returnToLobbyBtn.value = 'return-to-lobby';
+    this.returnToLobbyBtn.hidden = true;
+
     this.continueBtn = createEl('button', 'pf-btn pf-match-btn', 'Continue Sandbox');
     this.continueBtn.type = 'submit';
     this.continueBtn.value = 'continue';
@@ -233,6 +244,7 @@ export class MatchOverlayDialog {
       this.retrySameSeedBtn,
       this.newSeedBtn,
       this.rewindRetryBtn,
+      this.returnToLobbyBtn,
       this.continueBtn,
     );
     this.root.append(
@@ -255,12 +267,19 @@ export class MatchOverlayDialog {
           : MATCH_STATUS_DEFEAT;
       const ctx = this.callbacks.getRewindContext();
 
-      if (action === 'retry-seed' || action === 'new-seed' || action === 'rewind-retry') {
+      if (
+        action === 'retry-seed' ||
+        action === 'new-seed' ||
+        action === 'rewind-retry' ||
+        action === 'return-to-lobby'
+      ) {
         this.dismissedOutcome = ctx.isRemote ? currentOutcome : MATCH_STATUS_ACTIVE;
         if (action === 'retry-seed') {
           this.callbacks.onRestartMatch();
         } else if (action === 'new-seed') {
           this.callbacks.onNewSeedMatch();
+        } else if (action === 'return-to-lobby') {
+          this.callbacks.onReturnToLobby?.();
         } else {
           const minFloor = ctx.isRemote ? 0 : ctx.lastKnownMinTick;
           const targetTick = Math.max(
@@ -328,13 +347,16 @@ export class MatchOverlayDialog {
 
     const coop = input.coopState;
     const isCoopConnected = coop?.phase === 'connected';
-    const isCoopNonHost = isCoopConnected && coop?.role !== 'host';
+    const isCoopHost = isCoopConnected && coop?.role === 'host';
+    const isCoopNonHost = isCoopConnected && !isCoopHost;
     const isSpectator = isCoopConnected && coop?.role === 'spectator';
     const canRemoteRewind = isCoopConnected && !isSpectator;
 
     this.rewindRetryBtn.hidden =
       (input.isRemote ? input.displayTick <= 0 : input.displayTick <= input.lastKnownMinTick) ||
       (input.isRemote && !canRemoteRewind);
+    this.returnToLobbyBtn.hidden = !isCoopHost;
+    this.returnToLobbyBtn.title = 'Return squad to the pre-match Waiting Room (Host)';
 
     setDisabledIfChanged(this.retrySameSeedBtn, isCoopNonHost);
     setDisabledIfChanged(this.newSeedBtn, isCoopNonHost);

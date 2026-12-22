@@ -5,6 +5,7 @@ import type {
   ExportedLockstepReplay,
   LockstepClientAdapter,
   LockstepClientState,
+  LockstepLobbyState,
   LockstepSimExportView,
   LockstepSimHost,
   LockstepSimTelemetryView,
@@ -29,6 +30,7 @@ import type {
   NullSwarmCommand,
   NullSwarmConfig,
   NullSwarmDigestSlotLabel,
+  StageLayoutId,
 } from '../sim/config.ts';
 import { exportNswmReplayFromState } from '../sim/replay.ts';
 import { NULLSWARM_PROTOCOL_CODEC } from './protocol.ts';
@@ -39,6 +41,7 @@ export const TAB_SESSION_MESSAGE_PREFIX = 'ns_tab_' as const;
 
 export type {
   CreateTabChannelFn,
+  LockstepLobbyState,
   OpenRoomSocketFn,
   RoomConnectionPhase,
   RoomFetchFn,
@@ -202,6 +205,33 @@ export class NullSwarmRoomClient {
 
   public sendPause(paused: boolean): boolean {
     return this.client.sendPause(paused);
+  }
+
+  public sendLobbyReady(ready: boolean): boolean {
+    return this.client.sendLobbyReady(ready);
+  }
+
+  public sendLobbyConfig(input: {
+    readonly stageLayout: StageLayoutId;
+    readonly playerCount: number;
+    readonly seed: number;
+  }): boolean {
+    const config = createDefaultNullSwarmConfig({
+      playerCount: input.playerCount,
+      stageLayout: input.stageLayout,
+    });
+    return this.client.sendLobbyConfig({
+      seed: input.seed >>> 0,
+      config,
+    });
+  }
+
+  public sendLobbyStart(): boolean {
+    return this.client.sendLobbyStart();
+  }
+
+  public sendReturnToLobby(): boolean {
+    return this.client.sendReturnToLobby();
   }
 
   public requestRewind(

@@ -400,6 +400,7 @@ export async function readCoopHud(cdp) {
         const txt = (b.textContent ?? '').trim();
         return (
           txt === 'Spectating' ||
+          txt === 'Lobby' ||
           txt.startsWith('Pause') ||
           txt.startsWith('Play (') ||
           txt.startsWith('Start (')
@@ -472,6 +473,45 @@ export async function readCoopHud(cdp) {
         document.querySelector('.pf-inspector-status')?.textContent?.trim() ?? '';
       const inspectorText = inspectorVisible ? (inspectorEl?.textContent?.trim() ?? '') : '';
 
+      const readyCardEl = document.querySelector('.pf-ready-card');
+      const readyCardVisible = readyCardEl?.getAttribute('data-visible') === 'true';
+      const readyCardMode = readyCardEl?.getAttribute('data-mode') ?? '';
+      const readyCardTitle =
+        readyCardEl?.querySelector('.pf-ready-title')?.textContent?.trim() ?? '';
+      const readySquadSizeEl = document.getElementById('pf-ready-squad-size');
+      const readySquadSize =
+        readySquadSizeEl instanceof HTMLSelectElement ? readySquadSizeEl.value : '';
+      const readySquadSizeDisabled =
+        readySquadSizeEl instanceof HTMLSelectElement ? readySquadSizeEl.disabled : false;
+      const readyCountdownEl = readyCardEl?.querySelector('.pf-ready-countdown');
+      const readyCountdownText =
+        readyCountdownEl instanceof HTMLElement && !readyCountdownEl.hidden
+          ? (readyCountdownEl.textContent ?? '').trim()
+          : '';
+      const readyCountdownState = readyCountdownEl?.getAttribute('data-state') ?? '';
+      const readyRosterEl = readyCardEl?.querySelector('.pf-ready-roster');
+      const readyRosterText =
+        readyRosterEl instanceof HTMLElement && !readyRosterEl.hidden
+          ? (readyRosterEl.textContent ?? '').trim()
+          : '';
+      const readySeatCount = readyRosterEl
+        ? readyRosterEl.querySelectorAll('.pf-ready-seat').length
+        : 0;
+      const readyToggleBtn = readyCardEl?.querySelector('.pf-ready-toggle-btn');
+      const readyToggleVisible =
+        readyToggleBtn instanceof HTMLButtonElement ? !readyToggleBtn.hidden : false;
+      const readyToggleText = readyToggleVisible
+        ? (readyToggleBtn.textContent ?? '').trim()
+        : '';
+      const readyTogglePressed = readyToggleBtn?.getAttribute('aria-pressed') ?? '';
+      const readyLaunchBtn = readyCardEl?.querySelector('.pf-ready-launch-btn');
+      const readyLaunchVisible =
+        readyLaunchBtn instanceof HTMLButtonElement ? !readyLaunchBtn.hidden : false;
+      const readyOpenBtn = readyCardEl?.querySelector('button[data-layout-id="1"]');
+      const readyOpenLayoutPressed = readyOpenBtn?.getAttribute('aria-pressed') === 'true';
+      const readyLayoutDisabled =
+        readyOpenBtn instanceof HTMLButtonElement ? readyOpenBtn.disabled : false;
+
       return {
         stateText,
         stateVisible,
@@ -503,6 +543,21 @@ export async function readCoopHud(cdp) {
         inspectorText,
         timelinePillText,
         errText: errorBanner,
+        readyCardVisible,
+        readyCardMode,
+        readyCardTitle,
+        readySquadSize,
+        readySquadSizeDisabled,
+        readyCountdownText,
+        readyCountdownState,
+        readyRosterText,
+        readySeatCount,
+        readyToggleVisible,
+        readyToggleText,
+        readyTogglePressed,
+        readyLaunchVisible,
+        readyOpenLayoutPressed,
+        readyLayoutDisabled,
       };
     })()`,
   );

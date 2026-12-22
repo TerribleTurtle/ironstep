@@ -222,6 +222,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
   let paused = false;
   let lastSeenCrateTick = -1;
+  let wasInLobby = false;
+  let lastRoomPhase: NullSwarmRoomState['phase'] = 'disconnected';
 
   let keyMoveMask = 0;
   let touchMoveMask = 0;
@@ -254,6 +256,61 @@ export function mountApp(mountEl: HTMLElement): () => void {
     return latestRoomState !== null && latestRoomState.phase === 'connected'
       ? latestRoomState.slot
       : 1;
+  }
+
+  function isInCoopLobby(): boolean {
+    return (
+      latestRoomState !== null &&
+      latestRoomState.phase === 'connected' &&
+      latestRoomState.lobby.inLobby
+    );
+  }
+
+  function connectToRoom(
+    roomId: string,
+    playerCount: number,
+    stageLayout: StageLayoutId,
+    seed?: number,
+  ): void {
+    sound.unlock();
+    if (!isValidRoomId(roomId)) {
+      hud.setStatusMessage('Invalid room ID (use 3-32 letters, numbers, - or _)');
+      syncSoloPauseState();
+      return;
+    }
+    if (roomClient === null) return;
+    lastSeenCrateTick = -1;
+    clearAllMoveInputs();
+    inputTracker.reset(0);
+    hud.scorecardDialog.reset();
+    hud.resetCrateBanner();
+    hud.resetDraftSuppression();
+    renderer.resetVisualEffects();
+    sound.resetSession();
+    hud.setDefaultRoomId(roomId);
+    hud.setStatusMessage(`Joining room ${roomId}...`);
+    void roomClient
+      .connect(roomId, {
+        waitingRoom: true,
+        playerCount,
+        stageLayout,
+        ...(seed !== undefined ? { seed: seed >>> 0 } : {}),
+      })
+      .then((state) => {
+        if (state.phase !== 'connected') {
+          return;
+        }
+        renderer.setFocusSlot(state.slot);
+        hud.setStatusMessage(
+          `Connected to ${roomId} as P${state.slot} (${STAGE_LAYOUT_LABELS[state.config.stageLayout]})`,
+        );
+      })
+      .catch((err: unknown) => {
+        hud.setStatusMessage(
+          `Room error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        syncSoloPauseState();
+      });
   }
 
   function syncHeldMoveMask(): void {
@@ -374,6 +431,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
+      wasInLobby = false;
+      lastRoomPhase = 'disconnected';
       currentStageLayout = stageLayout;
       startSoloSession(seed, stageLayout, false);
     },
@@ -406,6 +465,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
     },
     onTogglePause: () => {
       sound.unlock();
+      if (isInCoopLobby()) {
+        return;
+      }
       if (isCoopActive()) {
         if (roomClient !== null && roomClient.isConnected()) {
           roomClient.sendPause(!paused);
@@ -449,12 +511,17 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       if (latestHud === undefined) return;
       const coop = isCoopActive();
+      const isHost =
+        latestRoomState !== null &&
+        latestRoomState.phase === 'connected' &&
+        latestRoomState.role === 'host';
       clearAllMoveInputs();
       hud.scorecardDialog.openManual({
         hud: latestHud,
         localSlot: getLocalSlot(),
         seed: currentSeed,
         isCoop: coop,
+        isHost,
       });
       syncSoloPauseState();
     },
@@ -465,12 +532,16 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
+      wasInLobby = false;
+      lastRoomPhase = 'disconnected';
       startSoloSession(currentSeed, currentStageLayout, false);
     },
     onRestartSolo: () => {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
+      wasInLobby = false;
+      lastRoomPhase = 'disconnected';
       startSoloSession(generateSeed(), currentStageLayout, false);
     },
     onExportReplay: () => {
@@ -479,43 +550,50 @@ export function mountApp(mountEl: HTMLElement): () => void {
     },
     onVerifyReplayBytes: handleVerifyReplayBytes,
     onJoinRoom: (roomId, playerCount, stageLayout) => {
+      connectToRoom(roomId, playerCount, stageLayout, currentSeed);
+    },
+    onInviteFriends: (roomId, playerCount, stageLayout, seed) => {
+      connectToRoom(roomId, playerCount, stageLayout, seed);
+    },
+    onLobbyConfigChange: (input) => {
       sound.unlock();
-      if (!isValidRoomId(roomId)) {
-        hud.setStatusMessage('Invalid room ID (use 3-32 letters, numbers, - or _)');
-        syncSoloPauseState();
-        return;
+      if (roomClient !== null && roomClient.isConnected()) {
+        roomClient.sendLobbyConfig(input);
       }
-      if (roomClient === null) return;
-      lastSeenCrateTick = -1;
-      clearAllMoveInputs();
-      inputTracker.reset(0);
-      hud.scorecardDialog.reset();
-      hud.resetCrateBanner();
-      hud.resetDraftSuppression();
-      renderer.resetVisualEffects();
-      sound.resetSession();
-      hud.setStatusMessage(`Joining room ${roomId}...`);
-      void roomClient
-        .connect(roomId, { playerCount, stageLayout })
-        .then((state) => {
-          if (state.phase !== 'connected') {
-            return;
-          }
-          renderer.setFocusSlot(state.slot);
-          hud.setStatusMessage(
-            `Connected to ${roomId} as P${state.slot} (${STAGE_LAYOUT_LABELS[state.config.stageLayout]})`,
-          );
-        })
-        .catch((err: unknown) => {
-          hud.setStatusMessage(
-            `Room error: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          syncSoloPauseState();
-        });
+    },
+    onLobbyReadyToggle: (ready) => {
+      sound.unlock();
+      if (roomClient !== null && roomClient.isConnected()) {
+        roomClient.sendLobbyReady(ready);
+      }
+    },
+    onLobbyStart: () => {
+      sound.unlock();
+      if (roomClient !== null && roomClient.isConnected()) {
+        roomClient.sendLobbyStart();
+      }
+    },
+    onLeaveLobby: () => {
+      sound.unlock();
+      roomClient?.disconnect();
+      latestRoomState = null;
+      wasInLobby = false;
+      lastRoomPhase = 'disconnected';
+      startSoloSession(currentSeed, currentStageLayout, true);
+      hud.openStagePicker(currentStageLayout, currentSeed, true);
+      hud.setStatusMessage('Returned to Solo staging');
+    },
+    onReturnToLobby: () => {
+      sound.unlock();
+      if (roomClient !== null && roomClient.isConnected()) {
+        roomClient.sendReturnToLobby();
+      }
     },
     onLeaveRoom: () => {
       roomClient?.disconnect();
       latestRoomState = null;
+      wasInLobby = false;
+      lastRoomPhase = 'disconnected';
       startSoloSession(generateSeed(), currentStageLayout, false);
       hud.setStatusMessage('Returned to 1P solo');
     },
@@ -680,9 +758,42 @@ export function mountApp(mountEl: HTMLElement): () => void {
       hud.setSelectedStageLayout(config.stageLayout);
     },
     onStateChange: (state) => {
+      const prevInLobby = wasInLobby;
+      const prevPhase = lastRoomPhase;
+      const nextInLobby = state.phase === 'connected' && state.lobby.inLobby;
+      wasInLobby = nextInLobby;
+      lastRoomPhase = state.phase;
       latestRoomState = state;
       if (state.phase === 'connected') {
         renderer.setFocusSlot(state.slot);
+        currentSeed = state.seed >>> 0;
+        currentStageLayout = state.config.stageLayout;
+        hud.setSelectedStageLayout(state.config.stageLayout);
+      }
+      if (
+        state.phase === 'connected' &&
+        !nextInLobby &&
+        (prevInLobby || prevPhase !== 'connected')
+      ) {
+        hud.closeStagePickerForLaunch();
+        const canvas = hud.stageEl.querySelector('canvas');
+        if (canvas instanceof HTMLCanvasElement) {
+          canvas.focus({ preventScroll: true });
+        }
+        if (prevInLobby) {
+          hud.setStatusMessage(
+            `Squad deployed on ${STAGE_LAYOUT_LABELS[state.config.stageLayout]} (30 Hz)`,
+          );
+        }
+      } else if (!prevInLobby && nextInLobby) {
+        clearAllMoveInputs();
+        lastSeenCrateTick = -1;
+        hud.scorecardDialog.reset();
+        hud.resetCrateBanner();
+        hud.resetDraftSuppression();
+        renderer.resetVisualEffects();
+        sound.resetSession();
+        hud.closePauseMenuForHandoff();
       }
       hud.update(
         latestHud,
@@ -701,6 +812,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
     const byte = inputTracker.flush();
     if (byte === null) return;
     if (isCoopActive()) {
+      if (isInCoopLobby()) {
+        return;
+      }
       if (roomClient !== null && roomClient.isConnected()) {
         roomClient.sendInputByte(byte);
       }
@@ -880,6 +994,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
     if (evt.code === 'Space') {
       evt.preventDefault();
+      if (isInCoopLobby()) {
+        return;
+      }
       if (isCoopActive()) {
         if (roomClient !== null && roomClient.isConnected()) {
           roomClient.sendPause(!paused);
@@ -913,11 +1030,14 @@ export function mountApp(mountEl: HTMLElement): () => void {
   window.addEventListener('blur', onWindowBlur);
   document.addEventListener('visibilitychange', onVisibilityChange);
 
-  // Boot into paused Stage Picker preview unless `?autostart=1`
+  // Boot into paused Stage Picker preview unless `?autostart=1`; auto-join `?room=<id>` into unified Waiting Room
   const autostart = parseQueryAutostart();
   startSoloSession(currentSeed, currentStageLayout, !autostart);
   if (!autostart) {
     hud.openStagePicker(currentStageLayout, currentSeed, true);
+    if (queryRoom !== null) {
+      connectToRoom(queryRoom, 2, currentStageLayout, currentSeed);
+    }
   }
 
   const presentationDriver = new PresentationDriver({

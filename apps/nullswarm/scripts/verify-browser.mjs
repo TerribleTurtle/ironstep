@@ -729,7 +729,7 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     await hostCdp.send('Page.navigate', { url });
     await waitForReady(hostCdp);
 
-    // Host selects Vertical Shaft on Stage Picker -> Co-op Relay -> verify #ns-coop-stage synced, then pick Open Field (3)
+    // Host selects Vertical Shaft (2) on Stage Picker -> Co-op Relay -> verify #ns-coop-stage synced -> Join / Create (Waiting Room)
     await waitForOverlaySettled(hostCdp, 'dialog.ns-stage-picker-dialog', true);
     await clickSelectorTrusted(
       hostCdp,
@@ -753,10 +753,6 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
           : [];
         if (inp instanceof HTMLInputElement) inp.value = ${JSON.stringify(roomId)};
         if (sel instanceof HTMLSelectElement) sel.value = '2';
-        if (stageSel instanceof HTMLSelectElement) {
-          stageSel.value = '3';
-          stageSel.dispatchEvent(new Event('change', { bubbles: true }));
-        }
         return { initValue, options };
       })()`,
     );
@@ -767,23 +763,34 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     await clickButtonByPrefix(hostCdp, 'Join / Create', '.ns-coop-form');
     await waitForOverlaySettled(hostCdp, 'dialog.ns-pause-dialog', false);
 
-    await pollUntil(
+    const hostLobbyReady = await pollUntil(
       async () => {
         const h = await readHud(hostCdp);
-        return h.roomInfo.includes(`Room ${roomId}`) && h.roomInfo.includes('P1') ? h : null;
+        return h.roomInfo.includes(`Room ${roomId}`) &&
+          h.roomInfo.includes('P1') &&
+          h.stagePickerOpen &&
+          h.stagePickerMode === 'coop-lobby' &&
+          h.lobbyStripVisible
+          ? h
+          : null;
       },
       {
         timeoutMs: 12000,
         intervalMs: 80,
-        description: 'Host P1 room join',
+        description: 'Host P1 unified Waiting Room join',
         describeFailure: async () => {
           const h = await readHud(hostCdp);
-          return `roomInfo="${h.roomInfo}" statusLive="${h.statusLive}"`;
+          return `roomInfo="${h.roomInfo}" open=${h.stagePickerOpen} mode="${h.stagePickerMode}" strip=${h.lobbyStripVisible} statusLive="${h.statusLive}"`;
         },
       },
     );
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-stage-picker-dialog', true);
+    check(
+      hostLobbyReady.lobbyLaunchVisible && hostLobbyReady.stageSelectedId === '2',
+      `Expected Host Waiting Room with Deploy Now visible & Vertical Shaft ("2") selected, got launch=${hostLobbyReady.lobbyLaunchVisible} stage=${hostLobbyReady.stageSelectedId}`,
+    );
 
-    // Guest joins in a second tab via Stage Picker -> Co-op Relay
+    // Guest joins in a second tab via Stage Picker -> Co-op Relay -> enters unified Waiting Room
     guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors, { width, height });
     await installWebSocketJitterHook(guestTab.cdp);
     await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -814,34 +821,138 @@ async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMonitors) 
     const synced = await pollUntil(
       async () => {
         const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
-        return h.roomInfo.includes('(2/2)') && g.roomInfo.includes('(2/2)') ? { h, g } : null;
+        return h.roomInfo.includes('(2/2)') &&
+          g.roomInfo.includes('(2/2)') &&
+          g.stagePickerOpen &&
+          g.stagePickerMode === 'coop-lobby' &&
+          g.lobbyStripVisible &&
+          h.lobbySeatCount === 2 &&
+          g.lobbySeatCount === 2
+          ? { h, g }
+          : null;
       },
-      { timeoutMs: 12000, intervalMs: 80, description: '2P Host + Guest RoomDO sync' },
+      { timeoutMs: 12000, intervalMs: 80, description: '2P Host + Guest Waiting Room sync' },
     );
+    await waitForOverlaySettled(guestTab.cdp, 'dialog.ns-stage-picker-dialog', true);
     check(
-      synced.h.roomInfo.includes('P1 (2/2)') && synced.g.roomInfo.includes('P2 (2/2)'),
-      `Expected P1 (2/2) & P2 (2/2), got host="${synced.h.roomInfo}" guest="${synced.g.roomInfo}"`,
+      synced.h.roomInfo.includes('P1 (2/2)') &&
+        synced.g.roomInfo.includes('P2 (2/2)') &&
+        !synced.g.lobbyLaunchVisible,
+      `Expected P1 (2/2) & P2 (2/2) in Waiting Room with Deploy Now hidden for Guest, got host="${synced.h.roomInfo}" guest="${synced.g.roomInfo}" guestLaunch=${synced.g.lobbyLaunchVisible}`,
     );
-    const guestSyncedStageVal = await evalJs(
+
+    // Host switches stage card live to Open Field (3) -> Guest stage card & #ns-coop-stage update live
+    await clickSelectorTrusted(
+      hostCdp,
+      'dialog.ns-stage-picker-dialog button[data-stage-id="3"]',
+    );
+    const afterLiveStageSwap = await pollUntil(
+      async () => {
+        const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
+        return h.stageSelectedId === '3' &&
+          g.stageSelectedId === '3' &&
+          g.roomInfo.includes('Open Field')
+          ? { h, g }
+          : null;
+      },
+      { timeoutMs: 6000, intervalMs: 60, description: 'Live Waiting Room stage swap to Open Field' },
+    );
+    const guestSyncedStageState = await evalJs(
       guestTab.cdp,
       `(() => {
         const stageSel = document.getElementById('ns-coop-stage');
-        return stageSel instanceof HTMLSelectElement ? stageSel.value : '';
+        const card = document.querySelector('dialog.ns-stage-picker-dialog button[data-stage-id="3"]');
+        return {
+          selectValue: stageSel instanceof HTMLSelectElement ? stageSel.value : '',
+          guestCardDisabled: card instanceof HTMLButtonElement ? card.disabled : false,
+        };
       })()`,
     );
     check(
-      synced.h.subMeta.includes('OPEN FIELD') &&
-        synced.g.subMeta.includes('OPEN FIELD') &&
-        synced.h.roomInfo.includes('Open Field') &&
-        synced.g.roomInfo.includes('Open Field') &&
-        guestSyncedStageVal === '3',
-      `Expected Host & Guest synced to Open Field (3), got hostSub="${synced.h.subMeta}" guestSub="${synced.g.subMeta}" hostRoom="${synced.h.roomInfo}" guestRoom="${synced.g.roomInfo}" guestSelect="${guestSyncedStageVal}"`,
+      afterLiveStageSwap.h.roomInfo.includes('Open Field') &&
+        afterLiveStageSwap.g.roomInfo.includes('Open Field') &&
+        guestSyncedStageState.selectValue === '3' &&
+        guestSyncedStageState.guestCardDisabled,
+      `Expected live Waiting Room swap to Open Field (3) with Guest cards disabled, got hostRoom="${afterLiveStageSwap.h.roomInfo}" guestRoom="${afterLiveStageSwap.g.roomInfo}" guestState=${JSON.stringify(guestSyncedStageState)}`,
     );
 
-    // Ensure unpaused so 30 Hz co-op ticks stream across both tabs
-    if (synced.h.matchState === 'paused') {
-      await pressKey(hostCdp, ' ', 'Space', 32);
-    }
+    // Guest clicks Ready -> 60s countdown appears; Host clicks Ready -> countdown snaps to <=5s
+    await clickSelectorTrusted(
+      guestTab.cdp,
+      'dialog.ns-stage-picker-dialog button.ns-lobby-ready-btn',
+    );
+    const afterGuestReady = await pollUntil(
+      async () => {
+        const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
+        return h.lobbyReadyCount === 1 &&
+          g.lobbyReadyCount === 1 &&
+          h.lobbyCountdownActive &&
+          g.lobbyCountdownActive
+          ? { h, g }
+          : null;
+      },
+      { timeoutMs: 6000, intervalMs: 60, description: 'Guest Ready triggers 60s countdown' },
+    );
+    check(
+      afterGuestReady.h.lobbyCountdownSec > 5 &&
+        afterGuestReady.h.lobbyCountdownSec <= 60 &&
+        afterGuestReady.g.lobbyReadyPressed,
+      `Expected Guest Ready to trigger ~60s countdown, got hostSec=${afterGuestReady.h.lobbyCountdownSec} guestPressed=${afterGuestReady.g.lobbyReadyPressed}`,
+    );
+
+    await clickSelectorTrusted(
+      hostCdp,
+      'dialog.ns-stage-picker-dialog button.ns-lobby-ready-btn',
+    );
+    const afterHostReady = await pollUntil(
+      async () => {
+        const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
+        return h.lobbyReadyCount === 2 &&
+          g.lobbyReadyCount === 2 &&
+          h.lobbyCountdownActive &&
+          h.lobbyCountdownSec >= 1 &&
+          h.lobbyCountdownSec <= 5
+          ? { h, g }
+          : null;
+      },
+      { timeoutMs: 6000, intervalMs: 60, description: 'Host Ready snaps countdown to <=5s' },
+    );
+    check(
+      afterHostReady.h.lobbyCountdownSec >= 1 &&
+        afterHostReady.h.lobbyCountdownSec <= 5 &&
+        afterHostReady.g.lobbyCountdownSec >= 1 &&
+        afterHostReady.g.lobbyCountdownSec <= 5,
+      `Expected both Ready to snap countdown to <=5s, got hostSec=${afterHostReady.h.lobbyCountdownSec} guestSec=${afterHostReady.g.lobbyCountdownSec}`,
+    );
+
+    // Host clicks Deploy Now -> Waiting Room dialog closes on BOTH tabs and 30 Hz combat begins live
+    await clickSelectorTrusted(
+      hostCdp,
+      'dialog.ns-stage-picker-dialog button.ns-lobby-launch-btn',
+    );
+    await Promise.all([
+      waitForOverlaySettled(hostCdp, 'dialog.ns-stage-picker-dialog', false),
+      waitForOverlaySettled(guestTab.cdp, 'dialog.ns-stage-picker-dialog', false),
+    ]);
+    const launched = await pollUntil(
+      async () => {
+        const [h, g] = await Promise.all([readHud(hostCdp), readHud(guestTab.cdp)]);
+        return h.matchState === 'live' &&
+          g.matchState === 'live' &&
+          h.subMeta.includes('OPEN FIELD') &&
+          g.subMeta.includes('OPEN FIELD')
+          ? { h, g }
+          : null;
+      },
+      { timeoutMs: 6000, intervalMs: 60, description: '2P live combat launch on Open Field' },
+    );
+    check(
+      !launched.h.stagePickerOpen &&
+        !launched.g.stagePickerOpen &&
+        launched.h.matchState === 'live' &&
+        launched.g.matchState === 'live',
+      `Expected Deploy Now to close Waiting Room and launch live on both tabs, got host=${launched.h.matchState} guest=${launched.g.matchState}`,
+    );
 
     // Sweep steadily outward along the corridor into killed enemies to vacuum >= 67 XP -> Lvl 2 Co-op Draft
     await sleep(1600);

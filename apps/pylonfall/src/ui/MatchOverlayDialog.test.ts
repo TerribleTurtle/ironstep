@@ -67,6 +67,12 @@ describe('MatchOverlayDialog formatPylonFallRunSummary', () => {
       latestSafeSpots: [],
       rewindProposal: null,
       desyncAlert: null,
+      lobby: {
+        inLobby: false,
+        readyMask: 0,
+        countdownMs: 0,
+        countdownSyncedAtMs: 0,
+      },
       lastError: null,
     };
 

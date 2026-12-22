@@ -14,6 +14,18 @@ export type {
 } from './lockstepRoomDO.ts';
 
 export {
+  DEFAULT_LOBBY_POLICY,
+  evaluateLobbyLaunchPolicy,
+} from './lobbyPolicy.ts';
+export type {
+  LobbyConfigValidationContext,
+  LobbyLaunchPolicy,
+  LobbyPolicyContext,
+  LobbyPolicyDecision,
+  LobbyPolicyEvent,
+} from './lobbyPolicy.ts';
+
+export {
   DEFAULT_DAILY_BILLED_REQUEST_CAP,
   DEFAULT_DAILY_ROOMS_PER_IP_CAP,
   QuotaDO,
@@ -93,6 +105,7 @@ export {
   clearAllSnapshotsSync,
   clearRoomDesyncSync,
   deleteSnapshotAtTickSync,
+  ensureRoomMetaLobbyColumnsSync,
   ensureRoomSchema,
   hasRoomMetaTable,
   promoteSoleSurvivorSnapshotsSync,

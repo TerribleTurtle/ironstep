@@ -38,6 +38,8 @@ export function parseBaseJoinRoomRequest(raw: unknown): BaseJoinRoomRequest {
     typeof raw['displayName'] === 'string'
       ? (sanitizeDisplayName(raw['displayName']) ?? undefined)
       : undefined;
+  const waitingRoom =
+    typeof raw['waitingRoom'] === 'boolean' ? raw['waitingRoom'] : undefined;
 
   return {
     ...(sessionToken !== undefined ? { sessionToken } : {}),
@@ -45,6 +47,7 @@ export function parseBaseJoinRoomRequest(raw: unknown): BaseJoinRoomRequest {
     ...(playerCount !== undefined ? { playerCount } : {}),
     ...(spectator !== undefined ? { spectator } : {}),
     ...(displayName !== undefined ? { displayName } : {}),
+    ...(waitingRoom !== undefined ? { waitingRoom } : {}),
   };
 }
 
@@ -72,6 +75,7 @@ export function parseJoinRoomResponse(
   const currentTick = raw['currentTick'];
   const paused = raw['paused'];
   const matchStatus = raw['matchStatus'];
+  const inLobby = raw['inLobby'];
 
   if (
     typeof roomId !== 'string' ||
@@ -85,7 +89,8 @@ export function parseJoinRoomResponse(
     typeof branchId !== 'number' ||
     typeof currentTick !== 'number' ||
     typeof paused !== 'boolean' ||
-    typeof matchStatus !== 'number'
+    typeof matchStatus !== 'number' ||
+    (inLobby !== undefined && typeof inLobby !== 'boolean')
   ) {
     throw new TypeError('Invalid JoinRoomResponse field types');
   }
@@ -107,6 +112,7 @@ export function parseJoinRoomResponse(
     currentTick: currentTick >>> 0,
     paused,
     matchStatus,
+    ...(inLobby !== undefined ? { inLobby } : {}),
   };
 }
 

@@ -1913,6 +1913,7 @@ export class PixiSwarmRenderer
     const wasKeyboard = this.keyboardReticleActive;
     this.keyboardReticleActive = false;
     this.suppressPointerHover = false;
+    this.lastPointerDownMs = -1000;
     if (wasKeyboard && !this.hasPointerInCanvas && this.dragMode === 'none') {
       this.updateHoverTile(-1, -1);
     } else if (wasKeyboard) {
@@ -2328,6 +2329,7 @@ export class PixiSwarmRenderer
 
   private readonly onPointerLeave = (event: PointerEvent): void => {
     this.hasPointerInCanvas = false;
+    this.lastPointerDownMs = -1000;
     if (
       shouldClearHoverOnPointerLeave(
         event.pointerType,

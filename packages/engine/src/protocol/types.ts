@@ -75,6 +75,10 @@ export const WS_C2S_PAUSE = 0x04 as const;
 export const WS_C2S_REWIND_VOTE = 0x05 as const;
 export const WS_C2S_REWIND_CANCEL = 0x07 as const;
 export const WS_C2S_DISMISS_SAFE_SPOT = 0x08 as const;
+export const WS_C2S_LOBBY_READY = 0x0b as const;
+export const WS_C2S_LOBBY_CONFIG = 0x0c as const;
+export const WS_C2S_LOBBY_START = 0x0d as const;
+export const WS_C2S_RETURN_TO_LOBBY = 0x0e as const;
 
 export const WS_S2C_TICK = 0x11 as const;
 export const WS_S2C_WELCOME = 0x12 as const;
@@ -90,12 +94,15 @@ export const WS_S2C_PLAYER_DIRECTORY = 0x1b as const;
 export const WS_S2C_PENDING_COMMANDS = 0x1c as const;
 export const WS_S2C_SAFE_SPOT_DISMISSED = 0x1e as const;
 export const WS_S2C_ROOM_RESET = 0x1f as const;
+export const WS_S2C_LOBBY_STATE = 0x20 as const;
+export const WS_S2C_LOBBY_CONFIG = 0x21 as const;
 
 export const WS_ERR_BAD_FRAME = 1 as const;
 export const WS_ERR_UNAUTHORIZED = 2 as const;
 export const WS_ERR_DISALLOWED_CMD = 3 as const;
 export const WS_ERR_INVALID_SNAPSHOT = 4 as const;
 export const WS_ERR_INVALID_REWIND = 5 as const;
+export const WS_ERR_INVALID_LOBBY = 6 as const;
 
 export type RoomRole = 'host' | 'guest' | 'spectator';
 export type RewindProposalReason = 'manual' | 'safe_spot' | 'desync';
@@ -131,9 +138,16 @@ export interface ClientSnapshotUploadPayload {
   readonly stateBlob: Uint8Array;
 }
 
+export interface ClientLobbyConfigPayload<TConfig> {
+  readonly branchId: number;
+  readonly seed: number;
+  readonly config: TConfig;
+}
+
 export type CoreClientWsFrame<
   TCmd extends BaseSimCommand,
   TMatchStatus extends number = number,
+  TConfig = unknown,
 > =
   | {
       readonly type: 'commands';
@@ -165,16 +179,33 @@ export type CoreClientWsFrame<
       readonly type: 'dismissSafeSpot';
       readonly branchId: number;
       readonly safeSpotId: number;
+    }
+  | {
+      readonly type: 'lobbyReady';
+      readonly branchId: number;
+      readonly ready: boolean;
+    }
+  | ({
+      readonly type: 'lobbyConfig';
+    } & ClientLobbyConfigPayload<TConfig>)
+  | {
+      readonly type: 'lobbyStart';
+      readonly branchId: number;
+    }
+  | {
+      readonly type: 'returnToLobby';
+      readonly branchId: number;
     };
 
 export type TaggedClientWsFrame<
   TCmd extends BaseSimCommand,
   TMatchStatus extends number = number,
   TCustomC2S = never,
+  TConfig = unknown,
 > =
   | {
       readonly kind: 'core';
-      readonly frame: CoreClientWsFrame<TCmd, TMatchStatus>;
+      readonly frame: CoreClientWsFrame<TCmd, TMatchStatus, TConfig>;
     }
   | {
       readonly kind: 'custom';
@@ -286,6 +317,20 @@ export interface ServerRoomResetPayload<TConfig> {
   readonly config: TConfig;
 }
 
+export interface ServerLobbyStatePayload {
+  readonly branchId: number;
+  readonly inLobby: boolean;
+  readonly readyMask: number;
+  readonly countdownMs: number;
+}
+
+export interface ServerLobbyConfigPayload<TConfig> {
+  readonly actorSlot: number;
+  readonly branchId: number;
+  readonly seed: number;
+  readonly config: TConfig;
+}
+
 export type CoreServerWsFrame<
   TConfig,
   TCmd extends BaseSimCommand,
@@ -340,7 +385,13 @@ export type CoreServerWsFrame<
     } & ServerSafeSpotDismissedPayload)
   | ({
       readonly type: 'roomReset';
-    } & ServerRoomResetPayload<TConfig>);
+    } & ServerRoomResetPayload<TConfig>)
+  | ({
+      readonly type: 'lobbyState';
+    } & ServerLobbyStatePayload)
+  | ({
+      readonly type: 'lobbyConfig';
+    } & ServerLobbyConfigPayload<TConfig>);
 
 export type TaggedServerWsFrame<
   TConfig,
@@ -423,6 +474,7 @@ export interface BaseJoinRoomRequest {
   readonly playerCount?: number;
   readonly spectator?: boolean;
   readonly displayName?: string;
+  readonly waitingRoom?: boolean;
 }
 
 export interface JoinRoomResponse<TMatchStatus extends number = number> {
@@ -438,6 +490,7 @@ export interface JoinRoomResponse<TMatchStatus extends number = number> {
   readonly currentTick: number;
   readonly paused: boolean;
   readonly matchStatus: TMatchStatus;
+  readonly inLobby?: boolean;
 }
 
 export interface RoomDesyncRecord<

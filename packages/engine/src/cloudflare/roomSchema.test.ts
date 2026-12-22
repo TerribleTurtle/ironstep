@@ -3,6 +3,7 @@ import { env } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
+  ensureRoomMetaLobbyColumnsSync,
   ensureRoomSchema,
   hashClientIp,
   parseSocketAttachment,
@@ -93,5 +94,54 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
     expect(
       parseSocketAttachment({ slot: 5, playerUid: 'u5', role: 'guest' }, 4),
     ).toBeNull();
+  });
+
+  it('migrates pre-existing room_meta tables in place to include waiting-room columns', async () => {
+    const stub = env.ROOM_DO.getByName('engine-schema-lobby-migration-test');
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`
+        CREATE TABLE room_meta (
+          id INTEGER PRIMARY KEY CHECK(id = 1),
+          sim_version TEXT NOT NULL,
+          seed INTEGER NOT NULL,
+          config_blob BLOB NOT NULL,
+          branch_id INTEGER NOT NULL,
+          current_tick INTEGER NOT NULL,
+          paused INTEGER NOT NULL,
+          paused_by_slot INTEGER NOT NULL DEFAULT 0,
+          match_status INTEGER NOT NULL DEFAULT 0,
+          sandbox_continue INTEGER NOT NULL DEFAULT 0,
+          pending_commands_blob BLOB DEFAULT NULL
+        );
+      `);
+      sql.exec(
+        `INSERT INTO room_meta (
+           id, sim_version, seed, config_blob, branch_id, current_tick, paused
+         ) VALUES (1, '0.4.0', 999, X'0102', 2, 120, 1)`,
+      );
+
+      ensureRoomMetaLobbyColumnsSync(sql);
+      // Idempotent second call
+      ensureRoomMetaLobbyColumnsSync(sql);
+
+      const row = sql
+        .exec<{
+          in_lobby: number;
+          lobby_ready_mask: number;
+          lobby_launch_at_ms: number;
+          current_tick: number;
+        }>(
+          'SELECT in_lobby, lobby_ready_mask, lobby_launch_at_ms, current_tick FROM room_meta WHERE id = 1',
+        )
+        .one();
+      expect(row).toEqual({
+        in_lobby: 0,
+        lobby_ready_mask: 0,
+        lobby_launch_at_ms: 0,
+        current_tick: 120,
+      });
+    });
   });
 });

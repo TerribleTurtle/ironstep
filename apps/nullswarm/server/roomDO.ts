@@ -15,11 +15,13 @@ import {
 } from '../src/game/sim/codec.ts';
 import {
   MATCH_STATUS_ACTIVE,
+  MAX_PLAYER_COUNT,
   SIM_TICK_HZ,
   SIM_VERSION,
   STAGE_LAYOUT_CORRIDOR_H,
   createDefaultNullSwarmConfig,
   createInputDeltaCmd,
+  isValidStageLayout,
 } from '../src/game/sim/config.ts';
 import type {
   MatchStatus,
@@ -53,6 +55,13 @@ export function createNullSwarmLockstepAdapter(): GameLockstepAdapter<
     simVersion: SIM_VERSION,
     activeMatchStatus: MATCH_STATUS_ACTIVE,
     defaultTickHz: SIM_TICK_HZ,
+    lobbyPolicy: {
+      kind: 'countdown',
+      firstReadyCountdownMs: 60_000,
+      allReadyCountdownMs: 5_000,
+      minPlayersForFastCountdown: 2,
+      allowHostInstantStart: true,
+    },
     protocol: NULLSWARM_PROTOCOL_CODEC,
     createDefaultConfig: () => createDefaultNullSwarmConfig({ playerCount: 2 }),
     createRoomConfig: (request) =>
@@ -60,6 +69,26 @@ export function createNullSwarmLockstepAdapter(): GameLockstepAdapter<
         playerCount: request.playerCount ?? 2,
         stageLayout: request.stageLayout ?? STAGE_LAYOUT_CORRIDOR_H,
       }),
+    validateLobbyConfig: (nextConfig) => {
+      if (!isValidStageLayout(nextConfig.stageLayout)) {
+        throw new RangeError(
+          `Invalid stageLayout: ${String(nextConfig.stageLayout)}`,
+        );
+      }
+      if (
+        !Number.isInteger(nextConfig.playerCount) ||
+        nextConfig.playerCount < 1 ||
+        nextConfig.playerCount > MAX_PLAYER_COUNT
+      ) {
+        throw new RangeError(
+          `Invalid playerCount: ${String(nextConfig.playerCount)} (expected 1..${MAX_PLAYER_COUNT})`,
+        );
+      }
+      return createDefaultNullSwarmConfig({
+        playerCount: nextConfig.playerCount,
+        stageLayout: nextConfig.stageLayout,
+      });
+    },
     getPlayerCount: (config) => config.playerCount,
     configsEqual: nullSwarmConfigsEqual,
     stampIngressCommand: (cmd, tick, seq, playerSlot, config) => {

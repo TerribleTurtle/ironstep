@@ -196,6 +196,39 @@ function ensureCanonicalRoomDesyncTableSync(sql: SqlStorage): boolean {
 }
 
 /**
+ * Ensures pre-existing `room_meta` tables include waiting-room columns (`in_lobby`,
+ * `lobby_ready_mask`, `lobby_launch_at_ms`) via idempotent `ALTER TABLE` migrations.
+ */
+export function ensureRoomMetaLobbyColumnsSync(sql: SqlStorage): void {
+  const cols = sql
+    .exec<PragmaTableInfoRow>('PRAGMA table_info(room_meta)')
+    .toArray();
+  if (cols.length === 0) {
+    return;
+  }
+  const existing = new Set<string>();
+  for (let i = 0; i < cols.length; i++) {
+    const name = cols[i]?.name;
+    if (name !== undefined) {
+      existing.add(name);
+    }
+  }
+  if (!existing.has('in_lobby')) {
+    sql.exec('ALTER TABLE room_meta ADD COLUMN in_lobby INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!existing.has('lobby_ready_mask')) {
+    sql.exec(
+      'ALTER TABLE room_meta ADD COLUMN lobby_ready_mask INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+  if (!existing.has('lobby_launch_at_ms')) {
+    sql.exec(
+      'ALTER TABLE room_meta ADD COLUMN lobby_launch_at_ms INTEGER NOT NULL DEFAULT 0',
+    );
+  }
+}
+
+/**
  * Lazy schema initializer called only on the first validated room creation write.
  */
 export function ensureRoomSchema(sql: SqlStorage): void {
@@ -212,7 +245,10 @@ export function ensureRoomSchema(sql: SqlStorage): void {
       paused_by_slot INTEGER NOT NULL DEFAULT 0,
       match_status INTEGER NOT NULL DEFAULT 0,
       sandbox_continue INTEGER NOT NULL DEFAULT 0,
-      pending_commands_blob BLOB DEFAULT NULL
+      pending_commands_blob BLOB DEFAULT NULL,
+      in_lobby INTEGER NOT NULL DEFAULT 0,
+      lobby_ready_mask INTEGER NOT NULL DEFAULT 0,
+      lobby_launch_at_ms INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS room_players (
       slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 8),
@@ -259,6 +295,7 @@ export function ensureRoomSchema(sql: SqlStorage): void {
       declined_mask INTEGER NOT NULL DEFAULT 0
     );
   `);
+  ensureRoomMetaLobbyColumnsSync(sql);
 }
 
 // --- Isolated `snapshots` Synchronous SqlStorage I/O ---
