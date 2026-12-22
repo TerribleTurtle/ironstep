@@ -7,6 +7,7 @@ import {
   NET_TUNING,
   UTF8_DECODER,
   UTF8_ENCODER,
+  WS_C2S_CLOCK_PING,
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
   WS_C2S_HEARTBEAT,
@@ -18,6 +19,7 @@ import {
   WS_C2S_REWIND_CANCEL,
   WS_C2S_REWIND_VOTE,
   WS_C2S_SNAPSHOT_UPLOAD,
+  WS_S2C_CLOCK_PONG,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
   WS_S2C_HASH_CHECK,
@@ -46,6 +48,7 @@ import {
   writePlayerDirectoryRecords,
 } from './types.ts';
 import type {
+  ClientClockPingPayload,
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
   ClientSnapshotUploadPayload,
@@ -56,6 +59,7 @@ import type {
   DigestSubsystemName,
   RewindProposalReason,
   RoomRole,
+  ServerClockPongPayload,
   ServerDesyncAlertPayload,
   ServerLobbyConfigPayload,
   ServerLobbyStatePayload,
@@ -271,6 +275,21 @@ export function encodeClientReturnToLobbyFrame(branchId: number): Uint8Array {
   return out;
 }
 
+export function encodeClientClockPingFrame(
+  payload: ClientClockPingPayload,
+): Uint8Array {
+  assertU32(payload.branchId, 'clockPing.branchId');
+  assertU32(payload.seq, 'clockPing.seq');
+  assertU32(payload.clientSendMs, 'clockPing.clientSendMs');
+  const out = new Uint8Array(13);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_CLOCK_PING;
+  view.setUint32(1, payload.branchId >>> 0, true);
+  view.setUint32(5, payload.seq >>> 0, true);
+  view.setUint32(9, payload.clientSendMs >>> 0, true);
+  return out;
+}
+
 // --- Stateless Core Server -> Client Frame Encoders ---
 
 export function encodeServerPauseStateFrame(
@@ -448,6 +467,23 @@ export function encodeServerLobbyStateFrame(
   out[3] = 0;
   view.setUint32(4, payload.branchId >>> 0, true);
   view.setUint32(8, payload.countdownMs >>> 0, true);
+  return out;
+}
+
+export function encodeServerClockPongFrame(
+  payload: ServerClockPongPayload,
+): Uint8Array {
+  assertU32(payload.branchId, 'clockPong.branchId');
+  assertU32(payload.seq, 'clockPong.seq');
+  assertU32(payload.clientSendMs, 'clockPong.clientSendMs');
+  assertU32(payload.serverTick, 'clockPong.serverTick');
+  const out = new Uint8Array(17);
+  const view = new DataView(out.buffer);
+  out[0] = WS_S2C_CLOCK_PONG;
+  view.setUint32(1, payload.branchId >>> 0, true);
+  view.setUint32(5, payload.seq >>> 0, true);
+  view.setUint32(9, payload.clientSendMs >>> 0, true);
+  view.setUint32(13, payload.serverTick >>> 0, true);
   return out;
 }
 
@@ -770,6 +806,22 @@ export function createWsFrameCodecs<
             frame: {
               type: 'returnToLobby',
               branchId: view.getUint32(1, true),
+            },
+          };
+        }
+        case WS_C2S_CLOCK_PING: {
+          if (bytes.byteLength !== 13) {
+            throw new RangeError(
+              `Invalid clockPing frame length: ${bytes.byteLength}`,
+            );
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'clockPing',
+              branchId: view.getUint32(1, true),
+              seq: view.getUint32(5, true),
+              clientSendMs: view.getUint32(9, true),
             },
           };
         }
@@ -1371,6 +1423,23 @@ export function createWsFrameCodecs<
               branchId: view.getUint32(4, true),
               seed: view.getUint32(8, true),
               config: deps.decodeConfig(bytes.subarray(14, 14 + configByteLen)),
+            },
+          };
+        }
+        case WS_S2C_CLOCK_PONG: {
+          if (bytes.byteLength !== 17) {
+            throw new RangeError(
+              `Invalid clockPong frame length: ${bytes.byteLength}`,
+            );
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'clockPong',
+              branchId: view.getUint32(1, true),
+              seq: view.getUint32(5, true),
+              clientSendMs: view.getUint32(9, true),
+              serverTick: view.getUint32(13, true),
             },
           };
         }

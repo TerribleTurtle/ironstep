@@ -1,7 +1,11 @@
 import { Q10_SCALE } from '../sim/types.ts';
 import type { RenderFrame } from '../sim/types.ts';
 import type { ViteHotLike } from './workerHost.ts';
-import type { WorkerFrameKind, WorkerTelemetry } from './workerProtocol.ts';
+import type {
+  ConfirmedTickEvent,
+  WorkerFrameKind,
+  WorkerTelemetry,
+} from './workerProtocol.ts';
 
 export const DEFAULT_MIN_FRAME_DT_MS = 0.1 as const;
 export const DEFAULT_MAX_FRAME_DT_MS = 100 as const;
@@ -61,6 +65,7 @@ export interface PresentationFrameSource<TWorldDelta, THud = undefined> {
   getInterpolationAlpha(nowMs?: number): number;
   getLastFrameKind?(): WorkerFrameKind | null;
   getTelemetry?(): WorkerTelemetry | null;
+  drainConfirmedEvents?(): readonly ConfirmedTickEvent[];
 }
 
 /** Timing metadata passed to presentation hooks on each animation frame. */
@@ -81,6 +86,15 @@ export interface PresentationDriverOptions<TWorldDelta, THud = undefined> {
   readonly onIdle?: (info: PresentationStepInfo) => void;
   readonly onLiveTick?: (
     frame: RenderFrame<TWorldDelta, THud>,
+    telemetry: WorkerTelemetry | null,
+  ) => void;
+  /**
+   * Fires strictly once per authoritative confirmed tick (drained from `source.drainConfirmedEvents()`
+   * when available, or synthesized on advancing `'live'` frames for legacy sources).
+   * Ideal for irreversible audio, scoring, and progression cues in rollback games.
+   */
+  readonly onConfirmedTick?: (
+    event: ConfirmedTickEvent,
     telemetry: WorkerTelemetry | null,
   ) => void;
   readonly onBeforeRender?: (info: PresentationStepInfo) => void;
@@ -125,6 +139,7 @@ export class PresentationDriver<TWorldDelta, THud = undefined> {
   private readonly onRender: PresentationDriverOptions<TWorldDelta, THud>['onRender'];
   private readonly onIdle: PresentationDriverOptions<TWorldDelta, THud>['onIdle'];
   private readonly onLiveTick: PresentationDriverOptions<TWorldDelta, THud>['onLiveTick'];
+  private readonly onConfirmedTick: PresentationDriverOptions<TWorldDelta, THud>['onConfirmedTick'];
   private readonly onBeforeRender: PresentationDriverOptions<TWorldDelta, THud>['onBeforeRender'];
   private readonly onAfterRender: PresentationDriverOptions<TWorldDelta, THud>['onAfterRender'];
   private readonly onRenderError: PresentationDriverOptions<TWorldDelta, THud>['onRenderError'];
@@ -146,6 +161,11 @@ export class PresentationDriver<TWorldDelta, THud = undefined> {
   private lastBranchId = 0;
   private lastTick = -1;
 
+  private hasConfirmedWatermark = false;
+  private lastConfirmedSessionId = 0;
+  private lastConfirmedBranchId = 0;
+  private lastConfirmedTick = -1;
+
   private readonly boundOnRaf = (nowMs: number): void => {
     this.rafId = null;
     if (!this.running || this.disposed) {
@@ -165,6 +185,7 @@ export class PresentationDriver<TWorldDelta, THud = undefined> {
     this.onRender = options.onRender;
     this.onIdle = options.onIdle;
     this.onLiveTick = options.onLiveTick;
+    this.onConfirmedTick = options.onConfirmedTick;
     this.onBeforeRender = options.onBeforeRender;
     this.onAfterRender = options.onAfterRender;
     this.onRenderError = options.onRenderError;
@@ -290,6 +311,10 @@ export class PresentationDriver<TWorldDelta, THud = undefined> {
     const frameKind = this.source.getLastFrameKind?.() ?? null;
 
     if (frame !== null) {
+      this.dispatchConfirmedTicks(frame, telemetry, frameKind);
+      if (this.disposed) {
+        return;
+      }
       this.dispatchLiveTickIfNew(frame, telemetry, frameKind);
       if (this.disposed) {
         return;
@@ -359,6 +384,70 @@ export class PresentationDriver<TWorldDelta, THud = undefined> {
     this.lastSessionId = 0;
     this.lastBranchId = 0;
     this.lastTick = -1;
+    this.hasConfirmedWatermark = false;
+    this.lastConfirmedSessionId = 0;
+    this.lastConfirmedBranchId = 0;
+    this.lastConfirmedTick = -1;
+  }
+
+  private dispatchConfirmedTicks(
+    frame: RenderFrame<TWorldDelta, THud>,
+    telemetry: WorkerTelemetry | null,
+    frameKind: WorkerFrameKind | null,
+  ): void {
+    if (this.onConfirmedTick === undefined) {
+      return;
+    }
+    if (this.source.drainConfirmedEvents !== undefined) {
+      const events = this.source.drainConfirmedEvents();
+      for (let i = 0; i < events.length; i += 1) {
+        if (this.disposed) return;
+        const ev = events[i];
+        if (ev === undefined) continue;
+        const resetWatermark =
+          !this.hasConfirmedWatermark ||
+          ev.sessionId !== this.lastConfirmedSessionId ||
+          ev.branchId !== this.lastConfirmedBranchId;
+        if (resetWatermark || ev.tick > this.lastConfirmedTick) {
+          this.hasConfirmedWatermark = true;
+          this.lastConfirmedSessionId = ev.sessionId;
+          this.lastConfirmedBranchId = ev.branchId;
+          this.lastConfirmedTick = ev.tick;
+          this.onConfirmedTick(ev, telemetry);
+        }
+      }
+      return;
+    }
+
+    // Fallback for custom PresentationFrameSource mocks without drainConfirmedEvents()
+    if (frameKind !== 'live') {
+      return;
+    }
+    const sessionId = telemetry?.sessionId ?? 0;
+    const branchId = frame.meta.branchId;
+    const confirmedTick = telemetry?.confirmedTick ?? frame.meta.tick;
+    if (confirmedTick !== frame.meta.tick) {
+      return;
+    }
+    const resetWatermark =
+      !this.hasConfirmedWatermark ||
+      sessionId !== this.lastConfirmedSessionId ||
+      branchId !== this.lastConfirmedBranchId;
+    if (resetWatermark || confirmedTick > this.lastConfirmedTick) {
+      this.hasConfirmedWatermark = true;
+      this.lastConfirmedSessionId = sessionId;
+      this.lastConfirmedBranchId = branchId;
+      this.lastConfirmedTick = confirmedTick;
+      this.onConfirmedTick(
+        {
+          sessionId,
+          branchId,
+          tick: confirmedTick,
+          hashes: frame.meta.hashes,
+        },
+        telemetry,
+      );
+    }
   }
 
   private dispatchLiveTickIfNew(

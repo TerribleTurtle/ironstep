@@ -17,8 +17,14 @@ export type {
   BaseSimConfig,
   ClockMode,
   PackedFrameMeta,
+  PeerLinkState,
+  PeerLinkStatus,
   RenderFrame,
   RendererModule,
+  RollbackConfig,
+  RollbackNetMetrics,
+  RollbackSyncTestConfig,
+  RollbackTelemetry,
   SimModule,
   StateDigest,
   StateDigestSlotIndex,
@@ -92,6 +98,29 @@ export {
   InputDeltaTracker,
 } from './inputDelta.ts';
 export type { InputDeltaTrackerOptions } from './inputDelta.ts';
+
+export {
+  EmptyInputPredictor,
+  RepeatLastCommandPredictor,
+  commandListsEqual,
+  commandsEqual,
+} from './inputPredictor.ts';
+export type {
+  CommandPayloadComparator,
+  InputPredictor,
+  RepeatLastCommandPredictorOptions,
+} from './inputPredictor.ts';
+
+export {
+  DEFAULT_ROLLBACK_INITIAL_SLOT_BYTES,
+  DEFAULT_ROLLBACK_RING_CAPACITY,
+  RollbackSnapshotRing,
+} from './rollbackRing.ts';
+export type {
+  RollbackSnapshotRingOptions,
+  RollbackSnapshotSim,
+  RollbackSnapshotSlotView,
+} from './rollbackRing.ts';
 
 export { Timeline, compareCommands } from './timeline.ts';
 export type {

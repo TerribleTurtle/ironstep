@@ -35,7 +35,90 @@ export const UNIT_STRIDE_I32 = 6 as const;
  */
 export const FX_STRIDE_I32 = 6 as const;
 
-export type ClockMode = 'local' | 'remote';
+export type ClockMode = 'local' | 'remote' | 'rollback';
+
+export interface RollbackSyncTestConfig {
+  /**
+   * Fixed forced-rollback window in ticks (`0` = disabled, `1..maxRollbackFrames` = forced
+   * rollback on every local step, verifying bit-exact state hash parity).
+   */
+  readonly fixedFrames?: number;
+  /**
+   * Deterministic chaos nested-rollback mode: varies rollback depth across `1..maxChaosFrames`
+   * using a seeded PRNG to stress nested re-simulations and presentation recovery.
+   */
+  readonly chaos?: boolean;
+  /** Deterministic seed for chaos sync-test scheduling (defaults to `0x5a17c0de`). */
+  readonly seed?: number;
+  /** Maximum rollback depth in ticks when `chaos` is enabled (defaults to `fixedFrames` or `6`). */
+  readonly maxChaosFrames?: number;
+}
+
+export interface RollbackConfig {
+  /** Maximum speculative rollback window in ticks (`1..120`, defaults to `16`). */
+  readonly maxRollbackFrames?: number;
+  /** Local input delay in ticks before local commands execute (`0..8`, defaults to `0`). */
+  readonly inputDelayTicks?: number;
+  /** Local match-local player slot (`1..8`) used to separate local predicted inputs from remote inputs. */
+  readonly localPlayerSlot?: number;
+  /** Optional local sync-test verification harness settings. */
+  readonly syncTest?: RollbackSyncTestConfig;
+}
+
+export interface RollbackTelemetry {
+  /** Highest server-authoritative confirmed tick. */
+  readonly confirmedTick: number;
+  /** Current speculative predicted tick (`>= confirmedTick`). */
+  readonly predictedTick: number;
+  /** Speculative lead in ticks (`predictedTick - confirmedTick`). */
+  readonly predictionFrames: number;
+  /** Active local input delay in ticks. */
+  readonly inputDelayTicks: number;
+  /** Total rollback resimulations executed during this session. */
+  readonly rollbackCount: number;
+  /** Cumulative ticks resimulated across all rollbacks. */
+  readonly totalResimulatedTicks: number;
+  /** Depth in ticks of the most recent rollback (`0` if none yet). */
+  readonly lastRollbackDepth: number;
+  /** Deepest single rollback observed during this session. */
+  readonly maxRollbackDepth: number;
+  /** Count of rollbacks triggered by predicted vs. authoritative input mismatch. */
+  readonly mispredictionCount: number;
+  /** Count of times speculative lead hit `maxRollbackFrames` and clamped. */
+  readonly windowClampCount: number;
+  /** Wall-clock duration in milliseconds of the most recent rollback resimulation. */
+  readonly lastRollbackMs: number;
+  /** Total sync-test hash parity checks verified during this session. */
+  readonly syncTestCheckCount: number;
+}
+
+export type PeerLinkStatus = 'nominal' | 'degraded' | 'stalled' | 'disconnected';
+
+export interface PeerLinkState {
+  readonly slot: number;
+  readonly status: PeerLinkStatus;
+  readonly connected: boolean;
+  readonly lastConfirmedTick: number;
+  readonly ticksBehind: number;
+  readonly rttMs: number;
+  readonly jitterMs: number;
+}
+
+export interface RollbackNetMetrics {
+  readonly rttMs: number;
+  readonly jitterMs: number;
+  readonly clockOffsetMs: number;
+  readonly clockDilationPct: number;
+  readonly inputDelayTicks: number;
+  readonly confirmedTick: number;
+  readonly predictedTick: number;
+  readonly predictionFrames: number;
+  readonly rollbackCount: number;
+  readonly lastRollbackDepth: number;
+  readonly maxRollbackDepth: number;
+  readonly mispredictionCount: number;
+  readonly peerLinkStatus: PeerLinkStatus;
+}
 
 export interface BaseSimConfig {
   /** Optional simulation cadence in Hz (`20..60`, defaults to `DEFAULT_TICK_HZ = 20`). */
@@ -97,6 +180,18 @@ export interface SimModule<
   hash(): StateDigest;
   serialize(): Uint8Array;
   deserialize(bytes: Uint8Array): void;
+  /** Optional upper-bound byte size of a serialized snapshot for pre-allocated rollback rings. */
+  getMaxSnapshotByteLength?(): number;
+  /**
+   * Optional zero-allocation snapshot serializer writing state into `dest` starting at byte 0.
+   * Returns the exact number of bytes written (`0 <= written <= dest.byteLength`).
+   */
+  serializeInto?(dest: Uint8Array): number;
+  /**
+   * Optional zero-allocation snapshot deserializer restoring state in place from `src`.
+   * Falls back to `deserialize(src)` when omitted.
+   */
+  deserializeInPlace?(src: Uint8Array): void;
   /** Required Transferable render-buffer byte length for the initialized config (`0` = no-transfer mode). */
   getRenderBufferByteLength(): number;
   packRenderFrame(

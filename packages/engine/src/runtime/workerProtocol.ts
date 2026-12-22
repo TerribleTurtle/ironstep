@@ -3,10 +3,19 @@ import type {
   BaseSimConfig,
   ClockMode,
   PackedFrameMeta,
+  RollbackConfig,
+  RollbackTelemetry,
   StateDigest,
 } from '../sim/types.ts';
 
 export type WorkerFrameKind = 'live' | 'seek' | 'catchup';
+
+export interface ConfirmedTickEvent {
+  readonly sessionId: number;
+  readonly branchId: number;
+  readonly tick: number;
+  readonly hashes: StateDigest;
+}
 
 export interface WorkerTelemetry {
   readonly sessionId: number;
@@ -24,6 +33,10 @@ export interface WorkerTelemetry {
   readonly droppedFrameCount: number;
   readonly lastSeekTicks: number;
   readonly lastSeekMs: number;
+  /** Highest authoritative confirmed tick (equals `tick` in `'local'` and `'remote'` modes). */
+  readonly confirmedTick?: number;
+  /** Rollback driver metrics (present in `'rollback'` mode or when Sync-Test is active). */
+  readonly rollback?: RollbackTelemetry;
 }
 
 export interface RemoteTickEntry<TCmd extends BaseSimCommand> {
@@ -59,6 +72,7 @@ export type HostToWorkerMessage<
       readonly config: TConfig;
       readonly clockMode?: ClockMode;
       readonly paused?: boolean;
+      readonly rollback?: RollbackConfig;
     }
   | {
       readonly type: 'loadSnapshot';
@@ -72,6 +86,7 @@ export type HostToWorkerMessage<
       readonly catchupTicks?: readonly RemoteTickEntry<TCmd>[];
       readonly clockMode?: ClockMode;
       readonly paused?: boolean;
+      readonly rollback?: RollbackConfig;
     }
   | {
       readonly type: 'enqueue';
@@ -139,6 +154,16 @@ export type HostToWorkerMessage<
       readonly request: TQueryReq;
     }
   | {
+      readonly type: 'setClockDilation';
+      readonly sessionId: number;
+      readonly rateMultiplier: number;
+    }
+  | {
+      readonly type: 'setInputDelay';
+      readonly sessionId: number;
+      readonly inputDelayTicks: number;
+    }
+  | {
       readonly type: 'recycle';
       readonly sessionId: number;
       readonly buf: ArrayBuffer;
@@ -160,11 +185,13 @@ export type WorkerToHostMessage<
       readonly unitBuf: ArrayBuffer;
       readonly telemetry: WorkerTelemetry;
       readonly frameKind: WorkerFrameKind;
+      readonly confirmedEvents?: readonly ConfirmedTickEvent[];
     }
   | {
       readonly type: 'status';
       readonly sessionId: number;
       readonly telemetry: WorkerTelemetry;
+      readonly confirmedEvents?: readonly ConfirmedTickEvent[];
     }
   | ({
       readonly type: 'exportedState';

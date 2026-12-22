@@ -1,0 +1,866 @@
+import { digestsEqual, firstDivergingDigestSlot } from '../sim/hash.ts';
+import {
+  EmptyInputPredictor,
+  commandListsEqual,
+  commandsEqual,
+} from '../sim/inputPredictor.ts';
+import type {
+  CommandPayloadComparator,
+  InputPredictor,
+} from '../sim/inputPredictor.ts';
+import { Prng } from '../sim/prng.ts';
+import { sortCommandsIfNeeded } from '../sim/replayCodec.ts';
+import { RollbackSnapshotRing } from '../sim/rollbackRing.ts';
+import type { Timeline } from '../sim/timeline.ts';
+import type {
+  BaseSimCommand,
+  BaseSimConfig,
+  RollbackConfig,
+  RollbackSyncTestConfig,
+  RollbackTelemetry,
+  SimModule,
+  StateDigest,
+} from '../sim/types.ts';
+import type { RemoteTickEntry } from './workerProtocol.ts';
+
+export const DEFAULT_MAX_ROLLBACK_FRAMES = 16 as const;
+export const MIN_ROLLBACK_FRAMES = 1 as const;
+export const MAX_ROLLBACK_FRAMES_LIMIT = 120 as const;
+export const MAX_INPUT_DELAY_TICKS = 8 as const;
+export const DEFAULT_CHAOS_SYNC_TEST_SEED = 0x5a17c0de as const;
+export const DEFAULT_CHAOS_MAX_FRAMES = 6 as const;
+
+const MAX_LOCAL_JITTER_SHIFT_TICKS = 1 as const;
+const MAX_TRACKED_PLAYER_SLOTS = 9 as const; // slots 0..8
+const EMPTY_COMMANDS: readonly never[] = Object.freeze([]);
+
+interface PendingLocalEntry<TCmd extends BaseSimCommand> {
+  readonly command: TCmd;
+  readonly originalTick: number;
+  scheduledTick: number;
+}
+
+export interface RollbackDriverOptions<TCmd extends BaseSimCommand> {
+  readonly config?: RollbackConfig;
+  readonly inputPredictor?: InputPredictor<TCmd>;
+  readonly commandComparator?: CommandPayloadComparator<TCmd>;
+}
+
+export interface AuthoritativeBatchResult {
+  readonly confirmedCount: number;
+  readonly didRollback: boolean;
+  readonly rollbackDepth: number;
+  readonly latestConfirmedTick: number;
+}
+
+export interface ConfirmedTickSnapshot {
+  readonly tick: number;
+  readonly snapshot: Uint8Array;
+  readonly hashes: StateDigest;
+}
+
+function clampInt(value: number, min: number, max: number): number {
+  const truncated = Math.trunc(value);
+  if (truncated < min) return min;
+  if (truncated > max) return max;
+  return truncated;
+}
+
+function normalizeRollbackFrames(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return DEFAULT_MAX_ROLLBACK_FRAMES;
+  }
+  return clampInt(raw, MIN_ROLLBACK_FRAMES, MAX_ROLLBACK_FRAMES_LIMIT);
+}
+
+function normalizeInputDelay(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return 0;
+  }
+  return clampInt(raw, 0, MAX_INPUT_DELAY_TICKS);
+}
+
+function normalizeLocalSlot(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw)) {
+    return 0;
+  }
+  return clampInt(raw, 0, 8);
+}
+
+/**
+ * Modular rollback state machine owned by `WorkerRuntime`.
+ * Manages the pre-allocated snapshot ring, speculative prediction, 1-for-1 FIFO
+ * local-input reconciliation across ±1 tick server-stamping jitter, authoritative
+ * rollback resimulation, and Fixed + Chaos Nested-Rollback Sync-Test verification.
+ */
+export class RollbackDriver<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+  TWorldDelta,
+  THud = undefined,
+  TQueryReq = never,
+  TQueryRes = never,
+> {
+  private readonly maxRollbackFrames: number;
+  private readonly ringCapacity: number;
+  private readonly ring: RollbackSnapshotRing;
+  private readonly predictor: InputPredictor<TCmd>;
+  private readonly comparator: CommandPayloadComparator<TCmd> | undefined;
+  private readonly localPlayerSlot: number;
+  private readonly syncTestFixedFrames: number;
+  private readonly syncTestChaos: boolean;
+  private readonly syncTestMaxChaosFrames: number;
+  private readonly chaosSeed: number;
+  private readonly chaosPrng: Prng;
+
+  private inputDelayTicks: number;
+  private confirmedTick = 0;
+  private predictedTick = 0;
+  private nextSpeculativeSeq = 0;
+
+  /** Ring-indexed executed commands per speculative tick (`tick % ringCapacity`). */
+  private readonly executedTicks: Int32Array;
+  private readonly executedCmds: (readonly TCmd[])[];
+
+  /** Pending local commands awaiting 1-for-1 FIFO confirmation from the server. */
+  private readonly pendingLocal: PendingLocalEntry<TCmd>[] = [];
+
+  /** Per-player remote confirmed command memory (`slots 1..8`). */
+  private readonly seenRemoteSlot: Uint8Array;
+  private readonly lastConfirmedBySlot: (readonly TCmd[])[];
+  private readonly lastConfirmedTickBySlot: Int32Array;
+
+  // Telemetry counters
+  private rollbackCount = 0;
+  private totalResimulatedTicks = 0;
+  private lastRollbackDepth = 0;
+  private maxRollbackDepth = 0;
+  private mispredictionCount = 0;
+  private windowClampCount = 0;
+  private lastRollbackMs = 0;
+  private syncTestCheckCount = 0;
+
+  public constructor(options: RollbackDriverOptions<TCmd> = {}) {
+    const cfg = options.config;
+    const syncCfg: RollbackSyncTestConfig | undefined = cfg?.syncTest;
+
+    const rawFixed =
+      syncCfg?.fixedFrames !== undefined && Number.isFinite(syncCfg.fixedFrames)
+        ? clampInt(syncCfg.fixedFrames, 0, MAX_ROLLBACK_FRAMES_LIMIT)
+        : 0;
+    const chaos = syncCfg?.chaos === true;
+    const rawMaxChaos =
+      syncCfg?.maxChaosFrames !== undefined && Number.isFinite(syncCfg.maxChaosFrames)
+        ? clampInt(syncCfg.maxChaosFrames, 1, MAX_ROLLBACK_FRAMES_LIMIT)
+        : rawFixed > 0
+          ? rawFixed
+          : DEFAULT_CHAOS_MAX_FRAMES;
+
+    const minNeededWindow = Math.max(
+      normalizeRollbackFrames(cfg?.maxRollbackFrames),
+      rawFixed,
+      chaos ? rawMaxChaos : 0,
+    );
+    this.maxRollbackFrames = clampInt(
+      minNeededWindow,
+      MIN_ROLLBACK_FRAMES,
+      MAX_ROLLBACK_FRAMES_LIMIT,
+    );
+    this.ringCapacity = this.maxRollbackFrames + 4;
+    this.ring = new RollbackSnapshotRing({ capacity: this.ringCapacity });
+    this.predictor = options.inputPredictor ?? new EmptyInputPredictor<TCmd>();
+    this.comparator = options.commandComparator;
+    this.localPlayerSlot = normalizeLocalSlot(cfg?.localPlayerSlot);
+    this.inputDelayTicks = normalizeInputDelay(cfg?.inputDelayTicks);
+    this.syncTestFixedFrames = rawFixed;
+    this.syncTestChaos = chaos;
+    this.syncTestMaxChaosFrames = Math.min(rawMaxChaos, this.maxRollbackFrames);
+    this.chaosSeed = (syncCfg?.seed ?? DEFAULT_CHAOS_SYNC_TEST_SEED) >>> 0;
+    this.chaosPrng = new Prng(this.chaosSeed);
+
+    this.executedTicks = new Int32Array(this.ringCapacity).fill(-1);
+    this.executedCmds = new Array<readonly TCmd[]>(this.ringCapacity).fill(EMPTY_COMMANDS);
+
+    this.seenRemoteSlot = new Uint8Array(MAX_TRACKED_PLAYER_SLOTS);
+    this.lastConfirmedBySlot = new Array<readonly TCmd[]>(MAX_TRACKED_PLAYER_SLOTS).fill(
+      EMPTY_COMMANDS,
+    );
+    this.lastConfirmedTickBySlot = new Int32Array(MAX_TRACKED_PLAYER_SLOTS).fill(-1);
+  }
+
+  public isSyncTestEnabled(): boolean {
+    return this.syncTestFixedFrames > 0 || this.syncTestChaos;
+  }
+
+  public getConfirmedTick(): number {
+    return this.confirmedTick;
+  }
+
+  public getPredictedTick(): number {
+    return this.predictedTick;
+  }
+
+  public getInputDelayTicks(): number {
+    return this.inputDelayTicks;
+  }
+
+  public setInputDelayTicks(delayTicks: number): void {
+    this.inputDelayTicks = normalizeInputDelay(delayTicks);
+  }
+
+  public getTelemetry(): RollbackTelemetry {
+    return {
+      confirmedTick: this.confirmedTick,
+      predictedTick: this.predictedTick,
+      predictionFrames: Math.max(0, this.predictedTick - this.confirmedTick),
+      inputDelayTicks: this.inputDelayTicks,
+      rollbackCount: this.rollbackCount,
+      totalResimulatedTicks: this.totalResimulatedTicks,
+      lastRollbackDepth: this.lastRollbackDepth,
+      maxRollbackDepth: this.maxRollbackDepth,
+      mispredictionCount: this.mispredictionCount,
+      windowClampCount: this.windowClampCount,
+      lastRollbackMs: this.lastRollbackMs,
+      syncTestCheckCount: this.syncTestCheckCount,
+    };
+  }
+
+  /** Reset driver state and capture the authoritative baseline snapshot at `baseTick`. */
+  public reset(
+    baseTick: number,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    hashes: StateDigest,
+  ): void {
+    const uTick = baseTick >>> 0;
+    this.ring.clear();
+    this.ring.saveFromSim(uTick, sim, hashes);
+    this.confirmedTick = uTick;
+    this.predictedTick = uTick;
+    this.nextSpeculativeSeq = 0;
+    this.executedTicks.fill(-1);
+    this.executedCmds.fill(EMPTY_COMMANDS);
+    this.pendingLocal.length = 0;
+    this.seenRemoteSlot.fill(0);
+    this.lastConfirmedBySlot.fill(EMPTY_COMMANDS);
+    this.lastConfirmedTickBySlot.fill(-1);
+    this.predictor.reset?.();
+    this.chaosPrng.reseed(this.chaosSeed);
+
+    this.rollbackCount = 0;
+    this.totalResimulatedTicks = 0;
+    this.lastRollbackDepth = 0;
+    this.maxRollbackDepth = 0;
+    this.mispredictionCount = 0;
+    this.windowClampCount = 0;
+    this.lastRollbackMs = 0;
+    this.syncTestCheckCount = 0;
+  }
+
+  /**
+   * Reset speculative window to `targetTick` after a server-authoritative `remoteBranch`,
+   * preserving cumulative session telemetry while clearing speculative state.
+   */
+  public resetOnBranch(
+    targetTick: number,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    hashes: StateDigest,
+  ): void {
+    const uTick = targetTick >>> 0;
+    this.ring.clear();
+    this.ring.saveFromSim(uTick, sim, hashes);
+    this.confirmedTick = uTick;
+    this.predictedTick = uTick;
+    this.executedTicks.fill(-1);
+    this.executedCmds.fill(EMPTY_COMMANDS);
+    this.pendingLocal.length = 0;
+    this.seenRemoteSlot.fill(0);
+    this.lastConfirmedBySlot.fill(EMPTY_COMMANDS);
+    this.lastConfirmedTickBySlot.fill(-1);
+    this.predictor.reset?.();
+  }
+
+  /** Enqueue a local player command into the speculative FIFO buffer with `inputDelayTicks`. */
+  public enqueueLocalCommand(command: TCmd): number {
+    const earliestTick = (this.predictedTick + 1 + this.inputDelayTicks) >>> 0;
+    const scheduledTick =
+      command.tick > earliestTick ? command.tick >>> 0 : earliestTick;
+    const seq = this.nextSpeculativeSeq;
+    this.nextSpeculativeSeq = (this.nextSpeculativeSeq + 1) >>> 0;
+    const playerId =
+      this.localPlayerSlot > 0 ? this.localPlayerSlot : command.playerId >>> 0;
+
+    const stamped: TCmd = {
+      ...command,
+      tick: scheduledTick,
+      seq,
+      playerId,
+    };
+    this.pendingLocal.push({
+      command: stamped,
+      originalTick: scheduledTick,
+      scheduledTick,
+    });
+    return scheduledTick;
+  }
+
+  /** Advance one speculative tick if within `maxRollbackFrames`. Returns `true` if stepped. */
+  public stepSpeculativeTick(
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    timeline: Timeline<TCmd>,
+    nowMs: () => number,
+  ): boolean {
+    if (this.predictedTick - this.confirmedTick >= this.maxRollbackFrames) {
+      this.windowClampCount = (this.windowClampCount + 1) >>> 0;
+      return false;
+    }
+
+    const nextTick = (this.predictedTick + 1) >>> 0;
+    const cmds = this.buildSpeculativeCommandsForTick(nextTick);
+    this.storeExecutedCommands(nextTick, cmds);
+
+    sim.step(nextTick, cmds);
+    const hashes = sim.hash();
+    this.ring.saveFromSim(nextTick, sim, hashes);
+    this.predictedTick = nextTick;
+
+    if (this.isSyncTestEnabled()) {
+      this.runSyncTestVerification(
+        sim,
+        nextTick,
+        hashes,
+        (t) =>
+          t <= this.confirmedTick
+            ? timeline.getCommandsForTick(t)
+            : this.getExecutedCommandsForTick(t),
+        nowMs,
+      );
+    }
+    return true;
+  }
+
+  /**
+   * Record a local-mode step into the ring and run Fixed/Chaos Sync-Test verification
+   * when `syncTest` is enabled on a `'local'` clock session.
+   */
+  public recordAndVerifyLocalTick(
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    tick: number,
+    hashes: StateDigest,
+    timeline: Timeline<TCmd>,
+    nowMs: () => number,
+  ): boolean {
+    const uTick = tick >>> 0;
+    this.ring.saveFromSim(uTick, sim, hashes);
+    this.confirmedTick = uTick;
+    this.predictedTick = uTick;
+
+    if (!this.isSyncTestEnabled()) {
+      return false;
+    }
+    return this.runSyncTestVerification(
+      sim,
+      uTick,
+      hashes,
+      (t) => timeline.getCommandsForTick(t),
+      nowMs,
+    );
+  }
+
+  /**
+   * Snap speculative state back to `confirmedTick` (e.g. on server `pauseState(true)`).
+   * Returns `true` if the sim was rewound from a speculative tick.
+   */
+  public snapToConfirmed(
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+  ): boolean {
+    this.pendingLocal.length = 0;
+    if (this.predictedTick <= this.confirmedTick) {
+      return false;
+    }
+    const restored = this.ring.restoreIntoSim(this.confirmedTick, sim);
+    if (!restored) {
+      throw new Error(
+        `RollbackDriver missing confirmed snapshot at tick ${this.confirmedTick} for pause snap`,
+      );
+    }
+    this.ring.invalidateAfter(this.confirmedTick);
+    this.clearExecutedAfter(this.confirmedTick);
+    this.predictedTick = this.confirmedTick;
+    return true;
+  }
+
+  /**
+   * Return an owned `.slice()` copy of confirmed state at `confirmedTick`
+   * so `exportState()` never leaks speculative ticks or aliases ring slots.
+   */
+  public exportConfirmedState(
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+  ): ConfirmedTickSnapshot {
+    const ownedBytes = this.ring.copyBytes(this.confirmedTick);
+    const hashes = this.ring.getHashes(this.confirmedTick);
+    if (ownedBytes !== null && hashes !== null) {
+      return {
+        tick: this.confirmedTick,
+        snapshot: ownedBytes,
+        hashes,
+      };
+    }
+    // Defensive fallback when confirmed === predicted and ring was cleared
+    const raw = sim.serialize();
+    const copy = raw.slice();
+    return {
+      tick: this.confirmedTick,
+      snapshot: copy,
+      hashes: sim.hash(),
+    };
+  }
+
+  /**
+   * Apply one or more server-authoritative ticks, reconciling 1-for-1 FIFO local
+   * predictions, updating `Timeline` strictly with confirmed commands/snapshots,
+   * and rolling back + resimulating whenever any predicted tick diverged.
+   */
+  public applyAuthoritativeTicks(
+    branchId: number,
+    entries: readonly RemoteTickEntry<TCmd>[],
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    timeline: Timeline<TCmd>,
+    snapshotIntervalTicks: number,
+    nowMs: () => number,
+    onConfirmedTick: (tick: number, hashes: StateDigest) => void,
+    restoreFromTimelineFallback: (targetTick: number) => void,
+  ): AuthoritativeBatchResult {
+    let targetConfirmedTick = this.confirmedTick;
+    let hasNewEntry = false;
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry === undefined) continue;
+      const entryTick = entry.tick >>> 0;
+      if (entryTick <= this.confirmedTick) continue;
+      hasNewEntry = true;
+      if (entryTick > targetConfirmedTick) {
+        targetConfirmedTick = entryTick;
+      }
+      for (let c = 0; c < entry.commands.length; c += 1) {
+        const cmd = entry.commands[c];
+        if (cmd !== undefined && (cmd.tick >>> 0) > this.confirmedTick) {
+          timeline.acceptCommand(branchId, cmd);
+        }
+      }
+    }
+
+    if (!hasNewEntry) {
+      return {
+        confirmedCount: 0,
+        didRollback: false,
+        rollbackDepth: 0,
+        latestConfirmedTick: this.confirmedTick,
+      };
+    }
+
+    const oldConfirmedTick = this.confirmedTick;
+    const oldPredictedTick = this.predictedTick;
+    const startTick = (oldConfirmedTick + 1) >>> 0;
+
+    let firstMispredictedTick = -1;
+    let confirmedCount = 0;
+
+    for (let t = startTick; t <= targetConfirmedTick; t += 1) {
+      const authCmds = timeline.getCommandsForTick(t);
+      this.reconcileAuthoritativeTickInputs(t, authCmds);
+
+      if (t <= oldPredictedTick) {
+        if (firstMispredictedTick === -1) {
+          const predictedCmds = this.getExecutedCommandsForTick(t);
+          if (!commandListsEqual(predictedCmds, authCmds, this.comparator)) {
+            firstMispredictedTick = t;
+          } else {
+            // Exact prediction hit: reuse the already-computed ring snapshot!
+            this.confirmedTick = t;
+            confirmedCount += 1;
+            const ringHashes = this.ring.getHashes(t);
+            if (ringHashes !== null) {
+              this.maybeSaveTimelineSnapshotFromRing(
+                t,
+                ringHashes,
+                timeline,
+                snapshotIntervalTicks,
+              );
+              onConfirmedTick(t, ringHashes);
+            }
+          }
+        }
+      }
+    }
+
+    // Slide unmatched local commands by up to ±1 tick jitter, expiring older ones
+    const slidIntoSpeculative = this.advancePendingLocalAfterConfirm(
+      targetConfirmedTick,
+      oldPredictedTick,
+    );
+    if (
+      firstMispredictedTick === -1 &&
+      slidIntoSpeculative &&
+      targetConfirmedTick < oldPredictedTick
+    ) {
+      firstMispredictedTick = (targetConfirmedTick + 1) >>> 0;
+    }
+
+    // Case A & B: No misprediction in [startTick..min(targetConfirmedTick, oldPredictedTick)]
+    if (firstMispredictedTick === -1) {
+      if (targetConfirmedTick > oldPredictedTick) {
+        // Advance linearly from oldPredictedTick + 1 to targetConfirmedTick
+        for (let t = oldPredictedTick + 1; t <= targetConfirmedTick; t += 1) {
+          const authCmds = timeline.getCommandsForTick(t);
+          sim.step(t, authCmds);
+          const hashes = sim.hash();
+          this.ring.saveFromSim(t, sim, hashes);
+          this.confirmedTick = t;
+          this.predictedTick = t;
+          confirmedCount += 1;
+          this.maybeSaveTimelineSnapshotFromRing(
+            t,
+            hashes,
+            timeline,
+            snapshotIntervalTicks,
+          );
+          onConfirmedTick(t, hashes);
+        }
+      }
+      return {
+        confirmedCount,
+        didRollback: false,
+        rollbackDepth: 0,
+        latestConfirmedTick: this.confirmedTick,
+      };
+    }
+
+    // Case C: Misprediction detected -> Rollback to (firstMispredictedTick - 1) and resimulate
+    const t0 = nowMs();
+    const rollbackBaseTick = (firstMispredictedTick - 1) >>> 0;
+
+    if (!this.ring.restoreIntoSim(rollbackBaseTick, sim)) {
+      restoreFromTimelineFallback(rollbackBaseTick);
+      this.ring.saveFromSim(rollbackBaseTick, sim, sim.hash());
+    }
+    this.ring.invalidateAfter(rollbackBaseTick);
+    this.clearExecutedAfter(rollbackBaseTick);
+
+    // Phase C1: Replay authoritative ticks [firstMispredictedTick .. targetConfirmedTick]
+    for (let t = firstMispredictedTick; t <= targetConfirmedTick; t += 1) {
+      const authCmds = timeline.getCommandsForTick(t);
+      sim.step(t, authCmds);
+      const hashes = sim.hash();
+      this.ring.saveFromSim(t, sim, hashes);
+      this.confirmedTick = t;
+      confirmedCount += 1;
+      this.maybeSaveTimelineSnapshotFromRing(
+        t,
+        hashes,
+        timeline,
+        snapshotIntervalTicks,
+      );
+      onConfirmedTick(t, hashes);
+    }
+
+    // Phase C2: Speculatively resimulate [targetConfirmedTick + 1 .. resimTarget]
+    const maxTarget = (targetConfirmedTick + this.maxRollbackFrames) >>> 0;
+    const resimTarget =
+      oldPredictedTick > targetConfirmedTick
+        ? Math.min(oldPredictedTick, maxTarget)
+        : targetConfirmedTick;
+
+    this.predictedTick = targetConfirmedTick;
+    for (let t = targetConfirmedTick + 1; t <= resimTarget; t += 1) {
+      const specCmds = this.buildSpeculativeCommandsForTick(t);
+      this.storeExecutedCommands(t, specCmds);
+      sim.step(t, specCmds);
+      this.ring.saveFromSim(t, sim, sim.hash());
+      this.predictedTick = t;
+    }
+
+    const elapsedMs = Math.max(0, nowMs() - t0);
+    const rollbackDepth = Math.max(1, oldPredictedTick - rollbackBaseTick);
+    const resimulatedTicks = Math.max(1, resimTarget - rollbackBaseTick);
+
+    this.rollbackCount = (this.rollbackCount + 1) >>> 0;
+    this.mispredictionCount = (this.mispredictionCount + 1) >>> 0;
+    this.totalResimulatedTicks = (this.totalResimulatedTicks + resimulatedTicks) >>> 0;
+    this.lastRollbackDepth = rollbackDepth;
+    if (rollbackDepth > this.maxRollbackDepth) {
+      this.maxRollbackDepth = rollbackDepth;
+    }
+    this.lastRollbackMs = elapsedMs;
+
+    return {
+      confirmedCount,
+      didRollback: true,
+      rollbackDepth,
+      latestConfirmedTick: this.confirmedTick,
+    };
+  }
+
+  private maybeSaveTimelineSnapshotFromRing(
+    tick: number,
+    hashes: StateDigest,
+    timeline: Timeline<TCmd>,
+    snapshotIntervalTicks: number,
+  ): void {
+    if (tick > 0 && tick % snapshotIntervalTicks === 0) {
+      const bytes = this.ring.copyBytes(tick);
+      if (bytes !== null) {
+        timeline.saveSnapshot(tick, bytes, hashes);
+      }
+    }
+  }
+
+  private reconcileAuthoritativeTickInputs(
+    tick: number,
+    authCmds: readonly TCmd[],
+  ): void {
+    // Partition remote commands by player slot (`1..8`) and reconcile local commands 1-for-1 FIFO.
+    const remoteBySlot: (TCmd[] | null)[] = new Array<TCmd[] | null>(
+      MAX_TRACKED_PLAYER_SLOTS,
+    ).fill(null);
+
+    for (let i = 0; i < authCmds.length; i += 1) {
+      const cmd = authCmds[i];
+      if (cmd === undefined) continue;
+      const slot = cmd.playerId >>> 0;
+
+      if (this.isLocalPlayerSlot(slot)) {
+        this.consumeMatchingPendingLocal(cmd);
+      } else if (slot >= 1 && slot < MAX_TRACKED_PLAYER_SLOTS) {
+        this.seenRemoteSlot[slot] = 1;
+        let bucket = remoteBySlot[slot];
+        if (bucket === null || bucket === undefined) {
+          bucket = [];
+          remoteBySlot[slot] = bucket;
+        }
+        bucket.push(cmd);
+      }
+    }
+
+    for (let slot = 1; slot < MAX_TRACKED_PLAYER_SLOTS; slot += 1) {
+      if (this.seenRemoteSlot[slot] === 0) continue;
+      const cmdsForSlot = remoteBySlot[slot] ?? EMPTY_COMMANDS;
+      this.lastConfirmedBySlot[slot] = cmdsForSlot;
+      this.lastConfirmedTickBySlot[slot] = tick;
+      this.predictor.onAuthoritativeTick?.(slot, tick, cmdsForSlot);
+    }
+  }
+
+  private isLocalPlayerSlot(playerId: number): boolean {
+    if (this.localPlayerSlot > 0) {
+      return playerId === this.localPlayerSlot;
+    }
+    // When localPlayerSlot is 0 (unspecified), match any pending local command's playerId
+    for (let i = 0; i < this.pendingLocal.length; i += 1) {
+      const entry = this.pendingLocal[i];
+      if (entry !== undefined && (entry.command.playerId >>> 0) === playerId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Remove the earliest (FIFO) pending local command matching `authCmd` (ignoring tick/seq). */
+  private consumeMatchingPendingLocal(authCmd: TCmd): boolean {
+    for (let i = 0; i < this.pendingLocal.length; i += 1) {
+      const entry = this.pendingLocal[i];
+      if (entry === undefined) continue;
+      if (commandsEqual(entry.command, authCmd, this.comparator)) {
+        this.pendingLocal.splice(i, 1);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Slide unmatched local commands at `scheduledTick <= confirmedTick` forward by +1 tick
+   * within the ±1 tick server-stamping jitter grace window, expiring older unmatched entries.
+   * Returns `true` if any slid command landed on a tick `<= oldPredictedTick`.
+   */
+  private advancePendingLocalAfterConfirm(
+    confirmedTick: number,
+    oldPredictedTick: number,
+  ): boolean {
+    let slidIntoSpeculative = false;
+    let writeIdx = 0;
+    for (let i = 0; i < this.pendingLocal.length; i += 1) {
+      const entry = this.pendingLocal[i];
+      if (entry === undefined) continue;
+      if (entry.scheduledTick <= confirmedTick) {
+        const age = confirmedTick - entry.originalTick;
+        if (age < MAX_LOCAL_JITTER_SHIFT_TICKS) {
+          entry.scheduledTick = (confirmedTick + 1) >>> 0;
+          if (entry.scheduledTick <= oldPredictedTick) {
+            slidIntoSpeculative = true;
+          }
+          this.pendingLocal[writeIdx] = entry;
+          writeIdx += 1;
+        }
+        // Else expired (not confirmed within jitter window) -> drop cleanly
+      } else {
+        this.pendingLocal[writeIdx] = entry;
+        writeIdx += 1;
+      }
+    }
+    this.pendingLocal.length = writeIdx;
+    return slidIntoSpeculative;
+  }
+
+  private buildSpeculativeCommandsForTick(targetTick: number): readonly TCmd[] {
+    let assembled: TCmd[] | null = null;
+
+    // 1. Local scheduled commands targeting `targetTick`
+    for (let i = 0; i < this.pendingLocal.length; i += 1) {
+      const entry = this.pendingLocal[i];
+      if (entry === undefined || entry.scheduledTick !== targetTick) continue;
+      if (assembled === null) assembled = [];
+      const cmd = entry.command;
+      assembled.push(cmd.tick === targetTick ? cmd : { ...cmd, tick: targetTick });
+    }
+
+    // 2. Remote player predictions via pluggable InputPredictor
+    for (let slot = 1; slot < MAX_TRACKED_PLAYER_SLOTS; slot += 1) {
+      if (this.seenRemoteSlot[slot] === 0) continue;
+      const lastCmds = this.lastConfirmedBySlot[slot] ?? EMPTY_COMMANDS;
+      const lastTick = this.lastConfirmedTickBySlot[slot] ?? -1;
+      const predicted = this.predictor.predictForPlayer(
+        slot,
+        targetTick,
+        lastCmds,
+        lastTick,
+      );
+      if (predicted.length > 0) {
+        if (assembled === null) assembled = [];
+        for (let j = 0; j < predicted.length; j += 1) {
+          const pCmd = predicted[j];
+          if (pCmd !== undefined) {
+            assembled.push(
+              pCmd.tick === targetTick ? pCmd : { ...pCmd, tick: targetTick },
+            );
+          }
+        }
+      }
+    }
+
+    if (assembled === null || assembled.length === 0) {
+      return EMPTY_COMMANDS;
+    }
+    return sortCommandsIfNeeded(assembled);
+  }
+
+  private storeExecutedCommands(tick: number, cmds: readonly TCmd[]): void {
+    const idx = (tick >>> 0) % this.ringCapacity;
+    this.executedTicks[idx] = tick | 0;
+    this.executedCmds[idx] = cmds;
+  }
+
+  private getExecutedCommandsForTick(tick: number): readonly TCmd[] {
+    const idx = (tick >>> 0) % this.ringCapacity;
+    if (this.executedTicks[idx] === (tick | 0)) {
+      return this.executedCmds[idx] ?? EMPTY_COMMANDS;
+    }
+    return EMPTY_COMMANDS;
+  }
+
+  private clearExecutedAfter(tickInclusive: number): void {
+    for (let i = 0; i < this.ringCapacity; i += 1) {
+      const stored = this.executedTicks[i] ?? -1;
+      if (stored > tickInclusive) {
+        this.executedTicks[i] = -1;
+        this.executedCmds[i] = EMPTY_COMMANDS;
+      }
+    }
+  }
+
+  private runSyncTestVerification(
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    currentTick: number,
+    expectedHashes: StateDigest,
+    getCommandsForTick: (tick: number) => readonly TCmd[],
+    nowMs: () => number,
+  ): boolean {
+    const oldest = this.ring.getOldestTick();
+    if (oldest < 0 || currentTick <= oldest) {
+      return false;
+    }
+    const availableDepth = currentTick - oldest;
+    if (availableDepth < 1) {
+      return false;
+    }
+
+    const t0 = nowMs();
+    let totalResim = 0;
+    let deepest: number;
+
+    if (this.syncTestChaos) {
+      const maxD = Math.min(this.syncTestMaxChaosFrames, availableDepth);
+      const d1 = 1 + this.chaosPrng.nextInt(maxD);
+      const base1 = (currentTick - d1) >>> 0;
+      if (!this.ring.restoreIntoSim(base1, sim)) {
+        return false;
+      }
+      // Partial forward replay before injecting a nested rollback
+      const partialSteps = d1 > 1 ? 1 + this.chaosPrng.nextInt(d1 - 1) : 1;
+      for (let step = 1; step <= partialSteps; step += 1) {
+        const t = (base1 + step) >>> 0;
+        sim.step(t, getCommandsForTick(t));
+        totalResim += 1;
+      }
+
+      // Nested second rollback at an independently chosen deterministic depth
+      const d2 = 1 + this.chaosPrng.nextInt(maxD);
+      const base2 = (currentTick - d2) >>> 0;
+      if (!this.ring.restoreIntoSim(base2, sim)) {
+        return false;
+      }
+      for (let t = base2 + 1; t <= currentTick; t += 1) {
+        sim.step(t, getCommandsForTick(t));
+        const stepHashes = sim.hash();
+        this.ring.saveFromSim(t, sim, stepHashes);
+        totalResim += 1;
+      }
+      deepest = Math.max(d1, d2);
+    } else {
+      const d = Math.min(this.syncTestFixedFrames, availableDepth);
+      if (d < this.syncTestFixedFrames) {
+        return false;
+      }
+      const baseTick = (currentTick - d) >>> 0;
+      if (!this.ring.restoreIntoSim(baseTick, sim)) {
+        return false;
+      }
+      for (let t = baseTick + 1; t <= currentTick; t += 1) {
+        sim.step(t, getCommandsForTick(t));
+        totalResim += 1;
+      }
+      deepest = d;
+    }
+
+    const actualHashes = sim.hash();
+    if (!digestsEqual(actualHashes, expectedHashes)) {
+      const slot = firstDivergingDigestSlot(actualHashes, expectedHashes);
+      const expectedHex = (expectedHashes.root >>> 0).toString(16).padStart(8, '0');
+      const actualHex = (actualHashes.root >>> 0).toString(16).padStart(8, '0');
+      throw new Error(
+        `Sync-Test determinism mismatch at tick ${currentTick} (depth=${deepest}, slot=${String(slot)}): expected root 0x${expectedHex}, got 0x${actualHex}`,
+      );
+    }
+
+    const elapsedMs = Math.max(0, nowMs() - t0);
+    this.syncTestCheckCount = (this.syncTestCheckCount + 1) >>> 0;
+    this.rollbackCount = (this.rollbackCount + 1) >>> 0;
+    this.totalResimulatedTicks = (this.totalResimulatedTicks + totalResim) >>> 0;
+    this.lastRollbackDepth = deepest;
+    if (deepest > this.maxRollbackDepth) {
+      this.maxRollbackDepth = deepest;
+    }
+    this.lastRollbackMs = elapsedMs;
+    return true;
+  }
+}

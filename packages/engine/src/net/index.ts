@@ -17,7 +17,11 @@ export type {
   TickJitterBufferOptions,
 } from './jitterBuffer.ts';
 
-export { LockstepClient } from './lockstepClient.ts';
+export {
+  DEFAULT_CLOCK_PING_INTERVAL_MS,
+  LockstepClient,
+  MIN_CLOCK_PING_INTERVAL_MS,
+} from './lockstepClient.ts';
 export type {
   ClientDiagnosticBugBundle,
   ExportedLockstepReplay,
@@ -29,8 +33,23 @@ export type {
   LockstepSimExportView,
   LockstepSimHost,
   LockstepSimTelemetryView,
+  LockstepSyncMode,
+  RollbackSimHost,
   RoomConnectionPhase,
 } from './lockstepClient.ts';
+
+export {
+  DEFAULT_AUTO_DELAY_DECREASE_SAMPLES,
+  DEFAULT_AUTO_DELAY_INCREASE_SAMPLES,
+  DEFAULT_CLOCK_DILATION_DEADBAND_TICKS,
+  DEFAULT_CLOCK_DILATION_MAX_DELTA,
+  DEFAULT_ROLLBACK_MAX_DELAY_TICKS,
+  RollbackClockController,
+} from './rollbackClock.ts';
+export type {
+  RollbackClockControllerOptions,
+  RollbackClockSample,
+} from './rollbackClock.ts';
 
 export {
   DEFAULT_TAB_MESSAGE_PREFIX,

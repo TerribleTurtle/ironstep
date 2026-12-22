@@ -79,6 +79,7 @@ export const WS_C2S_LOBBY_READY = 0x0b as const;
 export const WS_C2S_LOBBY_CONFIG = 0x0c as const;
 export const WS_C2S_LOBBY_START = 0x0d as const;
 export const WS_C2S_RETURN_TO_LOBBY = 0x0e as const;
+export const WS_C2S_CLOCK_PING = 0x0f as const;
 
 export const WS_S2C_TICK = 0x11 as const;
 export const WS_S2C_WELCOME = 0x12 as const;
@@ -96,6 +97,7 @@ export const WS_S2C_SAFE_SPOT_DISMISSED = 0x1e as const;
 export const WS_S2C_ROOM_RESET = 0x1f as const;
 export const WS_S2C_LOBBY_STATE = 0x20 as const;
 export const WS_S2C_LOBBY_CONFIG = 0x21 as const;
+export const WS_S2C_CLOCK_PONG = 0x22 as const;
 
 export const WS_ERR_BAD_FRAME = 1 as const;
 export const WS_ERR_UNAUTHORIZED = 2 as const;
@@ -142,6 +144,13 @@ export interface ClientLobbyConfigPayload<TConfig> {
   readonly branchId: number;
   readonly seed: number;
   readonly config: TConfig;
+}
+
+export interface ClientClockPingPayload {
+  readonly branchId: number;
+  readonly seq: number;
+  /** Truncated unsigned 32-bit monotonic client timestamp in milliseconds. */
+  readonly clientSendMs: number;
 }
 
 export type CoreClientWsFrame<
@@ -195,7 +204,10 @@ export type CoreClientWsFrame<
   | {
       readonly type: 'returnToLobby';
       readonly branchId: number;
-    };
+    }
+  | ({
+      readonly type: 'clockPing';
+    } & ClientClockPingPayload);
 
 export type TaggedClientWsFrame<
   TCmd extends BaseSimCommand,
@@ -331,6 +343,15 @@ export interface ServerLobbyConfigPayload<TConfig> {
   readonly config: TConfig;
 }
 
+export interface ServerClockPongPayload {
+  readonly branchId: number;
+  readonly seq: number;
+  /** Echoed client timestamp in milliseconds (`u32`). */
+  readonly clientSendMs: number;
+  /** Authoritative server tick when the pong was generated. */
+  readonly serverTick: number;
+}
+
 export type CoreServerWsFrame<
   TConfig,
   TCmd extends BaseSimCommand,
@@ -391,7 +412,10 @@ export type CoreServerWsFrame<
     } & ServerLobbyStatePayload)
   | ({
       readonly type: 'lobbyConfig';
-    } & ServerLobbyConfigPayload<TConfig>);
+    } & ServerLobbyConfigPayload<TConfig>)
+  | ({
+      readonly type: 'clockPong';
+    } & ServerClockPongPayload);
 
 export type TaggedServerWsFrame<
   TConfig,

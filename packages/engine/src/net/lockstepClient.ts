@@ -3,6 +3,7 @@ import {
   countMaskBits,
   formatDefaultPlayerName,
   formatDisconnectSafeSpotReason,
+  hasSlotInMask,
   hexToBytes,
   isValidRoomId,
   resolveLockstepTickIntervals,
@@ -25,7 +26,17 @@ import type {
 } from '../protocol/index.ts';
 import type { ReplayCodec } from '../sim/replayCodec.ts';
 import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
-import type { BaseSimCommand, BaseSimConfig, StateDigest } from '../sim/types.ts';
+import type {
+  BaseSimCommand,
+  BaseSimConfig,
+  ClockMode,
+  PeerLinkState,
+  PeerLinkStatus,
+  RollbackConfig,
+  RollbackNetMetrics,
+  RollbackTelemetry,
+  StateDigest,
+} from '../sim/types.ts';
 import {
   defaultOpenBrowserSocket,
   formatDisconnectReason,
@@ -38,8 +49,15 @@ import type {
   RoomSocketConnection,
 } from './browserSocket.ts';
 import { TickJitterBuffer } from './jitterBuffer.ts';
+import { RollbackClockController } from './rollbackClock.ts';
 import { TabTokenLease } from './tabTokenLease.ts';
 import type { CreateTabChannelFn } from './tabTokenLease.ts';
+
+export const DEFAULT_CLOCK_PING_INTERVAL_MS = 500 as const;
+export const MIN_CLOCK_PING_INTERVAL_MS = 250 as const;
+const CONFIRMED_HASH_RING_SIZE = 64 as const;
+
+export type LockstepSyncMode = 'lockstep' | 'rollback';
 
 export interface LockstepSimTelemetryView {
   readonly sessionId: number;
@@ -48,7 +66,9 @@ export interface LockstepSimTelemetryView {
   readonly maxRecordedTick: number;
   readonly branchId: number;
   readonly paused: boolean;
-  readonly clockMode: 'local' | 'remote';
+  readonly clockMode: ClockMode;
+  readonly confirmedTick?: number;
+  readonly rollback?: RollbackTelemetry;
 }
 
 export interface LockstepSimExportView<TCmd extends BaseSimCommand> {
@@ -103,6 +123,62 @@ export interface LockstepSimHost<
     readonly includeCommands?: boolean;
   }): Promise<LockstepSimExportView<TCmd>>;
   getTelemetry(): LockstepSimTelemetryView | null;
+}
+
+/**
+ * Additive rollback-capable simulation host sub-interface satisfied by `WorkerHost`
+ * and `DirectSimHost`. Existing lockstep-only `LockstepSimHost` mocks remain unchanged.
+ */
+export interface RollbackSimHost<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+> extends Omit<LockstepSimHost<TConfig, TCmd>, 'init' | 'initFromSnapshot'> {
+  init(
+    seed: number,
+    config: TConfig,
+    options?: {
+      readonly clockMode?: ClockMode;
+      readonly paused?: boolean;
+      readonly rollback?: RollbackConfig;
+    },
+  ): number;
+  initFromSnapshot(
+    seed: number,
+    config: TConfig,
+    options: {
+      readonly snapshotTick: number;
+      readonly snapshot: Uint8Array;
+      readonly expectedRootHash: number;
+      readonly branchId?: number;
+      readonly catchupTicks?: readonly CatchupTickEntry<TCmd>[];
+      readonly clockMode?: ClockMode;
+      readonly paused?: boolean;
+      readonly transferSnapshot?: boolean;
+      readonly rollback?: RollbackConfig;
+    },
+  ): number;
+  enqueue(command: TCmd, branchId?: number): void;
+  enqueueBatch(commands: readonly TCmd[], branchId?: number): void;
+  setClockDilation(rateMultiplier: number): void;
+  setInputDelay(inputDelayTicks: number): void;
+}
+
+function isRollbackSimHost<
+  TConfig extends BaseSimConfig,
+  TCmd extends BaseSimCommand,
+>(
+  host: LockstepSimHost<TConfig, TCmd> | RollbackSimHost<TConfig, TCmd>,
+): host is RollbackSimHost<TConfig, TCmd> {
+  return (
+    'enqueue' in host &&
+    'enqueueBatch' in host &&
+    'setClockDilation' in host &&
+    'setInputDelay' in host &&
+    typeof host.enqueue === 'function' &&
+    typeof host.enqueueBatch === 'function' &&
+    typeof host.setClockDilation === 'function' &&
+    typeof host.setInputDelay === 'function'
+  );
 }
 
 export type RoomConnectionPhase =
@@ -213,6 +289,22 @@ export interface LockstepClientOptions<
   readonly heartbeatIntervalTicks?: number | undefined;
   readonly snapshotUploadIntervalTicks?: number | undefined;
   readonly autoUploadSnapshots?: boolean | undefined;
+  /** Opt-in sync mode (`'lockstep'` default; `'rollback'` requires a `RollbackSimHost`). */
+  readonly syncMode?: LockstepSyncMode | undefined;
+  /** Rollback tuning forwarded when `syncMode === 'rollback'`. */
+  readonly rollback?: RollbackConfig | undefined;
+  /** Interval in ms between gated `CLOCK_PING` probes in rollback mode (`>= 250`, defaults to `500`). */
+  readonly clockPingIntervalMs?: number | undefined;
+  /** Enable conservative auto-delay with hysteresis in rollback mode (defaults to `false`). */
+  readonly autoInputDelay?: boolean | undefined;
+  /** Monotonic millisecond clock override for deterministic tests. */
+  readonly now?: (() => number) | undefined;
+  /** Interval timer scheduler override for deterministic tests. */
+  readonly scheduleInterval?: ((cb: () => void, intervalMs: number) => () => void) | undefined;
+  /** Fires whenever a peer's link status (`nominal`/`degraded`/`stalled`/`disconnected`) changes. */
+  readonly onPeerLinkStateChange?:
+    | ((peer: PeerLinkState, allPeers: readonly PeerLinkState[]) => void)
+    | undefined;
   readonly readStoredToken?: ((roomId: string) => string | null) | undefined;
   readonly writeStoredToken?: ((roomId: string, token: string) => void) | undefined;
   readonly createTabChannel?: CreateTabChannelFn | undefined;
@@ -293,7 +385,19 @@ export class LockstepClient<
   TMatchStatus extends number = number,
   TCustomS2C = never,
 > {
-  private readonly host: LockstepSimHost<TConfig, TCmd>;
+  private readonly host:
+    | LockstepSimHost<TConfig, TCmd>
+    | RollbackSimHost<TConfig, TCmd>;
+  private readonly rollbackHost: RollbackSimHost<TConfig, TCmd> | null;
+  private readonly syncMode: LockstepSyncMode;
+  private readonly rollbackConfig: RollbackConfig | undefined;
+  private readonly clockPingIntervalMs: number;
+  private readonly nowFn: () => number;
+  private readonly scheduleIntervalFn: (cb: () => void, intervalMs: number) => () => void;
+  private readonly rollbackClock: RollbackClockController;
+  private readonly onPeerLinkStateChange:
+    | ((peer: PeerLinkState, allPeers: readonly PeerLinkState[]) => void)
+    | undefined;
   private readonly adapter: LockstepClientAdapter<
     TConfig,
     TCmd,
@@ -386,11 +490,19 @@ export class LockstepClient<
   private lastUploadedSnapshotTick = -1;
   private uploadInFlight = false;
   private latestHashes: VerifiedHashSample | null = null;
+  private lastConfirmedProcessedTick = -1;
+  private lastConfirmedProcessedBranch = -1;
+  private readonly confirmedHashRing: (VerifiedHashSample | null)[] = new Array<
+    VerifiedHashSample | null
+  >(CONFIRMED_HASH_RING_SIZE).fill(null);
+  private cancelClockPingInterval: (() => void) | null = null;
+  private nextClockPingSeq = 1;
+  private readonly peerLinkStates = new Map<number, PeerLinkState>();
   private connectionEpoch = 0;
   private disposed = false;
 
   public constructor(
-    host: LockstepSimHost<TConfig, TCmd>,
+    host: LockstepSimHost<TConfig, TCmd> | RollbackSimHost<TConfig, TCmd>,
     adapter: LockstepClientAdapter<
       TConfig,
       TCmd,
@@ -406,7 +518,38 @@ export class LockstepClient<
       TCustomS2C
     > = {},
   ) {
+    const syncMode: LockstepSyncMode = options.syncMode ?? 'lockstep';
+    const rollbackHost = isRollbackSimHost(host) ? host : null;
+    if (syncMode === 'rollback' && rollbackHost === null) {
+      throw new Error(
+        'LockstepClient syncMode="rollback" requires a RollbackSimHost (such as WorkerHost or DirectSimHost)',
+      );
+    }
+
     this.host = host;
+    this.rollbackHost = rollbackHost;
+    this.syncMode = syncMode;
+    this.rollbackConfig = options.rollback;
+    const rawPingMs = options.clockPingIntervalMs ?? DEFAULT_CLOCK_PING_INTERVAL_MS;
+    this.clockPingIntervalMs = Math.max(
+      MIN_CLOCK_PING_INTERVAL_MS,
+      Number.isFinite(rawPingMs) ? Math.trunc(rawPingMs) : DEFAULT_CLOCK_PING_INTERVAL_MS,
+    );
+    this.nowFn =
+      options.now ??
+      (() =>
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now());
+    this.scheduleIntervalFn =
+      options.scheduleInterval ??
+      ((cb, intervalMs) => {
+        const id = globalThis.setInterval(cb, intervalMs);
+        return () => {
+          globalThis.clearInterval(id);
+        };
+      });
+    this.onPeerLinkStateChange = options.onPeerLinkStateChange;
     this.adapter = adapter;
     this.baseOrigin = options.baseOrigin ?? resolveDefaultOrigin();
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
@@ -449,6 +592,18 @@ export class LockstepClient<
     });
 
     const initialHz = this.resolveEffectiveTickHz();
+    this.rollbackClock = new RollbackClockController({
+      tickHz: initialHz,
+      ...(options.rollback?.maxRollbackFrames !== undefined
+        ? { maxRollbackFrames: options.rollback.maxRollbackFrames }
+        : {}),
+      ...(options.rollback?.inputDelayTicks !== undefined
+        ? { fixedInputDelayTicks: options.rollback.inputDelayTicks }
+        : {}),
+      ...(options.autoInputDelay !== undefined
+        ? { autoInputDelay: options.autoInputDelay }
+        : {}),
+    });
     this.jitterBuffer = new TickJitterBuffer<TCmd>(
       options.jitterBufferTicks ?? NET_TUNING.jitterBufferTicks,
       {
@@ -495,7 +650,107 @@ export class LockstepClient<
   }
 
   private syncJitterBufferTickHz(): void {
-    this.jitterBuffer.setTickHz(this.resolveEffectiveTickHz());
+    const hz = this.resolveEffectiveTickHz();
+    this.jitterBuffer.setTickHz(hz);
+    this.rollbackClock.updateTickHz(hz);
+  }
+
+  /**
+   * Single routing gate for all 5 host init / initFromSnapshot sites:
+   * spectators ALWAYS run in zero-rollback `'remote'` mode at 1x CPU; active players
+   * in `syncMode: 'rollback'` rooms run in `'rollback'` mode.
+   */
+  private resolveHostClockMode(): ClockMode {
+    if (
+      this.syncMode === 'rollback' &&
+      this.rollbackHost !== null &&
+      this.role !== 'spectator' &&
+      this.slot >= 1
+    ) {
+      return 'rollback';
+    }
+    return 'remote';
+  }
+
+  private buildActiveRollbackConfig(): RollbackConfig {
+    return {
+      ...this.rollbackConfig,
+      localPlayerSlot: this.slot,
+      inputDelayTicks: this.rollbackClock.getInputDelayTicks(),
+    };
+  }
+
+  private initHostSession(seed: number, config: TConfig, paused: boolean): number {
+    const clockMode = this.resolveHostClockMode();
+    if (clockMode === 'rollback' && this.rollbackHost !== null) {
+      return this.rollbackHost.init(seed, config, {
+        clockMode: 'rollback',
+        paused,
+        rollback: this.buildActiveRollbackConfig(),
+      });
+    }
+    return this.host.init(seed, config, {
+      clockMode: 'remote',
+      paused,
+    });
+  }
+
+  private initHostFromSnapshotSession(
+    seed: number,
+    config: TConfig,
+    options: {
+      readonly snapshotTick: number;
+      readonly snapshot: Uint8Array;
+      readonly expectedRootHash: number;
+      readonly branchId?: number;
+      readonly catchupTicks?: readonly CatchupTickEntry<TCmd>[];
+      readonly paused?: boolean;
+      readonly transferSnapshot?: boolean;
+    },
+  ): number {
+    const clockMode = this.resolveHostClockMode();
+    if (clockMode === 'rollback' && this.rollbackHost !== null) {
+      return this.rollbackHost.initFromSnapshot(seed, config, {
+        ...options,
+        clockMode: 'rollback',
+        rollback: this.buildActiveRollbackConfig(),
+      });
+    }
+    return this.host.initFromSnapshot(seed, config, {
+      ...options,
+      clockMode: 'remote',
+    });
+  }
+
+  public getRollbackNetMetrics(): RollbackNetMetrics | null {
+    if (this.resolveHostClockMode() !== 'rollback' || this.phase !== 'connected') {
+      return null;
+    }
+    const tel = this.host.getTelemetry();
+    const rb = tel?.rollback;
+    const confirmedTick = rb?.confirmedTick ?? tel?.confirmedTick ?? this.appliedTick;
+    const predictedTick = rb?.predictedTick ?? tel?.tick ?? this.appliedTick;
+    const ticksBehind = Math.max(0, this.serverTick - confirmedTick);
+    const localConnected = hasSlotInMask(this.connectedMask, this.slot);
+    return {
+      rttMs: this.rollbackClock.getRttMs(),
+      jitterMs: this.rollbackClock.getJitterMs(),
+      clockOffsetMs: this.rollbackClock.getClockOffsetMs(),
+      clockDilationPct: this.rollbackClock.getClockDilationPct(),
+      inputDelayTicks: rb?.inputDelayTicks ?? this.rollbackClock.getInputDelayTicks(),
+      confirmedTick,
+      predictedTick,
+      predictionFrames: rb?.predictionFrames ?? Math.max(0, predictedTick - confirmedTick),
+      rollbackCount: rb?.rollbackCount ?? 0,
+      lastRollbackDepth: rb?.lastRollbackDepth ?? 0,
+      maxRollbackDepth: rb?.maxRollbackDepth ?? 0,
+      mispredictionCount: rb?.mispredictionCount ?? 0,
+      peerLinkStatus: this.rollbackClock.classifyPeerLink(localConnected, ticksBehind),
+    };
+  }
+
+  public getPeerLinkStates(): readonly PeerLinkState[] {
+    return Array.from(this.peerLinkStates.values()).sort((a, b) => a.slot - b.slot);
   }
 
   public isConnected(): boolean {
@@ -777,6 +1032,8 @@ export class LockstepClient<
         }
       }
 
+      this.refreshPeerLinkStates();
+      this.syncClockPingLoop();
       this.emitState();
       return this.getState();
     } catch (err: unknown) {
@@ -815,6 +1072,44 @@ export class LockstepClient<
   ): void {
     if (this.disposed) return;
 
+    this.settleHydrationGate(sessionId);
+
+    if (this.phase !== 'connected' && !this.hydrating) {
+      return;
+    }
+
+    const tel = this.host.getTelemetry();
+    if (tel !== null && tel.clockMode === 'rollback') {
+      const confirmed = tel.confirmedTick;
+      if (confirmed !== undefined && (tick >>> 0) > (confirmed >>> 0)) {
+        // Speculative rollback frames must never drive heartbeats, matchStatus, or snapshot uploads.
+        return;
+      }
+    }
+
+    this.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
+  }
+
+  /**
+   * Explicitly report an authoritative confirmed tick (e.g. from `SimHost.onConfirmedTick`).
+   * Drives confirmed-hash ring, heartbeats, matchStatus transitions, and snapshot uploads.
+   */
+  public notifyConfirmedTick(
+    sessionId: number,
+    tick: number,
+    branchId: number,
+    hashes: StateDigest,
+    matchStatus: TMatchStatus,
+  ): void {
+    if (this.disposed) return;
+    this.settleHydrationGate(sessionId);
+    if (this.phase !== 'connected' && !this.hydrating) {
+      return;
+    }
+    this.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
+  }
+
+  private settleHydrationGate(sessionId: number): void {
     if (
       this.hydrationGate !== null &&
       !this.hydrationGate.settled &&
@@ -825,23 +1120,77 @@ export class LockstepClient<
       this.hydrationGate = null;
       gate.resolve();
     }
+  }
 
-    if (this.phase !== 'connected' && !this.hydrating) {
-      return;
+  private recordConfirmedHash(branchId: number, tick: number, hashes: StateDigest): void {
+    const idx = (tick >>> 0) % CONFIRMED_HASH_RING_SIZE;
+    this.confirmedHashRing[idx] = {
+      branchId: branchId >>> 0,
+      tick: tick >>> 0,
+      hashes,
+    };
+  }
+
+  private findConfirmedHash(branchId: number, tick: number): VerifiedHashSample | null {
+    const uBranch = branchId >>> 0;
+    const uTick = tick >>> 0;
+    const ringSample = this.confirmedHashRing[uTick % CONFIRMED_HASH_RING_SIZE];
+    if (
+      ringSample !== undefined &&
+      ringSample !== null &&
+      ringSample.branchId === uBranch &&
+      ringSample.tick === uTick
+    ) {
+      return ringSample;
     }
+    const latest = this.latestHashes;
+    if (latest !== null && latest.branchId === uBranch && latest.tick === uTick) {
+      return latest;
+    }
+    return null;
+  }
+
+  private clearConfirmedHashes(): void {
+    this.latestHashes = null;
+    this.lastConfirmedProcessedTick = -1;
+    this.lastConfirmedProcessedBranch = -1;
+    this.confirmedHashRing.fill(null);
+  }
+
+  private applyConfirmedFrame(
+    tick: number,
+    branchId: number,
+    hashes: StateDigest,
+    matchStatus: TMatchStatus,
+  ): void {
     const verifiedBranchId = branchId >>> 0;
     if (verifiedBranchId !== this.branchId) {
       return;
     }
 
     const verifiedTick = tick >>> 0;
+    if (
+      verifiedBranchId === this.lastConfirmedProcessedBranch &&
+      verifiedTick === this.lastConfirmedProcessedTick &&
+      this.resolveHostClockMode() === 'rollback'
+    ) {
+      return;
+    }
+    this.lastConfirmedProcessedBranch = verifiedBranchId;
+    this.lastConfirmedProcessedTick = verifiedTick;
+
     this.appliedTick = verifiedTick;
     this.latestHashes = {
       branchId: verifiedBranchId,
       tick: verifiedTick,
       hashes,
     };
+    this.recordConfirmedHash(verifiedBranchId, verifiedTick, hashes);
+    const prevMatchStatus = this.matchStatus;
     this.matchStatus = matchStatus;
+    if (prevMatchStatus !== matchStatus) {
+      this.syncClockPingLoop();
+    }
     this.onSimFrameApplied?.(this.appliedTick);
 
     if (this.socket === null || this.slot < 1 || this.role === 'spectator') {
@@ -920,6 +1269,13 @@ export class LockstepClient<
       this.config,
     );
     socket.send(bytes);
+    if (
+      this.resolveHostClockMode() === 'rollback' &&
+      !this.paused &&
+      this.rollbackHost !== null
+    ) {
+      this.rollbackHost.enqueueBatch(normalized, this.branchId);
+    }
     return true;
   }
 
@@ -1330,7 +1686,7 @@ export class LockstepClient<
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = bundle.matchStatus;
-    this.latestHashes = null;
+    this.clearConfirmedHashes();
     this.jitterBuffer.clear();
     this.onClearOverlays?.('hydration');
 
@@ -1344,13 +1700,12 @@ export class LockstepClient<
       );
       try {
         await this.runGatedHydration(() =>
-          this.host.initFromSnapshot(bundle.seed, bundle.config, {
+          this.initHostFromSnapshotSession(bundle.seed, bundle.config, {
             snapshotTick: snap.tick,
             snapshot: snap.stateBlob,
             expectedRootHash: snap.rootHash,
             branchId: bundle.branchId,
             catchupTicks,
-            clockMode: 'remote',
             paused: bundle.paused,
           }),
         );
@@ -1397,12 +1752,9 @@ export class LockstepClient<
   private async hydrateFromTickZero(
     bundle: RoomCatchupBundle<TConfig, TCmd, TMatchStatus>,
   ): Promise<void> {
-    this.latestHashes = null;
+    this.clearConfirmedHashes();
     await this.runGatedHydration(() =>
-      this.host.init(bundle.seed, bundle.config, {
-        clockMode: 'remote',
-        paused: bundle.paused,
-      }),
+      this.initHostSession(bundle.seed, bundle.config, bundle.paused),
     );
     if (bundle.branchId > 0) {
       this.latestHashes = null;
@@ -1547,10 +1899,7 @@ export class LockstepClient<
             this.config = frame.config;
             this.syncJitterBufferTickHz();
             this.onSessionConfig?.(frame.seed, frame.config);
-            this.host.init(frame.seed, frame.config, {
-              clockMode: 'remote',
-              paused: frame.paused,
-            });
+            this.initHostSession(frame.seed, frame.config, frame.paused);
             if (frame.branchId > 0) {
               this.host.pushRemoteBranch(frame.branchId, 0, frame.paused);
             }
@@ -1558,6 +1907,8 @@ export class LockstepClient<
             this.host.setPaused(frame.paused);
           }
         }
+        this.refreshPeerLinkStates();
+        this.syncClockPingLoop();
         this.emitState();
         return;
       }
@@ -1571,17 +1922,23 @@ export class LockstepClient<
           this.lobbyReadyMask = 0;
           this.lobbyCountdownMs = 0;
           this.lobbyCountdownSyncedAtMs = 0;
+          this.syncClockPingLoop();
           this.emitState();
         }
         if (frame.tick > this.serverTick) {
           this.serverTick = frame.tick;
         }
-        this.jitterBuffer.enqueue(
-          frame.tick,
-          frame.commands,
-          this.appliedTick,
-          this.paused,
-        );
+        if (this.resolveHostClockMode() === 'rollback') {
+          this.onDrainedTickCommands?.(frame.commands);
+          this.host.pushRemoteTick(this.branchId, frame.tick, frame.commands);
+        } else {
+          this.jitterBuffer.enqueue(
+            frame.tick,
+            frame.commands,
+            this.appliedTick,
+            this.paused,
+          );
+        }
         return;
       }
 
@@ -1607,6 +1964,7 @@ export class LockstepClient<
           this.onPauseTransition?.(false, this.appliedTick);
         }
         this.host.setPaused(frame.paused);
+        this.syncClockPingLoop();
         this.emitState();
         return;
       }
@@ -1642,6 +2000,7 @@ export class LockstepClient<
         if (frame.currentTick > this.serverTick) {
           this.serverTick = frame.currentTick;
         }
+        this.refreshPeerLinkStates();
         this.emitState();
         return;
       }
@@ -1677,6 +2036,7 @@ export class LockstepClient<
         this.pausedBySlot = 0;
         this.jitterBuffer.flushAll();
         this.host.setPaused(true);
+        this.syncClockPingLoop();
         const msg = `Desync detected at tick ${frame.tick} (${frame.subsystem}: slot #${frame.slotA} vs #${frame.slotB})`;
         this.reportError(msg);
         return;
@@ -1689,13 +2049,15 @@ export class LockstepClient<
 
       case 'hashCheck': {
         const socket = this.getActivePlayerSocket();
-        const sample = this.latestHashes;
+        if (socket === null || frame.branchId !== this.branchId) {
+          return;
+        }
+        const sample = this.findConfirmedHash(frame.branchId, frame.tick);
+        if (sample === null) {
+          return;
+        }
         if (
-          socket === null ||
-          frame.branchId !== this.branchId ||
-          sample === null ||
-          sample.branchId !== frame.branchId ||
-          sample.tick !== frame.tick ||
+          this.resolveHostClockMode() !== 'rollback' &&
           this.appliedTick !== frame.tick
         ) {
           return;
@@ -1719,6 +2081,7 @@ export class LockstepClient<
         }
         this.spectatorCount = frame.spectatorCount;
         this.players = [...frame.players];
+        this.refreshPeerLinkStates();
         this.onPlayerDirectoryUpdated?.(this.players);
         this.emitState();
         return;
@@ -1763,6 +2126,7 @@ export class LockstepClient<
         this.lobbyCountdownMs = frame.inLobby ? frame.countdownMs >>> 0 : 0;
         this.lobbyCountdownSyncedAtMs =
           frame.inLobby && frame.countdownMs > 0 ? Date.now() : 0;
+        this.syncClockPingLoop();
         this.emitState();
         return;
       }
@@ -1776,14 +2140,32 @@ export class LockstepClient<
         this.syncJitterBufferTickHz();
         this.onClearOverlays?.('all');
         this.onSessionConfig?.(frame.seed, frame.config);
-        this.host.init(frame.seed, frame.config, {
-          clockMode: 'remote',
-          paused: this.paused,
-        });
+        this.initHostSession(frame.seed, frame.config, this.paused);
         if (this.branchId > 0) {
           this.host.pushRemoteBranch(this.branchId, 0, this.paused);
         }
+        this.syncClockPingLoop();
         this.emitState();
+        return;
+      }
+
+      case 'clockPong': {
+        if (frame.branchId !== this.branchId || !this.shouldSendClockPing()) {
+          return;
+        }
+        if (frame.serverTick > this.serverTick) {
+          this.serverTick = frame.serverTick;
+        }
+        const tel = this.host.getTelemetry();
+        const predictedTick = tel?.rollback?.predictedTick ?? tel?.tick ?? this.appliedTick;
+        const sample = this.rollbackClock.recordPong(frame, this.nowFn(), predictedTick);
+        if (this.rollbackHost !== null) {
+          this.rollbackHost.setClockDilation(sample.rateMultiplier);
+          if (sample.inputDelayChanged) {
+            this.rollbackHost.setInputDelay(sample.inputDelayTicks);
+          }
+        }
+        this.refreshPeerLinkStates();
         return;
       }
     }
@@ -1818,20 +2200,19 @@ export class LockstepClient<
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = activeStatus;
-    this.latestHashes = null;
+    this.clearConfirmedHashes();
+    this.rollbackClock.reset();
     this.jitterBuffer.clear();
     this.onClearOverlays?.('all');
 
     this.onSessionConfig?.(frame.seed, frame.config);
 
-    this.host.init(frame.seed, frame.config, {
-      clockMode: 'remote',
-      paused: frame.paused,
-    });
+    this.initHostSession(frame.seed, frame.config, frame.paused);
     if (frame.branchId > 0) {
       this.host.pushRemoteBranch(frame.branchId, 0, frame.paused);
     }
 
+    this.syncClockPingLoop();
     this.emitState();
   }
 
@@ -1852,7 +2233,7 @@ export class LockstepClient<
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = activeStatus;
-    this.latestHashes = null;
+    this.clearConfirmedHashes();
     this.latestSafeSpots = this.latestSafeSpots
       .filter((spot) => spot.tick < targetTick)
       .map((spot) => ({ ...spot, branchId: nextBranchId }));
@@ -1868,6 +2249,7 @@ export class LockstepClient<
     if (canBranchLocally) {
       this.host.pushRemoteBranch(nextBranchId, targetTick, paused);
       this.appliedTick = targetTick;
+      this.syncClockPingLoop();
       this.emitState();
       return;
     }
@@ -1891,6 +2273,8 @@ export class LockstepClient<
               this.processDecodedServerFrame(raw);
             }
           }
+          this.refreshPeerLinkStates();
+          this.syncClockPingLoop();
           this.emitState();
         })
         .catch((err: unknown) => {
@@ -1917,10 +2301,13 @@ export class LockstepClient<
   ): void {
     this.tabTokenLease.cancelPendingProbes();
     this.tabTokenLease.clearClaim();
+    this.stopClockPingLoop();
+    this.rollbackClock.reset();
+    this.peerLinkStates.clear();
     this.jitterBuffer.clear();
     this.hydrating = false;
     this.preHydrationFrames = [];
-    this.latestHashes = null;
+    this.clearConfirmedHashes();
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     if (this.hydrationGate !== null && !this.hydrationGate.settled) {
@@ -1972,6 +2359,133 @@ export class LockstepClient<
     this.lastError = null;
     if (emit) {
       this.emitState();
+    }
+  }
+
+  private shouldSendClockPing(): boolean {
+    return (
+      !this.disposed &&
+      this.resolveHostClockMode() === 'rollback' &&
+      this.phase === 'connected' &&
+      !this.hydrating &&
+      this.socket !== null &&
+      !this.lobbyInLobby &&
+      !this.paused &&
+      this.matchStatus === this.adapter.activeMatchStatus &&
+      this.desyncAlert === null
+    );
+  }
+
+  private syncClockPingLoop(): void {
+    if (!this.shouldSendClockPing()) {
+      this.stopClockPingLoop();
+      return;
+    }
+    if (this.cancelClockPingInterval !== null) {
+      return;
+    }
+    this.sendClockPingOnce();
+    this.cancelClockPingInterval = this.scheduleIntervalFn(() => {
+      if (!this.shouldSendClockPing()) {
+        this.stopClockPingLoop();
+        return;
+      }
+      this.sendClockPingOnce();
+    }, this.clockPingIntervalMs);
+  }
+
+  private stopClockPingLoop(): void {
+    if (this.cancelClockPingInterval !== null) {
+      const cancel = this.cancelClockPingInterval;
+      this.cancelClockPingInterval = null;
+      cancel();
+    }
+  }
+
+  private sendClockPingOnce(): void {
+    if (this.socket === null || !this.shouldSendClockPing()) {
+      return;
+    }
+    const seq = this.nextClockPingSeq;
+    this.nextClockPingSeq = ((this.nextClockPingSeq + 1) >>> 0) || 1;
+    const clientSendMs = Math.trunc(this.nowFn()) >>> 0;
+    this.socket.send(
+      this.adapter.protocol.encodeClientClockPingFrame({
+        branchId: this.branchId,
+        seq,
+        clientSendMs,
+      }),
+    );
+  }
+
+  private refreshPeerLinkStates(): void {
+    if (this.phase !== 'connected' && !this.hydrating) {
+      return;
+    }
+    if (this.connectedMask === 0 && this.peerLinkStates.size === 0) {
+      // Wait for initial WS_S2C_WELCOME / WS_S2C_PEER_ROSTER roster mask before emitting peer states.
+      return;
+    }
+    const slots = new Set<number>();
+    for (let i = 0; i < this.players.length; i += 1) {
+      const p = this.players[i];
+      if (p !== undefined && p.slot >= 1) {
+        slots.add(p.slot);
+      }
+    }
+    for (let slot = 1; slot <= this.adapter.protocol.maxPlayers; slot += 1) {
+      if (hasSlotInMask(this.connectedMask, slot)) {
+        slots.add(slot);
+      }
+    }
+    if (this.slot >= 1) {
+      slots.add(this.slot);
+    }
+
+    const tel = this.host.getTelemetry();
+    const confirmedTick = tel?.confirmedTick ?? this.appliedTick;
+    const localTicksBehind = Math.max(0, this.serverTick - confirmedTick);
+    const rttMs = this.rollbackClock.getRttMs();
+    const jitterMs = this.rollbackClock.getJitterMs();
+
+    const changed: PeerLinkState[] = [];
+    for (const slot of slots) {
+      const connected = hasSlotInMask(this.connectedMask, slot);
+      const isLocal = slot === this.slot;
+      const ticksBehind = isLocal ? localTicksBehind : 0;
+      const status: PeerLinkStatus = isLocal
+        ? this.rollbackClock.classifyPeerLink(connected, ticksBehind)
+        : connected
+          ? 'nominal'
+          : 'disconnected';
+      const next: PeerLinkState = {
+        slot,
+        status,
+        connected,
+        lastConfirmedTick: isLocal ? confirmedTick : this.serverTick,
+        ticksBehind,
+        rttMs: isLocal ? rttMs : 0,
+        jitterMs: isLocal ? jitterMs : 0,
+      };
+      const prev = this.peerLinkStates.get(slot);
+      this.peerLinkStates.set(slot, next);
+      if (
+        prev === undefined ||
+        prev.status !== next.status ||
+        prev.connected !== next.connected
+      ) {
+        changed.push(next);
+      }
+    }
+
+    if (changed.length > 0 && this.onPeerLinkStateChange !== undefined && !this.disposed) {
+      const allPeers = this.getPeerLinkStates();
+      for (let i = 0; i < changed.length; i += 1) {
+        const entry = changed[i];
+        if (entry !== undefined) {
+          this.onPeerLinkStateChange(entry, allPeers);
+        }
+      }
     }
   }
 

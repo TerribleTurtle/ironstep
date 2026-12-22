@@ -358,6 +358,8 @@ type InsertedIdRow = {
   id: number;
 };
 
+export const CLOCK_PING_COOLDOWN_MS = 250 as const;
+
 /**
  * Reusable SQLite-backed Cloudflare Durable Object implementing deterministic lockstep
  * Command-Relay with Hybrid Active Metronome + Clean WebSocket Hibernation (`0` `setAlarm()`,
@@ -412,6 +414,7 @@ export class LockstepRoomDO<
 
   private readonly socketAttachments = new Map<WebSocket, SocketAttachment>();
   private readonly supersededSockets = new WeakSet<WebSocket>();
+  private readonly lastClockPingBySocket = new WeakMap<WebSocket, number>();
   private readonly tickHeartbeats = new Map<
     number,
     Map<number, PeerHeartbeatReport<TMatchStatus>>
@@ -1588,6 +1591,37 @@ export class LockstepRoomDO<
         });
         return;
       }
+
+      case 'clockPing': {
+        if (
+          !this.requirePlayerRole(
+            ws,
+            attachment,
+            'Spectators cannot send clock pings',
+          )
+        ) {
+          return;
+        }
+        if (!this.shouldRunMetronome() || decoded.branchId !== this.branchId) {
+          return;
+        }
+        const now = this.nowMs();
+        const lastPingMs = this.lastClockPingBySocket.get(ws);
+        if (lastPingMs !== undefined && now - lastPingMs < CLOCK_PING_COOLDOWN_MS) {
+          return;
+        }
+        this.lastClockPingBySocket.set(ws, now);
+        this.sendBinarySafe(
+          ws,
+          this.adapter.protocol.encodeServerClockPongFrame({
+            branchId: this.branchId,
+            seq: decoded.seq,
+            clientSendMs: decoded.clientSendMs,
+            serverTick: this.currentTick,
+          }),
+        );
+        return;
+      }
     }
   }
 
@@ -1597,6 +1631,7 @@ export class LockstepRoomDO<
     reason: string,
     _wasClean: boolean,
   ): Promise<void> {
+    this.lastClockPingBySocket.delete(ws);
     const attachment = this.readSocketAttachment(ws);
     const wasSuperseded = this.supersededSockets.has(ws);
     this.supersededSockets.delete(ws);

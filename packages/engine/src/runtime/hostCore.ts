@@ -14,6 +14,7 @@ import type {
   WorkerHostOptions,
 } from './workerHost.ts';
 import type {
+  ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
@@ -21,6 +22,12 @@ import type {
   WorkerTelemetry,
   WorkerToHostMessage,
 } from './workerProtocol.ts';
+import {
+  MAX_CLOCK_DILATION_RATE,
+  MIN_CLOCK_DILATION_RATE,
+} from './workerRuntime.ts';
+
+export const DEFAULT_MAX_CONFIRMED_EVENTS = 128 as const;
 
 interface PendingExportRequest<TCmd extends BaseSimCommand> {
   readonly sessionId: number;
@@ -67,11 +74,14 @@ export class SimHostCore<
   private readonly now: () => number;
   private readonly onFrame: WorkerHostCallbacks<TWorldDelta, THud>['onFrame'];
   private readonly onLiveTick: WorkerHostCallbacks<TWorldDelta, THud>['onLiveTick'];
+  private readonly onConfirmedTick: WorkerHostCallbacks<TWorldDelta, THud>['onConfirmedTick'];
   private readonly onStatus: WorkerHostCallbacks<TWorldDelta, THud>['onStatus'];
   private readonly onError: WorkerHostCallbacks<TWorldDelta, THud>['onError'];
+  private readonly maxConfirmedEvents: number;
 
   private sessionId = 0;
   private tickMs: number;
+  private clockRateMultiplier = 1;
   private nextExportRequestId = 1;
   private nextQueryRequestId = 1;
   private disposed = false;
@@ -79,6 +89,7 @@ export class SimHostCore<
   private lastFrameKind: WorkerFrameKind | null = null;
   private telemetry: WorkerTelemetry | null = null;
   private lastFrameReceivedMs = 0;
+  private readonly confirmedEventsQueue: ConfirmedTickEvent[] = [];
   private readonly pendingExports = new Map<number, PendingExportRequest<TCmd>>();
   private readonly pendingQueries = new Map<number, PendingQueryRequest<TQueryRes>>();
 
@@ -94,8 +105,16 @@ export class SimHostCore<
     this.now = options.now ?? (() => performance.now());
     this.onFrame = options.onFrame;
     this.onLiveTick = options.onLiveTick;
+    this.onConfirmedTick = options.onConfirmedTick;
     this.onStatus = options.onStatus;
     this.onError = options.onError;
+    const rawMaxConfirmed = options.maxConfirmedEvents ?? DEFAULT_MAX_CONFIRMED_EVENTS;
+    if (!Number.isInteger(rawMaxConfirmed) || rawMaxConfirmed < 1) {
+      throw new RangeError(
+        `maxConfirmedEvents must be an integer >= 1, got ${rawMaxConfirmed}`,
+      );
+    }
+    this.maxConfirmedEvents = rawMaxConfirmed;
   }
 
   public isDisposed(): boolean {
@@ -114,6 +133,22 @@ export class SimHostCore<
     return this.telemetry;
   }
 
+  public getConfirmedTick(): number {
+    if (this.telemetry === null) {
+      return 0;
+    }
+    return this.telemetry.confirmedTick ?? this.telemetry.tick;
+  }
+
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+    if (this.confirmedEventsQueue.length === 0) {
+      return [];
+    }
+    const drained = this.confirmedEventsQueue.slice();
+    this.confirmedEventsQueue.length = 0;
+    return drained;
+  }
+
   public getInterpolationAlpha(nowMs: number = this.now()): number {
     if (this.frontFrame === null || this.telemetry === null) {
       return 1;
@@ -121,10 +156,11 @@ export class SimHostCore<
     if (this.telemetry.paused) {
       return 1;
     }
+    const effectiveTickMs = this.tickMs / this.clockRateMultiplier;
     const elapsed = nowMs - this.lastFrameReceivedMs;
     if (elapsed <= 0) return 0;
-    if (elapsed >= this.tickMs) return 1;
-    return elapsed / this.tickMs;
+    if (elapsed >= effectiveTickMs) return 1;
+    return elapsed / effectiveTickMs;
   }
 
   public init(
@@ -143,6 +179,7 @@ export class SimHostCore<
       config,
       ...(options.clockMode !== undefined ? { clockMode: options.clockMode } : {}),
       ...(options.paused !== undefined ? { paused: options.paused } : {}),
+      ...(options.rollback !== undefined ? { rollback: options.rollback } : {}),
     };
     this.sender.postMessage(msg);
     return sessionId;
@@ -172,6 +209,7 @@ export class SimHostCore<
         : {}),
       clockMode: options.clockMode ?? 'remote',
       ...(options.paused !== undefined ? { paused: options.paused } : {}),
+      ...(options.rollback !== undefined ? { rollback: options.rollback } : {}),
     };
 
     if (
@@ -213,6 +251,32 @@ export class SimHostCore<
       type: 'setPaused',
       sessionId: this.sessionId,
       paused,
+    });
+  }
+
+  public setClockDilation(rateMultiplier: number): void {
+    this.assertNotDisposed();
+    if (!Number.isFinite(rateMultiplier)) {
+      return;
+    }
+    const clamped = Math.max(
+      MIN_CLOCK_DILATION_RATE,
+      Math.min(MAX_CLOCK_DILATION_RATE, rateMultiplier),
+    );
+    this.clockRateMultiplier = clamped;
+    this.sender.postMessage({
+      type: 'setClockDilation',
+      sessionId: this.sessionId,
+      rateMultiplier: clamped,
+    });
+  }
+
+  public setInputDelay(inputDelayTicks: number): void {
+    this.assertNotDisposed();
+    this.sender.postMessage({
+      type: 'setInputDelay',
+      sessionId: this.sessionId,
+      inputDelayTicks,
     });
   }
 
@@ -372,6 +436,7 @@ export class SimHostCore<
     this.frontFrame = null;
     this.lastFrameKind = null;
     this.telemetry = null;
+    this.confirmedEventsQueue.length = 0;
     this.rejectPendingExports(
       new Error(`${this.hostLabel} disposed before exportState completed`),
     );
@@ -441,7 +506,10 @@ export class SimHostCore<
 
     if (message.type === 'status') {
       this.telemetry = message.telemetry;
-      this.onStatus?.(message.telemetry);
+      this.processConfirmedEvents(message.confirmedEvents, message.telemetry);
+      if (!this.disposed && (message.sessionId >>> 0) === this.sessionId) {
+        this.onStatus?.(message.telemetry);
+      }
       return;
     }
 
@@ -472,13 +540,37 @@ export class SimHostCore<
     this.lastFrameKind = frameKind;
     this.telemetry = message.telemetry;
     this.lastFrameReceivedMs = this.now();
-    this.onFrame?.(nextFrame, message.telemetry, frameKind);
+    this.processConfirmedEvents(message.confirmedEvents, message.telemetry);
+    if (!this.disposed && (message.sessionId >>> 0) === this.sessionId) {
+      this.onFrame?.(nextFrame, message.telemetry, frameKind);
+    }
     if (
       frameKind === 'live' &&
       !this.disposed &&
       (message.sessionId >>> 0) === this.sessionId
     ) {
       this.onLiveTick?.(nextFrame, message.telemetry);
+    }
+  }
+
+  private processConfirmedEvents(
+    events: readonly ConfirmedTickEvent[] | undefined,
+    telemetry: WorkerTelemetry,
+  ): void {
+    if (events === undefined || events.length === 0) {
+      return;
+    }
+    const expectedSession = this.sessionId;
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i];
+      if (ev === undefined) continue;
+      if (this.confirmedEventsQueue.length >= this.maxConfirmedEvents) {
+        this.confirmedEventsQueue.shift();
+      }
+      this.confirmedEventsQueue.push(ev);
+      if (!this.disposed && this.sessionId === expectedSession) {
+        this.onConfirmedTick?.(ev, telemetry);
+      }
     }
   }
 
@@ -491,9 +583,11 @@ export class SimHostCore<
       new Error(`${this.hostLabel} session superseded before query completed`),
     );
     this.sessionId = ((this.sessionId + 1) >>> 0) || 1;
+    this.clockRateMultiplier = 1;
     this.frontFrame = null;
     this.lastFrameKind = null;
     this.telemetry = null;
+    this.confirmedEventsQueue.length = 0;
     this.lastFrameReceivedMs = this.now();
     return this.sessionId;
   }

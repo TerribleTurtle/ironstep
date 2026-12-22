@@ -1,4 +1,4 @@
-export { LockstepRoomDO } from './lockstepRoomDO.ts';
+export { CLOCK_PING_COOLDOWN_MS, LockstepRoomDO } from './lockstepRoomDO.ts';
 export type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
