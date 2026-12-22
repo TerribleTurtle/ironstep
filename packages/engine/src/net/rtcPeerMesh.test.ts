@@ -1,0 +1,654 @@
+import { describe, expect, it } from 'vitest';
+import {
+  LOCKSTEP_MATCH_ACTIVE,
+  createLockstepProtocolCodec,
+} from '../protocol/index.ts';
+import type {
+  RtcInputBundleEntry,
+  RtcSignalKind,
+  RtcTickBundleEntry,
+} from '../protocol/index.ts';
+import {
+  BinaryReader,
+  BinaryWriter,
+  createCommandStreamCodec,
+} from '../sim/replayCodec.ts';
+import type {
+  BaseSimCommand,
+  BaseSimConfig,
+  PeerLinkTransport,
+} from '../sim/types.ts';
+import {
+  DEFAULT_RTC_STUN_SERVERS,
+  RtcPeerMesh,
+  defaultCreateRtcPeerConnection,
+} from './rtcPeerMesh.ts';
+import type {
+  CreateRtcPeerConnectionFn,
+  RtcDataChannelInitLike,
+  RtcDataChannelLike,
+  RtcIceCandidateLike,
+  RtcIceServerConfig,
+  RtcPeerConnectionLike,
+  RtcPeerMetrics,
+  RtcSessionDescriptionLike,
+} from './rtcPeerMesh.ts';
+
+interface MeshConfig extends BaseSimConfig {
+  readonly tickHz: 20;
+}
+
+interface MeshCmd extends BaseSimCommand {
+  readonly value: number;
+}
+
+const MESH_CMD_CODEC = createCommandStreamCodec<MeshConfig, MeshCmd>({
+  validateCommand(cmd) {
+    if (cmd.playerId < 1 || cmd.playerId > 8) {
+      throw new RangeError(`Invalid slot ${cmd.playerId}`);
+    }
+  },
+  writeCommand(w, cmd, seqDelta) {
+    w.writeVarintU32(seqDelta);
+    w.writeByte(cmd.playerId);
+    w.writeByte(cmd.kind);
+    w.writeZigZagI32(cmd.value);
+  },
+  readCommand(r, tick, prevSeq, _prevPlayer, idx) {
+    const seqDelta = r.readVarintU32();
+    const seq = idx === 0 ? seqDelta : (prevSeq + seqDelta) >>> 0;
+    const playerId = r.readByte();
+    const kind = r.readByte();
+    const value = r.readZigZagI32();
+    return { tick, seq, playerId, kind, value };
+  },
+});
+
+const MESH_PROTOCOL = createLockstepProtocolCodec<MeshConfig, MeshCmd>({
+  maxPlayers: 8,
+  isValidMatchStatus: (raw): raw is number => raw === LOCKSTEP_MATCH_ACTIVE,
+  encodeConfig: () => new Uint8Array([20]),
+  decodeConfig: () => ({ tickHz: 20 }),
+  encodeCommandPacket: MESH_CMD_CODEC.encodeCommandPacket,
+  decodeCommandPacket: MESH_CMD_CODEC.decodeCommandPacket,
+  encodeTickCommands: MESH_CMD_CODEC.encodeTickCommands,
+  decodeTickCommands: MESH_CMD_CODEC.decodeTickCommands,
+});
+
+class MockDataChannel implements RtcDataChannelLike {
+  public readonly label: string;
+  public readonly init: RtcDataChannelInitLike | undefined;
+  public readyState: 'connecting' | 'open' | 'closing' | 'closed' = 'connecting';
+  public binaryType = 'arraybuffer';
+  public onopen: (() => void) | null = null;
+  public onclose: (() => void) | null = null;
+  public onerror: ((event: unknown) => void) | null = null;
+  public onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+  public peer: MockDataChannel | null = null;
+  public sentCount = 0;
+
+  public constructor(label: string, init?: RtcDataChannelInitLike) {
+    this.label = label;
+    this.init = init;
+  }
+
+  public open(): void {
+    if (this.readyState === 'closed' || this.readyState === 'open') return;
+    this.readyState = 'open';
+    this.onopen?.();
+  }
+
+  public send(data: Uint8Array): void {
+    if (this.readyState !== 'open') {
+      throw new Error('DataChannel not open');
+    }
+    this.sentCount += 1;
+    const peer = this.peer;
+    if (peer !== null && peer.readyState === 'open') {
+      peer.onmessage?.({ data: data.slice() });
+    }
+  }
+
+  public close(): void {
+    if (this.readyState === 'closed') return;
+    this.readyState = 'closed';
+    this.onclose?.();
+  }
+}
+
+class MockPeerConnection implements RtcPeerConnectionLike {
+  public readonly id: number;
+  public readonly ownerSlot: number;
+  public readonly iceServers: readonly RtcIceServerConfig[];
+  public connectionState = 'new';
+  public iceConnectionState = 'new';
+  public onicecandidate:
+    | ((event: { readonly candidate: RtcIceCandidateLike | null }) => void)
+    | null = null;
+  public ondatachannel:
+    | ((event: { readonly channel: RtcDataChannelLike }) => void)
+    | null = null;
+  public onconnectionstatechange: (() => void) | null = null;
+  public oniceconnectionstatechange: (() => void) | null = null;
+  public localChannel: MockDataChannel | null = null;
+  public addedCandidates: RtcIceCandidateLike[] = [];
+  public closed = false;
+  public remoteDesc: RtcSessionDescriptionLike | null = null;
+  public localDesc: RtcSessionDescriptionLike | null = null;
+
+  private readonly fabric: MockRtcFabric;
+
+  public constructor(
+    fabric: MockRtcFabric,
+    id: number,
+    ownerSlot: number,
+    iceServers: readonly RtcIceServerConfig[],
+  ) {
+    this.fabric = fabric;
+    this.id = id;
+    this.ownerSlot = ownerSlot;
+    this.iceServers = iceServers;
+  }
+
+  public createDataChannel(
+    label: string,
+    init?: RtcDataChannelInitLike,
+  ): RtcDataChannelLike {
+    const dc = new MockDataChannel(label, init);
+    this.localChannel = dc;
+    return dc;
+  }
+
+  public async createOffer(): Promise<RtcSessionDescriptionLike> {
+    return { type: 'offer', sdp: `offer:${this.id}` };
+  }
+
+  public async createAnswer(): Promise<RtcSessionDescriptionLike> {
+    return { type: 'answer', sdp: `answer:${this.id}` };
+  }
+
+  public async setLocalDescription(desc: RtcSessionDescriptionLike): Promise<void> {
+    this.localDesc = desc;
+    // Emit a host Trickle ICE candidate immediately (never waiting for gathering complete)
+    this.onicecandidate?.({
+      candidate: {
+        candidate: `candidate:host-${this.id} 1 udp 2122260223 127.0.0.1 5000${this.id} typ host`,
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+      },
+    });
+  }
+
+  public async setRemoteDescription(desc: RtcSessionDescriptionLike): Promise<void> {
+    this.remoteDesc = desc;
+    const remoteId = Number.parseInt(desc.sdp.split(':')[1] ?? '0', 10);
+    if (desc.type === 'answer') {
+      const remotePc = this.fabric.getConnection(remoteId);
+      if (remotePc !== undefined) {
+        this.fabric.maybeConnectPair(this, remotePc);
+      }
+    }
+  }
+
+  public async addIceCandidate(candidate: RtcIceCandidateLike): Promise<void> {
+    if (this.remoteDesc === null) {
+      throw new Error('addIceCandidate called before setRemoteDescription');
+    }
+    this.addedCandidates.push(candidate);
+  }
+
+  public failIce(): void {
+    this.iceConnectionState = 'failed';
+    this.connectionState = 'failed';
+    this.oniceconnectionstatechange?.();
+    this.onconnectionstatechange?.();
+  }
+
+  public close(): void {
+    this.closed = true;
+    this.connectionState = 'closed';
+    this.iceConnectionState = 'closed';
+    this.localChannel?.close();
+  }
+}
+
+class MockRtcFabric {
+  private nextId = 1;
+  private readonly connections = new Map<number, MockPeerConnection>();
+  public readonly blockedPairs = new Set<string>();
+  public readonly createdBySlot = new Map<number, MockPeerConnection[]>();
+
+  private pairKey(a: number, b: number): string {
+    return a < b ? `${a}-${b}` : `${b}-${a}`;
+  }
+
+  public blockPair(slotA: number, slotB: number): void {
+    this.blockedPairs.add(this.pairKey(slotA, slotB));
+  }
+
+  public getConnection(id: number): MockPeerConnection | undefined {
+    return this.connections.get(id);
+  }
+
+  public createFactoryForSlot(slot: number): CreateRtcPeerConnectionFn {
+    return (iceServers) => {
+      const id = this.nextId++;
+      const pc = new MockPeerConnection(this, id, slot, iceServers);
+      this.connections.set(id, pc);
+      const list = this.createdBySlot.get(slot) ?? [];
+      list.push(pc);
+      this.createdBySlot.set(slot, list);
+      return pc;
+    };
+  }
+
+  public maybeConnectPair(
+    offerer: MockPeerConnection,
+    answerer: MockPeerConnection,
+  ): void {
+    if (
+      offerer.closed ||
+      answerer.closed ||
+      this.blockedPairs.has(this.pairKey(offerer.ownerSlot, answerer.ownerSlot))
+    ) {
+      return;
+    }
+    const offerDc = offerer.localChannel;
+    if (offerDc === null) return;
+    const answerDc = new MockDataChannel(offerDc.label, offerDc.init);
+    answerer.localChannel = answerDc;
+    offerDc.peer = answerDc;
+    answerDc.peer = offerDc;
+
+    offerer.connectionState = 'connected';
+    offerer.iceConnectionState = 'connected';
+    answerer.connectionState = 'connected';
+    answerer.iceConnectionState = 'connected';
+    answerer.ondatachannel?.({ channel: answerDc });
+    offerDc.open();
+    answerDc.open();
+  }
+}
+
+class FakeTimerHub {
+  public currentMs = 1000;
+  private nextId = 1;
+  private readonly timeouts = new Map<number, { dueMs: number; cb: () => void }>();
+  private readonly intervals = new Map<
+    number,
+    { dueMs: number; intervalMs: number; cb: () => void }
+  >();
+
+  public now = (): number => this.currentMs;
+
+  public scheduleTimeout = (cb: () => void, delayMs: number): (() => void) => {
+    const id = this.nextId++;
+    this.timeouts.set(id, { dueMs: this.currentMs + Math.max(0, delayMs), cb });
+    return () => {
+      this.timeouts.delete(id);
+    };
+  };
+
+  public scheduleInterval = (cb: () => void, intervalMs: number): (() => void) => {
+    const id = this.nextId++;
+    this.intervals.set(id, {
+      dueMs: this.currentMs + Math.max(1, intervalMs),
+      intervalMs: Math.max(1, intervalMs),
+      cb,
+    });
+    return () => {
+      this.intervals.delete(id);
+    };
+  };
+
+  public advanceBy(ms: number): void {
+    const target = this.currentMs + ms;
+    while (true) {
+      let nextDue = Infinity;
+      let kind: 'timeout' | 'interval' | null = null;
+      let nextId = -1;
+      for (const [id, entry] of this.timeouts) {
+        if (entry.dueMs <= target && entry.dueMs < nextDue) {
+          nextDue = entry.dueMs;
+          kind = 'timeout';
+          nextId = id;
+        }
+      }
+      for (const [id, entry] of this.intervals) {
+        if (entry.dueMs <= target && entry.dueMs < nextDue) {
+          nextDue = entry.dueMs;
+          kind = 'interval';
+          nextId = id;
+        }
+      }
+      if (kind === null) break;
+      this.currentMs = nextDue;
+      if (kind === 'timeout') {
+        const entry = this.timeouts.get(nextId);
+        this.timeouts.delete(nextId);
+        entry?.cb();
+      } else {
+        const entry = this.intervals.get(nextId);
+        if (entry !== undefined) {
+          entry.dueMs = this.currentMs + entry.intervalMs;
+          entry.cb();
+        }
+      }
+    }
+    this.currentMs = target;
+  }
+}
+
+async function flushMicrotasks(rounds = 32): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe('RtcPeerMesh (2-4P glare-free unordered DataChannels, Trickle ICE & per-link fallback)', () => {
+  it('establishes glare-free 3P full mesh with unordered DataChannels, Trickle ICE queueing, STUN/resolveIceServers, K-tick bundles, RTT probes, and window flush', async () => {
+    const fabric = new MockRtcFabric();
+    const timers = new FakeTimerHub();
+    const cfg: MeshConfig = { tickHz: 20 };
+    let activeBranchId = 0;
+    const signalsLog: { from: number; to: number; kind: RtcSignalKind }[] = [];
+    const customIceServers: readonly RtcIceServerConfig[] = [
+      { urls: 'turn:turn.example.test:3478', username: 'u', credential: 'p' },
+    ];
+
+    const meshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+    const transportEvents: { viewer: number; peer: number; transport: PeerLinkTransport }[] = [];
+    const inputBundles: { receiver: number; sender: number; entries: readonly RtcInputBundleEntry<MeshCmd>[] }[] = [];
+    const tickBundles: { receiver: number; sender: number; entries: readonly RtcTickBundleEntry<MeshCmd>[] }[] = [];
+    const customFrames: { receiver: number; sender: number; opcode: number; payload: Uint8Array }[] = [];
+    const metricUpdates: { viewer: number; metrics: RtcPeerMetrics }[] = [];
+
+    for (const slot of [1, 2, 3]) {
+      const mesh = new RtcPeerMesh<MeshConfig, MeshCmd>({
+        localSlot: slot,
+        branchId: 0,
+        maxPlayers: 4,
+        redundancyK: 4,
+        ...(slot === 2
+          ? { resolveIceServers: async () => customIceServers }
+          : {}),
+        createPeerConnection: fabric.createFactoryForSlot(slot),
+        protocol: MESH_PROTOCOL,
+        getConfig: () => cfg,
+        now: timers.now,
+        scheduleInterval: timers.scheduleInterval,
+        scheduleTimeout: timers.scheduleTimeout,
+        sendSignal: (toSlot, signalKind, payload) => {
+          signalsLog.push({ from: slot, to: toSlot, kind: signalKind });
+          const target = meshes.get(toSlot);
+          target?.handleSignal({
+            branchId: activeBranchId,
+            fromSlot: slot,
+            signalKind,
+            payload,
+          });
+        },
+        onPeerTransportChange: (peer, transport) => {
+          transportEvents.push({ viewer: slot, peer, transport });
+        },
+        onPeerMetricsUpdated: (metrics) => {
+          metricUpdates.push({ viewer: slot, metrics });
+        },
+        onInputBundle: (sender, entries) => {
+          inputBundles.push({ receiver: slot, sender, entries });
+        },
+        onTickBundle: (sender, entries) => {
+          tickBundles.push({ receiver: slot, sender, entries });
+        },
+        onCustomFrame: (sender, opcode, payload) => {
+          customFrames.push({ receiver: slot, sender, opcode, payload });
+        },
+      });
+      meshes.set(slot, mesh);
+    }
+
+    const mask3P = 0b111;
+    meshes.get(1)!.syncPeers(mask3P);
+    meshes.get(2)!.syncPeers(mask3P);
+    meshes.get(3)!.syncPeers(mask3P);
+    await flushMicrotasks();
+
+    // Every pair (1-2, 1-3, 2-3) must be open with lower slot initiating offers only (0 glare)
+    const offers = signalsLog.filter((s) => s.kind === 'offer');
+    expect(offers.every((o) => o.from < o.to)).toBe(true);
+    expect(offers).toHaveLength(3);
+
+    for (const slot of [1, 2, 3]) {
+      const mesh = meshes.get(slot)!;
+      const others = [1, 2, 3].filter((s) => s !== slot);
+      expect(mesh.getOpenPeerSlots()).toEqual(others);
+      expect(mesh.hasFullCoverage(others)).toBe(true);
+    }
+
+    // Slot 1 used DEFAULT_RTC_STUN_SERVERS; Slot 2 used async resolveIceServers()
+    const slot1Pcs = fabric.createdBySlot.get(1) ?? [];
+    const slot2Pcs = fabric.createdBySlot.get(2) ?? [];
+    expect(slot1Pcs[0]?.iceServers).toEqual(DEFAULT_RTC_STUN_SERVERS);
+    expect(slot1Pcs[0]?.localChannel?.init).toEqual({ ordered: false, maxRetransmits: 0 });
+    expect(slot2Pcs[0]?.iceServers).toEqual(customIceServers);
+    // Trickle ICE candidates were queued until setRemoteDescription and then applied cleanly
+    expect(slot1Pcs[0]?.addedCandidates.length).toBeGreaterThanOrEqual(1);
+    expect(slot2Pcs[0]?.addedCandidates.length).toBeGreaterThanOrEqual(1);
+
+    // K-tick redundant input bundle broadcast (K = 4)
+    for (let t = 1; t <= 5; t += 1) {
+      const sent = meshes.get(1)!.recordAndBroadcastLocalInput(t, [
+        { tick: t, seq: 0, playerId: 1, kind: 1, value: t * 10 },
+      ]);
+      expect(sent).toBe(2);
+    }
+    const lastForP2 = inputBundles.filter((b) => b.receiver === 2).at(-1);
+    expect(lastForP2?.sender).toBe(1);
+    expect(lastForP2?.entries.map((e) => e.tick)).toEqual([2, 3, 4, 5]);
+
+    // Verified tick-tail gossip (0xd2)
+    expect(
+      meshes.get(2)!.recordAndGossipAuthoritativeTick(7, [
+        { tick: 7, seq: 0, playerId: 1, kind: 1, value: 77 },
+      ]),
+    ).toBe(2);
+    const p3Gossip = tickBundles.filter((b) => b.receiver === 3).at(-1);
+    expect(p3Gossip?.sender).toBe(2);
+    expect(p3Gossip?.entries).toHaveLength(1);
+    expect(p3Gossip?.entries[0]?.tick).toBe(7);
+
+    // Custom frame unicast + broadcast (0xd5)
+    expect(meshes.get(1)!.sendCustomFrame(0x7a, new Uint8Array([9, 8, 7]), 3)).toBe(1);
+    expect(customFrames).toHaveLength(1);
+    expect(customFrames[0]?.receiver).toBe(3);
+    expect(customFrames[0]?.opcode).toBe(0x7a);
+    expect(Array.from(customFrames[0]?.payload ?? [])).toEqual([9, 8, 7]);
+
+    // Periodic P2P RTT probes (0xd3 / 0xd4) update peer metrics
+    timers.advanceBy(1100);
+    expect(metricUpdates.length).toBeGreaterThan(0);
+
+    // flushWindows(nextBranchId) clears K-tick sliding windows WITHOUT tearing down healthy RTCPeerConnections
+    activeBranchId = 2;
+    meshes.get(1)!.flushWindows(2);
+    meshes.get(2)!.flushWindows(2);
+    meshes.get(3)!.flushWindows(2);
+    expect(meshes.get(1)!.getOpenPeerSlots()).toEqual([2, 3]);
+    expect(slot1Pcs.every((pc) => !pc.closed)).toBe(true);
+    // Next input bundle on branch 2 carries ONLY tick 1 (old branch 0 entries flushed!)
+    expect(
+      meshes.get(1)!.recordAndBroadcastLocalInput(1, [
+        { tick: 1, seq: 0, playerId: 1, kind: 1, value: 99 },
+      ]),
+    ).toBe(2);
+    const afterFlush = inputBundles.filter((b) => b.receiver === 2).at(-1);
+    expect(afterFlush?.entries.map((e) => e.tick)).toEqual([1]);
+
+    // Clean dispose emits 'bye' and transitions peers back to relay
+    meshes.get(3)!.dispose(true);
+    expect(meshes.get(1)!.getPeerTransport(3)).toBe('relay');
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(
+      transportEvents.some((e) => e.viewer === 1 && e.peer === 3 && e.transport === 'relay'),
+    ).toBe(true);
+
+    meshes.get(1)!.dispose(false);
+    meshes.get(2)!.dispose(false);
+  });
+
+  it('falls back per-link to WS relay on NAT timeout or ICE failure without disrupting healthy peers, and stays relay when RTCPeerConnection is unavailable', async () => {
+    // 1. Default factory in headless Node returns null (safe relay fallback)
+    expect(defaultCreateRtcPeerConnection(DEFAULT_RTC_STUN_SERVERS)).toBeNull();
+
+    // 2. 3P mesh where 1<->3 NAT-fails (connect timeout) while 1<->2 and 2<->3 succeed
+    const fabric = new MockRtcFabric();
+    fabric.blockPair(1, 3);
+    const timers = new FakeTimerHub();
+    const cfg: MeshConfig = { tickHz: 20 };
+    const meshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+
+    for (const slot of [1, 2, 3]) {
+      meshes.set(
+        slot,
+        new RtcPeerMesh<MeshConfig, MeshCmd>({
+          localSlot: slot,
+          branchId: 0,
+          connectTimeoutMs: 2000,
+          createPeerConnection: fabric.createFactoryForSlot(slot),
+          protocol: MESH_PROTOCOL,
+          getConfig: () => cfg,
+          now: timers.now,
+          scheduleInterval: timers.scheduleInterval,
+          scheduleTimeout: timers.scheduleTimeout,
+          sendSignal: (toSlot, signalKind, payload) => {
+            meshes.get(toSlot)?.handleSignal({
+              branchId: 0,
+              fromSlot: slot,
+              signalKind,
+              payload,
+            });
+          },
+        }),
+      );
+    }
+
+    for (const slot of [1, 2, 3]) {
+      meshes.get(slot)!.syncPeers(0b111);
+    }
+    await flushMicrotasks();
+
+    // 1<->2 and 2<->3 are open; 1<->3 is stuck connecting until connectTimeoutMs
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(1)!.getPeerTransport(3)).toBe('relay');
+    expect(meshes.get(1)!.hasFullCoverage([2, 3])).toBe(false);
+    expect(meshes.get(2)!.hasFullCoverage([1, 3])).toBe(true);
+
+    timers.advanceBy(2100);
+    // Link 1<->3 timed out and closed cleanly while 1<->2 stays P2P!
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(1)!.getPeerTransport(3)).toBe('relay');
+
+    // Now simulate mid-match ICE failure on 1<->2 -> falls back cleanly to relay
+    const p1ToP2Pc = (fabric.createdBySlot.get(1) ?? []).find((pc) => !pc.closed);
+    expect(p1ToP2Pc).toBeDefined();
+    p1ToP2Pc?.failIce();
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('relay');
+    expect(meshes.get(1)!.hasAnyOpenPeer()).toBe(false);
+
+    for (const mesh of meshes.values()) {
+      mesh.dispose(false);
+    }
+  });
+
+  it('renegotiates cleanly when lower slot disables/re-enables P2P or supersedes without bye, and emits relay when re-offer drops an open link', async () => {
+    const fabric = new MockRtcFabric();
+    const timers = new FakeTimerHub();
+    const cfg: MeshConfig = { tickHz: 20 };
+    const meshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+    const transportEvents: { viewer: number; peer: number; transport: PeerLinkTransport }[] = [];
+
+    const makeMesh = (slot: 1 | 2): RtcPeerMesh<MeshConfig, MeshCmd> =>
+      new RtcPeerMesh<MeshConfig, MeshCmd>({
+        localSlot: slot,
+        branchId: 0,
+        maxPlayers: 4,
+        createPeerConnection: fabric.createFactoryForSlot(slot),
+        protocol: MESH_PROTOCOL,
+        getConfig: () => cfg,
+        now: timers.now,
+        scheduleInterval: timers.scheduleInterval,
+        scheduleTimeout: timers.scheduleTimeout,
+        sendSignal: (toSlot, signalKind, payload) => {
+          meshes.get(toSlot)?.handleSignal({
+            branchId: 0,
+            fromSlot: slot,
+            signalKind,
+            payload,
+          });
+        },
+        onPeerTransportChange: (peer, transport) => {
+          transportEvents.push({ viewer: slot, peer, transport });
+        },
+      });
+
+    meshes.set(1, makeMesh(1));
+    meshes.set(2, makeMesh(2));
+    meshes.get(1)!.syncPeers(0b11);
+    meshes.get(2)!.syncPeers(0b11);
+    await flushMicrotasks();
+
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+
+    // 1. Lower slot (slot 1) toggles P2P OFF (sends 'bye'), slot 2 receives syncPeers while slot 1 is off,
+    //    then slot 1 toggles P2P back ON with a fresh RtcPeerMesh -> MUST renegotiate to 'p2p' (no deadlock!)
+    meshes.get(1)!.dispose(true);
+    meshes.delete(1);
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('relay');
+    meshes.get(2)!.syncPeers(0b11);
+
+    meshes.set(1, makeMesh(1));
+    meshes.get(1)!.syncPeers(0b11);
+    await flushMicrotasks();
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+
+    // 2. Lower slot reconnects via silent WS supersede (fresh mesh WITHOUT sending 'bye') while slot 2 is still 'open'
+    transportEvents.length = 0;
+    meshes.get(1)!.dispose(false);
+    meshes.set(1, makeMesh(1));
+    meshes.get(1)!.syncPeers(0b11);
+    await flushMicrotasks();
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+    expect(
+      transportEvents.some((e) => e.viewer === 2 && e.peer === 1 && e.transport === 'relay'),
+    ).toBe(true);
+    expect(
+      transportEvents.some((e) => e.viewer === 2 && e.peer === 1 && e.transport === 'p2p'),
+    ).toBe(true);
+
+    // 3. Re-offer from lower slot while link is 'open' that subsequently fails MUST emit 'relay' immediately
+    transportEvents.length = 0;
+    fabric.blockPair(1, 2);
+    meshes.get(2)!.handleSignal({
+      branchId: 0,
+      fromSlot: 1,
+      signalKind: 'offer',
+      payload: new TextEncoder().encode('offer:999999'),
+    });
+    await flushMicrotasks();
+    timers.advanceBy(9000);
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('relay');
+    expect(
+      transportEvents.some((e) => e.viewer === 2 && e.peer === 1 && e.transport === 'relay'),
+    ).toBe(true);
+
+    meshes.get(1)?.dispose(false);
+    meshes.get(2)?.dispose(false);
+  });
+});
+
+// Keep BinaryReader/BinaryWriter referenced strictly via MESH_CMD_CODEC sanity check
+void BinaryReader;
+void BinaryWriter;

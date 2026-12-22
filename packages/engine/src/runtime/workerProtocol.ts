@@ -45,6 +45,11 @@ export interface RemoteTickEntry<TCmd extends BaseSimCommand> {
   readonly commands: readonly TCmd[];
 }
 
+export interface PeerInputHintEntry<TCmd extends BaseSimCommand> {
+  readonly tick: number;
+  readonly commands: readonly TCmd[];
+}
+
 export interface ExportedWorkerState<TCmd extends BaseSimCommand = BaseSimCommand> {
   readonly sessionId: number;
   readonly requestId: number;
@@ -129,6 +134,13 @@ export type HostToWorkerMessage<
       readonly branchId: number;
       readonly targetTick: number;
       readonly pause?: boolean;
+    }
+  | {
+      readonly type: 'peerInputHints';
+      readonly sessionId: number;
+      readonly branchId: number;
+      readonly senderSlot: number;
+      readonly entries: readonly PeerInputHintEntry<TCmd>[];
     }
   | {
       readonly type: 'seek';

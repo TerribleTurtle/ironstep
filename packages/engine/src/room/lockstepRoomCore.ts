@@ -84,6 +84,8 @@ interface PeerHeartbeatReport<TMatchStatus extends number> {
 }
 
 export const CLOCK_PING_COOLDOWN_MS = 250 as const;
+export const RTC_SIGNAL_RATE_LIMIT_MAX = 64 as const;
+export const RTC_SIGNAL_RATE_LIMIT_WINDOW_MS = 5000 as const;
 
 export interface LockstepRoomCoreOptions<
   TConfig extends BaseSimConfig,
@@ -165,6 +167,7 @@ export class LockstepRoomCore<
   private readonly peerAttachments = new Map<TPeer, SocketAttachment>();
   private readonly supersededPeers = new WeakSet<TPeer>();
   private readonly lastClockPingByPeer = new WeakMap<TPeer, number>();
+  private readonly rtcSignalTimestampsByPeer = new Map<TPeer, number[]>();
   private readonly tickHeartbeats = new Map<
     number,
     Map<number, PeerHeartbeatReport<TMatchStatus>>
@@ -328,6 +331,7 @@ export class LockstepRoomCore<
     }
     this.quotaTracker.flush();
     this.peerAttachments.clear();
+    this.rtcSignalTimestampsByPeer.clear();
   }
 
   public rehydrateFromStorageSync(): void {
@@ -763,6 +767,7 @@ export class LockstepRoomCore<
       const prevAtt = this.readPeerAttachment(prevPeer);
       if (prevAtt !== null && prevAtt.playerUid === playerUid) {
         this.supersededPeers.add(prevPeer);
+        this.rtcSignalTimestampsByPeer.delete(prevPeer);
         this.clearPeerAttachment(prevPeer);
         this.host.closePeer(prevPeer, 1000, CLOSE_REASON_SUPERSEDED);
       }
@@ -1292,6 +1297,59 @@ export class LockstepRoomCore<
         );
         return;
       }
+
+      case 'rtcSignal': {
+        if (
+          !this.requirePlayerRole(
+            peer,
+            attachment,
+            'Spectators cannot relay WebRTC signaling',
+          )
+        ) {
+          return;
+        }
+        if (decoded.branchId !== this.branchId) {
+          return;
+        }
+        const playerCount = this.adapter.getPlayerCount(this.roomConfig);
+        if (decoded.toSlot < 1 || decoded.toSlot > playerCount) {
+          this.sendBinarySafe(
+            peer,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_BAD_FRAME,
+              `Invalid rtcSignal target slot: ${decoded.toSlot}`,
+            ),
+          );
+          return;
+        }
+        if (decoded.toSlot === attachment.slot) {
+          this.sendBinarySafe(
+            peer,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_BAD_FRAME,
+              'Cannot relay WebRTC signaling to self',
+            ),
+          );
+          return;
+        }
+        if (!this.consumeRtcSignalQuota(peer, this.nowMs())) {
+          return;
+        }
+        const targetPeer = this.findOpenPeerBySlot(decoded.toSlot);
+        if (targetPeer === null) {
+          return;
+        }
+        this.sendBinarySafe(
+          targetPeer,
+          this.adapter.protocol.encodeServerRtcSignalFrame({
+            branchId: this.branchId,
+            fromSlot: attachment.slot,
+            signalKind: decoded.signalKind,
+            payload: decoded.payload,
+          }),
+        );
+        return;
+      }
     }
   }
 
@@ -1304,6 +1362,7 @@ export class LockstepRoomCore<
       return;
     }
     this.lastClockPingByPeer.delete(peer);
+    this.rtcSignalTimestampsByPeer.delete(peer);
     const attachment = this.readPeerAttachment(peer);
     const wasSuperseded = this.supersededPeers.has(peer);
     this.supersededPeers.delete(peer);
@@ -1647,6 +1706,43 @@ export class LockstepRoomCore<
       }
     }
     return open;
+  }
+
+  private findOpenPeerBySlot(targetSlot: number): TPeer | null {
+    const peers = this.getOpenPeers();
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i];
+      if (peer === undefined) continue;
+      const att = this.readPeerAttachment(peer);
+      if (att !== null && att.slot === targetSlot && att.role !== 'spectator') {
+        return peer;
+      }
+    }
+    return null;
+  }
+
+  private consumeRtcSignalQuota(peer: TPeer, nowMs: number): boolean {
+    let timestamps = this.rtcSignalTimestampsByPeer.get(peer);
+    if (timestamps === undefined) {
+      timestamps = [];
+      this.rtcSignalTimestampsByPeer.set(peer, timestamps);
+    }
+    const cutoff = nowMs - RTC_SIGNAL_RATE_LIMIT_WINDOW_MS;
+    let dropCount = 0;
+    while (
+      dropCount < timestamps.length &&
+      (timestamps[dropCount] ?? 0) <= cutoff
+    ) {
+      dropCount++;
+    }
+    if (dropCount > 0) {
+      timestamps.splice(0, dropCount);
+    }
+    if (timestamps.length >= RTC_SIGNAL_RATE_LIMIT_MAX) {
+      return false;
+    }
+    timestamps.push(nowMs);
+    return true;
   }
 
   private getConnectedPlayerMask(excludePeer?: TPeer): number {

@@ -18,6 +18,7 @@ import type {
   ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
+  PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
   WorkerTelemetry,
@@ -341,6 +342,22 @@ export class SimHostCore<
       branchId: branchId >>> 0,
       targetTick,
       ...(pause !== undefined ? { pause } : {}),
+    });
+  }
+
+  public pushPeerInputHints(
+    branchId: number,
+    senderSlot: number,
+    entries: readonly PeerInputHintEntry<TCmd>[],
+  ): void {
+    this.assertNotDisposed();
+    if (entries.length === 0) return;
+    this.sender.postMessage({
+      type: 'peerInputHints',
+      sessionId: this.sessionId,
+      branchId: branchId >>> 0,
+      senderSlot: senderSlot >>> 0,
+      entries,
     });
   }
 

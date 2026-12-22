@@ -15,6 +15,7 @@ export const MAX_ROOM_ID_LEN = 32 as const;
 export const MAX_DISPLAY_NAME_LEN = 32 as const;
 export const MAX_DISPLAY_NAME_BYTES = 128 as const;
 export const MAX_CONFIG_WIRE_BYTES = 16384 as const;
+export const MAX_RTC_SIGNAL_BYTES = 8192 as const;
 
 export const HEX_TOKEN_RE = /^[0-9a-f]{32,128}$/;
 
@@ -80,6 +81,7 @@ export const WS_C2S_LOBBY_CONFIG = 0x0c as const;
 export const WS_C2S_LOBBY_START = 0x0d as const;
 export const WS_C2S_RETURN_TO_LOBBY = 0x0e as const;
 export const WS_C2S_CLOCK_PING = 0x0f as const;
+export const WS_C2S_RTC_SIGNAL = 0x10 as const;
 
 export const WS_S2C_TICK = 0x11 as const;
 export const WS_S2C_WELCOME = 0x12 as const;
@@ -98,6 +100,7 @@ export const WS_S2C_ROOM_RESET = 0x1f as const;
 export const WS_S2C_LOBBY_STATE = 0x20 as const;
 export const WS_S2C_LOBBY_CONFIG = 0x21 as const;
 export const WS_S2C_CLOCK_PONG = 0x22 as const;
+export const WS_S2C_RTC_SIGNAL = 0x23 as const;
 
 export const WS_ERR_BAD_FRAME = 1 as const;
 export const WS_ERR_UNAUTHORIZED = 2 as const;
@@ -108,6 +111,7 @@ export const WS_ERR_INVALID_LOBBY = 6 as const;
 
 export type RoomRole = 'host' | 'guest' | 'spectator';
 export type RewindProposalReason = 'manual' | 'safe_spot' | 'desync';
+export type RtcSignalKind = 'ready' | 'offer' | 'answer' | 'ice' | 'bye';
 
 const PAUSE_FLAG_FALSE = 0 as const;
 const PAUSE_FLAG_TRUE = 1 as const;
@@ -151,6 +155,13 @@ export interface ClientClockPingPayload {
   readonly seq: number;
   /** Truncated unsigned 32-bit monotonic client timestamp in milliseconds. */
   readonly clientSendMs: number;
+}
+
+export interface ClientRtcSignalPayload {
+  readonly branchId: number;
+  readonly toSlot: number;
+  readonly signalKind: RtcSignalKind;
+  readonly payload: Uint8Array;
 }
 
 export type CoreClientWsFrame<
@@ -207,7 +218,10 @@ export type CoreClientWsFrame<
     }
   | ({
       readonly type: 'clockPing';
-    } & ClientClockPingPayload);
+    } & ClientClockPingPayload)
+  | ({
+      readonly type: 'rtcSignal';
+    } & ClientRtcSignalPayload);
 
 export type TaggedClientWsFrame<
   TCmd extends BaseSimCommand,
@@ -352,6 +366,13 @@ export interface ServerClockPongPayload {
   readonly serverTick: number;
 }
 
+export interface ServerRtcSignalPayload {
+  readonly branchId: number;
+  readonly fromSlot: number;
+  readonly signalKind: RtcSignalKind;
+  readonly payload: Uint8Array;
+}
+
 export type CoreServerWsFrame<
   TConfig,
   TCmd extends BaseSimCommand,
@@ -415,7 +436,10 @@ export type CoreServerWsFrame<
     } & ServerLobbyConfigPayload<TConfig>)
   | ({
       readonly type: 'clockPong';
-    } & ServerClockPongPayload);
+    } & ServerClockPongPayload)
+  | ({
+      readonly type: 'rtcSignal';
+    } & ServerRtcSignalPayload);
 
 export type TaggedServerWsFrame<
   TConfig,

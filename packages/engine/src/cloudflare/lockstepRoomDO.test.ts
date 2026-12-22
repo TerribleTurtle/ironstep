@@ -1,0 +1,450 @@
+import { runInDurableObject } from 'cloudflare:test';
+import { env } from 'cloudflare:workers';
+import { describe, expect, it } from 'vitest';
+import {
+  LOCKSTEP_MATCH_ACTIVE,
+  MAX_RTC_SIGNAL_BYTES,
+  WS_C2S_RTC_SIGNAL,
+  WS_ERR_BAD_FRAME,
+  WS_ERR_UNAUTHORIZED,
+  WS_S2C_RTC_SIGNAL,
+  createLockstepProtocolCodec,
+  encodeClientLobbyStartFrame,
+  encodeClientPauseFrame,
+  encodeClientRtcSignalFrame,
+} from '../protocol/index.ts';
+import { BinaryReader, BinaryWriter, createCommandStreamCodec } from '../sim/replayCodec.ts';
+import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
+import { LockstepRoomDO } from './index.ts';
+import type { GameLockstepAdapter, LockstepRoomEnv } from './index.ts';
+
+interface RtcDoConfig extends BaseSimConfig {
+  readonly tickHz: 20;
+  readonly playerCount: number;
+}
+
+interface RtcDoCmd extends BaseSimCommand {
+  readonly val: number;
+}
+
+type RtcDoJoinReq = {
+  readonly waitingRoom?: boolean;
+  readonly spectator?: boolean;
+  readonly playerCount?: number;
+};
+
+const RTC_DO_CMD_CODEC = createCommandStreamCodec<RtcDoConfig, RtcDoCmd>({
+  validateCommand() {},
+  writeCommand(w, cmd, seqDelta) {
+    w.writeVarintU32(seqDelta);
+    w.writeByte(cmd.playerId);
+    w.writeByte(cmd.kind);
+    w.writeZigZagI32(cmd.val);
+  },
+  readCommand(r, tick, prevSeq, _prevPlayer, idx) {
+    const seqDelta = r.readVarintU32();
+    const seq = idx === 0 ? seqDelta : (prevSeq + seqDelta) >>> 0;
+    return {
+      tick,
+      seq,
+      playerId: r.readByte(),
+      kind: r.readByte(),
+      val: r.readZigZagI32(),
+    };
+  },
+});
+
+const RTC_DO_PROTOCOL = createLockstepProtocolCodec<
+  RtcDoConfig,
+  RtcDoCmd,
+  'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+  0 | 1
+>({
+  maxPlayers: 4,
+  isValidMatchStatus: (raw): raw is 0 | 1 => raw === 0 || raw === 1,
+  encodeConfig: (cfg) => {
+    const w = new BinaryWriter(2);
+    w.writeByte(cfg.tickHz);
+    w.writeByte(cfg.playerCount);
+    return w.toUint8Array();
+  },
+  decodeConfig: (bytes) => {
+    const r = new BinaryReader(bytes);
+    const hz = r.readByte();
+    if (hz !== 20) throw new RangeError(`Expected 20Hz, got ${hz}`);
+    return { tickHz: 20, playerCount: r.readByte() };
+  },
+  encodeCommandPacket: RTC_DO_CMD_CODEC.encodeCommandPacket,
+  decodeCommandPacket: RTC_DO_CMD_CODEC.decodeCommandPacket,
+  encodeTickCommands: RTC_DO_CMD_CODEC.encodeTickCommands,
+  decodeTickCommands: RTC_DO_CMD_CODEC.decodeTickCommands,
+});
+
+class CapturingRtcRoomDO extends LockstepRoomDO<
+  LockstepRoomEnv,
+  RtcDoConfig,
+  RtcDoCmd,
+  RtcDoJoinReq,
+  'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+  0 | 1
+> {
+  public readonly sentByWs = new Map<WebSocket, Uint8Array[]>();
+
+  protected override sendBinarySafe(ws: WebSocket, bytes: Uint8Array): void {
+    let bucket = this.sentByWs.get(ws);
+    if (bucket === undefined) {
+      bucket = [];
+      this.sentByWs.set(ws, bucket);
+    }
+    bucket.push(bytes.slice());
+    super.sendBinarySafe(ws, bytes);
+  }
+
+  public getSent(ws: WebSocket): Uint8Array[] {
+    return this.sentByWs.get(ws) ?? [];
+  }
+
+  public clearSent(ws: WebSocket): void {
+    this.sentByWs.set(ws, []);
+  }
+}
+
+function createRtcDoAdapter(
+  nowFn: () => number,
+): GameLockstepAdapter<
+  RtcDoConfig,
+  RtcDoCmd,
+  RtcDoJoinReq,
+  'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+  0 | 1
+> {
+  return {
+    activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+    simVersion: '0.1.0-rtc-do',
+    protocol: RTC_DO_PROTOCOL,
+    nowMs: nowFn,
+    createDefaultConfig: () => ({ tickHz: 20, playerCount: 3 }),
+    createRoomConfig: (req) => ({ tickHz: 20, playerCount: req.playerCount ?? 3 }),
+    configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+    getPlayerCount: (cfg) => cfg.playerCount,
+    encodeReplayCommandStream: RTC_DO_CMD_CODEC.encodeReplayCommandStream,
+    inspectSnapshotHeader: () => ({
+      tick: 0,
+      seed: 1,
+      config: { tickHz: 20, playerCount: 3 },
+    }),
+    stampIngressCommand: (cmd, tick, seq, playerSlot) => ({
+      ...cmd,
+      tick,
+      seq,
+      playerId: playerSlot,
+    }),
+  };
+}
+
+function findServerSocketBySlot(
+  sockets: readonly WebSocket[],
+  slot: number,
+  role?: 'host' | 'guest' | 'spectator',
+): WebSocket | undefined {
+  return sockets.find((ws) => {
+    const att: unknown = ws.deserializeAttachment();
+    if (typeof att !== 'object' || att === null || !('slot' in att) || !('role' in att)) {
+      return false;
+    }
+    return att.slot === slot && (role === undefined || att.role === role);
+  });
+}
+
+describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit', () => {
+  it('relays WS_C2S_RTC_SIGNAL -> WS_S2C_RTC_SIGNAL in lobby, active, paused, and post-rehydration DO state with 0 alarms', async () => {
+    const stub = env.ROOM_DO.getByName('engine-rtc-signal-relay-test');
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      let fakeNowMs = 20_000;
+      const adapter = createRtcDoAdapter(() => fakeNowMs);
+      const doInstance = new CapturingRtcRoomDO(state, {}, adapter);
+
+      const join1 = await doInstance.createOrJoinRoom('rtc-do-room', {
+        playerCount: 3,
+        waitingRoom: true,
+      });
+      const join2 = await doInstance.createOrJoinRoom('rtc-do-room', {});
+      const join3 = await doInstance.createOrJoinRoom('rtc-do-room', {});
+      const joinSpec = await doInstance.createOrJoinRoom('rtc-do-room', { spectator: true });
+
+      const connectWs = async (token: string) => {
+        const res = await doInstance.fetch(
+          new Request('https://example.test/api/rooms/rtc-do-room/ws', {
+            headers: {
+              Upgrade: 'websocket',
+              'Sec-WebSocket-Protocol': RTC_DO_PROTOCOL.buildClientWsProtocols(token).join(', '),
+            },
+          }),
+        );
+        expect(res.status).toBe(101);
+        return res;
+      };
+
+      const res1 = await connectWs(join1.sessionToken);
+      const res2 = await connectWs(join2.sessionToken);
+      const res3 = await connectWs(join3.sessionToken);
+      const resSpec = await connectWs(joinSpec.sessionToken);
+
+      const serverSockets = state.getWebSockets();
+      const ws1 = findServerSocketBySlot(serverSockets, 1, 'host');
+      const ws2 = findServerSocketBySlot(serverSockets, 2, 'guest');
+      const ws3 = findServerSocketBySlot(serverSockets, 3, 'guest');
+      const wsSpec = findServerSocketBySlot(serverSockets, 0, 'spectator');
+      expect(ws1).toBeDefined();
+      expect(ws2).toBeDefined();
+      expect(ws3).toBeDefined();
+      expect(wsSpec).toBeDefined();
+      if (
+        ws1 === undefined ||
+        ws2 === undefined ||
+        ws3 === undefined ||
+        wsSpec === undefined
+      ) {
+        return;
+      }
+
+      const clearAll = (inst: CapturingRtcRoomDO) => {
+        inst.clearSent(ws1);
+        inst.clearSent(ws2);
+        inst.clearSent(ws3);
+        inst.clearSent(wsSpec);
+      };
+
+      try {
+        clearAll(doInstance);
+
+        // 1. Waiting Room (inLobby): unicast Slot 1 -> Slot 2 only
+        const offerBytes = new TextEncoder().encode('v=0\r\ns=cf-offer\r\n');
+        await doInstance.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 2, signalKind: 'offer', payload: offerBytes },
+            4,
+          ).slice().buffer,
+        );
+        expect(
+          doInstance.getSent(ws2).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
+        ).toEqual([
+          {
+            type: 'rtcSignal',
+            branchId: 0,
+            fromSlot: 1,
+            signalKind: 'offer',
+            payload: offerBytes,
+          },
+        ]);
+        expect(doInstance.getSent(ws1)).toHaveLength(0);
+        expect(doInstance.getSent(ws3)).toHaveLength(0);
+        expect(doInstance.getSent(wsSpec)).toHaveLength(0);
+
+        // 2. Spectator blocked (WS_ERR_UNAUTHORIZED); self-signal, toSlot > playerCount, oversized rejected (WS_ERR_BAD_FRAME)
+        clearAll(doInstance);
+        await doInstance.webSocketMessage(
+          wsSpec,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 1, signalKind: 'ready', payload: new Uint8Array(0) },
+            4,
+          ).slice().buffer,
+        );
+        expect(
+          doInstance.getSent(wsSpec).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
+        ).toEqual([
+          {
+            type: 'error',
+            errorCode: WS_ERR_UNAUTHORIZED,
+            message: expect.any(String),
+          },
+        ]);
+
+        await doInstance.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 1, signalKind: 'ready', payload: new Uint8Array(0) },
+            4,
+          ).slice().buffer,
+        );
+        await doInstance.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 4, signalKind: 'ready', payload: new Uint8Array(0) },
+            4,
+          ).slice().buffer,
+        );
+        const oversized = new Uint8Array(10 + MAX_RTC_SIGNAL_BYTES + 1);
+        oversized[0] = WS_C2S_RTC_SIGNAL;
+        oversized[1] = 2;
+        oversized[2] = 2;
+        new DataView(oversized.buffer).setUint16(8, MAX_RTC_SIGNAL_BYTES + 1, true);
+        await doInstance.webSocketMessage(ws1, oversized.buffer);
+
+        const ws1Errs = doInstance
+          .getSent(ws1)
+          .map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw));
+        expect(ws1Errs).toHaveLength(3);
+        for (const frame of ws1Errs) {
+          expect(frame).toEqual({
+            type: 'error',
+            errorCode: WS_ERR_BAD_FRAME,
+            message: expect.any(String),
+          });
+        }
+
+        // 3. Launch match -> active match relays; pause match -> paused match STILL relays
+        await doInstance.webSocketMessage(ws1, encodeClientLobbyStartFrame(0).slice().buffer);
+        clearAll(doInstance);
+        const activeIce = new TextEncoder().encode('ice-active');
+        await doInstance.webSocketMessage(
+          ws2,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 1, signalKind: 'ice', payload: activeIce },
+            4,
+          ).slice().buffer,
+        );
+        expect(
+          doInstance
+            .getSent(ws1)
+            .filter((b) => b[0] === WS_S2C_RTC_SIGNAL)
+            .map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
+        ).toEqual([
+          {
+            type: 'rtcSignal',
+            branchId: 0,
+            fromSlot: 2,
+            signalKind: 'ice',
+            payload: activeIce,
+          },
+        ]);
+
+        await doInstance.webSocketMessage(ws1, encodeClientPauseFrame(0, true).slice().buffer);
+        clearAll(doInstance);
+        const pausedAnswer = new TextEncoder().encode('sdp-paused');
+        await doInstance.webSocketMessage(
+          ws3,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 1, signalKind: 'answer', payload: pausedAnswer },
+            4,
+          ).slice().buffer,
+        );
+        expect(
+          doInstance.getSent(ws1).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
+        ).toEqual([
+          {
+            type: 'rtcSignal',
+            branchId: 0,
+            fromSlot: 3,
+            signalKind: 'answer',
+            payload: pausedAnswer,
+          },
+        ]);
+
+        // 4. Stale branchId silently ignored
+        clearAll(doInstance);
+        await doInstance.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 42, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([7]) },
+            4,
+          ).slice().buffer,
+        );
+        expect(doInstance.getSent(ws1)).toHaveLength(0);
+        expect(doInstance.getSent(ws2)).toHaveLength(0);
+
+        // 5. Simulate hibernation wakeup: fresh DO instance rehydrates attachments from ctx.getWebSockets()
+        const wokenDo = new CapturingRtcRoomDO(state, {}, adapter);
+        await state.blockConcurrencyWhile(async () => {});
+        clearAll(wokenDo);
+        const postWakePayload = new TextEncoder().encode('post-wake-ice');
+        await wokenDo.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 2, signalKind: 'ice', payload: postWakePayload },
+            4,
+          ).slice().buffer,
+        );
+        expect(
+          wokenDo.getSent(ws2).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
+        ).toEqual([
+          {
+            type: 'rtcSignal',
+            branchId: 0,
+            fromSlot: 1,
+            signalKind: 'ice',
+            payload: postWakePayload,
+          },
+        ]);
+
+        // 6. Rate limit: 64 signals within 5 s succeed, 65th silently dropped, window expiry allows again
+        clearAll(wokenDo);
+        fakeNowMs = 80_000;
+        for (let i = 0; i < 64; i++) {
+          await wokenDo.webSocketMessage(
+            ws1,
+            encodeClientRtcSignalFrame(
+              { branchId: 0, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([i]) },
+              4,
+            ).slice().buffer,
+          );
+        }
+        expect(
+          wokenDo.getSent(ws2).filter((b) => b[0] === WS_S2C_RTC_SIGNAL),
+        ).toHaveLength(64);
+
+        fakeNowMs = 84_999;
+        await wokenDo.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([99]) },
+            4,
+          ).slice().buffer,
+        );
+        expect(
+          wokenDo.getSent(ws2).filter((b) => b[0] === WS_S2C_RTC_SIGNAL),
+        ).toHaveLength(64);
+
+        fakeNowMs = 85_000;
+        await wokenDo.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([100]) },
+            4,
+          ).slice().buffer,
+        );
+        expect(
+          wokenDo.getSent(ws2).filter((b) => b[0] === WS_S2C_RTC_SIGNAL),
+        ).toHaveLength(65);
+
+        // 7. Offline target silently dropped after webSocketClose; 0 alarms scheduled
+        await wokenDo.webSocketClose(ws2, 1000, 'bye', true);
+        clearAll(wokenDo);
+        await wokenDo.webSocketMessage(
+          ws1,
+          encodeClientRtcSignalFrame(
+            { branchId: 0, toSlot: 2, signalKind: 'bye', payload: new Uint8Array(0) },
+            4,
+          ).slice().buffer,
+        );
+        expect(wokenDo.getSent(ws1)).toHaveLength(0);
+        expect(wokenDo.getSent(ws3)).toHaveLength(0);
+        expect(await state.storage.getAlarm()).toBeNull();
+      } finally {
+        await doInstance.webSocketClose(ws1, 1000, 'cleanup', true);
+        await doInstance.webSocketClose(ws3, 1000, 'cleanup', true);
+        await doInstance.webSocketClose(wsSpec, 1000, 'cleanup', true);
+        res1.webSocket?.accept();
+        res1.webSocket?.close();
+        res2.webSocket?.accept();
+        res2.webSocket?.close();
+        res3.webSocket?.accept();
+        res3.webSocket?.close();
+        resSpec.webSocket?.accept();
+        resSpec.webSocket?.close();
+      }
+    });
+  });
+});

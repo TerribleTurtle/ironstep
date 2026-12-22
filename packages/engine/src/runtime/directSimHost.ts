@@ -18,6 +18,7 @@ import type {
   ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
+  PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
   WorkerTelemetry,
@@ -365,6 +366,14 @@ export class DirectSimHost<
     pause?: boolean,
   ): void {
     this.core.pushRemoteBranch(branchId, targetTick, pause);
+  }
+
+  public pushPeerInputHints(
+    branchId: number,
+    senderSlot: number,
+    entries: readonly PeerInputHintEntry<TCmd>[],
+  ): void {
+    this.core.pushPeerInputHints(branchId, senderSlot, entries);
   }
 
   public exportState(

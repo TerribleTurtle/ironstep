@@ -12,6 +12,7 @@ import type {
   ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
+  PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
   WorkerTelemetry,
@@ -144,6 +145,11 @@ export interface SimHost<
     ticks: readonly RemoteTickEntry<TCmd>[],
   ): void;
   pushRemoteBranch(branchId: number, targetTick: number, pause?: boolean): void;
+  pushPeerInputHints(
+    branchId: number,
+    senderSlot: number,
+    entries: readonly PeerInputHintEntry<TCmd>[],
+  ): void;
   exportState(options?: ExportStateOptions): Promise<ExportedWorkerState<TCmd>>;
   query(request: TQueryReq): Promise<TQueryRes>;
   seek(targetTick: number, pause?: boolean): void;
@@ -317,6 +323,14 @@ export class WorkerHost<
     pause?: boolean,
   ): void {
     this.core.pushRemoteBranch(branchId, targetTick, pause);
+  }
+
+  public pushPeerInputHints(
+    branchId: number,
+    senderSlot: number,
+    entries: readonly PeerInputHintEntry<TCmd>[],
+  ): void {
+    this.core.pushPeerInputHints(branchId, senderSlot, entries);
   }
 
   public exportState(

@@ -93,11 +93,13 @@ export interface RollbackTelemetry {
 }
 
 export type PeerLinkStatus = 'nominal' | 'degraded' | 'stalled' | 'disconnected';
+export type PeerLinkTransport = 'relay' | 'p2p';
 
 export interface PeerLinkState {
   readonly slot: number;
   readonly status: PeerLinkStatus;
   readonly connected: boolean;
+  readonly transport: PeerLinkTransport;
   readonly lastConfirmedTick: number;
   readonly ticksBehind: number;
   readonly rttMs: number;

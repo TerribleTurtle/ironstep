@@ -13,8 +13,11 @@ import {
   DEFAULT_WS_SUBPROTOCOL,
   LOCKSTEP_CATCHUP_MAGIC,
   LOCKSTEP_MATCH_ACTIVE,
+  MAX_RTC_SIGNAL_BYTES,
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
+  WS_C2S_RTC_SIGNAL,
+  WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
   extractWsSessionToken,
   isValidRoomId,
@@ -427,5 +430,150 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
       inLobby: true,
     });
     expect(parsedJoin.inLobby).toBe(true);
+  });
+
+  it('roundtrips WS_C2S_RTC_SIGNAL (0x10) and WS_S2C_RTC_SIGNAL (0x23) across all kinds and enforces bounds', () => {
+    expect(WS_C2S_RTC_SIGNAL).toBe(0x10);
+    expect(WS_S2C_RTC_SIGNAL).toBe(0x23);
+    expect(MAX_RTC_SIGNAL_BYTES).toBe(8192);
+
+    const utf8 = new TextEncoder();
+    const cases = [
+      { signalKind: 'ready' as const, payload: new Uint8Array(0) },
+      { signalKind: 'offer' as const, payload: utf8.encode('v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n') },
+      { signalKind: 'answer' as const, payload: utf8.encode('v=0\r\ns=answer\r\n') },
+      { signalKind: 'ice' as const, payload: utf8.encode('{"candidate":"candidate:1 1 udp 1 127.0.0.1 9999 typ host"}') },
+      { signalKind: 'bye' as const, payload: new Uint8Array(0) },
+    ];
+
+    for (const tc of cases) {
+      const c2sBytes = ARENA_PROTOCOL.encodeClientRtcSignalFrame({
+        branchId: 7,
+        toSlot: 2,
+        signalKind: tc.signalKind,
+        payload: tc.payload,
+      });
+      expect(c2sBytes[0]).toBe(WS_C2S_RTC_SIGNAL);
+      expect(c2sBytes.byteLength).toBe(10 + tc.payload.byteLength);
+      const decodedC2S = ARENA_PROTOCOL.decodeClientWsFrame(c2sBytes);
+      expect(decodedC2S).toEqual({
+        type: 'rtcSignal',
+        branchId: 7,
+        toSlot: 2,
+        signalKind: tc.signalKind,
+        payload: tc.payload,
+      });
+
+      const s2cBytes = ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 7,
+        fromSlot: 1,
+        signalKind: tc.signalKind,
+        payload: tc.payload,
+      });
+      expect(s2cBytes[0]).toBe(WS_S2C_RTC_SIGNAL);
+      expect(s2cBytes.byteLength).toBe(10 + tc.payload.byteLength);
+      const decodedS2C = ARENA_PROTOCOL.decodeServerWsFrame(s2cBytes);
+      expect(decodedS2C).toEqual({
+        type: 'rtcSignal',
+        branchId: 7,
+        fromSlot: 1,
+        signalKind: tc.signalKind,
+        payload: tc.payload,
+      });
+    }
+
+    // Exact MAX_RTC_SIGNAL_BYTES (8192) succeeds and decoded payload owns its copy
+    const maxPayload = new Uint8Array(MAX_RTC_SIGNAL_BYTES);
+    for (let i = 0; i < maxPayload.byteLength; i++) {
+      maxPayload[i] = i & 0xff;
+    }
+    const maxC2S = ARENA_PROTOCOL.encodeClientRtcSignalFrame({
+      branchId: 1,
+      toSlot: 3,
+      signalKind: 'offer',
+      payload: maxPayload,
+    });
+    const decodedMax = ARENA_PROTOCOL.decodeClientWsFrame(maxC2S);
+    maxC2S[10] = 0xff;
+    expect(decodedMax.type).toBe('rtcSignal');
+    if (decodedMax.type === 'rtcSignal') {
+      expect(decodedMax.payload.byteLength).toBe(MAX_RTC_SIGNAL_BYTES);
+      expect(decodedMax.payload[0]).toBe(0);
+    }
+
+    // Reject payload > MAX_RTC_SIGNAL_BYTES on encode & decode
+    const oversized = new Uint8Array(MAX_RTC_SIGNAL_BYTES + 1);
+    expect(() =>
+      ARENA_PROTOCOL.encodeClientRtcSignalFrame({
+        branchId: 0,
+        toSlot: 2,
+        signalKind: 'offer',
+        payload: oversized,
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 1,
+        signalKind: 'offer',
+        payload: oversized,
+      }),
+    ).toThrow(RangeError);
+
+    const forgedOversized = new Uint8Array(10 + MAX_RTC_SIGNAL_BYTES + 1);
+    forgedOversized[0] = WS_C2S_RTC_SIGNAL;
+    forgedOversized[1] = 2;
+    forgedOversized[2] = 2;
+    new DataView(forgedOversized.buffer).setUint16(8, MAX_RTC_SIGNAL_BYTES + 1, true);
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(forgedOversized)).toThrow(RangeError);
+
+    // Reject slot bounds (0 and > maxPlayers), invalid kind, non-zero reserved byte, truncation & trailing bytes
+    expect(() =>
+      ARENA_PROTOCOL.encodeClientRtcSignalFrame({
+        branchId: 0,
+        toSlot: 0,
+        signalKind: 'ready',
+        payload: new Uint8Array(0),
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 9,
+        signalKind: 'ready',
+        payload: new Uint8Array(0),
+      }),
+    ).toThrow(RangeError);
+
+    const validC2S = ARENA_PROTOCOL.encodeClientRtcSignalFrame({
+      branchId: 1,
+      toSlot: 2,
+      signalKind: 'ice',
+      payload: new Uint8Array([1, 2, 3]),
+    });
+    const badReserved = validC2S.slice();
+    badReserved[3] = 1;
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(badReserved)).toThrow(RangeError);
+
+    const badKind = validC2S.slice();
+    badKind[2] = 9;
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(badKind)).toThrow(RangeError);
+
+    const truncated = validC2S.subarray(0, validC2S.byteLength - 1);
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(truncated)).toThrow(RangeError);
+
+    const trailing = new Uint8Array(validC2S.byteLength + 1);
+    trailing.set(validC2S, 0);
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(trailing)).toThrow(RangeError);
+
+    const badS2C = ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+      branchId: 1,
+      fromSlot: 1,
+      signalKind: 'answer',
+      payload: new Uint8Array([4, 5]),
+    });
+    badS2C[3] = 0x80;
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badS2C)).toThrow(RangeError);
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badS2C.subarray(0, 9))).toThrow(RangeError);
   });
 });

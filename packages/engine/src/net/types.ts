@@ -7,6 +7,7 @@ import type {
   RoomPlayerProfile,
   RoomRole,
   RoomSafeSpotRecord,
+  RtcInputBundleEntry,
   ServerDesyncAlertPayload,
   ServerRewindProposalPayload,
 } from '../protocol/index.ts';
@@ -21,6 +22,10 @@ import type {
   StateDigest,
 } from '../sim/types.ts';
 import type { OpenRoomSocketFn, RoomFetchFn } from './browserSocket.ts';
+import type {
+  CreateRtcPeerConnectionFn,
+  RtcIceServerConfig,
+} from './rtcPeerMesh.ts';
 import type { CreateTabChannelFn } from './tabTokenLease.ts';
 
 export type LockstepSyncMode = 'lockstep' | 'rollback';
@@ -127,6 +132,12 @@ export interface RollbackSimHost<
   enqueueBatch(commands: readonly TCmd[], branchId?: number): void;
   setClockDilation(rateMultiplier: number): void;
   setInputDelay(inputDelayTicks: number): void;
+  /** Optional early P2P peer-input hint injection (omitted by minimal rollback mock hosts). */
+  pushPeerInputHints?(
+    branchId: number,
+    senderSlot: number,
+    entries: readonly RtcInputBundleEntry<TCmd>[],
+  ): void;
 }
 
 export function isRollbackSimHost<
@@ -240,6 +251,33 @@ export interface LockstepClientAdapter<
   exportReplayFromLocalState?(exported: LockstepSimExportView<TCmd>): Uint8Array;
 }
 
+export interface LockstepP2pOptions {
+  /** Enable opt-in `2–4P` WebRTC DataChannel peer links (defaults to `true` when object is provided). */
+  readonly enabled?: boolean | undefined;
+  /** Redundant `K`-tick bundle depth (`1..16`, defaults to `6`). */
+  readonly redundancyK?: number | undefined;
+  /** Maximum active players eligible for full-mesh P2P (`2..4`, defaults to `4`). */
+  readonly maxPlayers?: number | undefined;
+  /** Static ICE servers (defaults to Cloudflare + Google public STUN). */
+  readonly iceServers?: readonly RtcIceServerConfig[] | undefined;
+  /** Async ICE server resolver (e.g. ephemeral TURN credentials). */
+  readonly resolveIceServers?:
+    | (() => Promise<readonly RtcIceServerConfig[]> | readonly RtcIceServerConfig[])
+    | undefined;
+  /** Connect timeout before per-link WS fallback in ms (defaults to `8000`). */
+  readonly connectTimeoutMs?: number | undefined;
+  /** Interval between P2P RTT probes in ms (defaults to `1000`). */
+  readonly pingIntervalMs?: number | undefined;
+  /** Optional unordered DataChannel label (defaults to `'ironstep.p2p'`). */
+  readonly dataChannelLabel?: string | undefined;
+  /** Injectable `RTCPeerConnection` factory for deterministic headless tests. */
+  readonly createPeerConnection?: CreateRtcPeerConnectionFn | undefined;
+  /** One-shot timeout scheduler override for deterministic tests. */
+  readonly scheduleTimeout?: ((cb: () => void, delayMs: number) => () => void) | undefined;
+  /** Enable verified `K`-tick tail gossip (`0xd2`) over P2P (defaults to `true`). */
+  readonly enableTickGossip?: boolean | undefined;
+}
+
 export interface LockstepClientOptions<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
@@ -269,6 +307,8 @@ export interface LockstepClientOptions<
   readonly syncMode?: LockstepSyncMode | undefined;
   /** Rollback tuning forwarded when `syncMode === 'rollback'`. */
   readonly rollback?: RollbackConfig | undefined;
+  /** Opt-in `2–4P` WebRTC DataChannel P2P transport (defaults to `false` — pure WS relay). */
+  readonly p2p?: boolean | LockstepP2pOptions | undefined;
   /** Interval in ms between gated `CLOCK_PING` probes in rollback mode (`>= 250`, defaults to `500`). */
   readonly clockPingIntervalMs?: number | undefined;
   /** Enable conservative auto-delay with hysteresis in rollback mode (defaults to `false`). */
@@ -307,6 +347,19 @@ export interface LockstepClientOptions<
   readonly onCustomServerFrame?:
     | ((
         frame: TCustomS2C,
+        state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
+      ) => void)
+    | undefined;
+  /** Fires when an early P2P input hint bundle delivers unseen commands for a remote peer tick. */
+  readonly onPeerInputHint?:
+    | ((senderSlot: number, tick: number, commands: readonly TCmd[]) => void)
+    | undefined;
+  /** Fires when a peer sends a game-defined `RTC_P2P_CUSTOM` (`0xd5`) frame over P2P. */
+  readonly onCustomPeerFrame?:
+    | ((
+        senderSlot: number,
+        customOpcode: number,
+        payload: Uint8Array,
         state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
       ) => void)
     | undefined;

@@ -6,6 +6,15 @@ import {
   parseLobbyPlayerCount,
   parseStageSeed,
 } from './StageLobbyDialog.ts';
+import {
+  resolveNullSwarmP2pPreference,
+  summarizeNullSwarmNetTransport,
+} from '../game/net/roomClient.ts';
+import {
+  MATCH_STATUS_ACTIVE,
+  STAGE_LAYOUT_CORRIDOR_H,
+  createDefaultNullSwarmConfig,
+} from '../game/sim/config.ts';
 
 describe('StageLobbyDialog helpers', () => {
   it('generates valid 4-character invite room codes and builds shareable URLs', () => {
@@ -58,5 +67,50 @@ describe('StageLobbyDialog helpers', () => {
       remainingSec: 0,
       text: 'Waiting for squad · Click Ready to start countdown',
     });
+  });
+
+  it('keeps P2P off by default and summarizes Waiting Room transport badges cleanly', () => {
+    expect(resolveNullSwarmP2pPreference('', null)).toBe(false);
+    expect(resolveNullSwarmP2pPreference('?p2p=1', null)).toBe(true);
+    const roomState = {
+      phase: 'connected' as const,
+      roomId: 'null-ab23',
+      slot: 1,
+      role: 'host' as const,
+      playerUid: 'uid-1',
+      connectedPlayerCount: 2,
+      connectedMask: 0b11,
+      uploaderSlot: 1,
+      seed: 1337,
+      config: createDefaultNullSwarmConfig({
+        playerCount: 2,
+        stageLayout: STAGE_LAYOUT_CORRIDOR_H,
+      }),
+      branchId: 0,
+      serverTick: 0,
+      appliedTick: 0,
+      paused: true,
+      pausedBySlot: 0,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      spectatorCount: 0,
+      players: [],
+      usedSnapshotFallback: false,
+      hydratedSnapshotTick: null,
+      latestSafeSpots: [],
+      rewindProposal: null,
+      desyncAlert: null,
+      lobby: { inLobby: true, readyMask: 0, countdownMs: 0, countdownSyncedAtMs: 0 },
+      lastError: null,
+    };
+    expect(
+      summarizeNullSwarmNetTransport(
+        roomState,
+        [
+          { slot: 1, connected: true, status: 'nominal', transport: 'p2p', rttMs: 9, jitterMs: 1, lastConfirmedTick: 0, ticksBehind: 0 },
+          { slot: 2, connected: true, status: 'nominal', transport: 'p2p', rttMs: 14, jitterMs: 2, lastConfirmedTick: 0, ticksBehind: 0 },
+        ],
+        true,
+      ),
+    ).toMatchObject({ mode: 'p2p', label: 'P2P' });
   });
 });

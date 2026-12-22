@@ -13,6 +13,39 @@ import {
   parseRoomBugBundle,
 } from './httpJson.ts';
 import {
+  DEFAULT_RTC_REDUNDANCY_K,
+  MAX_RTC_CUSTOM_PAYLOAD_BYTES,
+  MAX_RTC_DATACHANNEL_BYTES,
+  MAX_RTC_REDUNDANCY_K,
+  MIN_RTC_REDUNDANCY_K,
+  RTC_P2P_CUSTOM,
+  RTC_P2P_INPUT_BUNDLE,
+  RTC_P2P_PING,
+  RTC_P2P_PONG,
+  RTC_P2P_TICK_BUNDLE,
+  RtcSlidingTickWindow,
+  createRtcFrameCodecs,
+  encodeRtcCustomFrame,
+  encodeRtcPingFrame,
+  encodeRtcPongFrame,
+  validateRtcRedundancyK,
+} from './rtcFrames.ts';
+import type {
+  RtcCustomPayload,
+  RtcFrameCodecs,
+  RtcFramesCodecDeps,
+  RtcInputBundleEntry,
+  RtcInputBundlePayload,
+  RtcPeerFrame,
+  RtcPingPayload,
+  RtcPongPayload,
+  RtcSlidingTickEntry,
+  RtcTickBundleEncodeEntry,
+  RtcTickBundleEncodePayload,
+  RtcTickBundleEntry,
+  RtcTickBundlePayload,
+} from './rtcFrames.ts';
+import {
   CLOSE_REASON_SUPERSEDED,
   DEFAULT_DIGEST_SLOT_LABELS,
   DEFAULT_WS_KEEPALIVE_PING,
@@ -24,6 +57,7 @@ import {
   MAX_DISPLAY_NAME_BYTES,
   MAX_DISPLAY_NAME_LEN,
   MAX_ROOM_ID_LEN,
+  MAX_RTC_SIGNAL_BYTES,
   MAX_SUPPORTED_PLAYERS,
   NET_TUNING,
   WS_C2S_CLOCK_PING,
@@ -37,6 +71,7 @@ import {
   WS_C2S_RETURN_TO_LOBBY,
   WS_C2S_REWIND_CANCEL,
   WS_C2S_REWIND_VOTE,
+  WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
@@ -57,6 +92,7 @@ import {
   WS_S2C_REMOTE_BRANCH,
   WS_S2C_REWIND_PROPOSAL,
   WS_S2C_ROOM_RESET,
+  WS_S2C_RTC_SIGNAL,
   WS_S2C_SAFE_SPOT,
   WS_S2C_SAFE_SPOT_DISMISSED,
   WS_S2C_TICK,
@@ -89,6 +125,7 @@ import type {
   ClientClockPingPayload,
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
+  ClientRtcSignalPayload,
   ClientSnapshotUploadPayload,
   CoreClientWsFrame,
   CoreServerWsFrame,
@@ -107,6 +144,7 @@ import type {
   RoomSafeSpotRecord,
   RoomSnapshotRecord,
   RoomTickCommandRow,
+  RtcSignalKind,
   ServerClockPongPayload,
   ServerDesyncAlertPayload,
   ServerLobbyConfigPayload,
@@ -118,6 +156,7 @@ import type {
   ServerRemoteBranchPayload,
   ServerRewindProposalPayload,
   ServerRoomResetPayload,
+  ServerRtcSignalPayload,
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
@@ -135,6 +174,7 @@ import {
   encodeClientReturnToLobbyFrame,
   encodeClientRewindCancelFrame,
   encodeClientRewindVoteFrame,
+  encodeClientRtcSignalFrame,
   encodeClientSnapshotUploadFrame,
   encodeServerClockPongFrame,
   encodeServerErrorFrame,
@@ -145,6 +185,7 @@ import {
   encodeServerPlayerDirectoryFrame,
   encodeServerRemoteBranchFrame,
   encodeServerRewindProposalFrame,
+  encodeServerRtcSignalFrame,
   encodeServerSafeSpotDismissedFrame,
   encodeServerSafeSpotFrame,
 } from './wsFrames.ts';
@@ -153,6 +194,7 @@ export {
   CATCHUP_BUNDLE_VERSION,
   CLOSE_REASON_SUPERSEDED,
   DEFAULT_DIGEST_SLOT_LABELS,
+  DEFAULT_RTC_REDUNDANCY_K,
   DEFAULT_WS_KEEPALIVE_PING,
   DEFAULT_WS_KEEPALIVE_PONG,
   DEFAULT_WS_SUBPROTOCOL,
@@ -163,8 +205,19 @@ export {
   MAX_DISPLAY_NAME_BYTES,
   MAX_DISPLAY_NAME_LEN,
   MAX_ROOM_ID_LEN,
+  MAX_RTC_CUSTOM_PAYLOAD_BYTES,
+  MAX_RTC_DATACHANNEL_BYTES,
+  MAX_RTC_REDUNDANCY_K,
+  MAX_RTC_SIGNAL_BYTES,
   MAX_SUPPORTED_PLAYERS,
+  MIN_RTC_REDUNDANCY_K,
   NET_TUNING,
+  RTC_P2P_CUSTOM,
+  RTC_P2P_INPUT_BUNDLE,
+  RTC_P2P_PING,
+  RTC_P2P_PONG,
+  RTC_P2P_TICK_BUNDLE,
+  RtcSlidingTickWindow,
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
   WS_C2S_CLOCK_PING,
@@ -178,6 +231,7 @@ export {
   WS_C2S_RETURN_TO_LOBBY,
   WS_C2S_REWIND_CANCEL,
   WS_C2S_REWIND_VOTE,
+  WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
@@ -198,6 +252,7 @@ export {
   WS_S2C_REMOTE_BRANCH,
   WS_S2C_REWIND_PROPOSAL,
   WS_S2C_ROOM_RESET,
+  WS_S2C_RTC_SIGNAL,
   WS_S2C_SAFE_SPOT,
   WS_S2C_SAFE_SPOT_DISMISSED,
   WS_S2C_TICK,
@@ -207,6 +262,7 @@ export {
   bytesToHex,
   coerceBinaryPayload,
   countMaskBits,
+  createRtcFrameCodecs,
   decodeRewindReasonCode,
   encodeClientClockPingFrame,
   encodeClientDismissSafeSpotFrame,
@@ -217,8 +273,12 @@ export {
   encodeClientReturnToLobbyFrame,
   encodeClientRewindCancelFrame,
   encodeClientRewindVoteFrame,
+  encodeClientRtcSignalFrame,
   encodeClientSnapshotUploadFrame,
   encodeRewindReasonCode,
+  encodeRtcCustomFrame,
+  encodeRtcPingFrame,
+  encodeRtcPongFrame,
   encodeServerClockPongFrame,
   encodeServerErrorFrame,
   encodeServerHashCheckFrame,
@@ -228,6 +288,7 @@ export {
   encodeServerPlayerDirectoryFrame,
   encodeServerRemoteBranchFrame,
   encodeServerRewindProposalFrame,
+  encodeServerRtcSignalFrame,
   encodeServerSafeSpotDismissedFrame,
   encodeServerSafeSpotFrame,
   extractWsSessionToken,
@@ -247,6 +308,7 @@ export {
   resolveLockstepTickIntervals,
   sanitizeDisplayName,
   toUint8Array,
+  validateRtcRedundancyK,
 };
 
 export type {
@@ -255,6 +317,7 @@ export type {
   ClientClockPingPayload,
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
+  ClientRtcSignalPayload,
   ClientSnapshotUploadPayload,
   CoreClientWsFrame,
   CoreServerWsFrame,
@@ -273,6 +336,20 @@ export type {
   RoomSafeSpotRecord,
   RoomSnapshotRecord,
   RoomTickCommandRow,
+  RtcCustomPayload,
+  RtcFrameCodecs,
+  RtcFramesCodecDeps,
+  RtcInputBundleEntry,
+  RtcInputBundlePayload,
+  RtcPeerFrame,
+  RtcPingPayload,
+  RtcPongPayload,
+  RtcSignalKind,
+  RtcSlidingTickEntry,
+  RtcTickBundleEncodeEntry,
+  RtcTickBundleEncodePayload,
+  RtcTickBundleEntry,
+  RtcTickBundlePayload,
   ServerClockPongPayload,
   ServerDesyncAlertPayload,
   ServerLobbyConfigPayload,
@@ -284,6 +361,7 @@ export type {
   ServerRemoteBranchPayload,
   ServerRewindProposalPayload,
   ServerRoomResetPayload,
+  ServerRtcSignalPayload,
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
@@ -361,6 +439,7 @@ export interface LockstepProtocolCodec<
   encodeClientLobbyStartFrame(branchId: number): Uint8Array;
   encodeClientReturnToLobbyFrame(branchId: number): Uint8Array;
   encodeClientClockPingFrame(payload: ClientClockPingPayload): Uint8Array;
+  encodeClientRtcSignalFrame(payload: ClientRtcSignalPayload): Uint8Array;
   decodeClientWsFrameTagged(
     bytes: Uint8Array,
     config?: TConfig,
@@ -402,6 +481,7 @@ export interface LockstepProtocolCodec<
   encodeServerLobbyStateFrame(payload: ServerLobbyStatePayload): Uint8Array;
   encodeServerLobbyConfigFrame(payload: ServerLobbyConfigPayload<TConfig>): Uint8Array;
   encodeServerClockPongFrame(payload: ServerClockPongPayload): Uint8Array;
+  encodeServerRtcSignalFrame(payload: ServerRtcSignalPayload): Uint8Array;
   decodeServerWsFrameTagged(
     bytes: Uint8Array,
     config?: TConfig,
@@ -410,6 +490,18 @@ export interface LockstepProtocolCodec<
     bytes: Uint8Array,
     config?: TConfig,
   ): CoreServerWsFrame<TConfig, TCmd, TSlotLabel, TMatchStatus> | TCustomS2C;
+  encodeRtcInputBundleFrame(
+    payload: RtcInputBundlePayload<TCmd>,
+    config?: TConfig,
+  ): Uint8Array;
+  encodeRtcTickBundleFrame(
+    payload: RtcTickBundleEncodePayload<TCmd>,
+    config?: TConfig,
+  ): Uint8Array;
+  encodeRtcPingFrame(payload: RtcPingPayload): Uint8Array;
+  encodeRtcPongFrame(payload: RtcPongPayload): Uint8Array;
+  encodeRtcCustomFrame(payload: RtcCustomPayload): Uint8Array;
+  decodeRtcPeerFrame(bytes: Uint8Array, config?: TConfig): RtcPeerFrame<TCmd>;
   encodeCatchupBundle(
     bundle: RoomCatchupBundle<TConfig, TCmd, TMatchStatus>,
   ): Uint8Array;
@@ -539,6 +631,12 @@ export function createLockstepProtocolCodec<
     decodeTickCommands: (bytes, tick, cfg) => spec.decodeTickCommands(bytes, tick, cfg),
   });
 
+  const rtcCodecs = createRtcFrameCodecs<TConfig, TCmd>({
+    maxPlayers,
+    encodeTickCommands: (cmds, cfg) => spec.encodeTickCommands(cmds, cfg),
+    decodeTickCommands: (bytes, tick, cfg) => spec.decodeTickCommands(bytes, tick, cfg),
+  });
+
   return Object.freeze({
     maxPlayers,
     wsSubprotocol,
@@ -568,6 +666,8 @@ export function createLockstepProtocolCodec<
     encodeClientLobbyStartFrame,
     encodeClientReturnToLobbyFrame,
     encodeClientClockPingFrame,
+    encodeClientRtcSignalFrame: (payload: ClientRtcSignalPayload) =>
+      encodeClientRtcSignalFrame(payload, maxPlayers),
     decodeClientWsFrameTagged: wsCodecs.decodeClientWsFrameTagged,
     decodeClientWsFrame: wsCodecs.decodeClientWsFrame,
     encodeServerTickFrame: wsCodecs.encodeServerTickFrame,
@@ -589,8 +689,16 @@ export function createLockstepProtocolCodec<
     encodeServerLobbyStateFrame,
     encodeServerLobbyConfigFrame: wsCodecs.encodeServerLobbyConfigFrame,
     encodeServerClockPongFrame,
+    encodeServerRtcSignalFrame: (payload: ServerRtcSignalPayload) =>
+      encodeServerRtcSignalFrame(payload, maxPlayers),
     decodeServerWsFrameTagged: wsCodecs.decodeServerWsFrameTagged,
     decodeServerWsFrame: wsCodecs.decodeServerWsFrame,
+    encodeRtcInputBundleFrame: rtcCodecs.encodeRtcInputBundleFrame,
+    encodeRtcTickBundleFrame: rtcCodecs.encodeRtcTickBundleFrame,
+    encodeRtcPingFrame: rtcCodecs.encodeRtcPingFrame,
+    encodeRtcPongFrame: rtcCodecs.encodeRtcPongFrame,
+    encodeRtcCustomFrame: rtcCodecs.encodeRtcCustomFrame,
+    decodeRtcPeerFrame: rtcCodecs.decodeRtcPeerFrame,
     encodeCatchupBundle: catchupCodecs.encodeCatchupBundle,
     decodeCatchupBundle: catchupCodecs.decodeCatchupBundle,
     expandCatchupTickEntries: catchupCodecs.expandCatchupTickEntries,

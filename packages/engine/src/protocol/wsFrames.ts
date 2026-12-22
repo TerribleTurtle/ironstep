@@ -3,6 +3,7 @@ import type { CommandPacket } from '../sim/replayCodec.ts';
 import type { BaseSimCommand } from '../sim/types.ts';
 import {
   MAX_CONFIG_WIRE_BYTES,
+  MAX_RTC_SIGNAL_BYTES,
   MAX_SUPPORTED_PLAYERS,
   NET_TUNING,
   UTF8_DECODER,
@@ -18,6 +19,7 @@ import {
   WS_C2S_RETURN_TO_LOBBY,
   WS_C2S_REWIND_CANCEL,
   WS_C2S_REWIND_VOTE,
+  WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
   WS_S2C_CLOCK_PONG,
   WS_S2C_DESYNC_ALERT,
@@ -32,6 +34,7 @@ import {
   WS_S2C_REMOTE_BRANCH,
   WS_S2C_REWIND_PROPOSAL,
   WS_S2C_ROOM_RESET,
+  WS_S2C_RTC_SIGNAL,
   WS_S2C_SAFE_SPOT,
   WS_S2C_SAFE_SPOT_DISMISSED,
   WS_S2C_TICK,
@@ -51,6 +54,7 @@ import type {
   ClientClockPingPayload,
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
+  ClientRtcSignalPayload,
   ClientSnapshotUploadPayload,
   CoreClientWsFrame,
   CoreServerWsFrame,
@@ -59,6 +63,7 @@ import type {
   DigestSubsystemName,
   RewindProposalReason,
   RoomRole,
+  RtcSignalKind,
   ServerClockPongPayload,
   ServerDesyncAlertPayload,
   ServerLobbyConfigPayload,
@@ -70,6 +75,7 @@ import type {
   ServerRemoteBranchPayload,
   ServerRewindProposalPayload,
   ServerRoomResetPayload,
+  ServerRtcSignalPayload,
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
@@ -80,6 +86,12 @@ import type {
 const ROLE_CODE_HOST = 1 as const;
 const ROLE_CODE_GUEST = 2 as const;
 const ROLE_CODE_SPECTATOR = 3 as const;
+
+const RTC_SIGNAL_CODE_READY = 1 as const;
+const RTC_SIGNAL_CODE_OFFER = 2 as const;
+const RTC_SIGNAL_CODE_ANSWER = 3 as const;
+const RTC_SIGNAL_CODE_ICE = 4 as const;
+const RTC_SIGNAL_CODE_BYE = 5 as const;
 
 const REWIND_PROPOSAL_FLAG_CANCELLED = 0x10 as const;
 const REWIND_PROPOSAL_FLAG_HAS_DECLINED = 0x20 as const;
@@ -106,6 +118,38 @@ function decodeRoleCode(code: number): RoomRole {
       return 'spectator';
     default:
       throw new RangeError(`Invalid wire role code: ${code}`);
+  }
+}
+
+function encodeRtcSignalKindCode(kind: RtcSignalKind): number {
+  switch (kind) {
+    case 'ready':
+      return RTC_SIGNAL_CODE_READY;
+    case 'offer':
+      return RTC_SIGNAL_CODE_OFFER;
+    case 'answer':
+      return RTC_SIGNAL_CODE_ANSWER;
+    case 'ice':
+      return RTC_SIGNAL_CODE_ICE;
+    case 'bye':
+      return RTC_SIGNAL_CODE_BYE;
+  }
+}
+
+function decodeRtcSignalKindCode(code: number): RtcSignalKind {
+  switch (code) {
+    case RTC_SIGNAL_CODE_READY:
+      return 'ready';
+    case RTC_SIGNAL_CODE_OFFER:
+      return 'offer';
+    case RTC_SIGNAL_CODE_ANSWER:
+      return 'answer';
+    case RTC_SIGNAL_CODE_ICE:
+      return 'ice';
+    case RTC_SIGNAL_CODE_BYE:
+      return 'bye';
+    default:
+      throw new RangeError(`Invalid wire rtcSignal kind code: ${code}`);
   }
 }
 
@@ -287,6 +331,29 @@ export function encodeClientClockPingFrame(
   view.setUint32(1, payload.branchId >>> 0, true);
   view.setUint32(5, payload.seq >>> 0, true);
   view.setUint32(9, payload.clientSendMs >>> 0, true);
+  return out;
+}
+
+export function encodeClientRtcSignalFrame(
+  payload: ClientRtcSignalPayload,
+  maxPlayers: number = MAX_SUPPORTED_PLAYERS,
+): Uint8Array {
+  assertU32(payload.branchId, 'rtcSignal.branchId');
+  assertByteRange(payload.toSlot, 1, maxPlayers, 'rtcSignal.toSlot');
+  if (payload.payload.byteLength > MAX_RTC_SIGNAL_BYTES) {
+    throw new RangeError(
+      `Invalid rtcSignal payload byteLength: ${payload.payload.byteLength} (max ${MAX_RTC_SIGNAL_BYTES})`,
+    );
+  }
+  const out = new Uint8Array(10 + payload.payload.byteLength);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_RTC_SIGNAL;
+  out[1] = payload.toSlot & 0xff;
+  out[2] = encodeRtcSignalKindCode(payload.signalKind);
+  out[3] = 0;
+  view.setUint32(4, payload.branchId >>> 0, true);
+  view.setUint16(8, payload.payload.byteLength, true);
+  out.set(payload.payload, 10);
   return out;
 }
 
@@ -484,6 +551,29 @@ export function encodeServerClockPongFrame(
   view.setUint32(5, payload.seq >>> 0, true);
   view.setUint32(9, payload.clientSendMs >>> 0, true);
   view.setUint32(13, payload.serverTick >>> 0, true);
+  return out;
+}
+
+export function encodeServerRtcSignalFrame(
+  payload: ServerRtcSignalPayload,
+  maxPlayers: number = MAX_SUPPORTED_PLAYERS,
+): Uint8Array {
+  assertU32(payload.branchId, 'rtcSignal.branchId');
+  assertByteRange(payload.fromSlot, 1, maxPlayers, 'rtcSignal.fromSlot');
+  if (payload.payload.byteLength > MAX_RTC_SIGNAL_BYTES) {
+    throw new RangeError(
+      `Invalid rtcSignal payload byteLength: ${payload.payload.byteLength} (max ${MAX_RTC_SIGNAL_BYTES})`,
+    );
+  }
+  const out = new Uint8Array(10 + payload.payload.byteLength);
+  const view = new DataView(out.buffer);
+  out[0] = WS_S2C_RTC_SIGNAL;
+  out[1] = payload.fromSlot & 0xff;
+  out[2] = encodeRtcSignalKindCode(payload.signalKind);
+  out[3] = 0;
+  view.setUint32(4, payload.branchId >>> 0, true);
+  view.setUint16(8, payload.payload.byteLength, true);
+  out.set(payload.payload, 10);
   return out;
 }
 
@@ -822,6 +912,39 @@ export function createWsFrameCodecs<
               branchId: view.getUint32(1, true),
               seq: view.getUint32(5, true),
               clientSendMs: view.getUint32(9, true),
+            },
+          };
+        }
+        case WS_C2S_RTC_SIGNAL: {
+          if (bytes.byteLength < 10) {
+            throw new RangeError(
+              `Truncated rtcSignal frame header (${bytes.byteLength} B)`,
+            );
+          }
+          const toSlot = bytes[1] ?? 0;
+          assertByteRange(toSlot, 1, deps.maxPlayers, 'rtcSignal.toSlot');
+          const signalKind = decodeRtcSignalKindCode(bytes[2] ?? 0);
+          const reserved = bytes[3] ?? 0;
+          if (reserved !== 0) {
+            throw new RangeError(`Non-zero rtcSignal reserved byte: ${reserved}`);
+          }
+          const payloadByteLen = view.getUint16(8, true);
+          if (
+            payloadByteLen > MAX_RTC_SIGNAL_BYTES ||
+            bytes.byteLength !== 10 + payloadByteLen
+          ) {
+            throw new RangeError(
+              `Invalid rtcSignal frame length: ${bytes.byteLength} (payloadByteLength=${payloadByteLen})`,
+            );
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'rtcSignal',
+              branchId: view.getUint32(4, true),
+              toSlot,
+              signalKind,
+              payload: bytes.slice(10, 10 + payloadByteLen),
             },
           };
         }
@@ -1440,6 +1563,39 @@ export function createWsFrameCodecs<
               seq: view.getUint32(5, true),
               clientSendMs: view.getUint32(9, true),
               serverTick: view.getUint32(13, true),
+            },
+          };
+        }
+        case WS_S2C_RTC_SIGNAL: {
+          if (bytes.byteLength < 10) {
+            throw new RangeError(
+              `Truncated rtcSignal frame header (${bytes.byteLength} B)`,
+            );
+          }
+          const fromSlot = bytes[1] ?? 0;
+          assertByteRange(fromSlot, 1, deps.maxPlayers, 'rtcSignal.fromSlot');
+          const signalKind = decodeRtcSignalKindCode(bytes[2] ?? 0);
+          const reserved = bytes[3] ?? 0;
+          if (reserved !== 0) {
+            throw new RangeError(`Non-zero rtcSignal reserved byte: ${reserved}`);
+          }
+          const payloadByteLen = view.getUint16(8, true);
+          if (
+            payloadByteLen > MAX_RTC_SIGNAL_BYTES ||
+            bytes.byteLength !== 10 + payloadByteLen
+          ) {
+            throw new RangeError(
+              `Invalid rtcSignal frame length: ${bytes.byteLength} (payloadByteLength=${payloadByteLen})`,
+            );
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'rtcSignal',
+              branchId: view.getUint32(4, true),
+              fromSlot,
+              signalKind,
+              payload: bytes.slice(10, 10 + payloadByteLen),
             },
           };
         }

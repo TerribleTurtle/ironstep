@@ -20,6 +20,7 @@ import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
 import type {
   ConfirmedTickEvent,
   HostToWorkerMessage,
+  PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
   WorkerTelemetry,
@@ -31,6 +32,7 @@ export type {
   ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
+  PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
   WorkerTelemetry,
@@ -320,6 +322,11 @@ export class WorkerRuntime<
         case 'remoteBranch':
           if (!this.isActiveSession(message.sessionId)) return;
           this.handleRemoteBranch(message.branchId, message.targetTick, message.pause);
+          return;
+
+        case 'peerInputHints':
+          if (!this.isActiveSession(message.sessionId)) return;
+          this.handlePeerInputHints(message.branchId, message.senderSlot, message.entries);
           return;
 
         case 'seek':
@@ -779,6 +786,37 @@ export class WorkerRuntime<
     this.clearTimer();
     this.advanceSingleTick();
     this.emitFrame('live');
+  }
+
+  private handlePeerInputHints(
+    branchId: number,
+    senderSlot: number,
+    entries: readonly PeerInputHintEntry<TCmd>[],
+  ): void {
+    if (
+      !this.timeline.isCurrentBranch(branchId) ||
+      this.clockMode !== 'rollback' ||
+      this.rollbackDriver === null ||
+      this.paused ||
+      entries.length === 0
+    ) {
+      return;
+    }
+
+    const t0 = this.scheduler.now();
+    const result = this.rollbackDriver.applyPeerInputHints(
+      senderSlot,
+      entries,
+      this.sim,
+      () => this.scheduler.now(),
+    );
+    if (result.didRollback) {
+      this.lastPackedWorldVersion = -1;
+      this.lastPackedTerrainVersion = -1;
+      const elapsed = Math.max(0, this.scheduler.now() - t0);
+      this.recordSimTiming(elapsed);
+      this.emitFrame('live');
+    }
   }
 
   private handleRemoteTicks(

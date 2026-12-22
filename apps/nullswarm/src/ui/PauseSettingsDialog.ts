@@ -1,4 +1,11 @@
-import type { NullSwarmRoomState } from '../game/net/roomClient.ts';
+import {
+  NULLSWARM_P2P_PRIVACY_NOTICE,
+  summarizeNullSwarmNetTransport,
+} from '../game/net/roomClient.ts';
+import type {
+  NullSwarmRoomState,
+  PeerLinkState,
+} from '../game/net/roomClient.ts';
 import {
   STAGE_LAYOUT_CORRIDOR_H,
   STAGE_LAYOUT_LABELS,
@@ -27,6 +34,7 @@ export interface PauseSettingsDialogCallbacks {
     stageLayout: StageLayoutId,
   ) => void;
   readonly onLeaveRoom: () => void;
+  readonly onToggleP2p?: (enabled: boolean) => void;
   readonly onRewindSafeSpot: (tick: number) => void;
   readonly onExportDiagnostics?: () => void;
   readonly onWillOpen: () => void;
@@ -36,6 +44,8 @@ export interface PauseSettingsUpdateInput {
   readonly isCoop: boolean;
   readonly paused: boolean;
   readonly roomState: NullSwarmRoomState | null;
+  readonly p2pEnabled?: boolean;
+  readonly peerLinks?: readonly PeerLinkState[];
   readonly reboot?: {
     readonly charges: number;
     readonly isVictory: boolean;
@@ -120,6 +130,9 @@ export class PauseSettingsDialog {
   private readonly roomInputEl: HTMLInputElement;
   private readonly coopStageSelectEl: HTMLSelectElement;
   private readonly roomInfoEl: HTMLSpanElement;
+  private readonly coopP2pToggleEl: HTMLInputElement;
+  private readonly coopP2pPillEl: HTMLSpanElement;
+  private readonly coopP2pNoteEl: HTMLSpanElement;
   private readonly safeSpotBtn: HTMLButtonElement;
   private readonly exportDiagBtn: HTMLButtonElement;
 
@@ -128,6 +141,7 @@ export class PauseSettingsDialog {
   private lastPauseLabel = '';
   private lastRebootCount = -1;
   private lastRebootVictory = false;
+  private p2pEnabled = false;
   private disposed = false;
 
   public constructor(callbacks: PauseSettingsDialogCallbacks) {
@@ -258,6 +272,42 @@ export class PauseSettingsDialog {
     roomInfo.textContent = '1P Solo · 30 Hz';
     this.roomInfoEl = roomInfo;
 
+    const coopP2pRow = document.createElement('div');
+    coopP2pRow.className = 'ns-p2p-row ns-coop-p2p-row';
+    const coopP2pHead = document.createElement('div');
+    coopP2pHead.className = 'ns-p2p-head';
+    const coopP2pLabel = document.createElement('label');
+    coopP2pLabel.className = 'ns-p2p-toggle-label';
+    const coopP2pToggle = document.createElement('input');
+    coopP2pToggle.id = 'ns-coop-p2p-toggle';
+    coopP2pToggle.className = 'ns-p2p-checkbox';
+    coopP2pToggle.type = 'checkbox';
+    coopP2pToggle.checked = false;
+    coopP2pToggle.setAttribute('aria-describedby', 'ns-coop-p2p-note');
+    coopP2pToggle.addEventListener('change', () => {
+      this.p2pEnabled = coopP2pToggle.checked;
+      callbacks.onToggleP2p?.(this.p2pEnabled);
+    });
+    const coopP2pText = document.createElement('span');
+    coopP2pText.textContent = 'Direct P2P (Low Ping)';
+    coopP2pLabel.append(coopP2pToggle, coopP2pText);
+
+    const coopP2pPill = document.createElement('span');
+    coopP2pPill.className = 'ns-p2p-pill';
+    coopP2pPill.setAttribute('data-transport', 'relay');
+    coopP2pPill.textContent = 'RELAY';
+    coopP2pPill.hidden = true;
+    coopP2pHead.append(coopP2pLabel, coopP2pPill);
+
+    const coopP2pNote = document.createElement('span');
+    coopP2pNote.id = 'ns-coop-p2p-note';
+    coopP2pNote.className = 'ns-p2p-note';
+    coopP2pNote.textContent = NULLSWARM_P2P_PRIVACY_NOTICE;
+    coopP2pRow.append(coopP2pHead, coopP2pNote);
+    this.coopP2pToggleEl = coopP2pToggle;
+    this.coopP2pPillEl = coopP2pPill;
+    this.coopP2pNoteEl = coopP2pNote;
+
     const form = document.createElement('form');
     form.className = 'ns-coop-form';
 
@@ -370,7 +420,7 @@ export class PauseSettingsDialog {
       safeSpotBtn,
       exportDiagBtn,
     );
-    coopDetails.append(roomInfo, form);
+    coopDetails.append(roomInfo, coopP2pRow, form);
     this.coopDetailsEl = coopDetails;
 
     const controlsCheat = document.createElement('p');
@@ -467,6 +517,11 @@ export class PauseSettingsDialog {
     this.themeBtn.textContent = `Theme: ${name}`;
   }
 
+  public setP2pEnabled(enabled: boolean): void {
+    this.p2pEnabled = enabled;
+    this.coopP2pToggleEl.checked = enabled;
+  }
+
   public update(input: PauseSettingsUpdateInput): void {
     this.pauseSquadBtn.hidden = !input.isCoop;
     const nextPauseLabel = input.paused ? 'Resume Squad' : 'Pause Squad';
@@ -501,6 +556,26 @@ export class PauseSettingsDialog {
 
     const isConnected =
       input.roomState !== null && input.roomState.phase === 'connected';
+    const isSpectator = isConnected && input.roomState?.role === 'spectator';
+    const effectiveP2p = input.p2pEnabled ?? this.p2pEnabled;
+    this.p2pEnabled = effectiveP2p;
+    this.coopP2pToggleEl.disabled = isSpectator;
+    this.coopP2pToggleEl.checked = !isSpectator && effectiveP2p;
+    this.coopP2pNoteEl.textContent = isSpectator
+      ? 'Spectators always use WS Relay.'
+      : NULLSWARM_P2P_PRIVACY_NOTICE;
+    this.coopP2pPillEl.hidden = !isConnected;
+    if (isConnected) {
+      const transport = summarizeNullSwarmNetTransport(
+        input.roomState,
+        input.peerLinks ?? [],
+        effectiveP2p,
+      );
+      this.coopP2pPillEl.setAttribute('data-transport', transport.mode);
+      this.coopP2pPillEl.textContent = transport.label;
+      this.coopP2pPillEl.title = transport.title;
+    }
+
     const hasDesync =
       isConnected &&
       input.roomState !== null &&

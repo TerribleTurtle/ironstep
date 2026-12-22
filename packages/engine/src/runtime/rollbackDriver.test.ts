@@ -754,4 +754,192 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     expect(workerHost.getLastSyncTestReproBundle()?.rollbackDepth).toBe(2);
     workerHost.dispose();
   });
+
+  it('honors early remote peer hints before WS arrival, resimulates late hints without mutating Timeline, and clears on prune/branch/pause', () => {
+    const sim = new RollbackFixtureSim();
+    const cfg: RbConfig = { maxUnits: 8, tickHz: 20 };
+    sim.init(909, cfg);
+    const timeline = new Timeline<RbCmd>();
+    timeline.saveSnapshot(0, sim.serialize(), sim.hash());
+
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 8, inputDelayTicks: 0, localPlayerSlot: 1 },
+      inputPredictor: new RepeatLastCommandPredictor<RbCmd>(),
+    });
+    driver.reset(0, sim, sim.hash());
+
+    // 1. Early hint for remote slot 2 at tick 1 arrives BEFORE seenRemoteSlot[2] is ever set by WS.
+    //    Spoofed playerId, localPlayerSlot (1), slot 0, and out-of-window ticks must all be ignored.
+    const ignoredLocal = driver.applyPeerInputHints(
+      1,
+      [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 99, dy: 0 }] }],
+      sim,
+      () => 1,
+    );
+    expect(ignoredLocal).toEqual({ acceptedCount: 0, didRollback: false, rollbackDepth: 0 });
+
+    const ignoredSystem = driver.applyPeerInputHints(
+      0,
+      [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 0, kind: CMD_MOVE, dx: 99, dy: 0 }] }],
+      sim,
+      () => 2,
+    );
+    expect(ignoredSystem).toEqual({ acceptedCount: 0, didRollback: false, rollbackDepth: 0 });
+
+    const earlyRes = driver.applyPeerInputHints(
+      2,
+      [
+        {
+          tick: 1,
+          commands: [
+            { tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 7, dy: 0 },
+            // Spoofed command claiming slot 1 inside slot 2's hint bundle must be stripped
+            { tick: 1, seq: 1, playerId: 1, kind: CMD_MOVE, dx: 50, dy: 0 },
+          ],
+        },
+        // Out-of-window (> confirmedTick + maxRollbackFrames = 8) must be ignored
+        { tick: 9, commands: [{ tick: 9, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 11, dy: 0 }] },
+      ],
+      sim,
+      () => 3,
+    );
+    expect(earlyRes).toEqual({ acceptedCount: 1, didRollback: false, rollbackDepth: 0 });
+    expect(timeline.getCommandsForTick(1)).toEqual([]);
+
+    // Step speculatively to tick 1 & tick 2: tick 1 executes P2's early hint (+7), tick 2 has no hint yet
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 10)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 20)).toBe(true);
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 7 });
+    expect(driver.getConfirmedTick()).toBe(0);
+    expect(driver.getPredictedTick()).toBe(2);
+
+    // 2. Late hint arrives for already-speculated tick 2 (P2 moved +5) -> immediate speculative rollback!
+    const lateRes = driver.applyPeerInputHints(
+      2,
+      [
+        // Redundant retransmission of tick 1 (unchanged) + new tick 2
+        { tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 7, dy: 0 }] },
+        { tick: 2, commands: [{ tick: 2, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 5, dy: 0 }] },
+      ],
+      sim,
+      () => 25,
+    );
+    expect(lateRes).toEqual({ acceptedCount: 1, didRollback: true, rollbackDepth: 1 });
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 12 });
+    expect(driver.getConfirmedTick()).toBe(0);
+    expect(driver.getPredictedTick()).toBe(2);
+    // Timeline MUST remain strictly unmutated by speculative hints
+    expect(timeline.getAllCommands()).toEqual([]);
+
+    // Identical retransmission of the K-tick bundle must cause 0 redundant rollbacks
+    const dupRes = driver.applyPeerInputHints(
+      2,
+      [
+        { tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 7, dy: 0 }] },
+        { tick: 2, commands: [{ tick: 2, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 5, dy: 0 }] },
+      ],
+      sim,
+      () => 26,
+    );
+    expect(dupRes).toEqual({ acceptedCount: 0, didRollback: false, rollbackDepth: 0 });
+
+    // 3. Canonical WS ticks 1 & 2 arrive matching hints -> exact-hit confirmation (0 extra rollbacks!)
+    const confirmedTicks: number[] = [];
+    const authRes = driver.applyAuthoritativeTicks(
+      0,
+      [
+        { tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 7, dy: 0 }] },
+        { tick: 2, commands: [{ tick: 2, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 5, dy: 0 }] },
+      ],
+      sim,
+      timeline,
+      40,
+      () => 30,
+      (t) => confirmedTicks.push(t),
+      () => {
+        throw new Error('Unexpected timeline fallback');
+      },
+    );
+    expect(authRes).toEqual({
+      confirmedCount: 2,
+      didRollback: false,
+      rollbackDepth: 0,
+      latestConfirmedTick: 2,
+    });
+    expect(confirmedTicks).toEqual([1, 2]);
+    expect(driver.getTelemetry().rollbackCount).toBe(1);
+
+    // 4. Explicit empty hint overrides RepeatLastCommandPredictor (remote released movement at tick 3)
+    const emptyHintRes = driver.applyPeerInputHints(
+      2,
+      [{ tick: 3, commands: [] }],
+      sim,
+      () => 35,
+    );
+    expect(emptyHintRes).toEqual({ acceptedCount: 1, didRollback: false, rollbackDepth: 0 });
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 40)).toBe(true);
+    // Without empty hint, RepeatLastCommandPredictor would have added +5 (p2x = 17); with empty hint, p2x stays 12!
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 12 });
+
+    // 5. snapToConfirmed clears all hints cleanly
+    driver.applyPeerInputHints(
+      2,
+      [{ tick: 4, commands: [{ tick: 4, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 33, dy: 0 }] }],
+      sim,
+      () => 45,
+    );
+    expect(driver.snapToConfirmed(sim)).toBe(true);
+    expect(driver.getPredictedTick()).toBe(2);
+    // Step tick 3 & 4 after snapToConfirmed: tick 4 hint was cleared so predictor (+5/tick) runs instead of +33
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 50)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 60)).toBe(true);
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 22 });
+
+    // 6. DirectSimHost + WorkerHost pushPeerInputHints integration (including Sync-Test alignment)
+    const sched = new FakeScheduler();
+    const hostSim = new RollbackFixtureSim();
+    const frames: number[] = [];
+    const directHost = new DirectSimHost(hostSim, {
+      scheduler: sched,
+      tickHz: 20,
+      onFrame: (f) => frames.push(f.meta.tick),
+    });
+    directHost.init(505, cfg, {
+      clockMode: 'rollback',
+      paused: false,
+      rollback: {
+        maxRollbackFrames: 8,
+        localPlayerSlot: 1,
+        syncTest: { fixedFrames: 2 },
+      },
+    });
+    sched.advanceBy(150); // speculates ticks 1..3
+    const beforeFrames = frames.length;
+    directHost.pushPeerInputHints(0, 2, [
+      { tick: 2, commands: [{ tick: 2, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 13, dy: 0 }] },
+    ]);
+    // Speculative hint resimulated and emitted updated live frame without advancing confirmedTick
+    expect(frames.length).toBe(beforeFrames + 1);
+    expect(hostSim.getPositions()).toEqual({ p1x: 0, p2x: 13 });
+    expect(directHost.getConfirmedTick()).toBe(0);
+    // Subsequent speculative tick with Fixed Sync-Test verifies bit-exact parity over resimulated executedCmds
+    sched.advanceBy(50);
+    expect(directHost.getTelemetry()?.rollback?.syncTestCheckCount).toBeGreaterThan(0);
+    directHost.dispose();
+
+    const workerSched = new FakeScheduler();
+    const workerSim = new RollbackFixtureSim();
+    const { host: workerHost } = createWorkerHarness(workerSim, workerSched);
+    workerHost.init(505, cfg, {
+      clockMode: 'rollback',
+      paused: false,
+      rollback: { maxRollbackFrames: 8, localPlayerSlot: 1 },
+    });
+    workerHost.pushPeerInputHints(0, 2, [
+      { tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 19, dy: 0 }] },
+    ]);
+    workerSched.advanceBy(50);
+    expect(workerSim.getPositions()).toEqual({ p1x: 0, p2x: 19 });
+    workerHost.dispose();
+  });
 });

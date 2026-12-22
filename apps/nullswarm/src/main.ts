@@ -9,9 +9,14 @@ import {
 import { FX_STRIDE_I32, InputDeltaTracker } from '@terribleturtles/ironstep/sim';
 import { NullSwarmSoundEngine } from './game/audio/soundEngine.ts';
 import { isValidRoomId } from './game/net/protocol.ts';
-import { NullSwarmRoomClient } from './game/net/roomClient.ts';
+import {
+  NULLSWARM_P2P_STORAGE_KEY,
+  NullSwarmRoomClient,
+  resolveNullSwarmP2pPreference,
+} from './game/net/roomClient.ts';
 import type {
   NullSwarmRoomState,
+  PeerLinkState,
   TabBroadcastChannel,
 } from './game/net/roomClient.ts';
 import { PixiNullSwarmRenderer } from './game/render/pixiRenderer.ts';
@@ -138,6 +143,22 @@ function writeStoredMouseSteer(enabled: boolean): void {
   }
 }
 
+function readStoredP2pRaw(): string | null {
+  try {
+    return window.localStorage.getItem(NULLSWARM_P2P_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredP2p(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(NULLSWARM_P2P_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 function readStoredToken(roomId: string): string | null {
   try {
     return window.sessionStorage.getItem(`${ROOM_TOKEN_STORAGE_PREFIX}${roomId}`);
@@ -226,10 +247,16 @@ function mapKeyToMoveBit(code: string): number {
 export function mountApp(mountEl: HTMLElement): () => void {
   let latestHud: NullSwarmHudTelemetry | undefined;
   let latestRoomState: NullSwarmRoomState | null = null;
+  let latestPeerLinks: readonly PeerLinkState[] = [];
+  const lastPeerStatuses = new Map<number, PeerLinkState['status']>();
   let currentSeed = parseQuerySeed() ?? generateSeed();
   let currentStageLayout: StageLayoutId =
     parseStageQueryParam(window.location.search) ?? STAGE_LAYOUT_CORRIDOR_H;
   let mouseSteerEnabled = readStoredMouseSteer();
+  let p2pEnabled = resolveNullSwarmP2pPreference(
+    window.location.search,
+    readStoredP2pRaw(),
+  );
   let themeIndex = 0;
 
   let paused = false;
@@ -300,6 +327,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
     lastSpeculativeHapticTick = -1;
     pendingMatchEndTick = -1;
     pendingConfirmedRebootHapticTick = -1;
+    latestPeerLinks = [];
+    lastPeerStatuses.clear();
     clearAllMoveInputs();
     inputTracker.reset(0);
     hud.scorecardDialog.reset();
@@ -362,16 +391,40 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
   function syncSoloPauseState(): void {
     if (isCoopActive()) {
-      hud.update(latestHud, paused, getLocalSlot(), latestRoomState, currentSeed);
+      hud.update(
+        latestHud,
+        paused,
+        getLocalSlot(),
+        latestRoomState,
+        currentSeed,
+        true,
+        latestPeerLinks,
+      );
       return;
     }
     // First allow hud.update to surface any queued solo draft now that a higher modal closed
-    hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
+    hud.update(
+      latestHud,
+      paused,
+      1,
+      latestRoomState,
+      currentSeed,
+      true,
+      latestPeerLinks,
+    );
     const shouldPause = hud.isAnyModalOpen();
     if (paused !== shouldPause) {
       paused = shouldPause;
       host.setPaused(shouldPause);
-      hud.update(latestHud, paused, 1, latestRoomState, currentSeed);
+      hud.update(
+        latestHud,
+        paused,
+        1,
+        latestRoomState,
+        currentSeed,
+        true,
+        latestPeerLinks,
+      );
     }
   }
 
@@ -485,6 +538,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
+      latestPeerLinks = [];
+      lastPeerStatuses.clear();
       wasInLobby = false;
       lastRoomPhase = 'disconnected';
       currentStageLayout = stageLayout;
@@ -586,6 +641,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
+      latestPeerLinks = [];
+      lastPeerStatuses.clear();
       wasInLobby = false;
       lastRoomPhase = 'disconnected';
       startSoloSession(currentSeed, currentStageLayout, false);
@@ -594,6 +651,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
+      latestPeerLinks = [];
+      lastPeerStatuses.clear();
       wasInLobby = false;
       lastRoomPhase = 'disconnected';
       startSoloSession(generateSeed(), currentStageLayout, false);
@@ -631,6 +690,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
       sound.unlock();
       roomClient?.disconnect();
       latestRoomState = null;
+      latestPeerLinks = [];
+      lastPeerStatuses.clear();
       wasInLobby = false;
       lastRoomPhase = 'disconnected';
       startSoloSession(currentSeed, currentStageLayout, true);
@@ -646,10 +707,29 @@ export function mountApp(mountEl: HTMLElement): () => void {
     onLeaveRoom: () => {
       roomClient?.disconnect();
       latestRoomState = null;
+      latestPeerLinks = [];
+      lastPeerStatuses.clear();
       wasInLobby = false;
       lastRoomPhase = 'disconnected';
       startSoloSession(generateSeed(), currentStageLayout, false);
       hud.setStatusMessage('Returned to 1P solo');
+    },
+    onToggleP2p: (enabled) => {
+      sound.unlock();
+      p2pEnabled = enabled;
+      writeStoredP2p(enabled);
+      hud.setP2pEnabled(enabled);
+      roomClient?.setP2pEnabled(enabled);
+      latestPeerLinks = roomClient?.getPeerLinkStates() ?? [];
+      hud.update(
+        latestHud,
+        paused,
+        getLocalSlot(),
+        latestRoomState,
+        currentSeed,
+        true,
+        latestPeerLinks,
+      );
     },
     onRewindSafeSpot: (tick) => {
       if (roomClient !== null && roomClient.isConnected()) {
@@ -671,6 +751,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
   hud.setShakePressed(renderer.isShakeEnabled());
   hud.setMouseSteerPressed(mouseSteerEnabled);
   hud.setThemeName(renderer.getThemePack().name);
+  hud.setP2pEnabled(p2pEnabled);
 
   const queryRoom = parseQueryRoom();
   if (queryRoom !== null) {
@@ -771,6 +852,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
         latestRoomState,
         currentSeed,
         isMatchEndConfirmed,
+        latestPeerLinks,
       );
 
       // 1P solo: pause immediately whenever a modal (such as Level-Up Draft or Scorecard) opens
@@ -789,7 +871,15 @@ export function mountApp(mountEl: HTMLElement): () => void {
           clearAllMoveInputs();
           paused = true;
           host.setPaused(true);
-          hud.update(latestHud, paused, localSlot, latestRoomState, currentSeed);
+          hud.update(
+            latestHud,
+            paused,
+            localSlot,
+            latestRoomState,
+            currentSeed,
+            isMatchEndConfirmed,
+            latestPeerLinks,
+          );
         }
       }
 
@@ -877,7 +967,15 @@ export function mountApp(mountEl: HTMLElement): () => void {
     },
     onStatus: (telemetry) => {
       paused = isCoopActive() ? telemetry.paused : hud.isAnyModalOpen();
-      hud.update(latestHud, paused, getLocalSlot(), latestRoomState, currentSeed);
+      hud.update(
+        latestHud,
+        paused,
+        getLocalSlot(),
+        latestRoomState,
+        currentSeed,
+        true,
+        latestPeerLinks,
+      );
     },
     onError: (msg) => {
       hud.setStatusMessage(`Sim error: ${msg}`);
@@ -886,6 +984,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
   roomClient = new NullSwarmRoomClient(host, {
     tickHz: SIM_TICK_HZ,
+    p2p: p2pEnabled,
     readStoredToken,
     writeStoredToken,
     createTabChannel,
@@ -894,12 +993,32 @@ export function mountApp(mountEl: HTMLElement): () => void {
       currentStageLayout = config.stageLayout;
       hud.setSelectedStageLayout(config.stageLayout);
     },
-    onPeerLinkStateChange: (peer) => {
-      if (peer.status === 'stalled' || peer.status === 'disconnected') {
+    onPeerLinkStateChange: (peer, allPeers) => {
+      latestPeerLinks = allPeers;
+      const prevStatus = lastPeerStatuses.get(peer.slot);
+      lastPeerStatuses.set(peer.slot, peer.status);
+      if (
+        peer.status !== prevStatus &&
+        (peer.status === 'stalled' || peer.status === 'disconnected')
+      ) {
         hud.setStatusMessage(`P${peer.slot} link ${peer.status} — Lag-Shield active`);
-      } else if (peer.status === 'nominal') {
+      } else if (
+        peer.status === 'nominal' &&
+        (prevStatus === 'degraded' ||
+          prevStatus === 'stalled' ||
+          prevStatus === 'disconnected')
+      ) {
         hud.setStatusMessage(`P${peer.slot} link restored`);
       }
+      hud.update(
+        latestHud,
+        paused,
+        getLocalSlot(),
+        latestRoomState,
+        currentSeed,
+        latestHud === undefined || latestHud.matchStatus === MATCH_STATUS_ACTIVE,
+        latestPeerLinks,
+      );
     },
     onStateChange: (state) => {
       const prevInLobby = wasInLobby;
@@ -909,10 +1028,14 @@ export function mountApp(mountEl: HTMLElement): () => void {
       lastRoomPhase = state.phase;
       latestRoomState = state;
       if (state.phase === 'connected') {
+        latestPeerLinks = roomClient?.getPeerLinkStates() ?? latestPeerLinks;
         renderer.setFocusSlot(state.slot);
         currentSeed = state.seed >>> 0;
         currentStageLayout = state.config.stageLayout;
         hud.setSelectedStageLayout(state.config.stageLayout);
+      } else {
+        latestPeerLinks = [];
+        lastPeerStatuses.clear();
       }
       if (
         state.phase === 'connected' &&
@@ -949,6 +1072,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
         state.phase === 'connected' ? state.slot : 1,
         state,
         currentSeed,
+        latestHud === undefined || latestHud.matchStatus === MATCH_STATUS_ACTIVE,
+        latestPeerLinks,
       );
     },
     onError: (message) => {

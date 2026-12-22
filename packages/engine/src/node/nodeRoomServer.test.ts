@@ -7,6 +7,11 @@ import { LockstepClient } from '../net/index.ts';
 import type { LockstepClientAdapter } from '../net/index.ts';
 import {
   LOCKSTEP_MATCH_ACTIVE,
+  MAX_RTC_SIGNAL_BYTES,
+  WS_C2S_RTC_SIGNAL,
+  WS_ERR_BAD_FRAME,
+  WS_ERR_UNAUTHORIZED,
+  WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
   isPlainRecord,
   parseBaseJoinRoomRequest,
@@ -689,6 +694,291 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       p2.dispose();
       await server1.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('relays authenticated unicast WS_C2S_RTC_SIGNAL -> WS_S2C_RTC_SIGNAL in lobby, active, and paused matches with 64/5s rate limit', async () => {
+    let fakeNowMs = 50_000;
+    const roomServer = new NodeRoomServer({
+      adapter: {
+        ...createServerAdapter(),
+        nowMs: () => fakeNowMs,
+      },
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      nowMs: () => fakeNowMs,
+    });
+
+    try {
+      const joinSlot = async (body: Record<string, unknown>) => {
+        const res = await roomServer.handleFetch(
+          new Request('http://node.local/api/rooms/rtc-node-room/join', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+          '127.0.0.1',
+        );
+        expect(res.status).toBe(200);
+        return COUNTER_PROTOCOL.parseJoinRoomResponse(await res.json());
+      };
+
+      const join1 = await joinSlot({ playerCount: 3, waitingRoom: true });
+      const join2 = await joinSlot({});
+      const join3 = await joinSlot({});
+      const joinSpec = await joinSlot({ spectator: true });
+
+      const connectSlot = async (token: string) => {
+        const received: Uint8Array[] = [];
+        const pair = createInMemoryPeerPair();
+        const conn = pair.connectClient({
+          onOpen: () => {},
+          onMessage: (data) => {
+            if (data instanceof Uint8Array) {
+              received.push(data.slice());
+            }
+          },
+          onClose: () => {},
+          onError: () => {},
+        });
+        const attached = await roomServer.attachWebSocket('rtc-node-room', pair.serverSocket, {
+          protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(token).join(', '),
+          originHeader: 'http://node.local',
+          expectedOrigin: 'http://node.local',
+        });
+        expect(attached.accepted).toBe(true);
+        await flushMicrotasks();
+        return {
+          conn,
+          received,
+          clear: () => {
+            received.length = 0;
+          },
+          decodeAll: () => received.map((raw) => COUNTER_PROTOCOL.decodeServerWsFrame(raw)),
+          send: async (bytes: Uint8Array) => {
+            conn.send(bytes);
+            await flushMicrotasks();
+          },
+        };
+      };
+
+      const p1 = await connectSlot(join1.sessionToken);
+      const p2 = await connectSlot(join2.sessionToken);
+      const p3 = await connectSlot(join3.sessionToken);
+      const spec = await connectSlot(joinSpec.sessionToken);
+      const clearAll = () => {
+        p1.clear();
+        p2.clear();
+        p3.clear();
+        spec.clear();
+      };
+      clearAll();
+
+      // 1. In Waiting Room (inLobby === true): Slot 1 -> Slot 2 offer is unicast only to Slot 2
+      const offerPayload = new TextEncoder().encode('v=0\r\ns=lobby-offer\r\n');
+      await p1.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 2,
+          signalKind: 'offer',
+          payload: offerPayload,
+        }),
+      );
+      const p2LobbyFrames = p2.decodeAll();
+      expect(p2LobbyFrames).toEqual([
+        {
+          type: 'rtcSignal',
+          branchId: 0,
+          fromSlot: 1,
+          signalKind: 'offer',
+          payload: offerPayload,
+        },
+      ]);
+      expect(p1.received).toHaveLength(0);
+      expect(p3.received).toHaveLength(0);
+      expect(spec.received).toHaveLength(0);
+
+      // 2. Spectator signal rejected with WS_ERR_UNAUTHORIZED (zero relay)
+      clearAll();
+      await spec.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 1,
+          signalKind: 'ready',
+          payload: new Uint8Array(0),
+        }),
+      );
+      expect(spec.decodeAll()).toEqual([
+        {
+          type: 'error',
+          errorCode: WS_ERR_UNAUTHORIZED,
+          message: expect.any(String),
+        },
+      ]);
+      expect(p1.received).toHaveLength(0);
+
+      // 3. Self-signal, out-of-range toSlot (> playerCount), and oversized payload rejected with WS_ERR_BAD_FRAME
+      clearAll();
+      await p1.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 1,
+          signalKind: 'ready',
+          payload: new Uint8Array(0),
+        }),
+      );
+      await p1.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 4, // protocol maxPlayers=4, room playerCount=3
+          signalKind: 'ready',
+          payload: new Uint8Array(0),
+        }),
+      );
+      const oversized = new Uint8Array(10 + MAX_RTC_SIGNAL_BYTES + 1);
+      oversized[0] = WS_C2S_RTC_SIGNAL;
+      oversized[1] = 2;
+      oversized[2] = 2;
+      new DataView(oversized.buffer).setUint16(8, MAX_RTC_SIGNAL_BYTES + 1, true);
+      await p1.send(oversized);
+
+      const p1Errors = p1.decodeAll();
+      expect(p1Errors).toHaveLength(3);
+      for (const errFrame of p1Errors) {
+        expect(errFrame).toEqual({
+          type: 'error',
+          errorCode: WS_ERR_BAD_FRAME,
+          message: expect.any(String),
+        });
+      }
+      expect(p2.received).toHaveLength(0);
+
+      // 4. Launch match (active) -> signal relays; pause match -> signal STILL relays
+      clearAll();
+      await p1.send(COUNTER_PROTOCOL.encodeClientLobbyReadyFrame(0, true));
+      await p2.send(COUNTER_PROTOCOL.encodeClientLobbyReadyFrame(0, true));
+      await p3.send(COUNTER_PROTOCOL.encodeClientLobbyReadyFrame(0, true));
+      clearAll();
+
+      const iceActive = new TextEncoder().encode('cand-active');
+      await p2.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 1,
+          signalKind: 'ice',
+          payload: iceActive,
+        }),
+      );
+      expect(p1.decodeAll()).toEqual([
+        {
+          type: 'rtcSignal',
+          branchId: 0,
+          fromSlot: 2,
+          signalKind: 'ice',
+          payload: iceActive,
+        },
+      ]);
+
+      // Pause match and verify signaling still relays cleanly
+      await p1.send(COUNTER_PROTOCOL.encodeClientPauseFrame(0, true));
+      clearAll();
+      const icePaused = new TextEncoder().encode('cand-paused');
+      await p3.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 2,
+          signalKind: 'answer',
+          payload: icePaused,
+        }),
+      );
+      expect(p2.decodeAll()).toEqual([
+        {
+          type: 'rtcSignal',
+          branchId: 0,
+          fromSlot: 3,
+          signalKind: 'answer',
+          payload: icePaused,
+        },
+      ]);
+      expect(p1.received).toHaveLength(0);
+
+      // 5. Stale branchId is silently ignored (zero error, zero relay)
+      clearAll();
+      await p1.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 99,
+          toSlot: 2,
+          signalKind: 'ice',
+          payload: new Uint8Array([1, 2]),
+        }),
+      );
+      expect(p1.received).toHaveLength(0);
+      expect(p2.received).toHaveLength(0);
+
+      // 6. Rate limit: 64 signals within 5,000 ms succeed; 65th is silently dropped until window expires
+      clearAll();
+      fakeNowMs = 100_000;
+      for (let i = 0; i < 64; i++) {
+        p1.conn.send(
+          COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 2,
+            signalKind: 'ice',
+            payload: new Uint8Array([i]),
+          }),
+        );
+      }
+      await flushMicrotasks();
+      expect(p2.received.filter((b) => b[0] === WS_S2C_RTC_SIGNAL)).toHaveLength(64);
+      expect(p1.received).toHaveLength(0);
+
+      // 65th within 5 s window silently dropped
+      fakeNowMs = 104_999;
+      await p1.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 2,
+          signalKind: 'ice',
+          payload: new Uint8Array([99]),
+        }),
+      );
+      expect(p2.received.filter((b) => b[0] === WS_S2C_RTC_SIGNAL)).toHaveLength(64);
+      expect(p1.received).toHaveLength(0);
+
+      // After 5,000 ms window rolls over, signal relays again
+      fakeNowMs = 105_000;
+      await p1.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 2,
+          signalKind: 'ice',
+          payload: new Uint8Array([100]),
+        }),
+      );
+      expect(p2.received.filter((b) => b[0] === WS_S2C_RTC_SIGNAL)).toHaveLength(65);
+
+      // 7. Offline target slot silently dropped (zero error, zero broadcast)
+      p2.conn.close(1000, 'bye');
+      await flushMicrotasks();
+      clearAll();
+      await p1.send(
+        COUNTER_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 2,
+          signalKind: 'bye',
+          payload: new Uint8Array(0),
+        }),
+      );
+      expect(p1.received).toHaveLength(0);
+      expect(p3.received).toHaveLength(0);
+      expect(spec.received).toHaveLength(0);
+
+      p1.conn.close(1000, 'done');
+      p3.conn.close(1000, 'done');
+      spec.conn.close(1000, 'done');
+      await flushMicrotasks();
+    } finally {
+      await roomServer.close();
     }
   });
 });
