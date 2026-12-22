@@ -26,6 +26,18 @@ export type {
 } from './lobbyPolicy.ts';
 
 export {
+  DEFAULT_PEER_LINK_POLICY,
+  DEFAULT_PEER_LINK_THRESHOLDS,
+  normalizePeerLinkThresholds,
+} from './peerLinkTracker.ts';
+export type {
+  PeerLinkRoomPolicy,
+  PeerLinkThresholds,
+  PeerLinkTransition,
+} from './peerLinkTracker.ts';
+export type { PeerLinkStatus } from '../sim/types.ts';
+
+export {
   DEFAULT_DAILY_BILLED_REQUEST_CAP,
   DEFAULT_DAILY_ROOMS_PER_IP_CAP,
   QuotaDO,
