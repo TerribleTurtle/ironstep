@@ -25,7 +25,12 @@ import type {
 } from '../protocol/index.ts';
 import type { ReplayCodec } from '../sim/replayCodec.ts';
 import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
-import type { BaseSimCommand, BaseSimConfig, StateDigest } from '../sim/types.ts';
+import type {
+  BaseSimCommand,
+  BaseSimConfig,
+  ClockMode,
+  StateDigest,
+} from '../sim/types.ts';
 import {
   defaultOpenBrowserSocket,
   formatDisconnectReason,
@@ -48,7 +53,7 @@ export interface LockstepSimTelemetryView {
   readonly maxRecordedTick: number;
   readonly branchId: number;
   readonly paused: boolean;
-  readonly clockMode: 'local' | 'remote';
+  readonly clockMode: ClockMode;
 }
 
 export interface LockstepSimExportView<TCmd extends BaseSimCommand> {
