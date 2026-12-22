@@ -27,6 +27,7 @@ import type {
   ClientCursorPayload,
   ClientHeartbeatPayload,
   ClientHostResetPayload,
+  ClientLobbyConfigPayload,
   ClientSnapshotUploadPayload,
   ClientWsFrame,
   PeerCursorTool,
@@ -34,6 +35,8 @@ import type {
   PylonCustomServerWsFrame,
   RewindProposalReason,
   ServerDesyncAlertPayload,
+  ServerLobbyConfigPayload,
+  ServerLobbyStatePayload,
   ServerPauseStatePayload,
   ServerPeerCursorPayload,
   ServerPeerRosterPayload,
@@ -319,6 +322,27 @@ export function encodeClientCursorFrame(payload: ClientCursorPayload): Uint8Arra
   return out;
 }
 
+export function encodeClientLobbyReadyFrame(
+  branchId: number,
+  ready: boolean,
+): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientLobbyReadyFrame(branchId, ready);
+}
+
+export function encodeClientLobbyConfigFrame(
+  payload: ClientLobbyConfigPayload,
+): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientLobbyConfigFrame(payload);
+}
+
+export function encodeClientLobbyStartFrame(branchId: number): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientLobbyStartFrame(branchId);
+}
+
+export function encodeClientReturnToLobbyFrame(branchId: number): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeClientReturnToLobbyFrame(branchId);
+}
+
 export function decodeClientWsFrame(
   bytes: Uint8Array,
   config?: SwarmSimConfig,
@@ -427,6 +451,18 @@ export function encodeServerRoomResetFrame(
   payload: ServerRoomResetPayload,
 ): Uint8Array {
   return PYLON_PROTOCOL_CODEC.encodeServerRoomResetFrame(payload);
+}
+
+export function encodeServerLobbyStateFrame(
+  payload: ServerLobbyStatePayload,
+): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeServerLobbyStateFrame(payload);
+}
+
+export function encodeServerLobbyConfigFrame(
+  payload: ServerLobbyConfigPayload,
+): Uint8Array {
+  return PYLON_PROTOCOL_CODEC.encodeServerLobbyConfigFrame(payload);
 }
 
 export function decodeServerWsFrame(

@@ -17,6 +17,7 @@ export interface ScorecardSyncInput {
   readonly localSlot: number;
   readonly seed: number;
   readonly isCoop: boolean;
+  readonly isHost?: boolean;
 }
 
 export interface MatchScorecardCallbacks {
@@ -26,6 +27,7 @@ export interface MatchScorecardCallbacks {
   readonly onResume: () => void;
   readonly onExportReplay: () => void;
   readonly onVerifyReplayBytes: (bytes: Uint8Array, filename: string) => void;
+  readonly onReturnToLobby?: () => void;
 }
 
 const COPY_FEEDBACK_MS = 2500;
@@ -146,6 +148,7 @@ export class MatchScorecardDialog {
   private readonly fileInputEl: HTMLInputElement;
 
   private readonly rebootBtn: HTMLButtonElement;
+  private readonly returnLobbyBtn: HTMLButtonElement;
   private readonly retrySameBtn: HTMLButtonElement;
   private readonly newSeedBtn: HTMLButtonElement;
   private readonly resumeBtn: HTMLButtonElement;
@@ -290,6 +293,14 @@ export class MatchScorecardDialog {
     rebootBtn.className = 'ns-btn ns-btn-reboot ns-scorecard-btn';
     rebootBtn.textContent = 'System Reboot';
 
+    const returnLobbyBtn = document.createElement('button');
+    returnLobbyBtn.type = 'submit';
+    returnLobbyBtn.value = 'return-lobby';
+    returnLobbyBtn.className = 'ns-btn ns-btn-accent ns-scorecard-btn ns-scorecard-lobby-btn';
+    returnLobbyBtn.textContent = 'Return to Lobby';
+    returnLobbyBtn.hidden = true;
+    returnLobbyBtn.disabled = true;
+
     const retrySameBtn = document.createElement('button');
     retrySameBtn.type = 'submit';
     retrySameBtn.value = 'retry-seed';
@@ -308,7 +319,7 @@ export class MatchScorecardDialog {
     resumeBtn.className = 'ns-btn ns-scorecard-btn';
     resumeBtn.textContent = 'Close';
 
-    actionsForm.append(rebootBtn, retrySameBtn, newSeedBtn, resumeBtn);
+    actionsForm.append(rebootBtn, returnLobbyBtn, retrySameBtn, newSeedBtn, resumeBtn);
     dialog.append(
       title,
       subtitle,
@@ -330,6 +341,11 @@ export class MatchScorecardDialog {
       if (action === 'reboot') {
         this.dismissedOutcome = MATCH_STATUS_ACTIVE;
         this.callbacks.onReboot();
+        return;
+      }
+      if (action === 'return-lobby') {
+        this.dismissedOutcome = MATCH_STATUS_ACTIVE;
+        this.callbacks.onReturnToLobby?.();
         return;
       }
       if (action === 'retry-seed') {
@@ -371,6 +387,7 @@ export class MatchScorecardDialog {
     this.copyFallbackEl = copyFallback;
     this.fileInputEl = fileInput;
     this.rebootBtn = rebootBtn;
+    this.returnLobbyBtn = returnLobbyBtn;
     this.retrySameBtn = retrySameBtn;
     this.newSeedBtn = newSeedBtn;
     this.resumeBtn = resumeBtn;
@@ -404,7 +421,12 @@ export class MatchScorecardDialog {
     if (!this.rootEl.open) {
       this.rootEl.returnValue = '';
       this.rootEl.showModal();
-      const target = this.retrySameBtn.disabled ? this.resumeBtn : this.retrySameBtn;
+      const target =
+        !this.returnLobbyBtn.hidden && !this.returnLobbyBtn.disabled
+          ? this.returnLobbyBtn
+          : this.retrySameBtn.disabled
+            ? this.resumeBtn
+            : this.retrySameBtn;
       target.focus();
     }
   }
@@ -430,11 +452,13 @@ export class MatchScorecardDialog {
       const focusTarget =
         !this.rebootBtn.hidden && !this.rebootBtn.disabled
           ? this.rebootBtn
-          : status === MATCH_STATUS_VICTORY && !this.newSeedBtn.disabled
-            ? this.newSeedBtn
-            : !this.retrySameBtn.disabled
-              ? this.retrySameBtn
-              : this.resumeBtn;
+          : !this.returnLobbyBtn.hidden && !this.returnLobbyBtn.disabled
+            ? this.returnLobbyBtn
+            : status === MATCH_STATUS_VICTORY && !this.newSeedBtn.disabled
+              ? this.newSeedBtn
+              : !this.retrySameBtn.disabled
+                ? this.retrySameBtn
+                : this.resumeBtn;
       focusTarget.focus();
     }
   }
@@ -495,6 +519,10 @@ export class MatchScorecardDialog {
     } else {
       this.rebootBtn.hidden = true;
     }
+
+    const showReturnToLobby = isCoop && input.isHost === true;
+    this.returnLobbyBtn.hidden = !showReturnToLobby;
+    this.returnLobbyBtn.disabled = !showReturnToLobby;
 
     this.retrySameBtn.disabled = isCoop;
     this.newSeedBtn.disabled = isCoop;

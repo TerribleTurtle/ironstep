@@ -24,6 +24,7 @@ export type {
   LockstepClientAdapter,
   LockstepClientOptions,
   LockstepClientState,
+  LockstepLobbyState,
   LockstepOverlayClearScope,
   LockstepSimExportView,
   LockstepSimHost,

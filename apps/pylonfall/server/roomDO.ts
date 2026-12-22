@@ -190,6 +190,13 @@ export function createPylonLockstepAdapter(): GameLockstepAdapter<
     simVersion: SIM_VERSION,
     activeMatchStatus: MATCH_STATUS_ACTIVE,
     defaultTickHz: SIM_TICK_HZ,
+    lobbyPolicy: {
+      kind: 'countdown',
+      firstReadyCountdownMs: 60_000,
+      allReadyCountdownMs: 5_000,
+      minPlayersForFastCountdown: 2,
+      allowHostInstantStart: true,
+    },
     protocol: PYLON_PROTOCOL_CODEC,
     createDefaultConfig: () => buildRoomSimConfig(),
     createRoomConfig: (request) =>
@@ -204,6 +211,13 @@ export function createPylonLockstepAdapter(): GameLockstepAdapter<
         ...(request.allowDebugCommands === true
           ? { rulesFlags: RULE_FLAG_ALLOW_DEBUG_COMMANDS }
           : {}),
+      }),
+    validateLobbyConfig: (nextConfig, ctx) =>
+      buildRoomSimConfig({
+        presetId: nextConfig.presetId,
+        mapLayoutId: nextConfig.mapLayoutId,
+        playerCount: nextConfig.playerCount,
+        rulesFlags: ctx.currentConfig.rulesFlags,
       }),
     getPlayerCount: (config) => config.playerCount,
     configsEqual: swarmConfigsEqual,

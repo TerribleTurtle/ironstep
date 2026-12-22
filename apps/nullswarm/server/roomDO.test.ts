@@ -1,4 +1,5 @@
 import {
+  evictDurableObject,
   runDurableObjectAlarm,
   runInDurableObject,
 } from 'cloudflare:test';
@@ -11,6 +12,8 @@ import {
 import { hexToBytes } from '@terribleturtles/ironstep/protocol';
 import {
   NULLSWARM_PROTOCOL_CODEC,
+  WS_ERR_BAD_FRAME,
+  WS_ERR_INVALID_LOBBY,
   WS_KEEPALIVE_PING,
   WS_KEEPALIVE_PONG,
   coerceBinaryPayload,
@@ -18,6 +21,7 @@ import {
 } from '../src/game/net/protocol.ts';
 import {
   ACTION_DASH,
+  DEFAULT_STARTING_HP,
   INPUT_RIGHT,
   MATCH_STATUS_ACTIVE,
   SIM_TICK_HZ,
@@ -26,6 +30,7 @@ import {
   STAGE_LAYOUT_CORRIDOR_V,
   STAGE_LAYOUT_OPEN_FIELD,
   STAGE_LAYOUT_RANDOM,
+  createDefaultNullSwarmConfig,
   createInputDeltaCmd,
 } from '../src/game/sim/config.ts';
 import { createNullSwarmSim } from '../src/game/sim/nullSwarmSim.ts';
@@ -37,10 +42,11 @@ const BASE_ORIGIN = 'http://relay.nullswarm.test';
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
   label = 'condition',
-  timeoutMs = 8_000,
+  timeoutMs = 4_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const maxAttempts = Math.max(1, Math.ceil(timeoutMs / 40));
+  for (let attempt = 0; attempt < maxAttempts && Date.now() < deadline; attempt++) {
     if (await predicate()) {
       return;
     }
@@ -344,6 +350,290 @@ describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () 
       );
       expect(hasTables).toBe(false);
     }
+  });
+
+  it('supports pre-match Waiting Room, live lobbyConfig sync & validation, 60s->5s countdown, hibernation eviction, pre-match disconnect without Safe-Spots, Host launch, and post-match returnToLobby', async () => {
+    const roomId = 'ns-waiting-room-e2e';
+    const hostIp = '203.0.113.90';
+    const guestIp = '203.0.113.91';
+
+    const join1 = await postJoin(roomId, hostIp, {
+      playerCount: 2,
+      stageLayout: STAGE_LAYOUT_CORRIDOR_H,
+      waitingRoom: true,
+      displayName: 'AlphaHost',
+    });
+    expect(join1.status).toBe(200);
+    const p1 = parseJoinRoomResponse(await join1.json());
+    expect(p1.slot).toBe(1);
+    expect(p1.inLobby).toBe(true);
+    expect(p1.paused).toBe(true);
+
+    const roomStub = env.ROOM_DO.getByName(roomId);
+    const initInspect = await roomStub.getRoomInspection();
+    expect(initInspect.inLobby).toBe(true);
+    expect(initInspect.paused).toBe(true);
+    expect(initInspect.activeTimer).toBe(false);
+    expect(await runDurableObjectAlarm(roomStub)).toBe(false);
+
+    const join2 = await postJoin(roomId, guestIp, {
+      displayName: 'BetaGuest',
+    });
+    expect(join2.status).toBe(200);
+    const p2 = parseJoinRoomResponse(await join2.json());
+    expect(p2.slot).toBe(2);
+    expect(p2.inLobby).toBe(true);
+
+    const p1Frames: ReturnType<typeof NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame>[] = [];
+    const p2Frames: ReturnType<typeof NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame>[] = [];
+
+    const ws1 = await openRoomSocket(roomId, p1.sessionToken, hostIp, (evt) => {
+      const bin = coerceBinaryPayload(evt.data);
+      if (bin !== null) {
+        p1Frames.push(NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame(bin));
+      }
+    });
+    const ws2 = await openRoomSocket(roomId, p2.sessionToken, guestIp, (evt) => {
+      const bin = coerceBinaryPayload(evt.data);
+      if (bin !== null) {
+        p2Frames.push(NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame(bin));
+      }
+    });
+
+    await waitUntil(
+      () =>
+        p1Frames.some((f) => f.type === 'lobbyState' && f.inLobby) &&
+        p2Frames.some((f) => f.type === 'lobbyState' && f.inLobby),
+      'initial lobbyState on Host + Guest',
+    );
+
+    // Host sends live lobbyConfig with smuggled tickHz=60 & startingHp=999 -> server canonicalizes to 30 Hz / 100 HP
+    ws1.send(
+      NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyConfigFrame({
+        branchId: 0,
+        seed: 98765,
+        config: createDefaultNullSwarmConfig({
+          playerCount: 3,
+          stageLayout: STAGE_LAYOUT_OPEN_FIELD,
+          tickHz: 60,
+          startingHp: 999,
+        }),
+      }),
+    );
+
+    await waitUntil(
+      () =>
+        p1Frames.some((f) => f.type === 'lobbyConfig' && f.seed === 98765) &&
+        p2Frames.some((f) => f.type === 'lobbyConfig' && f.seed === 98765),
+      'live lobbyConfig broadcast to Host + Guest',
+    );
+
+    const guestCfgFrame = p2Frames.find(
+      (f) => f.type === 'lobbyConfig' && f.seed === 98765,
+    );
+    expect(guestCfgFrame).toBeDefined();
+    if (guestCfgFrame !== undefined && guestCfgFrame.type === 'lobbyConfig') {
+      expect(guestCfgFrame.config.stageLayout).toBe(STAGE_LAYOUT_OPEN_FIELD);
+      expect(guestCfgFrame.config.playerCount).toBe(3);
+      expect(guestCfgFrame.config.tickHz).toBe(SIM_TICK_HZ);
+      expect(guestCfgFrame.config.startingHp).toBe(DEFAULT_STARTING_HP);
+    }
+
+    // Reject invalid stageLayout (corrupted wire byte -> stageLayout=99) without mutating room config
+    const badStageFrame = NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyConfigFrame({
+      branchId: 0,
+      seed: 11111,
+      config: createDefaultNullSwarmConfig({
+        playerCount: 3,
+        stageLayout: STAGE_LAYOUT_CORRIDOR_V,
+      }),
+    });
+    const badView = new DataView(
+      badStageFrame.buffer,
+      badStageFrame.byteOffset,
+      badStageFrame.byteLength,
+    );
+    badView.setInt32(badStageFrame.byteLength - 4, 99, true);
+    const errCountBeforeBadStage = p1Frames.filter((f) => f.type === 'error').length;
+    ws1.send(badStageFrame);
+    await waitUntil(
+      () => p1Frames.filter((f) => f.type === 'error').length > errCountBeforeBadStage,
+      'invalid stageLayout lobbyConfig error',
+    );
+    const badStageErr = p1Frames.filter((f) => f.type === 'error').at(-1);
+    expect(badStageErr?.type).toBe('error');
+    if (badStageErr !== undefined && badStageErr.type === 'error') {
+      expect([WS_ERR_BAD_FRAME, WS_ERR_INVALID_LOBBY]).toContain(badStageErr.errorCode);
+    }
+
+    // Reject shrinking playerCount below claimed slot #2 with WS_ERR_INVALID_LOBBY
+    const errCountBeforeShrink = p1Frames.filter((f) => f.type === 'error').length;
+    ws1.send(
+      NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyConfigFrame({
+        branchId: 0,
+        seed: 22222,
+        config: createDefaultNullSwarmConfig({
+          playerCount: 1,
+          stageLayout: STAGE_LAYOUT_OPEN_FIELD,
+        }),
+      }),
+    );
+    await waitUntil(
+      () => p1Frames.filter((f) => f.type === 'error').length > errCountBeforeShrink,
+      'shrink playerCount below claimed slot error',
+    );
+    const shrinkErr = p1Frames.filter((f) => f.type === 'error').at(-1);
+    expect(shrinkErr?.type).toBe('error');
+    if (shrinkErr !== undefined && shrinkErr.type === 'error') {
+      expect(shrinkErr.errorCode).toBe(WS_ERR_INVALID_LOBBY);
+    }
+
+    // Guest readies first -> 60s countdown starts; Host readies second -> countdown snaps to <=5s
+    ws2.send(NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyReadyFrame(0, true));
+    await waitUntil(
+      () =>
+        p1Frames.some(
+          (f) =>
+            f.type === 'lobbyState' &&
+            f.inLobby &&
+            f.readyMask === 0b10 &&
+            f.countdownMs > 50_000 &&
+            f.countdownMs <= 60_000,
+        ),
+      '60s countdown after first Ready',
+    );
+
+    ws1.send(NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyReadyFrame(0, true));
+    await waitUntil(
+      () =>
+        p1Frames.some(
+          (f) =>
+            f.type === 'lobbyState' &&
+            f.inLobby &&
+            f.readyMask === 0b11 &&
+            f.countdownMs > 0 &&
+            f.countdownMs <= 5_000,
+        ) &&
+        p2Frames.some(
+          (f) =>
+            f.type === 'lobbyState' &&
+            f.inLobby &&
+            f.readyMask === 0b11 &&
+            f.countdownMs > 0 &&
+            f.countdownMs <= 5_000,
+        ),
+      '5s fast countdown after all connected Ready',
+    );
+
+    // Verify live SQLite persistence of in_lobby / lobby_ready_mask / lobby_launch_at_ms
+    await runInDurableObject(roomStub, (_inst, state) => {
+      const metaRow = state.storage.sql
+        .exec<{
+          in_lobby: number;
+          lobby_ready_mask: number;
+          lobby_launch_at_ms: number;
+        }>(
+          'SELECT in_lobby, lobby_ready_mask, lobby_launch_at_ms FROM room_meta WHERE id = 1',
+        )
+        .one();
+      expect(metaRow.in_lobby).toBe(1);
+      expect(metaRow.lobby_ready_mask).toBe(0b11);
+      expect(metaRow.lobby_launch_at_ms).toBeGreaterThan(Date.now());
+      expect(metaRow.lobby_launch_at_ms).toBeLessThanOrEqual(Date.now() + 5_500);
+    });
+
+    // Quiesce in-memory countdown timer so workerd evictDurableObject evicts cleanly,
+    // then restore persisted ready+deadline row to prove cold constructor rehydration (0 alarms)
+    ws1.send(NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyReadyFrame(0, false));
+    ws2.send(NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyReadyFrame(0, false));
+    await waitUntil(
+      async () => {
+        const info = await roomStub.getRoomInspection();
+        return info.lobbyReadyMask === 0 && !info.activeTimer;
+      },
+      'lobby timers quiesced for DO eviction',
+    );
+    const persistedDeadlineMs = Date.now() + 45_000;
+    await runInDurableObject(roomStub, (_inst, state) => {
+      state.storage.sql.exec(
+        'UPDATE room_meta SET lobby_ready_mask = ?, lobby_launch_at_ms = ? WHERE id = 1',
+        0b11,
+        persistedDeadlineMs,
+      );
+    });
+    await evictDurableObject(roomStub);
+    const afterEvict = await roomStub.getRoomInspection();
+    expect(afterEvict.inLobby).toBe(true);
+    expect(afterEvict.lobbyReadyMask).toBe(0b11);
+    expect(afterEvict.lobbyCountdownMs).toBeGreaterThan(30_000);
+    expect(afterEvict.lobbyCountdownMs).toBeLessThanOrEqual(45_000);
+    expect(afterEvict.activeTimer).toBe(true);
+    expect(await runDurableObjectAlarm(roomStub)).toBe(false);
+
+    // Pre-match disconnect skips Safe-Spots and clears disconnected seat's ready bit
+    ws2.close(1000, 'pre-match disconnect');
+    await waitUntil(
+      async () => (await roomStub.getRoomInspection()).connectedSockets === 1,
+      'pre-match guest disconnect processed',
+    );
+    const afterPreMatchDc = await roomStub.getRoomInspection();
+    expect(afterPreMatchDc.inLobby).toBe(true);
+    expect(afterPreMatchDc.safeSpots.length).toBe(0);
+    expect(afterPreMatchDc.lobbyReadyMask).toBe(0b01);
+
+    // Guest reconnects before launch
+    const ws2Re = await openRoomSocket(roomId, p2.sessionToken, guestIp, (evt) => {
+      const bin = coerceBinaryPayload(evt.data);
+      if (bin !== null) {
+        p2Frames.push(NULLSWARM_PROTOCOL_CODEC.decodeServerWsFrame(bin));
+      }
+    });
+    await waitUntil(
+      async () => (await roomStub.getRoomInspection()).connectedSockets === 2,
+      'guest reconnected in waiting room',
+    );
+
+    // Host instant-start launches 30 Hz ticking
+    ws1.send(NULLSWARM_PROTOCOL_CODEC.encodeClientLobbyStartFrame(0));
+    await waitUntil(
+      async () => {
+        const info = await roomStub.getRoomInspection();
+        return !info.inLobby && !info.paused && info.activeTimer && info.currentTick > 0;
+      },
+      'Host lobbyStart launches 30 Hz ticking',
+    );
+
+    // Host returnToLobby resets to tick 0, branchId + 1, inLobby: true while preserving both players
+    ws1.send(NULLSWARM_PROTOCOL_CODEC.encodeClientReturnToLobbyFrame(0));
+    await waitUntil(
+      async () => {
+        const info = await roomStub.getRoomInspection();
+        return (
+          info.inLobby &&
+          info.branchId === 1 &&
+          info.currentTick === 0 &&
+          info.paused &&
+          !info.activeTimer
+        );
+      },
+      'Host returnToLobby resets to branch 1 tick 0 in lobby',
+    );
+    await waitUntil(
+      () =>
+        p1Frames.some((f) => f.type === 'roomReset' && f.branchId === 1) &&
+        p2Frames.some((f) => f.type === 'roomReset' && f.branchId === 1) &&
+        p2Frames.some((f) => f.type === 'lobbyState' && f.branchId === 1 && f.inLobby),
+      'Host + Guest received roomReset + lobbyState for branch 1',
+    );
+
+    const postReturn = await roomStub.getRoomInspection();
+    expect(postReturn.connectedSockets).toBe(2);
+    expect(postReturn.connectedPlayerMask).toBe(0b11);
+    expect(postReturn.seed).toBe(98765);
+    expect(await runDurableObjectAlarm(roomStub)).toBe(false);
+
+    ws1.close(1000, 'done');
+    ws2Re.close(1000, 'done');
   });
 
   it('enforces 40,000/day QuotaDO cap with 0 RoomDO SQLite tables on 503 reject and 0 setAlarm()', async () => {

@@ -1,6 +1,10 @@
 import type { WorkerTelemetry } from '@terribleturtles/ironstep/runtime';
+import {
+  countMaskBits,
+  hasSlotInMask,
+} from '../game/net/protocol.ts';
 import type { RewindProposalReason } from '../game/net/protocol.ts';
-import type { RoomClientState } from '../game/net/roomClient.ts';
+import type { LockstepLobbyState, RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
   CanvasToolMode,
@@ -24,8 +28,12 @@ import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
+  MAX_PLAYER_COUNT,
   PLACEABLE_BUILDING_IDS,
   PRESET_DEFS,
+  PRESET_LARGE,
+  PRESET_STANDARD,
+  PRESET_STRESS,
   RULE_FLAG_ALLOW_DEBUG_COMMANDS,
   SIM_TUNING,
   STANDARD_CONFIG,
@@ -83,7 +91,7 @@ import {
   createToolIconSvg,
 } from './icons.ts';
 import { MatchOverlayDialog } from './MatchOverlayDialog.ts';
-import { PlayerMenuPopover } from './PlayerMenuPopover.ts';
+import { PlayerMenuPopover, buildCoopInviteUrl } from './PlayerMenuPopover.ts';
 import type { PlayerMenuUpdateInput } from './PlayerMenuPopover.ts';
 import { TimelinePanel } from './TimelinePanel.ts';
 
@@ -130,6 +138,16 @@ export interface DevHudCallbacks {
   readonly onJumpLive: () => void;
   readonly onContinueSandbox?: () => void;
   readonly onJoinCoopRoom?: (intent: CoopJoinIntent) => void;
+  readonly onInviteFriends?: (intent: CoopJoinIntent) => void;
+  readonly onLobbyConfigChange?: (input: {
+    readonly presetId: PresetId;
+    readonly mapLayoutId: MapLayoutId;
+    readonly playerCount: number;
+    readonly seed: number;
+  }) => void;
+  readonly onLobbyReadyToggle?: (ready: boolean) => void;
+  readonly onLobbyStart?: () => void;
+  readonly onReturnToLobby?: () => void;
   readonly onLeaveCoopRoom?: () => void;
   readonly onApproveCoopRewind?: () => void;
   readonly onCancelOrDeclineCoopRewind?: () => void;
@@ -235,6 +253,27 @@ function formatBlueprintSpecs(buildingId: PlaceableBuildingId): string {
   return `HP ${formatInt(def.maxHp)} · Refund +${formatInt(def.refundCredits)} cr`;
 }
 
+const MIN_COOP_SQUAD_SIZE = 2 as const;
+const LOBBY_COPY_FEEDBACK_MS = 2000 as const;
+const LOBBY_COUNTDOWN_TICK_MS = 250 as const;
+
+function resolvePresetId(raw: number): PresetId {
+  if (raw === PRESET_LARGE) return PRESET_LARGE;
+  if (raw === PRESET_STRESS) return PRESET_STRESS;
+  return PRESET_STANDARD;
+}
+
+function computeLobbyCountdownRemainingMs(lobby: LockstepLobbyState): number {
+  if (!lobby.inLobby || lobby.countdownMs <= 0) {
+    return 0;
+  }
+  const elapsed =
+    lobby.countdownSyncedAtMs > 0
+      ? Math.max(0, Date.now() - lobby.countdownSyncedAtMs)
+      : 0;
+  return Math.max(0, lobby.countdownMs - elapsed);
+}
+
 function formatReadyWaveBriefing(): string {
   const firstBurst = WAVE_SPAWN_BURSTS[0];
   if (firstBurst === undefined) {
@@ -292,6 +331,11 @@ export class DevHud {
   private readonly coopRosterBar: HTMLElement;
 
   private readonly readyCard: HTMLElement;
+  private readonly readyTitleEl: HTMLHeadingElement;
+  private readonly readyLobbyHeaderActions: HTMLDivElement;
+  private readonly readyCopyStatus: HTMLSpanElement;
+  private readonly readyCopyInviteBtn: HTMLButtonElement;
+  private readonly readyLeaveBtn: HTMLButtonElement;
   private readonly readySeedInput: HTMLInputElement;
   private readonly readyRandomizeBtn: HTMLButtonElement;
   private readonly readyPresetButtons: ReadonlyArray<{
@@ -302,7 +346,19 @@ export class DevHud {
     readonly id: MapLayoutId;
     readonly btn: HTMLButtonElement;
   }>;
+  private readonly readySquadSizeField: HTMLDivElement;
+  private readonly readySquadSizeSelect: HTMLSelectElement;
+  private readonly readyDescEl: HTMLParagraphElement;
   private readonly readyStartBtn: HTMLButtonElement;
+  private readonly readySoloSquadRow: HTMLDivElement;
+  private readonly readyInviteBtn: HTMLButtonElement;
+  private readonly readyJoinBtn: HTMLButtonElement;
+  private readonly readyLobbyRoster: HTMLDivElement;
+  private readonly readyLobbyCountdown: HTMLDivElement;
+  private readonly readyLobbyActions: HTMLDivElement;
+  private readonly readyToggleBtn: HTMLButtonElement;
+  private readonly readyLaunchBtn: HTMLButtonElement;
+  private readonly readySpectatorNote: HTMLSpanElement;
 
   private readonly controlsBtn: HTMLButtonElement;
   private readonly controlsPopover: HTMLDivElement;
@@ -380,9 +436,13 @@ export class DevHud {
   private prevHotbarBuildingId: PlaceableBuildingId | null = null;
   private prevHotbarCredits = -1;
   private prevHotbarSpectating = false;
-  private prevPauseBtnMode: 'ready' | 'paused' | 'live' | 'spectator' | null = null;
+  private prevPauseBtnMode: 'ready' | 'lobby' | 'paused' | 'live' | 'spectator' | null =
+    null;
   private prevMuted: boolean | null = null;
   private prevRosterKey = '';
+  private prevReadyLobbyRosterKey = '';
+  private lobbyCountdownIntervalId: number | null = null;
+  private readyCopyStatusTimerId: number | null = null;
   private lastPlacementPulseSeq = 0;
   private placementBadgeAnimation: Animation | null = null;
   private lastAnnouncedInspectKey = '';
@@ -731,13 +791,38 @@ export class DevHud {
       this.relayAlertBanner,
     );
 
-    // --- Centered Upper-Center Solo Pre-Match Ready-Up Card ---
+    // --- Centered Upper-Center Solo / Co-op Pre-Match Staging Card ---
     this.readyCard = createEl('section', 'pf-panel pf-tactical-rail pf-ready-card');
     this.readyCard.dataset['visible'] = 'false';
+    this.readyCard.dataset['mode'] = 'solo';
     this.readyCard.setAttribute('aria-label', 'Sector pre-match setup');
 
     const readyHeader = createEl('div', 'pf-ready-header');
-    const readyHeading = createEl('h2', 'pf-ready-title', 'Sector Ready');
+    this.readyTitleEl = createEl('h2', 'pf-ready-title', 'Sector Ready');
+
+    this.readyLobbyHeaderActions = createEl('div', 'pf-ready-lobby-header-actions');
+    this.readyLobbyHeaderActions.hidden = true;
+    this.readyCopyStatus = createEl('span', 'pf-copy-status pf-ready-copy-status', 'Copied');
+    this.readyCopyStatus.setAttribute('role', 'status');
+    this.readyCopyStatus.setAttribute('aria-live', 'polite');
+    this.readyCopyStatus.setAttribute('aria-atomic', 'true');
+    this.readyCopyStatus.dataset['visible'] = 'false';
+    this.readyCopyInviteBtn = createButton(
+      'Copy Invite',
+      'pf-btn-sm pf-ready-copy-invite-btn',
+      'Copy shareable Co-op room invite link',
+    );
+    this.readyLeaveBtn = createButton(
+      'Leave Squad',
+      'pf-btn-sm pf-btn-danger pf-ready-leave-btn',
+      'Leave this Co-op squad and return to Solo',
+    );
+    this.readyLobbyHeaderActions.append(
+      this.readyCopyStatus,
+      this.readyCopyInviteBtn,
+      this.readyLeaveBtn,
+    );
+
     const readySeedRow = createEl('div', 'pf-ready-seed-row');
     const readySeedLabel = createEl('label', 'pf-ready-field-label', 'Seed');
     readySeedLabel.htmlFor = 'pf-ready-seed-input';
@@ -756,7 +841,7 @@ export class DevHud {
       'Generate a fresh deterministic map seed',
     );
     readySeedRow.append(readySeedLabel, this.readySeedInput, this.readyRandomizeBtn);
-    readyHeader.append(readyHeading, readySeedRow);
+    readyHeader.append(this.readyTitleEl, readySeedRow, this.readyLobbyHeaderActions);
 
     const readySetupRow = createEl('div', 'pf-ready-setup-row');
     const readySizeField = createEl('div', 'pf-ready-field');
@@ -804,15 +889,98 @@ export class DevHud {
     this.readyLayoutButtons = readyLayoutButtons;
     readyLayoutField.appendChild(readyLayoutGroup);
 
-    readySetupRow.append(readySizeField, readyLayoutField);
+    this.readySquadSizeField = createEl('div', 'pf-ready-field pf-ready-squad-size-field');
+    this.readySquadSizeField.hidden = true;
+    const squadSizeLabel = createEl('label', 'pf-ready-field-label', 'Squad');
+    squadSizeLabel.htmlFor = 'pf-ready-squad-size';
+    this.readySquadSizeSelect = createEl('select', 'pf-ready-select');
+    this.readySquadSizeSelect.id = 'pf-ready-squad-size';
+    this.readySquadSizeSelect.name = 'lobbySquadSize';
+    this.readySquadSizeSelect.title = 'Squad player slot capacity (2..8 players)';
+    for (let count = MIN_COOP_SQUAD_SIZE; count <= MAX_PLAYER_COUNT; count++) {
+      const opt = createEl('option', undefined, `${count} Players`);
+      opt.value = String(count);
+      if (count === MIN_COOP_SQUAD_SIZE) {
+        opt.selected = true;
+      }
+      this.readySquadSizeSelect.appendChild(opt);
+    }
+    this.readySquadSizeField.append(squadSizeLabel, this.readySquadSizeSelect);
 
-    const readyDesc = createEl('p', 'pf-ready-desc', formatReadyWaveBriefing());
+    readySetupRow.append(readySizeField, readyLayoutField, this.readySquadSizeField);
+
+    this.readyDescEl = createEl('p', 'pf-ready-desc', formatReadyWaveBriefing());
     this.readyStartBtn = createButton(
       'Start Wave Timer (Space)',
       'pf-btn-accent pf-ready-start-btn',
       `Unlock audio and start the ${formatMatchClock(MATCH_CONFIG.durationTicks)} wave clock (Space)`,
     );
-    this.readyCard.append(readyHeader, readySetupRow, readyDesc, this.readyStartBtn);
+
+    this.readySoloSquadRow = createEl('div', 'pf-ready-solo-squad-row');
+    this.readyInviteBtn = createButton(
+      'Invite Friends',
+      'pf-btn-sm pf-ready-invite-btn',
+      'Create a Co-op Waiting Room with current map setup and copy invite link',
+    );
+    this.readyJoinBtn = createButton(
+      'Join Room...',
+      'pf-btn-sm pf-ready-join-btn',
+      'Open Game Menu to enter an existing Co-op room code',
+    );
+    this.readySoloSquadRow.append(
+      this.readyStartBtn,
+      this.readyInviteBtn,
+      this.readyJoinBtn,
+    );
+
+    this.readyLobbyRoster = createEl('div', 'pf-ready-roster');
+    this.readyLobbyRoster.setAttribute('aria-label', 'Co-op lobby squad roster');
+    this.readyLobbyRoster.hidden = true;
+
+    this.readyLobbyCountdown = createEl(
+      'div',
+      'pf-ready-countdown',
+      'Click Ready to start countdown',
+    );
+    this.readyLobbyCountdown.setAttribute('role', 'status');
+    this.readyLobbyCountdown.setAttribute('aria-live', 'polite');
+    this.readyLobbyCountdown.dataset['state'] = 'idle';
+    this.readyLobbyCountdown.hidden = true;
+
+    this.readyLobbyActions = createEl('div', 'pf-ready-lobby-actions');
+    this.readyLobbyActions.hidden = true;
+    this.readyToggleBtn = createButton(
+      'Ready',
+      'pf-ready-toggle-btn',
+      'Toggle your ready state in the waiting room',
+    );
+    this.readyToggleBtn.setAttribute('aria-pressed', 'false');
+    this.readyLaunchBtn = createButton(
+      'Launch Now',
+      'pf-btn-accent pf-ready-launch-btn',
+      'Start the match immediately (Host)',
+    );
+    this.readySpectatorNote = createEl(
+      'span',
+      'pf-ready-spectator-note',
+      'Spectating · waiting for squad to launch',
+    );
+    this.readySpectatorNote.hidden = true;
+    this.readyLobbyActions.append(
+      this.readyToggleBtn,
+      this.readyLaunchBtn,
+      this.readySpectatorNote,
+    );
+
+    this.readyCard.append(
+      readyHeader,
+      readySetupRow,
+      this.readyDescEl,
+      this.readySoloSquadRow,
+      this.readyLobbyRoster,
+      this.readyLobbyCountdown,
+      this.readyLobbyActions,
+    );
 
     // --- Toggleable Non-Colliding 2-Column Field Guide / Map Legend Drawer ---
     this.fieldGuide = new FieldGuideDrawer({
@@ -1152,6 +1320,7 @@ export class DevHud {
       onNewSeedMatch: () => this.callbacks.onNewSeedMatch(),
       onRewindRetry: (targetTick) => this.callbacks.onRewindRetry(targetTick),
       onContinueSandbox: () => this.callbacks.onContinueSandbox?.(),
+      onReturnToLobby: () => this.callbacks.onReturnToLobby?.(),
       onBeforeShowModal: () => {
         this.hotbarCard.hide();
         if (this.fieldGuide.isOpen()) {
@@ -1476,17 +1645,19 @@ export class DevHud {
 
     setTextIfChanged(this.backendPill, snapshot.backendName);
 
+    const topCoop = snapshot.coopState;
+    const isCoopConnected = topCoop?.phase === 'connected';
+    const isSpectating = isCoopConnected && topCoop?.role === 'spectator';
+    const isCoopLobby = isCoopConnected && topCoop?.lobby.inLobby === true;
+
     const isReadyGate =
+      !isCoopConnected &&
       snapshot.soloReadyPending &&
       paused &&
       tick === 0 &&
       !isRewound &&
       snapshot.matchStatus === MATCH_STATUS_ACTIVE;
     const activeUnits = tel?.activeUnits ?? 0;
-
-    const topCoop = snapshot.coopState;
-    const isCoopConnected = topCoop?.phase === 'connected';
-    const isSpectating = isCoopConnected && topCoop?.role === 'spectator';
 
     let stateText: string;
     let stateKey: string;
@@ -1496,6 +1667,11 @@ export class DevHud {
     } else if (snapshot.matchStatus === MATCH_STATUS_DEFEAT) {
       stateText = 'DEFEAT';
       stateKey = 'defeat';
+    } else if (isCoopLobby && topCoop !== undefined) {
+      const remMs = computeLobbyCountdownRemainingMs(topCoop.lobby);
+      stateText =
+        remMs > 0 ? `LAUNCH ${Math.max(1, Math.ceil(remMs / 1000))}s` : 'LOBBY';
+      stateKey = 'ready';
     } else if (isRewound) {
       stateText = paused ? 'REWIND · PAUSED' : 'REPLAY';
       stateKey = 'rewind';
@@ -1524,7 +1700,9 @@ export class DevHud {
     }
 
     const showReadyCard =
-      isReadyGate && !this.fieldGuide.isOpen() && !this.matchOverlay.isOpen();
+      (isReadyGate || isCoopLobby) &&
+      !this.fieldGuide.isOpen() &&
+      !this.matchOverlay.isOpen();
     if (!showReadyCard && this.readyCard.contains(document.activeElement)) {
       const active = document.activeElement;
       if (active instanceof HTMLElement) {
@@ -1532,7 +1710,32 @@ export class DevHud {
       }
     }
     setDataIfChanged(this.readyCard, 'visible', showReadyCard ? 'true' : 'false');
+    setDataIfChanged(this.readyCard, 'mode', isCoopLobby ? 'coop-lobby' : 'solo');
+    this.syncLobbyCountdownTimer(
+      showReadyCard && isCoopLobby && (topCoop?.lobby.countdownMs ?? 0) > 0,
+    );
     if (showReadyCard) {
+      const isCoopHost = isCoopLobby && topCoop?.role === 'host';
+      const disableSetupControls = isCoopLobby && !isCoopHost;
+
+      setTextIfChanged(
+        this.readyTitleEl,
+        isCoopLobby
+          ? `Co-op Lobby · ${topCoop?.roomId ?? ''}`
+          : 'Sector Ready',
+      );
+      this.readyLobbyHeaderActions.hidden = !isCoopLobby;
+      this.readySquadSizeField.hidden = !isCoopLobby;
+      this.readyDescEl.hidden = isCoopLobby;
+      this.readyStartBtn.hidden = isCoopLobby;
+      this.readySoloSquadRow.hidden = isCoopLobby;
+      this.readyLobbyRoster.hidden = !isCoopLobby;
+      this.readyLobbyCountdown.hidden = !isCoopLobby;
+      this.readyLobbyActions.hidden = !isCoopLobby;
+
+      setDisabledIfChanged(this.readySeedInput, disableSetupControls);
+      setDisabledIfChanged(this.readyRandomizeBtn, disableSetupControls);
+
       if (snapshot.seed !== this.prevReadySeed) {
         this.prevReadySeed = snapshot.seed;
         if (document.activeElement !== this.readySeedInput) {
@@ -1551,6 +1754,12 @@ export class DevHud {
           );
         }
       }
+      for (let i = 0; i < this.readyPresetButtons.length; i++) {
+        const entry = this.readyPresetButtons[i];
+        if (entry === undefined) continue;
+        setDisabledIfChanged(entry.btn, disableSetupControls);
+      }
+
       if (snapshot.mapLayoutId !== this.prevReadyLayoutId) {
         this.prevReadyLayoutId = snapshot.mapLayoutId;
         for (let i = 0; i < this.readyLayoutButtons.length; i++) {
@@ -1560,6 +1769,62 @@ export class DevHud {
             entry.btn,
             'aria-pressed',
             snapshot.mapLayoutId === entry.id ? 'true' : 'false',
+          );
+        }
+      }
+      for (let i = 0; i < this.readyLayoutButtons.length; i++) {
+        const entry = this.readyLayoutButtons[i];
+        if (entry === undefined) continue;
+        setDisabledIfChanged(entry.btn, disableSetupControls);
+      }
+
+      if (isCoopLobby && topCoop !== undefined) {
+        setDisabledIfChanged(this.readySquadSizeSelect, !isCoopHost);
+        const clampedCount = Math.max(
+          MIN_COOP_SQUAD_SIZE,
+          Math.min(MAX_PLAYER_COUNT, topCoop.config.playerCount),
+        );
+        if (
+          document.activeElement !== this.readySquadSizeSelect &&
+          this.readySquadSizeSelect.value !== String(clampedCount)
+        ) {
+          this.readySquadSizeSelect.value = String(clampedCount);
+        }
+        let maxClaimedSlot = 1;
+        for (let i = 0; i < topCoop.players.length; i++) {
+          const p = topCoop.players[i];
+          if (p !== undefined && p.slot > maxClaimedSlot) {
+            maxClaimedSlot = p.slot;
+          }
+        }
+        for (let i = 0; i < this.readySquadSizeSelect.options.length; i++) {
+          const opt = this.readySquadSizeSelect.options[i];
+          if (opt === undefined) continue;
+          const optVal = Number.parseInt(opt.value, 10);
+          const tooSmall = Number.isFinite(optVal) && optVal < maxClaimedSlot;
+          if (opt.disabled !== tooSmall) {
+            opt.disabled = tooSmall;
+          }
+        }
+
+        this.updateReadyLobbyRoster(topCoop);
+        this.refreshLobbyCountdownDisplay(topCoop);
+
+        const isLobbySpectator = topCoop.role === 'spectator';
+        this.readyToggleBtn.hidden = isLobbySpectator;
+        this.readyLaunchBtn.hidden = !isCoopHost;
+        this.readySpectatorNote.hidden = !isLobbySpectator;
+
+        if (!isLobbySpectator) {
+          const localReady = hasSlotInMask(topCoop.lobby.readyMask, topCoop.slot);
+          setTextIfChanged(
+            this.readyToggleBtn,
+            localReady ? 'Cancel Ready' : 'Ready',
+          );
+          setAttrIfChanged(
+            this.readyToggleBtn,
+            'aria-pressed',
+            localReady ? 'true' : 'false',
           );
         }
       }
@@ -1685,38 +1950,46 @@ export class DevHud {
     setDataIfChanged(this.coreVal, 'critical', coreCritical ? 'true' : 'false');
     setTextIfChanged(this.killsVal, formatInt(snapshot.totalKilled));
 
-    // Dynamic action button label ("Start (Space)" <-> "Pause" <-> "Play (Space)" <-> "Spectating")
-    const nextPauseBtnMode: 'ready' | 'paused' | 'live' | 'spectator' =
+    // Dynamic action button label ("Start (Space)" <-> "Lobby" <-> "Pause" <-> "Play (Space)" <-> "Spectating")
+    const nextPauseBtnMode: 'ready' | 'lobby' | 'paused' | 'live' | 'spectator' =
       isSpectating
         ? 'spectator'
-        : isReadyGate
-          ? 'ready'
-          : paused
-            ? 'paused'
-            : 'live';
-    setDisabledIfChanged(this.pauseBtn, isSpectating);
+        : isCoopLobby
+          ? 'lobby'
+          : isReadyGate
+            ? 'ready'
+            : paused
+              ? 'paused'
+              : 'live';
+    setDisabledIfChanged(this.pauseBtn, isSpectating || isCoopLobby);
     if (nextPauseBtnMode !== this.prevPauseBtnMode) {
       this.prevPauseBtnMode = nextPauseBtnMode;
       this.pauseBtn.textContent =
         nextPauseBtnMode === 'spectator'
           ? 'Spectating'
-          : nextPauseBtnMode === 'ready'
-            ? 'Start (Space)'
-            : nextPauseBtnMode === 'paused'
-              ? 'Play (Space)'
-              : 'Pause';
+          : nextPauseBtnMode === 'lobby'
+            ? 'Lobby'
+            : nextPauseBtnMode === 'ready'
+              ? 'Start (Space)'
+              : nextPauseBtnMode === 'paused'
+                ? 'Play (Space)'
+                : 'Pause';
       this.pauseBtn.title =
         nextPauseBtnMode === 'spectator'
           ? 'Spectator mode is read-only'
-          : nextPauseBtnMode === 'ready'
-            ? 'Start wave timer (Space)'
-            : nextPauseBtnMode === 'paused'
-              ? 'Resume simulation (Space)'
-              : 'Pause simulation (Space)';
+          : nextPauseBtnMode === 'lobby'
+            ? 'Use Ready or Launch Now in the Co-op Lobby card to start'
+            : nextPauseBtnMode === 'ready'
+              ? 'Start wave timer (Space)'
+              : nextPauseBtnMode === 'paused'
+                ? 'Resume simulation (Space)'
+                : 'Pause simulation (Space)';
       setDataIfChanged(
         this.pauseBtn,
         'paused',
-        nextPauseBtnMode === 'ready' || nextPauseBtnMode === 'paused'
+        nextPauseBtnMode === 'ready' ||
+          nextPauseBtnMode === 'lobby' ||
+          nextPauseBtnMode === 'paused'
           ? 'true'
           : 'false',
       );
@@ -1929,6 +2202,14 @@ export class DevHud {
       window.clearTimeout(this.relayAlertTimerId);
       this.relayAlertTimerId = null;
     }
+    if (this.lobbyCountdownIntervalId !== null) {
+      window.clearInterval(this.lobbyCountdownIntervalId);
+      this.lobbyCountdownIntervalId = null;
+    }
+    if (this.readyCopyStatusTimerId !== null) {
+      window.clearTimeout(this.readyCopyStatusTimerId);
+      this.readyCopyStatusTimerId = null;
+    }
     this.devReturnFocusEl = null;
     this.fieldGuide.dispose();
     this.timeline.dispose();
@@ -1988,6 +2269,221 @@ export class DevHud {
       { once: true },
     );
     picker.click();
+  }
+
+  private syncLobbyCountdownTimer(active: boolean): void {
+    if (active && this.lobbyCountdownIntervalId === null) {
+      this.lobbyCountdownIntervalId = window.setInterval(() => {
+        if (this.disposed) return;
+        const coop = this.lastSnapshot?.coopState;
+        if (coop?.phase === 'connected' && coop.lobby.inLobby) {
+          this.refreshLobbyCountdownDisplay(coop);
+          const remMs = computeLobbyCountdownRemainingMs(coop.lobby);
+          setTextIfChanged(
+            this.statePill,
+            remMs > 0
+              ? `LAUNCH ${Math.max(1, Math.ceil(remMs / 1000))}s`
+              : 'LOBBY',
+          );
+        }
+      }, LOBBY_COUNTDOWN_TICK_MS);
+    } else if (!active && this.lobbyCountdownIntervalId !== null) {
+      window.clearInterval(this.lobbyCountdownIntervalId);
+      this.lobbyCountdownIntervalId = null;
+    }
+  }
+
+  private refreshLobbyCountdownDisplay(coop: RoomClientState): void {
+    const remMs = computeLobbyCountdownRemainingMs(coop.lobby);
+    if (remMs <= 0) {
+      setTextIfChanged(this.readyLobbyCountdown, 'Click Ready to start countdown');
+      setDataIfChanged(this.readyLobbyCountdown, 'state', 'idle');
+      return;
+    }
+    const secs = Math.max(1, Math.ceil(remMs / 1000));
+    const connectedCount = countMaskBits(coop.connectedMask);
+    const allConnectedReady =
+      connectedCount > 0 &&
+      (coop.lobby.readyMask & coop.connectedMask) === coop.connectedMask &&
+      connectedCount >= Math.min(2, coop.config.playerCount);
+    if (allConnectedReady) {
+      setTextIfChanged(
+        this.readyLobbyCountdown,
+        `All ready — launching in ${secs}s`,
+      );
+      setDataIfChanged(this.readyLobbyCountdown, 'state', 'fast');
+    } else {
+      setTextIfChanged(
+        this.readyLobbyCountdown,
+        `Launching in ${secs}s — ready up to speed up`,
+      );
+      setDataIfChanged(this.readyLobbyCountdown, 'state', 'countdown');
+    }
+  }
+
+  private updateReadyLobbyRoster(coop: RoomClientState): void {
+    const playersBySlot = new Map<number, (typeof coop.players)[number]>();
+    for (let i = 0; i < coop.players.length; i++) {
+      const p = coop.players[i];
+      if (p !== undefined) {
+        playersBySlot.set(p.slot, p);
+      }
+    }
+    const keyParts: string[] = [
+      String(coop.config.playerCount),
+      String(coop.slot),
+      coop.role ?? '',
+      String(coop.lobby.readyMask),
+      String(coop.spectatorCount),
+    ];
+    for (let slot = 1; slot <= coop.config.playerCount; slot++) {
+      const p = playersBySlot.get(slot);
+      if (p !== undefined) {
+        keyParts.push(
+          `${slot}:${p.role}:${p.connected ? 1 : 0}:${hasSlotInMask(coop.lobby.readyMask, slot) ? 1 : 0}:${p.displayName}`,
+        );
+      } else {
+        keyParts.push(`${slot}:open`);
+      }
+    }
+    const nextKey = keyParts.join('|');
+    if (nextKey === this.prevReadyLobbyRosterKey) {
+      return;
+    }
+    this.prevReadyLobbyRosterKey = nextKey;
+    this.readyLobbyRoster.replaceChildren();
+
+    for (let slot = 1; slot <= coop.config.playerCount; slot++) {
+      const player = playersBySlot.get(slot);
+      const seat = createEl('div', 'pf-ready-seat');
+      seat.dataset['slot'] = String(slot);
+      if (player !== undefined) {
+        const slotTheme = getPlayerSlotTheme(slot);
+        seat.style.setProperty('--slot-color', slotTheme.hex);
+        const ready =
+          player.connected && hasSlotInMask(coop.lobby.readyMask, slot);
+        const statusKey = !player.connected
+          ? 'offline'
+          : ready
+            ? 'ready'
+            : 'waiting';
+        seat.dataset['status'] = statusKey;
+
+        const swatch = createEl('span', 'pf-roster-swatch');
+        swatch.setAttribute('aria-hidden', 'true');
+        const nameEl = createEl('span', 'pf-ready-seat-name', player.displayName);
+        nameEl.setAttribute('translate', 'no');
+
+        const tags: string[] = [];
+        if (player.role === 'host') tags.push('Host');
+        if (coop.slot === slot && coop.role !== 'spectator') tags.push('You');
+
+        const badgeLabel =
+          statusKey === 'offline'
+            ? 'Offline'
+            : statusKey === 'ready'
+              ? 'Ready'
+              : 'Waiting';
+        const badge = createEl('span', 'pf-ready-seat-badge', badgeLabel);
+        badge.dataset['status'] = statusKey;
+
+        seat.append(swatch, nameEl);
+        if (tags.length > 0) {
+          seat.appendChild(createEl('span', 'pf-ready-seat-tag', tags.join(' · ')));
+        }
+        seat.appendChild(badge);
+      } else {
+        seat.dataset['status'] = 'open';
+        const openLabel = createEl('span', 'pf-ready-seat-open', `Seat ${slot} · Open Seat`);
+        seat.appendChild(openLabel);
+      }
+      this.readyLobbyRoster.appendChild(seat);
+    }
+
+    const liveWatchers = Math.max(
+      coop.spectatorCount,
+      coop.role === 'spectator' ? 1 : 0,
+    );
+    if (liveWatchers > 0) {
+      this.readyLobbyRoster.appendChild(
+        createEl(
+          'span',
+          'pf-ready-seat-watchers',
+          liveWatchers === 1 ? '1 spectator' : `${liveWatchers} spectators`,
+        ),
+      );
+    }
+  }
+
+  private showReadyCopyFeedback(label: string): void {
+    setTextIfChanged(this.readyCopyStatus, label);
+    setDataIfChanged(this.readyCopyStatus, 'visible', 'true');
+    if (this.readyCopyStatusTimerId !== null) {
+      window.clearTimeout(this.readyCopyStatusTimerId);
+    }
+    this.readyCopyStatusTimerId = window.setTimeout(() => {
+      this.readyCopyStatusTimerId = null;
+      if (!this.disposed) {
+        setDataIfChanged(this.readyCopyStatus, 'visible', 'false');
+      }
+    }, LOBBY_COPY_FEEDBACK_MS);
+  }
+
+  private copyLobbyInviteUrl(roomId: string, recordOnButton: HTMLButtonElement): void {
+    const cleanRoom = roomId.trim();
+    if (cleanRoom.length === 0) return;
+    const inviteUrl = buildCoopInviteUrl(cleanRoom, false);
+    recordOnButton.dataset['lastCopiedUrl'] = inviteUrl;
+    this.readyCopyInviteBtn.dataset['lastCopiedUrl'] = inviteUrl;
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard !== undefined &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      void navigator.clipboard
+        .writeText(inviteUrl)
+        .then(() => {
+          this.showReadyCopyFeedback('Invite link copied');
+        })
+        .catch(() => {
+          this.showReadyCopyFeedback(`Share ?room=${cleanRoom}`);
+        });
+    } else {
+      this.showReadyCopyFeedback(`Share ?room=${cleanRoom}`);
+    }
+  }
+
+  private emitHostLobbyConfigChange(overrides: {
+    readonly presetId?: PresetId;
+    readonly mapLayoutId?: MapLayoutId;
+    readonly playerCount?: number;
+    readonly seed?: number;
+  }): boolean {
+    const snap = this.lastSnapshot;
+    const coop = snap?.coopState;
+    if (
+      snap === null ||
+      coop === undefined ||
+      coop.phase !== 'connected' ||
+      !coop.lobby.inLobby
+    ) {
+      return false;
+    }
+    if (coop.role !== 'host') {
+      return true;
+    }
+    const presetId = overrides.presetId ?? resolvePresetId(snap.presetId);
+    const mapLayoutId = overrides.mapLayoutId ?? snap.mapLayoutId;
+    const playerCount = overrides.playerCount ?? coop.config.playerCount;
+    const seed = overrides.seed ?? snap.seed;
+    this.callbacks.onLobbyConfigChange?.({
+      presetId,
+      mapLayoutId,
+      playerCount,
+      seed,
+    });
+    return true;
   }
 
   private updateCoopRosterBar(coop: RoomClientState | undefined): void {
@@ -2168,6 +2664,56 @@ export class DevHud {
 
   private bindEvents(): void {
     this.readyStartBtn.addEventListener('click', () => this.callbacks.onStartMatch());
+    this.readyInviteBtn.addEventListener('click', () => {
+      const roomId = this.playerMenu.ensureCoopRoomDraft();
+      const intent = this.playerMenu.buildCoopJoinIntent(roomId, false);
+      this.copyLobbyInviteUrl(roomId, this.readyInviteBtn);
+      if (this.callbacks.onInviteFriends !== undefined) {
+        this.callbacks.onInviteFriends(intent);
+      } else {
+        this.callbacks.onJoinCoopRoom?.(intent);
+      }
+    });
+    this.readyJoinBtn.addEventListener('click', () => {
+      this.playerMenu.openForRoomJoin();
+    });
+    this.readyCopyInviteBtn.addEventListener('click', () => {
+      const activeRoom =
+        this.lastSnapshot?.coopState?.roomId ?? this.playerMenu.getCoopRoomDraft();
+      this.copyLobbyInviteUrl(activeRoom, this.readyCopyInviteBtn);
+    });
+    this.readyLeaveBtn.addEventListener('click', () => {
+      this.playerMenu.rollCoopRoomDraft();
+      this.callbacks.onLeaveCoopRoom?.();
+    });
+    this.readyToggleBtn.addEventListener('click', () => {
+      const coop = this.lastSnapshot?.coopState;
+      if (
+        coop === undefined ||
+        coop.phase !== 'connected' ||
+        !coop.lobby.inLobby ||
+        coop.role === 'spectator'
+      ) {
+        return;
+      }
+      const currentlyReady = hasSlotInMask(coop.lobby.readyMask, coop.slot);
+      this.callbacks.onLobbyReadyToggle?.(!currentlyReady);
+    });
+    this.readyLaunchBtn.addEventListener('click', () => {
+      this.callbacks.onLobbyStart?.();
+    });
+    this.readySquadSizeSelect.addEventListener('change', () => {
+      const parsed = Number.parseInt(this.readySquadSizeSelect.value, 10);
+      if (
+        !Number.isInteger(parsed) ||
+        parsed < MIN_COOP_SQUAD_SIZE ||
+        parsed > MAX_PLAYER_COUNT
+      ) {
+        return;
+      }
+      this.emitHostLobbyConfigChange({ playerCount: parsed });
+    });
+
     this.readyRandomizeBtn.addEventListener('click', () => {
       this.callbacks.onResetMap();
     });
@@ -2181,7 +2727,9 @@ export class DevHud {
       }
       this.readySeedInput.value = String(parsed);
       if (this.lastSnapshot === null || parsed !== this.lastSnapshot.seed) {
-        this.callbacks.onSetSeed?.(parsed);
+        if (!this.emitHostLobbyConfigChange({ seed: parsed })) {
+          this.callbacks.onSetSeed?.(parsed);
+        }
       }
     };
     this.readySeedInput.addEventListener('keydown', (event) => {
@@ -2197,14 +2745,18 @@ export class DevHud {
       const entry = this.readyPresetButtons[i];
       if (entry === undefined) continue;
       entry.btn.addEventListener('click', () => {
-        this.callbacks.onSelectPreset(entry.id);
+        if (!this.emitHostLobbyConfigChange({ presetId: entry.id })) {
+          this.callbacks.onSelectPreset(entry.id);
+        }
       });
     }
     for (let i = 0; i < this.readyLayoutButtons.length; i++) {
       const entry = this.readyLayoutButtons[i];
       if (entry === undefined) continue;
       entry.btn.addEventListener('click', () => {
-        this.callbacks.onSelectMapLayout?.(entry.id);
+        if (!this.emitHostLobbyConfigChange({ mapLayoutId: entry.id })) {
+          this.callbacks.onSelectMapLayout?.(entry.id);
+        }
       });
     }
 

@@ -111,6 +111,13 @@ export type RoomConnectionPhase =
   | 'connected'
   | 'error';
 
+export interface LockstepLobbyState {
+  readonly inLobby: boolean;
+  readonly readyMask: number;
+  readonly countdownMs: number;
+  readonly countdownSyncedAtMs: number;
+}
+
 export interface LockstepClientState<
   TConfig extends BaseSimConfig,
   TSlotLabel extends string = DefaultDigestSlotLabel,
@@ -139,6 +146,7 @@ export interface LockstepClientState<
   readonly latestSafeSpots: readonly RoomSafeSpotRecord[];
   readonly rewindProposal: ServerRewindProposalPayload | null;
   readonly desyncAlert: ServerDesyncAlertPayload<TSlotLabel> | null;
+  readonly lobby: LockstepLobbyState;
   readonly lastError: string | null;
 }
 
@@ -264,6 +272,14 @@ function deduplicateSafeSpots(
   return out;
 }
 
+function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Reusable genre-agnostic client lockstep room coordinator binding `LockstepRoomDO`
  * WebSockets & binary catch-up routes to `WorkerHost`, a `20..60 Hz` drift-corrected
@@ -354,6 +370,10 @@ export class LockstepClient<
   private latestSafeSpots: RoomSafeSpotRecord[] = [];
   private rewindProposal: ServerRewindProposalPayload | null = null;
   private desyncAlert: ServerDesyncAlertPayload<TSlotLabel> | null = null;
+  private lobbyInLobby = false;
+  private lobbyReadyMask = 0;
+  private lobbyCountdownMs = 0;
+  private lobbyCountdownSyncedAtMs = 0;
   private lastError: string | null = null;
 
   private socket: RoomSocketConnection | null = null;
@@ -559,6 +579,12 @@ export class LockstepClient<
       latestSafeSpots: this.latestSafeSpots,
       rewindProposal: this.rewindProposal,
       desyncAlert: this.desyncAlert,
+      lobby: {
+        inLobby: this.lobbyInLobby,
+        readyMask: this.lobbyReadyMask,
+        countdownMs: this.lobbyCountdownMs,
+        countdownSyncedAtMs: this.lobbyCountdownSyncedAtMs,
+      },
       lastError: this.lastError,
     };
   }
@@ -662,6 +688,10 @@ export class LockstepClient<
       this.serverTick = joined.currentTick;
       this.paused = joined.paused;
       this.matchStatus = joined.matchStatus;
+      this.lobbyInLobby = joined.inLobby === true;
+      this.lobbyReadyMask = 0;
+      this.lobbyCountdownMs = 0;
+      this.lobbyCountdownSyncedAtMs = 0;
       if (joined.role !== 'spectator') {
         this.writeStoredToken?.(roomId, joined.sessionToken);
       }
@@ -871,7 +901,7 @@ export class LockstepClient<
 
   public sendCommands(commands: readonly TCmd[]): boolean {
     const socket = this.getActivePlayerSocket();
-    if (socket === null || commands.length === 0) {
+    if (socket === null || this.lobbyInLobby || commands.length === 0) {
       return false;
     }
 
@@ -895,10 +925,58 @@ export class LockstepClient<
 
   public sendPause(paused: boolean): boolean {
     const socket = this.getActivePlayerSocket();
-    if (socket === null) {
+    if (socket === null || this.lobbyInLobby) {
       return false;
     }
     socket.send(this.adapter.protocol.encodeClientPauseFrame(this.branchId, paused));
+    return true;
+  }
+
+  public sendLobbyReady(ready: boolean): boolean {
+    const socket = this.getActivePlayerSocket();
+    if (socket === null || !this.lobbyInLobby) {
+      return false;
+    }
+    socket.send(
+      this.adapter.protocol.encodeClientLobbyReadyFrame(this.branchId, ready),
+    );
+    return true;
+  }
+
+  public sendLobbyConfig(input: {
+    readonly seed: number;
+    readonly config: TConfig;
+  }): boolean {
+    if (!this.hasActiveHostSocket() || this.socket === null || !this.lobbyInLobby) {
+      return false;
+    }
+    this.socket.send(
+      this.adapter.protocol.encodeClientLobbyConfigFrame({
+        branchId: this.branchId,
+        seed: input.seed >>> 0,
+        config: input.config,
+      }),
+    );
+    return true;
+  }
+
+  public sendLobbyStart(): boolean {
+    if (!this.hasActiveHostSocket() || this.socket === null || !this.lobbyInLobby) {
+      return false;
+    }
+    this.socket.send(
+      this.adapter.protocol.encodeClientLobbyStartFrame(this.branchId),
+    );
+    return true;
+  }
+
+  public sendReturnToLobby(): boolean {
+    if (!this.hasActiveHostSocket() || this.socket === null || this.lobbyInLobby) {
+      return false;
+    }
+    this.socket.send(
+      this.adapter.protocol.encodeClientReturnToLobbyFrame(this.branchId),
+    );
     return true;
   }
 
@@ -908,7 +986,7 @@ export class LockstepClient<
     reason?: RewindProposalReason,
   ): boolean {
     const socket = this.getActivePlayerSocket();
-    if (socket === null) {
+    if (socket === null || this.lobbyInLobby) {
       return false;
     }
     const clamped = Math.max(0, Math.min(this.serverTick, Math.trunc(targetTick)));
@@ -924,7 +1002,11 @@ export class LockstepClient<
   }
 
   public approvePendingRewind(): boolean {
-    if (this.rewindProposal === null || this.getActivePlayerSocket() === null) {
+    if (
+      this.rewindProposal === null ||
+      this.lobbyInLobby ||
+      this.getActivePlayerSocket() === null
+    ) {
       return false;
     }
     return this.requestRewind(
@@ -936,7 +1018,7 @@ export class LockstepClient<
 
   public cancelOrDeclineRewind(): boolean {
     const socket = this.getActivePlayerSocket();
-    if (socket === null || this.rewindProposal === null) {
+    if (socket === null || this.lobbyInLobby || this.rewindProposal === null) {
       return false;
     }
     socket.send(this.adapter.protocol.encodeClientRewindCancelFrame(this.branchId));
@@ -945,7 +1027,7 @@ export class LockstepClient<
 
   public dismissSafeSpot(safeSpotId: number): boolean {
     const socket = this.getActivePlayerSocket();
-    if (socket === null) {
+    if (socket === null || this.lobbyInLobby) {
       return false;
     }
     const cleanId = safeSpotId >>> 0;
@@ -1439,6 +1521,20 @@ export class LockstepClient<
           frame.branchId < this.branchId ||
           (frame.branchId === this.branchId && frame.currentTick < this.serverTick);
         if (!isStaleTimeline) {
+          if (this.lobbyInLobby && (!frame.paused || frame.currentTick > 0)) {
+            this.lobbyInLobby = false;
+            this.lobbyReadyMask = 0;
+            this.lobbyCountdownMs = 0;
+            this.lobbyCountdownSyncedAtMs = 0;
+          }
+          const configOrSeedChanged =
+            this.lobbyInLobby &&
+            frame.currentTick === 0 &&
+            (frame.seed !== this.seed ||
+              !byteArraysEqual(
+                this.adapter.protocol.encodeConfig(this.config),
+                this.adapter.protocol.encodeConfig(frame.config),
+              ));
           this.branchId = frame.branchId;
           this.paused = frame.paused;
           this.pausedBySlot = frame.paused ? (frame.pausedBySlot ?? 0) : 0;
@@ -1446,7 +1542,21 @@ export class LockstepClient<
           if (frame.currentTick > this.serverTick) {
             this.serverTick = frame.currentTick;
           }
-          this.host.setPaused(frame.paused);
+          if (configOrSeedChanged) {
+            this.seed = frame.seed;
+            this.config = frame.config;
+            this.syncJitterBufferTickHz();
+            this.onSessionConfig?.(frame.seed, frame.config);
+            this.host.init(frame.seed, frame.config, {
+              clockMode: 'remote',
+              paused: frame.paused,
+            });
+            if (frame.branchId > 0) {
+              this.host.pushRemoteBranch(frame.branchId, 0, frame.paused);
+            }
+          } else {
+            this.host.setPaused(frame.paused);
+          }
         }
         this.emitState();
         return;
@@ -1455,6 +1565,13 @@ export class LockstepClient<
       case 'tick': {
         if (frame.branchId !== this.branchId) {
           return;
+        }
+        if (this.lobbyInLobby && frame.tick > 0) {
+          this.lobbyInLobby = false;
+          this.lobbyReadyMask = 0;
+          this.lobbyCountdownMs = 0;
+          this.lobbyCountdownSyncedAtMs = 0;
+          this.emitState();
         }
         if (frame.tick > this.serverTick) {
           this.serverTick = frame.tick;
@@ -1471,6 +1588,12 @@ export class LockstepClient<
       case 'pauseState': {
         if (frame.branchId !== this.branchId) {
           return;
+        }
+        if (this.lobbyInLobby && !frame.paused) {
+          this.lobbyInLobby = false;
+          this.lobbyReadyMask = 0;
+          this.lobbyCountdownMs = 0;
+          this.lobbyCountdownSyncedAtMs = 0;
         }
         this.paused = frame.paused;
         this.pausedBySlot = frame.paused ? frame.actorSlot : 0;
@@ -1630,6 +1753,39 @@ export class LockstepClient<
         this.applyAuthoritativeRoomReset(frame);
         return;
       }
+
+      case 'lobbyState': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        this.lobbyInLobby = frame.inLobby;
+        this.lobbyReadyMask = frame.inLobby ? (frame.readyMask & 0xff) : 0;
+        this.lobbyCountdownMs = frame.inLobby ? frame.countdownMs >>> 0 : 0;
+        this.lobbyCountdownSyncedAtMs =
+          frame.inLobby && frame.countdownMs > 0 ? Date.now() : 0;
+        this.emitState();
+        return;
+      }
+
+      case 'lobbyConfig': {
+        if (frame.branchId !== this.branchId) {
+          return;
+        }
+        this.seed = frame.seed;
+        this.config = frame.config;
+        this.syncJitterBufferTickHz();
+        this.onClearOverlays?.('all');
+        this.onSessionConfig?.(frame.seed, frame.config);
+        this.host.init(frame.seed, frame.config, {
+          clockMode: 'remote',
+          paused: this.paused,
+        });
+        if (this.branchId > 0) {
+          this.host.pushRemoteBranch(this.branchId, 0, this.paused);
+        }
+        this.emitState();
+        return;
+      }
     }
   }
 
@@ -1655,6 +1811,10 @@ export class LockstepClient<
     this.latestSafeSpots = [];
     this.rewindProposal = null;
     this.desyncAlert = null;
+    this.lobbyInLobby = false;
+    this.lobbyReadyMask = 0;
+    this.lobbyCountdownMs = 0;
+    this.lobbyCountdownSyncedAtMs = 0;
     this.lastHeartbeatTick = -1;
     this.lastUploadedSnapshotTick = -1;
     this.lastReportedMatchStatus = activeStatus;
@@ -1792,6 +1952,10 @@ export class LockstepClient<
     this.hydratedSnapshotTick = null;
     this.rewindProposal = null;
     this.desyncAlert = null;
+    this.lobbyInLobby = false;
+    this.lobbyReadyMask = 0;
+    this.lobbyCountdownMs = 0;
+    this.lobbyCountdownSyncedAtMs = 0;
     this.onClearOverlays?.('all');
   }
 

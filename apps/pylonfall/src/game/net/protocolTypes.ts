@@ -8,18 +8,25 @@ import {
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
   WS_C2S_HEARTBEAT,
+  WS_C2S_LOBBY_CONFIG,
+  WS_C2S_LOBBY_READY,
+  WS_C2S_LOBBY_START,
   WS_C2S_PAUSE,
+  WS_C2S_RETURN_TO_LOBBY,
   WS_C2S_REWIND_CANCEL,
   WS_C2S_REWIND_VOTE,
   WS_C2S_SNAPSHOT_UPLOAD,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
+  WS_ERR_INVALID_LOBBY,
   WS_ERR_INVALID_REWIND,
   WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
   WS_S2C_HASH_CHECK,
+  WS_S2C_LOBBY_CONFIG,
+  WS_S2C_LOBBY_STATE,
   WS_S2C_PAUSE_STATE,
   WS_S2C_PEER_ROSTER,
   WS_S2C_PENDING_COMMANDS,
@@ -55,6 +62,7 @@ import type {
   BaseJoinRoomRequest,
   CatchupTickEntry as EngineCatchupTickEntry,
   ClientHeartbeatPayload as EngineClientHeartbeatPayload,
+  ClientLobbyConfigPayload as EngineClientLobbyConfigPayload,
   ClientSnapshotUploadPayload,
   CoreClientWsFrame,
   CoreServerWsFrame,
@@ -71,6 +79,8 @@ import type {
   RoomSnapshotRecord,
   RoomTickCommandRow,
   ServerDesyncAlertPayload as EngineServerDesyncAlertPayload,
+  ServerLobbyConfigPayload as EngineServerLobbyConfigPayload,
+  ServerLobbyStatePayload,
   ServerPauseStatePayload as EngineServerPauseStatePayload,
   ServerPeerRosterPayload,
   ServerPendingCommandsPayload as EngineServerPendingCommandsPayload,
@@ -101,18 +111,25 @@ export {
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
   WS_C2S_HEARTBEAT,
+  WS_C2S_LOBBY_CONFIG,
+  WS_C2S_LOBBY_READY,
+  WS_C2S_LOBBY_START,
   WS_C2S_PAUSE,
+  WS_C2S_RETURN_TO_LOBBY,
   WS_C2S_REWIND_CANCEL,
   WS_C2S_REWIND_VOTE,
   WS_C2S_SNAPSHOT_UPLOAD,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
+  WS_ERR_INVALID_LOBBY,
   WS_ERR_INVALID_REWIND,
   WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
   WS_S2C_HASH_CHECK,
+  WS_S2C_LOBBY_CONFIG,
+  WS_S2C_LOBBY_STATE,
   WS_S2C_PAUSE_STATE,
   WS_S2C_PEER_ROSTER,
   WS_S2C_PENDING_COMMANDS,
@@ -151,6 +168,7 @@ export type {
   RoomSafeSpotRecord,
   RoomSnapshotRecord,
   RoomTickCommandRow,
+  ServerLobbyStatePayload,
   ServerPeerRosterPayload,
   ServerPlayerDirectoryPayload,
   ServerRemoteBranchPayload,
@@ -178,6 +196,8 @@ export type SwarmDigestSlotLabel = (typeof SWARM_DIGEST_SLOT_LABELS)[number];
 export type DesyncSubsystemName = DigestSubsystemName<SwarmDigestSlotLabel>;
 
 export type ClientHeartbeatPayload = EngineClientHeartbeatPayload<MatchStatus>;
+export type ClientLobbyConfigPayload =
+  EngineClientLobbyConfigPayload<SwarmSimConfig>;
 
 export interface ClientHostResetPayload {
   readonly presetId: number;
@@ -206,7 +226,7 @@ export type PylonCustomClientWsFrame =
     } & ClientCursorPayload);
 
 export type ClientWsFrame =
-  | CoreClientWsFrame<SwarmCommand, MatchStatus>
+  | CoreClientWsFrame<SwarmCommand, MatchStatus, SwarmSimConfig>
   | PylonCustomClientWsFrame;
 
 export type ServerWelcomePayload = EngineServerWelcomePayload<
@@ -219,6 +239,8 @@ export type ServerDesyncAlertPayload =
 export type ServerPendingCommandsPayload =
   EngineServerPendingCommandsPayload<SwarmCommand>;
 export type ServerRoomResetPayload = EngineServerRoomResetPayload<SwarmSimConfig>;
+export type ServerLobbyConfigPayload =
+  EngineServerLobbyConfigPayload<SwarmSimConfig>;
 
 export interface ServerPeerCursorPayload {
   readonly slot: number;

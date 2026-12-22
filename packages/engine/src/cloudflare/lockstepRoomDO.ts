@@ -6,6 +6,7 @@ import {
   WS_C2S_COMMANDS,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
+  WS_ERR_INVALID_LOBBY,
   WS_ERR_INVALID_REWIND,
   WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
@@ -49,6 +50,15 @@ import type {
   BaseSimConfig,
   StateDigest,
 } from '../sim/types.ts';
+import {
+  DEFAULT_LOBBY_POLICY,
+  evaluateLobbyLaunchPolicy,
+} from './lobbyPolicy.ts';
+import type {
+  LobbyConfigValidationContext,
+  LobbyLaunchPolicy,
+  LobbyPolicyEvent,
+} from './lobbyPolicy.ts';
 import type { NewRoomGateResult } from './quotaDO.ts';
 import {
   computeMajorityVotesRequired,
@@ -79,6 +89,7 @@ import {
   clearAllSnapshotsSync,
   clearRoomDesyncSync,
   deleteSnapshotAtTickSync,
+  ensureRoomMetaLobbyColumnsSync,
   ensureRoomSchema,
   hasRoomMetaTable,
   promoteSoleSurvivorSnapshotsSync,
@@ -144,6 +155,9 @@ export interface RoomInspectionSummary<
   readonly snapshotTicks: readonly number[];
   readonly safeSpots: readonly RoomSafeSpotRecord[];
   readonly desync: RoomDesyncRecord<TSlotLabel> | null;
+  readonly inLobby: boolean;
+  readonly lobbyReadyMask: number;
+  readonly lobbyCountdownMs: number;
 }
 
 export interface UploadSnapshotRpcResult {
@@ -183,6 +197,7 @@ export interface LockstepCustomFrameContext<
     readonly seed: number;
     readonly config: TConfig;
     readonly paused: boolean;
+    readonly enterLobby?: boolean;
   }): void;
 }
 
@@ -207,6 +222,9 @@ export interface GameLockstepAdapter<
   readonly activeMatchStatus: TMatchStatus;
   readonly defaultTickHz?: number;
   readonly metaPersistIntervalTicks?: number;
+  readonly defaultWaitingRoom?: boolean;
+  readonly lobbyPolicy?: LobbyLaunchPolicy<TConfig>;
+  readonly nowMs?: () => number;
   readonly protocol: LockstepProtocolCodec<
     TConfig,
     TCmd,
@@ -217,6 +235,10 @@ export interface GameLockstepAdapter<
   >;
   createDefaultConfig(): TConfig;
   createRoomConfig(request: TJoinReq): TConfig;
+  validateLobbyConfig?(
+    nextConfig: TConfig,
+    ctx: LobbyConfigValidationContext<TConfig>,
+  ): TConfig;
   getPlayerCount(config: TConfig): number;
   configsEqual(a: TConfig, b: TConfig): boolean;
   stampIngressCommand(
@@ -273,6 +295,13 @@ type RoomMetaRow = {
   match_status: number;
   sandbox_continue: number;
   pending_commands_blob: ArrayBuffer | null;
+  in_lobby: number;
+  lobby_ready_mask: number;
+  lobby_launch_at_ms: number;
+};
+
+type MaxSlotRow = {
+  max_slot: number | null;
 };
 
 type RoomPlayerRow = {
@@ -363,11 +392,15 @@ export class LockstepRoomDO<
   private pausedBySlot = 0;
   private matchStatus: TMatchStatus;
   private endedMatchContinueEnabled = false;
+  private inLobby = false;
+  private lobbyReadyMask = 0;
+  private lobbyLaunchAtMs = 0;
 
   private pendingCommands: TCmd[] = [];
   private nextPendingSeq = 0;
 
   private metronomeTimer: ReturnType<typeof setTimeout> | null = null;
+  private lobbyCountdownTimer: ReturnType<typeof setTimeout> | null = null;
   private tickHz: number;
   private tickMs: number;
   private metronomeAnchorMs = 0;
@@ -455,10 +488,12 @@ export class LockstepRoomDO<
     const maxPlayers = this.adapter.protocol.maxPlayers;
 
     if (hasRoomMetaTable(sql)) {
+      ensureRoomMetaLobbyColumnsSync(sql);
       const meta = sql
         .exec<RoomMetaRow>(
           `SELECT sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
-                  match_status, sandbox_continue, pending_commands_blob
+                  match_status, sandbox_continue, pending_commands_blob,
+                  in_lobby, lobby_ready_mask, lobby_launch_at_ms
            FROM room_meta WHERE id = 1`,
         )
         .toArray()[0];
@@ -491,6 +526,12 @@ export class LockstepRoomDO<
         );
         this.matchStatus = this.decodeStoredMatchStatus(meta.match_status);
         this.endedMatchContinueEnabled = meta.sandbox_continue !== 0;
+        this.inLobby = meta.in_lobby !== 0 && maxPersistedTick === 0;
+        this.lobbyReadyMask = this.inLobby ? (meta.lobby_ready_mask & 0xff) : 0;
+        this.lobbyLaunchAtMs =
+          this.inLobby && meta.lobby_launch_at_ms > 0
+            ? Math.trunc(meta.lobby_launch_at_ms)
+            : 0;
 
         if (meta.pending_commands_blob !== null) {
           const restored = this.adapter.protocol.decodeTickCommands(
@@ -572,6 +613,35 @@ export class LockstepRoomDO<
         this.socketAttachments.set(ws, parsed);
       }
     }
+
+    if (this.initialized && this.inLobby) {
+      const connectedMask = this.getConnectedPlayerMask();
+      const connectedCount = countMaskBits(connectedMask);
+      const maskedReady = this.lobbyReadyMask & connectedMask;
+      if (connectedCount === 0) {
+        if (this.lobbyLaunchAtMs > 0 || maskedReady !== this.lobbyReadyMask) {
+          this.lobbyReadyMask = 0;
+          this.lobbyLaunchAtMs = 0;
+          this.persistLobbyColumnsSync();
+        }
+      } else {
+        if (maskedReady !== this.lobbyReadyMask) {
+          this.lobbyReadyMask = maskedReady;
+          if (maskedReady === 0 && this.lobbyLaunchAtMs > 0) {
+            this.lobbyLaunchAtMs = 0;
+          }
+          this.persistLobbyColumnsSync();
+        }
+        if (this.lobbyLaunchAtMs > 0) {
+          const remainingMs = this.lobbyLaunchAtMs - this.nowMs();
+          if (remainingMs <= 0) {
+            this.launchLobbyMatchSync(0);
+          } else {
+            this.scheduleLobbyCountdownTimer(remainingMs);
+          }
+        }
+      }
+    }
   }
 
   public async createOrJoinRoom(
@@ -639,6 +709,10 @@ export class LockstepRoomDO<
         req?.seed !== undefined ? req.seed >>> 0 : generateSeedU32();
       const configBlob = this.adapter.protocol.encodeConfig(config);
       const activeStatus = this.adapter.activeMatchStatus;
+      const startInLobby =
+        req?.waitingRoom === true ||
+        (req?.waitingRoom === undefined && this.adapter.defaultWaitingRoom === true);
+      const initialPaused = startInLobby;
 
       const initPromise = (async () => {
         await this.assertAndConsumeNewRoomQuota(options.creatorIpHash);
@@ -650,12 +724,15 @@ export class LockstepRoomDO<
           ensureRoomSchema(sql);
           sql.exec(
             `INSERT INTO room_meta (
-               id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot, match_status
-             ) VALUES (1, ?, ?, ?, 0, 0, 0, 0, ?)`,
+               id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
+               match_status, in_lobby, lobby_ready_mask, lobby_launch_at_ms
+             ) VALUES (1, ?, ?, ?, 0, 0, ?, 0, ?, ?, 0, 0)`,
             this.adapter.simVersion,
             seed,
             configBlob,
+            initialPaused ? 1 : 0,
             activeStatus,
+            startInLobby ? 1 : 0,
           );
         });
 
@@ -666,10 +743,13 @@ export class LockstepRoomDO<
         this.roomConfig = config;
         this.branchId = 0;
         this.currentTick = 0;
-        this.paused = false;
+        this.paused = initialPaused;
         this.pausedBySlot = 0;
         this.matchStatus = activeStatus;
         this.endedMatchContinueEnabled = false;
+        this.inLobby = startInLobby;
+        this.lobbyReadyMask = 0;
+        this.lobbyLaunchAtMs = 0;
       })();
 
       this.pendingRoomInit = initPromise;
@@ -764,7 +844,8 @@ export class LockstepRoomDO<
         currentTick: this.currentTick,
         paused: this.paused,
         matchStatus: this.matchStatus,
-        activeTimer: this.metronomeTimer !== null,
+        activeTimer:
+          this.metronomeTimer !== null || this.lobbyCountdownTimer !== null,
         connectedSockets: this.getOpenSockets().length,
         connectedPlayerMask: 0,
         uploaderSlot: 0,
@@ -772,6 +853,9 @@ export class LockstepRoomDO<
         snapshotTicks: [],
         safeSpots: [],
         desync: null,
+        inLobby: false,
+        lobbyReadyMask: 0,
+        lobbyCountdownMs: 0,
       };
     }
 
@@ -788,7 +872,8 @@ export class LockstepRoomDO<
       currentTick: this.currentTick,
       paused: this.paused,
       matchStatus: this.matchStatus,
-      activeTimer: this.metronomeTimer !== null,
+      activeTimer:
+        this.metronomeTimer !== null || this.lobbyCountdownTimer !== null,
       connectedSockets: this.getOpenSockets().length,
       connectedPlayerMask: this.getConnectedPlayerMask(),
       uploaderSlot: this.getDesignatedUploaderSlot(),
@@ -796,6 +881,9 @@ export class LockstepRoomDO<
       snapshotTicks: readVerifiedSnapshotTicksSync(sql),
       safeSpots: this.readSafeSpotsSync(),
       desync: this.activeDesync,
+      inLobby: this.inLobby,
+      lobbyReadyMask: this.lobbyReadyMask,
+      lobbyCountdownMs: this.getCurrentLobbyCountdownMs(),
     };
   }
 
@@ -811,6 +899,9 @@ export class LockstepRoomDO<
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
     if (auth === null || !isActivePlayerAttachment(auth, playerCount)) {
       return { accepted: false, reason: 'Unauthorized snapshot uploader' };
+    }
+    if (this.inLobby) {
+      return { accepted: false, reason: 'Room is in waiting room' };
     }
     return this.acceptPeerSnapshotSync(auth.slot, branchId, tick, rootHash, stateBlob);
   }
@@ -957,6 +1048,16 @@ export class LockstepRoomDO<
     );
 
     this.broadcastBinary(this.encodePlayerDirectoryFrameSync(connectedMask));
+
+    if (this.inLobby) {
+      if (identity.slot >= 1) {
+        this.applyLobbyPolicySync('join', identity.slot);
+      } else {
+        this.sendBinarySafe(server, this.encodeLobbyStateFrameSync());
+      }
+    } else {
+      this.sendBinarySafe(server, this.encodeLobbyStateFrameSync());
+    }
 
     if (
       this.rewindProposal !== null &&
@@ -1135,6 +1236,16 @@ export class LockstepRoomDO<
         ) {
           return;
         }
+        if (this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Match has not started yet',
+            ),
+          );
+          return;
+        }
         if (decoded.packet.branchId !== this.branchId) {
           return;
         }
@@ -1168,6 +1279,16 @@ export class LockstepRoomDO<
         ) {
           return;
         }
+        if (this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Match has not started yet',
+            ),
+          );
+          return;
+        }
         if (decoded.branchId !== this.branchId || decoded.tick > this.currentTick) {
           return;
         }
@@ -1188,6 +1309,16 @@ export class LockstepRoomDO<
             'Spectators cannot upload snapshots',
           )
         ) {
+          return;
+        }
+        if (this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Cannot upload snapshots before match starts',
+            ),
+          );
           return;
         }
         const res = this.acceptPeerSnapshotSync(
@@ -1217,6 +1348,16 @@ export class LockstepRoomDO<
             'Spectators cannot toggle pause',
           )
         ) {
+          return;
+        }
+        if (this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Match has not started yet',
+            ),
+          );
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1258,6 +1399,16 @@ export class LockstepRoomDO<
             'Spectators cannot vote to rewind',
           )
         ) {
+          return;
+        }
+        if (this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Cannot rewind before match starts',
+            ),
+          );
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1312,6 +1463,129 @@ export class LockstepRoomDO<
           return;
         }
         this.dismissSafeSpotSync(decoded.safeSpotId);
+        return;
+      }
+
+      case 'lobbyReady': {
+        if (
+          !this.requirePlayerRole(
+            ws,
+            attachment,
+            'Spectators cannot toggle waiting-room ready state',
+          )
+        ) {
+          return;
+        }
+        if (!this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Room is not in waiting room',
+            ),
+          );
+          return;
+        }
+        if (decoded.branchId !== this.branchId) {
+          return;
+        }
+        const slotBit = 1 << (attachment.slot - 1);
+        this.lobbyReadyMask = decoded.ready
+          ? (this.lobbyReadyMask | slotBit) & 0xff
+          : this.lobbyReadyMask & ~slotBit & 0xff;
+        this.applyLobbyPolicySync('ready', attachment.slot);
+        return;
+      }
+
+      case 'lobbyConfig': {
+        if (attachment.slot !== 1 || attachment.role !== 'host') {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_UNAUTHORIZED,
+              'Only the room host can update waiting-room settings',
+            ),
+          );
+          return;
+        }
+        if (!this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Waiting-room settings can only be edited before launch',
+            ),
+          );
+          return;
+        }
+        if (decoded.branchId !== this.branchId) {
+          return;
+        }
+        this.handleLobbyConfigUpdateSync(ws, attachment.slot, decoded.seed, decoded.config);
+        return;
+      }
+
+      case 'lobbyStart': {
+        if (attachment.slot !== 1 || attachment.role !== 'host') {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_UNAUTHORIZED,
+              'Only the room host can launch the match',
+            ),
+          );
+          return;
+        }
+        if (!this.inLobby) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Room is not in waiting room',
+            ),
+          );
+          return;
+        }
+        if (decoded.branchId !== this.branchId) {
+          return;
+        }
+        const launched = this.applyLobbyPolicySync('host_start', attachment.slot);
+        if (!launched) {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Waiting for players to ready up before launching',
+            ),
+          );
+        }
+        return;
+      }
+
+      case 'returnToLobby': {
+        if (attachment.slot !== 1 || attachment.role !== 'host') {
+          this.sendBinarySafe(
+            ws,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_UNAUTHORIZED,
+              'Only the room host can return to the waiting room',
+            ),
+          );
+          return;
+        }
+        if (this.inLobby) {
+          return;
+        }
+        if (decoded.branchId !== this.branchId) {
+          return;
+        }
+        this.resetRoomMatchSync({
+          actorSlot: attachment.slot,
+          seed: this.seed,
+          config: this.roomConfig,
+          paused: true,
+          enterLobby: true,
+        });
         return;
       }
     }
@@ -1409,29 +1683,35 @@ export class LockstepRoomDO<
         }
       }
 
-      const inserted = this.ctx.storage.sql
-        .exec<InsertedIdRow>(
-          `INSERT INTO safe_spots (branch_id, tick, reason, created_at)
-           VALUES (?, ?, ?, ?)
-           RETURNING id`,
-          this.branchId,
-          this.currentTick,
-          formatDisconnectSafeSpotReason(attachment.slot),
-          Date.now(),
-        )
-        .one();
+      if (this.inLobby) {
+        const slotBit = 1 << (attachment.slot - 1);
+        this.lobbyReadyMask = this.lobbyReadyMask & ~slotBit & 0xff;
+        this.applyLobbyPolicySync('disconnect', attachment.slot, ws);
+      } else {
+        const inserted = this.ctx.storage.sql
+          .exec<InsertedIdRow>(
+            `INSERT INTO safe_spots (branch_id, tick, reason, created_at)
+             VALUES (?, ?, ?, ?)
+             RETURNING id`,
+            this.branchId,
+            this.currentTick,
+            formatDisconnectSafeSpotReason(attachment.slot),
+            this.nowMs(),
+          )
+          .one();
 
-      this.pruneSafeSpotsSync();
+        this.pruneSafeSpotsSync();
 
-      this.broadcastBinary(
-        this.adapter.protocol.encodeServerSafeSpotFrame({
-          disconnectedSlot: attachment.slot,
-          safeSpotId: inserted.id >>> 0,
-          branchId: this.branchId,
-          tick: this.currentTick,
-        }),
-        ws,
-      );
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerSafeSpotFrame({
+            disconnectedSlot: attachment.slot,
+            safeSpotId: inserted.id >>> 0,
+            branchId: this.branchId,
+            tick: this.currentTick,
+          }),
+          ws,
+        );
+      }
     }
 
     const connectedMask = this.getConnectedPlayerMask(ws);
@@ -1511,6 +1791,7 @@ export class LockstepRoomDO<
       currentTick: this.currentTick,
       paused: this.paused,
       matchStatus: this.matchStatus,
+      ...(this.inLobby ? { inLobby: true } : {}),
     };
   }
 
@@ -1847,7 +2128,12 @@ export class LockstepRoomDO<
   }
 
   private shouldRunMetronome(excludeWs?: WebSocket): boolean {
-    if (!this.initialized || this.paused || this.activeDesync !== null) {
+    if (
+      !this.initialized ||
+      this.inLobby ||
+      this.paused ||
+      this.activeDesync !== null
+    ) {
       return false;
     }
     if (
@@ -2006,7 +2292,8 @@ export class LockstepRoomDO<
     this.ctx.storage.sql.exec(
       `UPDATE room_meta
        SET branch_id = ?, current_tick = ?, paused = ?, paused_by_slot = ?,
-           match_status = ?, sandbox_continue = ?, pending_commands_blob = ?
+           match_status = ?, sandbox_continue = ?, pending_commands_blob = ?,
+           in_lobby = ?, lobby_ready_mask = ?, lobby_launch_at_ms = ?
        WHERE id = 1`,
       this.branchId,
       this.currentTick,
@@ -2015,7 +2302,262 @@ export class LockstepRoomDO<
       this.matchStatus,
       this.endedMatchContinueEnabled ? 1 : 0,
       pendingBlob,
+      this.inLobby ? 1 : 0,
+      this.lobbyReadyMask & 0xff,
+      this.lobbyLaunchAtMs,
     );
+  }
+
+  private nowMs(): number {
+    return this.adapter.nowMs !== undefined ? this.adapter.nowMs() : Date.now();
+  }
+
+  private getCurrentLobbyCountdownMs(): number {
+    if (!this.inLobby || this.lobbyLaunchAtMs <= 0) {
+      return 0;
+    }
+    return Math.max(0, Math.ceil(this.lobbyLaunchAtMs - this.nowMs())) >>> 0;
+  }
+
+  private clearLobbyCountdownTimer(): void {
+    if (this.lobbyCountdownTimer !== null) {
+      clearTimeout(this.lobbyCountdownTimer);
+      this.lobbyCountdownTimer = null;
+    }
+  }
+
+  private scheduleLobbyCountdownTimer(delayMs: number): void {
+    this.clearLobbyCountdownTimer();
+    const clampedDelay = Math.max(1, Math.min(3_600_000, Math.ceil(delayMs)));
+    this.lobbyCountdownTimer = setTimeout(() => {
+      this.lobbyCountdownTimer = null;
+      if (!this.initialized || !this.inLobby || this.lobbyLaunchAtMs <= 0) {
+        return;
+      }
+      if (this.getConnectedPlayerCount() === 0) {
+        this.lobbyReadyMask = 0;
+        this.lobbyLaunchAtMs = 0;
+        this.persistLobbyColumnsSync();
+        return;
+      }
+      const remaining = this.lobbyLaunchAtMs - this.nowMs();
+      if (remaining > 25) {
+        this.scheduleLobbyCountdownTimer(remaining);
+        return;
+      }
+      this.launchLobbyMatchSync(0);
+    }, clampedDelay);
+  }
+
+  private persistLobbyColumnsSync(): void {
+    if (!this.initialized) {
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      `UPDATE room_meta
+       SET in_lobby = ?, lobby_ready_mask = ?, lobby_launch_at_ms = ?
+       WHERE id = 1`,
+      this.inLobby ? 1 : 0,
+      this.lobbyReadyMask & 0xff,
+      this.lobbyLaunchAtMs,
+    );
+  }
+
+  private encodeLobbyStateFrameSync(): Uint8Array {
+    return this.adapter.protocol.encodeServerLobbyStateFrame({
+      branchId: this.branchId,
+      inLobby: this.inLobby,
+      readyMask: this.lobbyReadyMask & 0xff,
+      countdownMs: this.getCurrentLobbyCountdownMs(),
+    });
+  }
+
+  private getMaxClaimedPlayerSlotSync(): number {
+    const row = this.ctx.storage.sql
+      .exec<MaxSlotRow>('SELECT MAX(slot) AS max_slot FROM room_players')
+      .toArray()[0];
+    return row?.max_slot ?? 0;
+  }
+
+  private handleLobbyConfigUpdateSync(
+    ws: WebSocket,
+    actorSlot: number,
+    rawSeed: number,
+    incomingConfig: TConfig,
+  ): void {
+    const maxClaimedSlot = this.getMaxClaimedPlayerSlotSync();
+    const connectedMask = this.getConnectedPlayerMask();
+    let validatedConfig: TConfig;
+    try {
+      validatedConfig =
+        this.adapter.validateLobbyConfig !== undefined
+          ? this.adapter.validateLobbyConfig(incomingConfig, {
+              currentConfig: this.roomConfig,
+              maxClaimedSlot,
+              connectedMask,
+            })
+          : incomingConfig;
+      const nextPlayerCount = this.assertValidRoomPlayerCount(validatedConfig);
+      if (nextPlayerCount < maxClaimedSlot) {
+        throw new RangeError(
+          `Cannot shrink playerCount to ${nextPlayerCount} while seat #${maxClaimedSlot} is claimed`,
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.sendBinarySafe(
+        ws,
+        this.adapter.protocol.encodeServerErrorFrame(WS_ERR_INVALID_LOBBY, msg),
+      );
+      return;
+    }
+
+    const prevPlayerCount = this.adapter.getPlayerCount(this.roomConfig);
+    const nextPlayerCount = this.adapter.getPlayerCount(validatedConfig);
+    const nextSeed = (rawSeed >>> 0) !== 0 ? rawSeed >>> 0 : generateSeedU32();
+    const nextConfigBlob = this.adapter.protocol.encodeConfig(validatedConfig);
+
+    this.clearLobbyCountdownTimer();
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec(
+        `UPDATE room_meta
+         SET seed = ?, config_blob = ?, lobby_ready_mask = 0, lobby_launch_at_ms = 0
+         WHERE id = 1`,
+        nextSeed,
+        nextConfigBlob,
+      );
+      clearAllSnapshotsSync(sql);
+    });
+
+    this.seed = nextSeed;
+    this.roomConfig = validatedConfig;
+    this.tickHz = this.resolveRoomTickHz(validatedConfig);
+    this.tickMs = tickHzToMs(this.tickHz);
+    this.tickHeartbeats.clear();
+    this.lobbyReadyMask = 0;
+    this.lobbyLaunchAtMs = 0;
+
+    this.broadcastBinary(
+      this.adapter.protocol.encodeServerLobbyConfigFrame({
+        actorSlot,
+        branchId: this.branchId,
+        seed: this.seed,
+        config: this.roomConfig,
+      }),
+    );
+    this.applyLobbyPolicySync('config', actorSlot);
+
+    if (nextPlayerCount !== prevPlayerCount) {
+      const uploaderSlot = this.getDesignatedUploaderSlot();
+      this.broadcastBinary(
+        this.adapter.protocol.encodeServerPeerRosterFrame({
+          connectedMask,
+          uploaderSlot,
+          playerCount: nextPlayerCount,
+          branchId: this.branchId,
+          currentTick: this.currentTick,
+        }),
+      );
+      this.broadcastBinary(this.encodePlayerDirectoryFrameSync(connectedMask));
+    }
+  }
+
+  /**
+   * Evaluates the adapter's pluggable `LobbyLaunchPolicy` and returns `true` when the
+   * waiting room transitioned to active match playback (`launch`) or updated cleanly.
+   */
+  private applyLobbyPolicySync(
+    event: LobbyPolicyEvent,
+    actorSlot: number,
+    excludeWs?: WebSocket,
+  ): boolean {
+    if (!this.inLobby) {
+      return false;
+    }
+    const connectedMask = this.getConnectedPlayerMask(excludeWs);
+    const connectedCount = countMaskBits(connectedMask);
+    this.lobbyReadyMask = this.lobbyReadyMask & connectedMask & 0xff;
+
+    if (connectedCount === 0) {
+      this.clearLobbyCountdownTimer();
+      this.lobbyReadyMask = 0;
+      this.lobbyLaunchAtMs = 0;
+      this.persistLobbyColumnsSync();
+      return false;
+    }
+
+    const playerCount = this.adapter.getPlayerCount(this.roomConfig);
+    const readyCount = countMaskBits(this.lobbyReadyMask);
+    const allConnectedReady =
+      connectedCount > 0 && (this.lobbyReadyMask & connectedMask) === connectedMask;
+    const allSeatsFilledAndReady =
+      connectedCount >= playerCount && allConnectedReady;
+    const currentCountdownMs = this.getCurrentLobbyCountdownMs();
+    const policy = this.adapter.lobbyPolicy ?? DEFAULT_LOBBY_POLICY;
+
+    const decision = evaluateLobbyLaunchPolicy(policy, {
+      config: this.roomConfig,
+      playerCount,
+      connectedMask,
+      connectedCount,
+      readyMask: this.lobbyReadyMask,
+      readyCount,
+      allConnectedReady,
+      allSeatsFilledAndReady,
+      currentCountdownMs,
+      event,
+      actorSlot,
+    });
+
+    if (decision.action === 'launch') {
+      this.launchLobbyMatchSync(actorSlot);
+      return true;
+    }
+
+    if (decision.action === 'countdown') {
+      const nextCountdownMs = Math.max(
+        1,
+        Math.min(3_600_000, Math.trunc(decision.countdownMs ?? 1)),
+      );
+      this.lobbyLaunchAtMs = this.nowMs() + nextCountdownMs;
+      this.scheduleLobbyCountdownTimer(nextCountdownMs);
+      this.persistLobbyColumnsSync();
+      this.broadcastBinary(this.encodeLobbyStateFrameSync(), excludeWs);
+      return event !== 'host_start';
+    }
+
+    this.clearLobbyCountdownTimer();
+    this.lobbyLaunchAtMs = 0;
+    this.persistLobbyColumnsSync();
+    this.broadcastBinary(this.encodeLobbyStateFrameSync(), excludeWs);
+    return event !== 'host_start';
+  }
+
+  private launchLobbyMatchSync(actorSlot: number): void {
+    if (!this.inLobby) {
+      return;
+    }
+    this.clearLobbyCountdownTimer();
+    this.inLobby = false;
+    this.lobbyReadyMask = 0;
+    this.lobbyLaunchAtMs = 0;
+    this.paused = false;
+    this.pausedBySlot = 0;
+    this.ctx.storage.transactionSync(() => {
+      this.persistRoomMetaSync();
+    });
+    this.broadcastBinary(this.encodeLobbyStateFrameSync());
+    this.broadcastBinary(
+      this.adapter.protocol.encodeServerPauseStateFrame({
+        paused: false,
+        matchStatus: this.matchStatus,
+        actorSlot,
+        branchId: this.branchId,
+        currentTick: this.currentTick,
+      }),
+    );
+    this.syncMetronome();
   }
 
   protected setPausedStateSync(nextPaused: boolean, actorSlot: number): void {
@@ -2513,27 +3055,33 @@ export class LockstepRoomDO<
     readonly seed: number;
     readonly config: TConfig;
     readonly paused: boolean;
+    readonly enterLobby?: boolean;
   }): void {
     this.assertValidRoomPlayerCount(input.config);
+    const enterLobby = input.enterLobby === true;
     const nextSeed =
       (input.seed >>> 0) !== 0 ? input.seed >>> 0 : generateSeedU32();
     const nextBranchId = (this.branchId + 1) >>> 0;
-    const nextPaused = input.paused;
-    const nextPausedBySlot = resolvePausedBySlot(
-      nextPaused,
-      input.actorSlot,
-      this.adapter.protocol.maxPlayers,
-    );
+    const nextPaused = enterLobby ? true : input.paused;
+    const nextPausedBySlot = enterLobby
+      ? 0
+      : resolvePausedBySlot(
+          nextPaused,
+          input.actorSlot,
+          this.adapter.protocol.maxPlayers,
+        );
     const nextConfigBlob = this.adapter.protocol.encodeConfig(input.config);
     const activeStatus = this.adapter.activeMatchStatus;
 
+    this.clearLobbyCountdownTimer();
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       sql.exec(
         `UPDATE room_meta
          SET seed = ?, config_blob = ?, branch_id = ?, current_tick = 0,
             paused = ?, paused_by_slot = ?, match_status = ?,
-            sandbox_continue = 0, pending_commands_blob = NULL
+            sandbox_continue = 0, pending_commands_blob = NULL,
+            in_lobby = ?, lobby_ready_mask = 0, lobby_launch_at_ms = 0
          WHERE id = 1`,
         nextSeed,
         nextConfigBlob,
@@ -2541,6 +3089,7 @@ export class LockstepRoomDO<
         nextPaused ? 1 : 0,
         nextPausedBySlot,
         activeStatus,
+        enterLobby ? 1 : 0,
       );
       clearRoomDesyncSync(sql);
       sql.exec('DELETE FROM room_rewind_proposal');
@@ -2557,6 +3106,9 @@ export class LockstepRoomDO<
     this.pausedBySlot = nextPausedBySlot;
     this.matchStatus = activeStatus;
     this.endedMatchContinueEnabled = false;
+    this.inLobby = enterLobby;
+    this.lobbyReadyMask = 0;
+    this.lobbyLaunchAtMs = 0;
     this.activeDesync = null;
     this.pendingCommands = [];
     this.nextPendingSeq = 0;
@@ -2580,6 +3132,9 @@ export class LockstepRoomDO<
         config: this.roomConfig,
       }),
     );
+    if (enterLobby) {
+      this.broadcastBinary(this.encodeLobbyStateFrameSync());
+    }
   }
 
   private commitRewindSync(

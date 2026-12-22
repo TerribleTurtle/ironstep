@@ -102,6 +102,17 @@ function writePersistedDisplayName(raw: string): void {
   }
 }
 
+export function buildCoopInviteUrl(roomId: string, spectator = false): string {
+  const url = new URL(window.location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('room', roomId.trim());
+  if (spectator) {
+    url.searchParams.set('spectator', '1');
+  }
+  return url.toString();
+}
+
 export interface PlayerMenuCoopIntent {
   readonly roomId: string;
   readonly playerCount: number;
@@ -455,6 +466,36 @@ export class PlayerMenuPopover {
     return this.coopRoomInput.value.trim();
   }
 
+  public ensureCoopRoomDraft(): string {
+    const existing = this.coopRoomInput.value.trim();
+    if (existing.length > 0) {
+      return existing;
+    }
+    return this.rollCoopRoomDraft();
+  }
+
+  public rollCoopRoomDraft(): string {
+    const generated = generateRandomRoomId();
+    this.coopRoomInput.value = generated;
+    return generated;
+  }
+
+  public openForRoomJoin(): void {
+    if (!this.isOpen()) {
+      try {
+        this.root.showPopover?.();
+      } catch {
+        this.root.classList.add(':popover-open');
+      }
+      const latest = this.callbacks.getLatestInput();
+      if (latest !== null) {
+        this.render(latest);
+      }
+    }
+    this.coopRoomInput.focus({ preventScroll: true });
+    this.coopRoomInput.select();
+  }
+
   public setCoopSpectatorDraft(spectator: boolean): void {
     this.coopSpectatorCheck.checked = spectator;
   }
@@ -731,15 +772,8 @@ export class PlayerMenuPopover {
       if (targetRoom.length === 0) {
         return;
       }
-      const url = new URL(window.location.href);
-      url.search = '';
-      url.hash = '';
-      url.searchParams.set('room', targetRoom);
       const isSpectatorLink = activeRoom === null && this.coopSpectatorCheck.checked;
-      if (isSpectatorLink) {
-        url.searchParams.set('spectator', '1');
-      }
-      const inviteUrl = url.toString();
+      const inviteUrl = buildCoopInviteUrl(targetRoom, isSpectatorLink);
       this.coopCopyInviteBtn.dataset['lastCopiedUrl'] = inviteUrl;
       const feedbackText = isSpectatorLink
         ? 'Spectator link copied'

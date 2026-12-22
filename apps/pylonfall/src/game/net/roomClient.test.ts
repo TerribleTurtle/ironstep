@@ -11,9 +11,11 @@ import { runHeadlessSwmrReplay } from '../sim/replay.ts';
 import {
   BUILDING_PYLON,
   BUILDING_WALL,
+  MAP_LAYOUT_CANYON,
   MAP_LAYOUT_OPEN,
   MATCH_STATUS_ACTIVE,
   PRESET_LARGE,
+  RULE_FLAG_ALLOW_DEBUG_COMMANDS,
   SIM_VERSION,
   STANDARD_CONFIG,
   createCompetitiveConfig,
@@ -32,6 +34,8 @@ import {
   decodeClientWsFrame,
   encodeCatchupBundle,
   encodeServerHashCheckFrame,
+  encodeServerLobbyConfigFrame,
+  encodeServerLobbyStateFrame,
   encodeServerPauseStateFrame,
   encodeServerPeerCursorFrame,
   encodeServerPendingCommandsFrame,
@@ -2361,6 +2365,255 @@ describe('RoomClient duplicate-tab token isolation and disconnect recovery', () 
 
     client.dispose();
     wired.host.dispose();
+  });
+
+  it('tracks lobby state, encodes sendLobbyReady/sendLobbyConfig/sendLobbyStart/sendReturnToLobby, and enforces host/guest/spectator guards', async () => {
+    const baseConfig = Object.freeze({
+      ...createCompetitiveConfig(STANDARD_CONFIG, {
+        playerCount: 3,
+        mapLayoutId: MAP_LAYOUT_CANYON,
+      }),
+      rulesFlags: RULE_FLAG_ALLOW_DEBUG_COMMANDS,
+    });
+
+    const connectWithRole = async (
+      role: 'host' | 'guest' | 'spectator',
+      slot: number,
+    ) => {
+      const wired = createWiredClientHost();
+      const sentFrames: Uint8Array[] = [];
+      const socketBox: { current: RoomSocketHandlers | null } = { current: null };
+      const sessionConfigs: Array<{ readonly seed: number; readonly config: SwarmSimConfig }> =
+        [];
+
+      const client = new RoomClient(wired.host, {
+        baseOrigin: 'http://relay.local',
+        jitterBufferTicks: 0,
+        autoUploadSnapshots: false,
+        onSessionConfig: (seed, config) => {
+          sessionConfigs.push({ seed, config });
+        },
+        fetchFn: async (url) => {
+          if (url.endsWith('/join')) {
+            const resp: JoinRoomResponse = {
+              roomId: 'lobby-unit-room',
+              slot,
+              playerUid: `uid-${role}`,
+              sessionToken: CLIENT_TEST_FIXTURES.sessionToken,
+              role,
+              simVersion: SIM_VERSION,
+              seed: CLIENT_TEST_FIXTURES.seed,
+              configHex: bytesToHex(writeSwarmConfigLE(baseConfig)),
+              branchId: 0,
+              currentTick: 0,
+              paused: true,
+              matchStatus: MATCH_STATUS_ACTIVE,
+              inLobby: true,
+            };
+            return Response.json(resp);
+          }
+          const bundle = encodeCatchupBundle({
+            simVersion: SIM_VERSION,
+            seed: CLIENT_TEST_FIXTURES.seed,
+            config: baseConfig,
+            branchId: 0,
+            currentTick: 0,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+            snapshot: null,
+            tickCommands: [],
+            safeSpots: [],
+          });
+          return new Response(new Uint8Array(bundle), { status: 200 });
+        },
+        openSocketFn: (_wsUrl, _protocols, handlers) => {
+          socketBox.current = handlers;
+          handlers.onOpen();
+          return {
+            send(data) {
+              if (data instanceof Uint8Array) {
+                sentFrames.push(data);
+              }
+            },
+            close() {
+              // no-op
+            },
+          };
+        },
+      });
+      wired.attachClient(client);
+      await client.connect('lobby-unit-room', {
+        waitingRoom: true,
+        ...(role === 'spectator' ? { spectator: true } : {}),
+      });
+      return { wired, client, sentFrames, socketBox, sessionConfigs };
+    };
+
+    const hostRig = await connectWithRole('host', 1);
+    const guestRig = await connectWithRole('guest', 2);
+    const specRig = await connectWithRole('spectator', 0);
+
+    try {
+      expect(hostRig.client.getState().lobby.inLobby).toBe(true);
+      expect(guestRig.client.getState().lobby.inLobby).toBe(true);
+      expect(specRig.client.getState().lobby.inLobby).toBe(true);
+
+      // Pause & returnToLobby blocked while inLobby
+      expect(hostRig.client.sendPause(false)).toBe(false);
+      expect(hostRig.client.sendReturnToLobby()).toBe(false);
+
+      // Host & Guest can sendLobbyReady; Spectator cannot
+      expect(hostRig.client.sendLobbyReady(true)).toBe(true);
+      expect(decodeClientWsFrame(hostRig.sentFrames[0] ?? new Uint8Array())).toEqual({
+        type: 'lobbyReady',
+        branchId: 0,
+        ready: true,
+      });
+      expect(guestRig.client.sendLobbyReady(true)).toBe(true);
+      expect(decodeClientWsFrame(guestRig.sentFrames[0] ?? new Uint8Array())).toEqual({
+        type: 'lobbyReady',
+        branchId: 0,
+        ready: true,
+      });
+      expect(specRig.client.sendLobbyReady(true)).toBe(false);
+
+      // Host sendLobbyConfig validates playerCount (2..8), preserves rulesFlags, and encodes WS_C2S_LOBBY_CONFIG
+      expect(
+        hostRig.client.sendLobbyConfig({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          playerCount: 1,
+          seed: 4242,
+        }),
+      ).toBe(false);
+      expect(
+        hostRig.client.sendLobbyConfig({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          playerCount: 9,
+          seed: 4242,
+        }),
+      ).toBe(false);
+      expect(
+        hostRig.client.sendLobbyConfig({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          playerCount: 5,
+          seed: 4242,
+        }),
+      ).toBe(true);
+      const decodedLobbyCfg = decodeClientWsFrame(
+        hostRig.sentFrames[1] ?? new Uint8Array(),
+      );
+      expect(decodedLobbyCfg.type).toBe('lobbyConfig');
+      if (decodedLobbyCfg.type === 'lobbyConfig') {
+        expect(decodedLobbyCfg.seed).toBe(4242);
+        expect(decodedLobbyCfg.config.presetId).toBe(PRESET_LARGE);
+        expect(decodedLobbyCfg.config.mapLayoutId).toBe(MAP_LAYOUT_OPEN);
+        expect(decodedLobbyCfg.config.playerCount).toBe(5);
+        expect(decodedLobbyCfg.config.rulesFlags).toBe(RULE_FLAG_ALLOW_DEBUG_COMMANDS);
+      }
+
+      // Guest & Spectator blocked from sendLobbyConfig and sendLobbyStart
+      expect(
+        guestRig.client.sendLobbyConfig({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          playerCount: 4,
+          seed: 4242,
+        }),
+      ).toBe(false);
+      expect(guestRig.client.sendLobbyStart()).toBe(false);
+      expect(
+        specRig.client.sendLobbyConfig({
+          presetId: PRESET_LARGE,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+          playerCount: 4,
+          seed: 4242,
+        }),
+      ).toBe(false);
+      expect(specRig.client.sendLobbyStart()).toBe(false);
+
+      // Server lobbyState & lobbyConfig frames update client state cleanly
+      const updatedCfg = createCompetitiveConfig(STANDARD_CONFIG, {
+        playerCount: 4,
+        mapLayoutId: MAP_LAYOUT_OPEN,
+      });
+      guestRig.socketBox.current?.onMessage(
+        encodeServerLobbyConfigFrame({
+          actorSlot: 1,
+          branchId: 0,
+          seed: 9001,
+          config: updatedCfg,
+        }),
+      );
+      expect(guestRig.client.getState().seed).toBe(9001);
+      expect(guestRig.client.getState().config.playerCount).toBe(4);
+      expect(guestRig.client.getState().config.mapLayoutId).toBe(MAP_LAYOUT_OPEN);
+      expect(guestRig.sessionConfigs.at(-1)?.seed).toBe(9001);
+
+      guestRig.socketBox.current?.onMessage(
+        encodeServerLobbyStateFrame({
+          branchId: 0,
+          inLobby: true,
+          readyMask: 0b11,
+          countdownMs: 5000,
+        }),
+      );
+      expect(guestRig.client.getState().lobby.readyMask).toBe(0b11);
+      expect(guestRig.client.getState().lobby.countdownMs).toBe(5000);
+      expect(guestRig.client.getState().lobby.countdownSyncedAtMs).toBeGreaterThan(0);
+
+      // Host sendLobbyStart encodes WS_C2S_LOBBY_START
+      expect(hostRig.client.sendLobbyStart()).toBe(true);
+      expect(decodeClientWsFrame(hostRig.sentFrames[2] ?? new Uint8Array())).toEqual({
+        type: 'lobbyStart',
+        branchId: 0,
+      });
+
+      // Server transitions inLobby -> false -> now Host can sendReturnToLobby, Guests/Spectators still blocked
+      hostRig.socketBox.current?.onMessage(
+        encodeServerLobbyStateFrame({
+          branchId: 0,
+          inLobby: false,
+          readyMask: 0,
+          countdownMs: 0,
+        }),
+      );
+      guestRig.socketBox.current?.onMessage(
+        encodeServerLobbyStateFrame({
+          branchId: 0,
+          inLobby: false,
+          readyMask: 0,
+          countdownMs: 0,
+        }),
+      );
+      specRig.socketBox.current?.onMessage(
+        encodeServerLobbyStateFrame({
+          branchId: 0,
+          inLobby: false,
+          readyMask: 0,
+          countdownMs: 0,
+        }),
+      );
+      expect(hostRig.client.getState().lobby.inLobby).toBe(false);
+      expect(hostRig.client.sendLobbyReady(true)).toBe(false);
+      expect(hostRig.client.sendLobbyStart()).toBe(false);
+      expect(guestRig.client.sendReturnToLobby()).toBe(false);
+      expect(specRig.client.sendReturnToLobby()).toBe(false);
+      expect(hostRig.client.sendReturnToLobby()).toBe(true);
+      expect(decodeClientWsFrame(hostRig.sentFrames[3] ?? new Uint8Array())).toEqual({
+        type: 'returnToLobby',
+        branchId: 0,
+      });
+    } finally {
+      hostRig.client.dispose();
+      hostRig.wired.host.dispose();
+      guestRig.client.dispose();
+      guestRig.wired.host.dispose();
+      specRig.client.dispose();
+      specRig.wired.host.dispose();
+    }
   });
 });
 

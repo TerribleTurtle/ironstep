@@ -18,7 +18,11 @@ import {
   encodeClientDismissSafeSpotFrame,
   encodeClientHeartbeatFrame,
   encodeClientHostResetFrame,
+  encodeClientLobbyConfigFrame,
+  encodeClientLobbyReadyFrame,
+  encodeClientLobbyStartFrame,
   encodeClientPauseFrame,
+  encodeClientReturnToLobbyFrame,
   encodeClientRewindCancelFrame,
   encodeClientRewindVoteFrame,
   encodeClientSnapshotUploadFrame,
@@ -40,10 +44,14 @@ import {
   BUILDING_PYLON,
   BUILDING_TURRET_PULSE,
   BUILDING_WALL,
+  MAP_LAYOUT_CANYON,
   MAP_LAYOUT_OPEN,
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_VICTORY,
   PRESET_LARGE,
+  PRESET_STANDARD,
+  RULE_FLAG_ALLOW_DEBUG_COMMANDS,
+  RULE_FLAG_NONE,
   STANDARD_CONFIG,
   createClearUnitsCmd,
   createCompetitiveConfig,
@@ -2420,6 +2428,335 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       );
       expectEdgeSecurityHeaders(sealedRes);
       expect(await sealedRes.json()).toEqual({ error: 'Not Found' });
+    }
+  });
+
+  it('runs full Pre-Match Waiting Room lifecycle: live canonical lobbyConfig sync, 60s/5s countdown, hibernation persistence, pre-match disconnect skip-Safe-Spot, spectator rejection (0x0b..0x0e), host launch, and returnToLobby', async () => {
+    const roomId = 'coop-waiting-room-step1b';
+    const stub = env.ROOM_DO.getByName(roomId);
+    const rigHost = createHeadlessClientRig({ jitterBufferTicks: 0 });
+    const rigGuest = createHeadlessClientRig({ jitterBufferTicks: 0 });
+    const rigSpec = createHeadlessClientRig({ jitterBufferTicks: 0 });
+
+    try {
+      // 1. Host creates room with waitingRoom: true -> inLobby=true, paused=true, activeTimer=false, 0 alarms
+      const hostInitial = await rigHost.client.connect(roomId, {
+        seed: DO_FIXTURES.seed + 501,
+        presetId: PRESET_STANDARD,
+        mapLayoutId: MAP_LAYOUT_CANYON,
+        playerCount: 3,
+        displayName: 'Atlas',
+        waitingRoom: true,
+      });
+      expect(hostInitial.lobby.inLobby).toBe(true);
+      expect(hostInitial.paused).toBe(true);
+
+      const initialInspect = await stub.getRoomInspection();
+      expect(initialInspect.inLobby).toBe(true);
+      expect(initialInspect.paused).toBe(true);
+      expect(initialInspect.activeTimer).toBe(false);
+      expect(initialInspect.currentTick).toBe(0);
+      expect(initialInspect.lobbyReadyMask).toBe(0);
+      expect(initialInspect.lobbyCountdownMs).toBe(0);
+      expect(await runDurableObjectAlarm(stub)).toBe(false);
+
+      // 2. Guest & Spectator join while in lobby
+      const guestInitial = await rigGuest.client.connect(roomId, {
+        displayName: 'Lyra',
+      });
+      expect(guestInitial.slot).toBe(2);
+      expect(guestInitial.lobby.inLobby).toBe(true);
+      expect(guestInitial.paused).toBe(true);
+
+      const specInitial = await rigSpec.client.connect(roomId, {
+        spectator: true,
+      });
+      expect(specInitial.role).toBe('spectator');
+      expect(specInitial.lobby.inLobby).toBe(true);
+
+      // 3. Commands and pause frames are rejected while in lobby (0x19 error frame)
+      const hostErrBeforeCmd = rigHost
+        .getReceivedSummary()
+        .filter((s) => s.startsWith('bin:0x19:')).length;
+      rigHost.sendRawBinary(
+        encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 0,
+          commands: [createPlaceBuildingCmd(0, 0, 1, 30, 30, BUILDING_WALL)],
+        }),
+      );
+      await waitUntil(
+        () =>
+          rigHost.getReceivedSummary().filter((s) => s.startsWith('bin:0x19:'))
+            .length > hostErrBeforeCmd,
+        'lobby-commands-rejected',
+      );
+      const hostErrBeforePause = rigHost
+        .getReceivedSummary()
+        .filter((s) => s.startsWith('bin:0x19:')).length;
+      rigHost.sendRawBinary(encodeClientPauseFrame(0, false));
+      await waitUntil(
+        () =>
+          rigHost.getReceivedSummary().filter((s) => s.startsWith('bin:0x19:'))
+            .length > hostErrBeforePause,
+        'lobby-pause-rejected',
+      );
+      expect((await stub.getRoomInspection()).inLobby).toBe(true);
+      expect((await stub.getRoomInspection()).paused).toBe(true);
+
+      // 4. Live lobbyConfig updates preset/mapLayout/seed/playerCount while preserving rulesFlags (cannot smuggle debug flags or altered scalars!)
+      const smuggledConfig = Object.freeze({
+        ...createCompetitiveConfig(STANDARD_CONFIG, {
+          playerCount: 4,
+          mapLayoutId: MAP_LAYOUT_OPEN,
+        }),
+        presetId: PRESET_LARGE,
+        startingCredits: 99_999,
+        rulesFlags: RULE_FLAG_ALLOW_DEBUG_COMMANDS,
+      });
+      rigHost.sendRawBinary(
+        encodeClientLobbyConfigFrame({
+          branchId: 0,
+          seed: DO_FIXTURES.seed + 777,
+          config: smuggledConfig,
+        }),
+      );
+      await waitUntil(
+        () =>
+          rigGuest.client.getState().config.presetId === PRESET_LARGE &&
+          rigGuest.client.getState().config.mapLayoutId === MAP_LAYOUT_OPEN &&
+          rigGuest.client.getState().config.playerCount === 4 &&
+          rigGuest.client.getState().seed === DO_FIXTURES.seed + 777,
+        'guest-receives-canonical-lobby-config',
+      );
+      // Verify server rebuilt canonical config via buildRoomSimConfig (preserving RULE_FLAG_NONE & canonical 4P credits = 1250)
+      expect(rigGuest.client.getState().config.rulesFlags).toBe(RULE_FLAG_NONE);
+      expect(rigGuest.client.getState().config.startingCredits).toBe(1250);
+      expect(rigHost.client.getState().config.startingCredits).toBe(1250);
+      expect(rigSpec.client.getState().config.playerCount).toBe(4);
+
+      // Shrinking playerCount below max claimed slot (slot #2) is rejected with WS_ERR_INVALID_LOBBY
+      const hostErrBeforeShrink = rigHost
+        .getReceivedSummary()
+        .filter((s) => s.startsWith('bin:0x19:')).length;
+      rigHost.sendRawBinary(
+        encodeClientLobbyConfigFrame({
+          branchId: 0,
+          seed: DO_FIXTURES.seed + 777,
+          config: createCompetitiveConfig(STANDARD_CONFIG, {
+            playerCount: 1,
+            mapLayoutId: MAP_LAYOUT_OPEN,
+          }),
+        }),
+      );
+      await waitUntil(
+        () =>
+          rigHost.getReceivedSummary().filter((s) => s.startsWith('bin:0x19:'))
+            .length > hostErrBeforeShrink,
+        'lobby-shrink-below-claimed-rejected',
+      );
+      expect(rigHost.client.getState().config.playerCount).toBe(4);
+
+      // 5. Spectator rejected on all 4 lobby C2S opcodes (0x0b..0x0e)
+      const spectatorLobbyFrames: readonly Uint8Array[] = [
+        encodeClientLobbyReadyFrame(0, true),
+        encodeClientLobbyConfigFrame({
+          branchId: 0,
+          seed: 999,
+          config: createCompetitiveConfig(STANDARD_CONFIG, {
+            playerCount: 4,
+            mapLayoutId: MAP_LAYOUT_CANYON,
+          }),
+        }),
+        encodeClientLobbyStartFrame(0),
+        encodeClientReturnToLobbyFrame(0),
+      ];
+      for (let i = 0; i < spectatorLobbyFrames.length; i++) {
+        const frame = spectatorLobbyFrames[i];
+        if (frame === undefined) continue;
+        const prevSpecErrs = rigSpec
+          .getReceivedSummary()
+          .filter((s) => s.startsWith('bin:0x19:')).length;
+        rigSpec.sendRawBinary(frame);
+        await waitUntil(
+          () =>
+            rigSpec.getReceivedSummary().filter((s) => s.startsWith('bin:0x19:'))
+              .length > prevSpecErrs,
+          `spectator-lobby-opcode-${i}-rejected`,
+        );
+      }
+
+      // 6. Guest Ready starts 60s countdown; Host Ready snaps countdown to <= 5s
+      expect(rigGuest.client.sendLobbyReady(true)).toBe(true);
+      await waitUntil(
+        () =>
+          rigHost.client.getState().lobby.readyMask === 0b10 &&
+          rigHost.client.getState().lobby.countdownMs > 50_000,
+        'guest-ready-60s-countdown',
+      );
+      expect(rigGuest.client.getState().lobby.countdownMs).toBeGreaterThan(50_000);
+
+      expect(rigHost.client.sendLobbyReady(true)).toBe(true);
+      await waitUntil(
+        () =>
+          rigGuest.client.getState().lobby.readyMask === 0b11 &&
+          rigGuest.client.getState().lobby.countdownMs > 0 &&
+          rigGuest.client.getState().lobby.countdownMs <= 5_000,
+        'host-ready-5s-fast-countdown',
+      );
+
+      // 7. Verify SQLite persistence of in_lobby / lobby_ready_mask / lobby_launch_at_ms and DO hibernation rehydration (0 alarms)
+      await runInDurableObject(stub, async (_inst, state) => {
+        const metaRow = state.storage.sql
+          .exec<{
+            in_lobby: number;
+            lobby_ready_mask: number;
+            lobby_launch_at_ms: number;
+          }>(
+            'SELECT in_lobby, lobby_ready_mask, lobby_launch_at_ms FROM room_meta WHERE id = 1',
+          )
+          .one();
+        expect(metaRow.in_lobby).toBe(1);
+        expect(metaRow.lobby_ready_mask).toBe(0b11);
+        expect(metaRow.lobby_launch_at_ms).toBeGreaterThan(Date.now());
+        expect(metaRow.lobby_launch_at_ms).toBeLessThanOrEqual(Date.now() + 5_500);
+      });
+      // Pause in-memory countdown timer so workerd evictDurableObject can evict cleanly, then restore persisted ready+deadline row to prove cold constructor rehydration
+      expect(rigHost.client.sendLobbyReady(false)).toBe(true);
+      expect(rigGuest.client.sendLobbyReady(false)).toBe(true);
+      await waitUntil(
+        async () => {
+          const info = await stub.getRoomInspection();
+          return info.lobbyReadyMask === 0 && !info.activeTimer;
+        },
+        'lobby-timers-quiesced-for-eviction',
+      );
+      const persistedDeadlineMs = Date.now() + 45_000;
+      await runInDurableObject(stub, async (_inst, state) => {
+        state.storage.sql.exec(
+          'UPDATE room_meta SET lobby_ready_mask = ?, lobby_launch_at_ms = ? WHERE id = 1',
+          0b11,
+          persistedDeadlineMs,
+        );
+      });
+      await evictDurableObject(stub);
+      const afterEvictInspect = await stub.getRoomInspection();
+      expect(afterEvictInspect.inLobby).toBe(true);
+      expect(afterEvictInspect.lobbyReadyMask).toBe(0b11);
+      expect(afterEvictInspect.lobbyCountdownMs).toBeGreaterThan(30_000);
+      expect(afterEvictInspect.lobbyCountdownMs).toBeLessThanOrEqual(45_000);
+      expect(afterEvictInspect.activeTimer).toBe(true);
+      expect(await runDurableObjectAlarm(stub)).toBe(false);
+
+      // 8. Pre-match disconnect skips Safe-Spot creation and clears Guest's ready bit
+      rigGuest.forceCloseSocket(4000, 'lobby-drop');
+      await waitUntil(
+        async () => {
+          const info = await stub.getRoomInspection();
+          return info.lobbyReadyMask === 0b01 && info.connectedPlayerMask === 0b01;
+        },
+        'pre-match-disconnect-clears-ready-bit',
+      );
+      const afterDropInspect = await stub.getRoomInspection();
+      expect(afterDropInspect.safeSpots).toEqual([]);
+      expect(rigHost.client.getState().latestSafeSpots).toEqual([]);
+
+      // Reconnect Guest back into the waiting room before launch
+      const rigGuestRejoined = createHeadlessClientRig({ jitterBufferTicks: 0 });
+      try {
+        const guestToken = rigGuest.client.getSessionToken();
+        expect(guestToken).not.toBeNull();
+        const guestBack = await rigGuestRejoined.client.connect(roomId, {
+          ...(guestToken !== null ? { sessionToken: guestToken } : {}),
+          displayName: 'Lyra',
+        });
+        expect(guestBack.slot).toBe(2);
+        expect(guestBack.lobby.inLobby).toBe(true);
+
+        // 8b. Pre-launch heartbeat & snapshotUpload (WS + RPC) are rejected while inLobby
+        const hostToken = rigHost.client.getSessionToken();
+        const hostSnap = await rigHost.host.exportState();
+        const snapRpcRes = await stub.uploadSnapshot(
+          hostToken ?? '',
+          0,
+          0,
+          hostSnap.hashes.root,
+          hostSnap.snapshot,
+        );
+        expect(snapRpcRes.accepted).toBe(false);
+        expect(rigHost.client.sendCommands([createPlaceBuildingCmd(0, 0, 1, 30, 30, BUILDING_WALL)])).toBe(false);
+        const preHbErrs = rigHost
+          .getReceivedSummary()
+          .filter((s) => s.startsWith('bin:0x19:')).length;
+        rigHost.sendRawBinary(
+          encodeClientHeartbeatFrame({
+            branchId: 0,
+            tick: 0,
+            matchStatus: MATCH_STATUS_VICTORY,
+            hashes: hostSnap.hashes,
+          }),
+        );
+        await waitUntil(
+          () =>
+            rigHost
+              .getReceivedSummary()
+              .filter((s) => s.startsWith('bin:0x19:')).length > preHbErrs,
+          'pre-launch-heartbeat-rejected',
+        );
+        expect((await stub.getRoomInspection()).matchStatus).toBe(MATCH_STATUS_ACTIVE);
+
+        // 9. Host lobbyStart launches match at tick 0 -> inLobby=false, paused=false, ticks advance
+        expect(rigHost.client.sendLobbyStart()).toBe(true);
+        await waitUntil(
+          async () => {
+            const info = await stub.getRoomInspection();
+            return (
+              !info.inLobby &&
+              !info.paused &&
+              info.currentTick >= 2 &&
+              rigHost.getTick() >= 2 &&
+              rigGuestRejoined.getTick() >= 2
+            );
+          },
+          'host-lobby-start-advances-ticks',
+        );
+        expect(rigHost.client.getState().lobby.inLobby).toBe(false);
+        expect(rigGuestRejoined.client.getState().lobby.inLobby).toBe(false);
+        expect(rigSpec.client.getState().lobby.inLobby).toBe(false);
+
+        // 10. Host returnToLobby resets to tick 0, branchId + 1, inLobby=true preserving players & spectators
+        const prevBranch = (await stub.getRoomInspection()).branchId;
+        expect(rigHost.client.sendReturnToLobby()).toBe(true);
+        await waitUntil(
+          async () => {
+            const info = await stub.getRoomInspection();
+            return (
+              info.inLobby &&
+              info.paused &&
+              info.currentTick === 0 &&
+              info.branchId === prevBranch + 1 &&
+              rigHost.client.getState().lobby.inLobby &&
+              rigGuestRejoined.client.getState().lobby.inLobby &&
+              rigSpec.client.getState().lobby.inLobby
+            );
+          },
+          'host-return-to-lobby',
+        );
+        const postReturnInspect = await stub.getRoomInspection();
+        expect(postReturnInspect.activeTimer).toBe(false);
+        expect(postReturnInspect.connectedSockets).toBe(3);
+        expect(postReturnInspect.connectedPlayerMask).toBe(0b11);
+        expect(rigHost.client.getState().branchId).toBe(prevBranch + 1);
+        expect(rigGuestRejoined.client.getState().branchId).toBe(prevBranch + 1);
+        expect(rigSpec.client.getState().branchId).toBe(prevBranch + 1);
+        expect(await runDurableObjectAlarm(stub)).toBe(false);
+      } finally {
+        rigGuestRejoined.dispose();
+      }
+    } finally {
+      rigHost.dispose();
+      rigGuest.dispose();
+      rigSpec.dispose();
     }
   });
 });

@@ -25,7 +25,9 @@ import {
   FX_KIND_PYLON_SEVERED,
   MAP_LAYOUT_CANYON,
   MATCH_STATUS_ACTIVE,
+  PRESET_LARGE,
   PRESET_STANDARD,
+  PRESET_STRESS,
   SIM_VERSION,
   UNIT_KIND_BREAKER,
   UNIT_KIND_RUNNER,
@@ -40,6 +42,7 @@ import {
 import type {
   MapLayoutId,
   PlaceableBuildingId,
+  PresetId,
   SwarmCommand,
   SwarmHudTelemetry,
   SwarmSimConfig,
@@ -87,6 +90,12 @@ function generateRandomSeed(excludeSeed?: number): number {
     fallback = ((excluded + 1) >>> 0) || 1;
   }
   return fallback;
+}
+
+function resolvePresetId(raw: number): PresetId {
+  if (raw === PRESET_LARGE) return PRESET_LARGE;
+  if (raw === PRESET_STRESS) return PRESET_STRESS;
+  return PRESET_STANDARD;
 }
 
 function parseInitialSeedParam(raw: string | null): number | null {
@@ -258,7 +267,7 @@ async function mountApp(
   root.appendChild(shell);
 
   const initialSearchParams = new URLSearchParams(window.location.search);
-  let currentPresetId: number = PRESET_STANDARD;
+  let currentPresetId: PresetId = PRESET_STANDARD;
   let currentMapLayoutId: MapLayoutId = MAP_LAYOUT_CANYON;
   let currentSeed: number =
     parseInitialSeedParam(initialSearchParams.get('seed')) ?? generateRandomSeed();
@@ -396,7 +405,8 @@ async function mountApp(
         return;
       }
       if (roomClient.isActiveOrConnecting()) {
-        if (roomClient.getState().role === 'spectator') {
+        const coopState = roomClient.getState();
+        if (coopState.role === 'spectator' || coopState.lobby.inLobby) {
           return;
         }
         if (roomClient.sendTileAction(tool, tileX, tileY, buildingId)) {
@@ -472,10 +482,11 @@ async function mountApp(
       hudRef?.triggerRelaySeveredAlert();
     },
     isReadOnly() {
-      return (
-        roomClient.isActiveOrConnecting() &&
-        roomClient.getState().role === 'spectator'
-      );
+      if (!roomClient.isActiveOrConnecting()) {
+        return false;
+      }
+      const coopState = roomClient.getState();
+      return coopState.role === 'spectator' || coopState.lobby.inLobby;
     },
     isInputBlocked() {
       return hudRef?.isMatchDialogOpen() === true;
@@ -544,6 +555,9 @@ async function mountApp(
 
   const togglePause = (): void => {
     if (roomClientRef?.isConnected() === true) {
+      if (roomClientRef.getState().lobby.inLobby) {
+        return;
+      }
       const paused = host.getTelemetry()?.paused ?? false;
       roomClientRef.sendPause(!paused);
       return;
@@ -573,7 +587,7 @@ async function mountApp(
     readyGate = false,
   ): void => {
     currentSeed = seed >>> 0;
-    currentPresetId = config.presetId;
+    currentPresetId = resolvePresetId(config.presetId);
     currentMapLayoutId = config.mapLayoutId;
     currentConfig = config;
     latestHud = createInitialHudTelemetry(config);
@@ -642,17 +656,27 @@ async function mountApp(
     readonly readyGate?: boolean;
     readonly onlyIfChanged?: boolean;
   }): void => {
-    const presetId = options.presetId ?? currentPresetId;
+    const presetId = resolvePresetId(options.presetId ?? currentPresetId);
     const mapLayoutId = options.mapLayoutId ?? currentMapLayoutId;
     const seed = options.seed ?? currentSeed;
     if (roomClient.isConnected()) {
-      if (roomClient.getState().role === 'host') {
-        roomClient.sendHostReset({
-          presetId,
-          mapLayoutId,
-          paused: true,
-          seed,
-        });
+      const coopState = roomClient.getState();
+      if (coopState.role === 'host') {
+        if (coopState.lobby.inLobby) {
+          roomClient.sendLobbyConfig({
+            presetId,
+            mapLayoutId,
+            playerCount: coopState.config.playerCount,
+            seed,
+          });
+        } else {
+          roomClient.sendHostReset({
+            presetId,
+            mapLayoutId,
+            paused: true,
+            seed,
+          });
+        }
       }
       return;
     }
@@ -688,6 +712,7 @@ async function mountApp(
         mapLayoutId: currentMapLayoutId,
         seed: currentSeed,
         playerCount: intent.playerCount,
+        waitingRoom: true,
         ...(intent.spectator ? { spectator: true } : {}),
         ...(intent.displayName !== undefined
           ? { displayName: intent.displayName }
@@ -894,6 +919,31 @@ async function mountApp(
     },
     onJoinCoopRoom(intent) {
       void joinCoopRoom(intent);
+    },
+    onInviteFriends(intent) {
+      void joinCoopRoom(intent);
+    },
+    onLobbyConfigChange(input) {
+      if (roomClient.isConnected()) {
+        roomClient.sendLobbyConfig(input);
+      }
+    },
+    onLobbyReadyToggle(ready) {
+      if (roomClient.isConnected()) {
+        soundEngine.unlock();
+        roomClient.sendLobbyReady(ready);
+      }
+    },
+    onLobbyStart() {
+      if (roomClient.isConnected()) {
+        soundEngine.unlock();
+        roomClient.sendLobbyStart();
+      }
+    },
+    onReturnToLobby() {
+      if (roomClient.isConnected()) {
+        roomClient.sendReturnToLobby();
+      }
     },
     onLeaveCoopRoom() {
       roomClient.disconnect();

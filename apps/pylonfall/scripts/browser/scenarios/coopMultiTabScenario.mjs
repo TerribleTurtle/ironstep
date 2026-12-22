@@ -62,11 +62,7 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await hostCdp.send('Page.navigate', { url });
     await waitForSimReady(hostCdp, 0);
 
-    // Select Open layout before creating room so JoinRoomRequest.mapLayoutId is exercised and Core surroundings are open
-    await clickButtonByPrefix(hostCdp, 'Open', '.pf-ready-card');
-    await waitFrames(hostCdp, 4);
-
-    // 1. Host configures Callsign ("Atlas"), Team Size (4 Players), Room ID, tests Copy Invite Link, and joins as Host (Slot #1)
+    // 1. Host configures Callsign ("Atlas"), Team Size (4 Players), Room ID, tests Copy Invite Link, and creates a Waiting Room as Host (Slot #1)
     await setMenuPopover(hostCdp, true);
     await evalJs(
       hostCdp,
@@ -106,28 +102,19 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await pollCoopCondition(
       async () => {
         const h = await readCoopHud(hostCdp);
-        return h.rosterVisible && h.coopStatusText.includes('#1 host') ? h : null;
+        return h.rosterVisible &&
+          h.coopStatusText.includes('#1 host') &&
+          h.readyCardVisible &&
+          h.readyCardMode === 'coop-lobby'
+          ? h
+          : null;
       },
       12000,
-      'Host Co-op Slot #1 connection',
+      'Host Co-op Waiting Room connection',
     );
     await setMenuPopover(hostCdp, false);
-    await ensurePaused(hostCdp);
 
-    const hostPausedHud = await pollCoopCondition(
-      async () => {
-        const h = await readCoopHud(hostCdp);
-        return h.matchState === 'paused' && h.stateText === 'Paused by Atlas' ? h : null;
-      },
-      12000,
-      'Host "Paused by Atlas" state pill',
-    );
-    check(
-      hostPausedHud.stateVisible && hostPausedHud.stateText === 'Paused by Atlas',
-      `Expected state pill "Paused by Atlas", got "${hostPausedHud.stateText}"`,
-    );
-
-    // 2. Guest ("Lyra") joins Slot #2 and Spectator joins via ?room=<id>&spectator=1
+    // 2. Guest ("Lyra") joins Slot #2 and Spectator joins via ?room=<id>&spectator=1 into the Waiting Room
     guestTab = await openExtraTab(chrome.debugPort, attachCdpMonitors);
     await installWebSocketJitterHook(guestTab.cdp);
     await guestTab.cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -178,6 +165,159 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
       'Spectator WebGPU/WebGL2 renderer bootstrap',
     );
 
+    const lobbyTabs = await pollCoopCondition(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        const ready =
+          h.readyCardVisible &&
+          h.readyCardMode === 'coop-lobby' &&
+          h.stateText === 'LOBBY' &&
+          h.rosterChips.length === 2 &&
+          h.rosterText.includes('1 watching') &&
+          g.readyCardVisible &&
+          g.readyCardMode === 'coop-lobby' &&
+          g.rosterChips.length === 2 &&
+          s.readyCardVisible &&
+          s.readyCardMode === 'coop-lobby' &&
+          s.pauseBtnText === 'Spectating';
+        return ready ? { h, g, s } : null;
+      },
+      15000,
+      'Host + Guest + Spectator Waiting Room hydration',
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+          readCoopHud(specTab.cdp),
+        ]);
+        return JSON.stringify({
+          h: { card: h.readyCardVisible, mode: h.readyCardMode, chips: h.rosterChips.length, state: h.stateText, err: h.errText },
+          g: { card: g.readyCardVisible, mode: g.readyCardMode, chips: g.rosterChips.length, state: g.stateText, err: g.errText },
+          s: { card: s.readyCardVisible, mode: s.readyCardMode, chips: s.rosterChips.length, pause: s.pauseBtnText, err: s.errText },
+        });
+      },
+    );
+    await setMenuPopover(guestTab.cdp, false);
+
+    check(
+      lobbyTabs.h.readyLaunchVisible &&
+        !lobbyTabs.g.readyLaunchVisible &&
+        lobbyTabs.g.readySquadSizeDisabled &&
+        lobbyTabs.g.readyLayoutDisabled &&
+        !lobbyTabs.s.readyToggleVisible &&
+        lobbyTabs.s.readySquadSizeDisabled,
+      `Expected Host-only Launch Now & read-only Guest/Spectator lobby controls, got hLaunch=${lobbyTabs.h.readyLaunchVisible} gLaunch=${lobbyTabs.g.readyLaunchVisible} gSizeDis=${lobbyTabs.g.readySquadSizeDisabled} sToggle=${lobbyTabs.s.readyToggleVisible}`,
+    );
+
+    // 2b. Host changes Layout (Open) & Squad Size (3 -> 4) live in Waiting Room -> Guest sees live sync
+    await clickButtonByPrefix(hostCdp, 'Open', '.pf-ready-card');
+    await pollCoopCondition(
+      async () => {
+        const [h, g] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+        ]);
+        return h.readyOpenLayoutPressed && g.readyOpenLayoutPressed ? { h, g } : null;
+      },
+      12000,
+      'Host & Guest live lobby layout sync (Open)',
+    );
+    await evalJs(
+      hostCdp,
+      `(() => {
+        const sel = document.getElementById('pf-ready-squad-size');
+        if (sel instanceof HTMLSelectElement) {
+          sel.value = '3';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await pollCoopCondition(
+      async () => {
+        const g = await readCoopHud(guestTab.cdp);
+        return g.readyOpenLayoutPressed && g.readySquadSize === '3' && g.readySeatCount === 3
+          ? g
+          : null;
+      },
+      12000,
+      'Guest live lobby config sync (Open layout + 3P squad size)',
+    );
+    await evalJs(
+      hostCdp,
+      `(() => {
+        const sel = document.getElementById('pf-ready-squad-size');
+        if (sel instanceof HTMLSelectElement) {
+          sel.value = '4';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await pollCoopCondition(
+      async () => {
+        const g = await readCoopHud(guestTab.cdp);
+        return g.readySquadSize === '4' && g.readySeatCount === 4 ? g : null;
+      },
+      12000,
+      'Guest live lobby config sync back to 4P squad size',
+    );
+
+    // 2c. Guest clicks Ready -> 60s countdown visible; Host clicks Ready -> snaps to <= 5s; Host clicks Launch Now
+    await clickButtonByPrefix(guestTab.cdp, 'Ready', '.pf-ready-card');
+    const guestReadyLobby = await pollCoopCondition(
+      async () => {
+        const [h, g] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+        ]);
+        return g.readyTogglePressed === 'true' &&
+          h.readyCountdownState === 'countdown' &&
+          h.stateText.startsWith('LAUNCH ')
+          ? { h, g }
+          : null;
+      },
+      12000,
+      'Guest Ready 60s countdown broadcast',
+    );
+    check(
+      guestReadyLobby.h.readyCountdownText.includes('Launching in') &&
+        guestReadyLobby.h.readyRosterText.includes('Ready'),
+      `Expected 60s countdown text & Ready badge after Guest readies up, got countdown="${guestReadyLobby.h.readyCountdownText}" roster="${guestReadyLobby.h.readyRosterText}"`,
+    );
+
+    await clickButtonByPrefix(hostCdp, 'Ready', '.pf-ready-card');
+    const allReadyLobby = await pollCoopCondition(
+      async () => {
+        const [h, g] = await Promise.all([
+          readCoopHud(hostCdp),
+          readCoopHud(guestTab.cdp),
+        ]);
+        return h.readyCountdownState === 'fast' && g.readyCountdownState === 'fast'
+          ? { h, g }
+          : null;
+      },
+      12000,
+      'All-ready <=5s countdown snap',
+    );
+    check(
+      allReadyLobby.h.readyCountdownText.includes('All ready') &&
+        allReadyLobby.g.readyCountdownText.includes('All ready'),
+      `Expected <=5s fast countdown on all-ready, got h="${allReadyLobby.h.readyCountdownText}" g="${allReadyLobby.g.readyCountdownText}"`,
+    );
+
+    await clickButtonByPrefix(hostCdp, 'Launch Now', '.pf-ready-card');
+    await pollCoopCondition(
+      async () => {
+        const h = await readCoopHud(hostCdp);
+        return !h.readyCardVisible && h.pauseBtnText === 'Pause' ? h : null;
+      },
+      12000,
+      'Host Launch Now transitioning to live match',
+    );
+    await ensurePaused(hostCdp);
     const syncedTabs = await pollCoopCondition(
       async () => {
         const [h, g, s] = await Promise.all([
@@ -186,30 +326,27 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
           readCoopHud(specTab.cdp),
         ]);
         const ready =
+          !h.readyCardVisible &&
+          !g.readyCardVisible &&
+          !s.readyCardVisible &&
+          h.matchState === 'paused' &&
+          h.stateText === 'Paused by Atlas' &&
           h.rosterChips.length === 2 &&
           h.rosterText.includes('1 watching') &&
           g.rosterChips.length === 2 &&
           g.stateText === 'Paused by Atlas' &&
           s.rosterChips.length === 2 &&
-          s.pauseBtnText === 'Spectating';
+          s.pauseBtnText === 'Spectating' &&
+          s.stateText === 'Paused by Atlas';
         return ready ? { h, g, s } : null;
       },
       15000,
-      'Host + Guest + Spectator roster & pausedBySlot hydration',
-      async () => {
-        const [h, g, s] = await Promise.all([
-          readCoopHud(hostCdp),
-          readCoopHud(guestTab.cdp),
-          readCoopHud(specTab.cdp),
-        ]);
-        return JSON.stringify({
-          h: { chips: h.rosterChips.length, roster: h.rosterText, status: h.coopStatusText, state: h.stateText, err: h.errText },
-          g: { chips: g.rosterChips.length, roster: g.rosterText, status: g.coopStatusText, state: g.stateText, err: g.errText },
-          s: { chips: s.rosterChips.length, roster: s.rosterText, status: s.coopStatusText, state: s.stateText, pause: s.pauseBtnText, err: s.errText },
-        });
-      },
+      'Host + Guest + Spectator pausedBySlot hydration after Launch Now',
     );
-    await setMenuPopover(guestTab.cdp, false);
+    check(
+      syncedTabs.h.stateVisible && syncedTabs.h.stateText === 'Paused by Atlas',
+      `Expected state pill "Paused by Atlas", got "${syncedTabs.h.stateText}"`,
+    );
 
     check(
       syncedTabs.h.rosterText.includes('(2/4)') &&

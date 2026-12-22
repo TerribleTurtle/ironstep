@@ -4,6 +4,7 @@ import type {
   ExportedLockstepReplay,
   LockstepClientAdapter,
   LockstepClientState,
+  LockstepLobbyState,
   LockstepSimExportView,
   LockstepSimHost,
   LockstepSimTelemetryView,
@@ -13,16 +14,20 @@ import type { StateDigest } from '@terribleturtles/ironstep/sim';
 import { SWMR_REPLAY_CODEC } from '../sim/codec.ts';
 import {
   MATCH_STATUS_ACTIVE,
+  MAX_PLAYER_COUNT,
   PRESET_STANDARD,
   SIM_TICK_HZ,
   SIM_VERSION,
+  createCompetitiveConfig,
   createPlaceBuildingCmd,
   createRemoveBuildingCmd,
   getPresetConfig,
 } from '../sim/config.ts';
 import type {
+  MapLayoutId,
   MatchStatus,
   PlaceableBuildingId,
+  PresetId,
   SwarmCommand,
   SwarmSimConfig,
 } from '../sim/config.ts';
@@ -79,7 +84,7 @@ export type {
   CreateTabChannelFn,
   TabBroadcastChannel,
 };
-export type { RoomConnectionPhase };
+export type { LockstepLobbyState, RoomConnectionPhase };
 
 export type RoomSimTelemetryView = LockstepSimTelemetryView;
 export type RoomSimExportView = LockstepSimExportView<SwarmCommand>;
@@ -322,6 +327,49 @@ export class RoomClient {
 
   public sendPause(paused: boolean): boolean {
     return this.client.sendPause(paused);
+  }
+
+  public sendLobbyReady(ready: boolean): boolean {
+    return this.client.sendLobbyReady(ready);
+  }
+
+  public sendLobbyConfig(input: {
+    readonly presetId: PresetId;
+    readonly mapLayoutId: MapLayoutId;
+    readonly playerCount: number;
+    readonly seed: number;
+  }): boolean {
+    if (
+      !this.client.hasActiveHostSocket() ||
+      !this.client.getState().lobby.inLobby ||
+      !Number.isInteger(input.playerCount) ||
+      input.playerCount < 2 ||
+      input.playerCount > MAX_PLAYER_COUNT
+    ) {
+      return false;
+    }
+    const basePreset = getPresetConfig(input.presetId);
+    const competitive = createCompetitiveConfig(basePreset, {
+      playerCount: input.playerCount,
+      mapLayoutId: input.mapLayoutId,
+    });
+    const currentRulesFlags = this.client.getConfig().rulesFlags;
+    const nextConfig: SwarmSimConfig =
+      currentRulesFlags !== competitive.rulesFlags
+        ? Object.freeze({ ...competitive, rulesFlags: currentRulesFlags })
+        : competitive;
+    return this.client.sendLobbyConfig({
+      seed: (input.seed >>> 0) || 1,
+      config: nextConfig,
+    });
+  }
+
+  public sendLobbyStart(): boolean {
+    return this.client.sendLobbyStart();
+  }
+
+  public sendReturnToLobby(): boolean {
+    return this.client.sendReturnToLobby();
   }
 
   public sendContinueSandbox(): boolean {

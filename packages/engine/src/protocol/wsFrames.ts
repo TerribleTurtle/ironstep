@@ -10,13 +10,19 @@ import {
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
   WS_C2S_HEARTBEAT,
+  WS_C2S_LOBBY_CONFIG,
+  WS_C2S_LOBBY_READY,
+  WS_C2S_LOBBY_START,
   WS_C2S_PAUSE,
+  WS_C2S_RETURN_TO_LOBBY,
   WS_C2S_REWIND_CANCEL,
   WS_C2S_REWIND_VOTE,
   WS_C2S_SNAPSHOT_UPLOAD,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
   WS_S2C_HASH_CHECK,
+  WS_S2C_LOBBY_CONFIG,
+  WS_S2C_LOBBY_STATE,
   WS_S2C_PAUSE_STATE,
   WS_S2C_PEER_ROSTER,
   WS_S2C_PENDING_COMMANDS,
@@ -41,6 +47,7 @@ import {
 } from './types.ts';
 import type {
   ClientHeartbeatPayload,
+  ClientLobbyConfigPayload,
   ClientSnapshotUploadPayload,
   CoreClientWsFrame,
   CoreServerWsFrame,
@@ -50,6 +57,8 @@ import type {
   RewindProposalReason,
   RoomRole,
   ServerDesyncAlertPayload,
+  ServerLobbyConfigPayload,
+  ServerLobbyStatePayload,
   ServerPauseStatePayload,
   ServerPeerRosterPayload,
   ServerPendingCommandsPayload,
@@ -231,6 +240,37 @@ export function encodeClientDismissSafeSpotFrame(
   return out;
 }
 
+export function encodeClientLobbyReadyFrame(
+  branchId: number,
+  ready: boolean,
+): Uint8Array {
+  assertU32(branchId, 'lobbyReady.branchId');
+  const out = new Uint8Array(6);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_LOBBY_READY;
+  out[1] = ready ? 1 : 0;
+  view.setUint32(2, branchId >>> 0, true);
+  return out;
+}
+
+export function encodeClientLobbyStartFrame(branchId: number): Uint8Array {
+  assertU32(branchId, 'lobbyStart.branchId');
+  const out = new Uint8Array(5);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_LOBBY_START;
+  view.setUint32(1, branchId >>> 0, true);
+  return out;
+}
+
+export function encodeClientReturnToLobbyFrame(branchId: number): Uint8Array {
+  assertU32(branchId, 'returnToLobby.branchId');
+  const out = new Uint8Array(5);
+  const view = new DataView(out.buffer);
+  out[0] = WS_C2S_RETURN_TO_LOBBY;
+  view.setUint32(1, branchId >>> 0, true);
+  return out;
+}
+
 // --- Stateless Core Server -> Client Frame Encoders ---
 
 export function encodeServerPauseStateFrame(
@@ -394,6 +434,23 @@ export function encodeServerSafeSpotDismissedFrame(
   return out;
 }
 
+export function encodeServerLobbyStateFrame(
+  payload: ServerLobbyStatePayload,
+): Uint8Array {
+  assertU32(payload.branchId, 'lobbyState.branchId');
+  assertByteRange(payload.readyMask, 0, 255, 'lobbyState.readyMask');
+  assertU32(payload.countdownMs, 'lobbyState.countdownMs');
+  const out = new Uint8Array(12);
+  const view = new DataView(out.buffer);
+  out[0] = WS_S2C_LOBBY_STATE;
+  out[1] = payload.inLobby ? 1 : 0;
+  out[2] = payload.readyMask & 0xff;
+  out[3] = 0;
+  view.setUint32(4, payload.branchId >>> 0, true);
+  view.setUint32(8, payload.countdownMs >>> 0, true);
+  return out;
+}
+
 // --- Codec-Bound Frame Helpers (Length-Prefixed u16 configByteLength + Commands) ---
 
 export interface WsFramesCodecDeps<
@@ -487,10 +544,34 @@ export function createWsFrameCodecs<
       return out;
     },
 
+    encodeClientLobbyConfigFrame(
+      payload: ClientLobbyConfigPayload<TConfig>,
+    ): Uint8Array {
+      assertU32(payload.branchId, 'lobbyConfig.branchId');
+      assertU32(payload.seed, 'lobbyConfig.seed');
+      const configBytes = deps.encodeConfig(payload.config);
+      if (
+        configBytes.byteLength === 0 ||
+        configBytes.byteLength > MAX_CONFIG_WIRE_BYTES
+      ) {
+        throw new RangeError(
+          `Invalid lobbyConfig configByteLength: ${configBytes.byteLength}`,
+        );
+      }
+      const out = new Uint8Array(11 + configBytes.byteLength);
+      const view = new DataView(out.buffer);
+      out[0] = WS_C2S_LOBBY_CONFIG;
+      view.setUint32(1, payload.branchId >>> 0, true);
+      view.setUint32(5, payload.seed >>> 0, true);
+      view.setUint16(9, configBytes.byteLength, true);
+      out.set(configBytes, 11);
+      return out;
+    },
+
     decodeClientWsFrameTagged(
       bytes: Uint8Array,
       config?: TConfig,
-    ): TaggedClientWsFrame<TCmd, TMatchStatus, TCustomC2S> {
+    ): TaggedClientWsFrame<TCmd, TMatchStatus, TCustomC2S, TConfig> {
       if (bytes.byteLength < 1) {
         throw new RangeError('Empty client binary frame');
       }
@@ -623,6 +704,75 @@ export function createWsFrameCodecs<
             },
           };
         }
+        case WS_C2S_LOBBY_READY: {
+          if (bytes.byteLength !== 6) {
+            throw new RangeError(`Invalid lobbyReady frame length: ${bytes.byteLength}`);
+          }
+          const rawFlag = bytes[1] ?? 0;
+          if (rawFlag !== 0 && rawFlag !== 1) {
+            throw new RangeError(`Invalid lobbyReady flag: ${rawFlag}`);
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'lobbyReady',
+              branchId: view.getUint32(2, true),
+              ready: rawFlag === 1,
+            },
+          };
+        }
+        case WS_C2S_LOBBY_CONFIG: {
+          if (bytes.byteLength < 11) {
+            throw new RangeError(
+              `Truncated lobbyConfig frame header (${bytes.byteLength} B)`,
+            );
+          }
+          const configByteLen = view.getUint16(9, true);
+          if (
+            configByteLen === 0 ||
+            configByteLen > MAX_CONFIG_WIRE_BYTES ||
+            bytes.byteLength !== 11 + configByteLen
+          ) {
+            throw new RangeError(
+              `Invalid lobbyConfig frame length: ${bytes.byteLength} (configByteLength=${configByteLen})`,
+            );
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'lobbyConfig',
+              branchId: view.getUint32(1, true),
+              seed: view.getUint32(5, true),
+              config: deps.decodeConfig(bytes.subarray(11, 11 + configByteLen)),
+            },
+          };
+        }
+        case WS_C2S_LOBBY_START: {
+          if (bytes.byteLength !== 5) {
+            throw new RangeError(`Invalid lobbyStart frame length: ${bytes.byteLength}`);
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'lobbyStart',
+              branchId: view.getUint32(1, true),
+            },
+          };
+        }
+        case WS_C2S_RETURN_TO_LOBBY: {
+          if (bytes.byteLength !== 5) {
+            throw new RangeError(
+              `Invalid returnToLobby frame length: ${bytes.byteLength}`,
+            );
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'returnToLobby',
+              branchId: view.getUint32(1, true),
+            },
+          };
+        }
         default: {
           if (deps.decodeCustomClientFrame !== undefined) {
             const custom = deps.decodeCustomClientFrame(tag, bytes, config);
@@ -640,7 +790,7 @@ export function createWsFrameCodecs<
     decodeClientWsFrame(
       bytes: Uint8Array,
       config?: TConfig,
-    ): CoreClientWsFrame<TCmd, TMatchStatus> | TCustomC2S {
+    ): CoreClientWsFrame<TCmd, TMatchStatus, TConfig> | TCustomC2S {
       const tagged = this.decodeClientWsFrameTagged(bytes, config);
       return tagged.frame;
     },
@@ -774,6 +924,35 @@ export function createWsFrameCodecs<
       out[3] = 0;
       view.setUint32(4, payload.seed >>> 0, true);
       view.setUint32(8, payload.branchId >>> 0, true);
+      view.setUint16(12, configBytes.byteLength, true);
+      out.set(configBytes, 14);
+      return out;
+    },
+
+    encodeServerLobbyConfigFrame(
+      payload: ServerLobbyConfigPayload<TConfig>,
+    ): Uint8Array {
+      assertByteRange(payload.actorSlot, 0, deps.maxPlayers, 'lobbyConfig.actorSlot');
+      assertU32(payload.branchId, 'lobbyConfig.branchId');
+      assertU32(payload.seed, 'lobbyConfig.seed');
+      const configBytes = deps.encodeConfig(payload.config);
+      if (
+        configBytes.byteLength === 0 ||
+        configBytes.byteLength > MAX_CONFIG_WIRE_BYTES
+      ) {
+        throw new RangeError(
+          `Invalid lobbyConfig configByteLength: ${configBytes.byteLength}`,
+        );
+      }
+
+      const out = new Uint8Array(14 + configBytes.byteLength);
+      const view = new DataView(out.buffer);
+      out[0] = WS_S2C_LOBBY_CONFIG;
+      out[1] = payload.actorSlot & 0xff;
+      out[2] = 0;
+      out[3] = 0;
+      view.setUint32(4, payload.branchId >>> 0, true);
+      view.setUint32(8, payload.seed >>> 0, true);
       view.setUint16(12, configBytes.byteLength, true);
       out.set(configBytes, 14);
       return out;
@@ -1134,6 +1313,63 @@ export function createWsFrameCodecs<
               paused: rawPaused === 1,
               seed: view.getUint32(4, true),
               branchId: view.getUint32(8, true),
+              config: deps.decodeConfig(bytes.subarray(14, 14 + configByteLen)),
+            },
+          };
+        }
+        case WS_S2C_LOBBY_STATE: {
+          if (bytes.byteLength !== 12) {
+            throw new RangeError(`Invalid lobbyState frame length: ${bytes.byteLength}`);
+          }
+          const rawFlags = bytes[1] ?? 0;
+          if ((rawFlags & 0xfe) !== 0) {
+            throw new RangeError(
+              `Non-zero reserved bits in lobbyState flags: ${rawFlags}`,
+            );
+          }
+          const reserved = bytes[3] ?? 0;
+          if (reserved !== 0) {
+            throw new RangeError(`Non-zero lobbyState reserved byte: ${reserved}`);
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'lobbyState',
+              inLobby: (rawFlags & 0x01) !== 0,
+              readyMask: bytes[2] ?? 0,
+              branchId: view.getUint32(4, true),
+              countdownMs: view.getUint32(8, true),
+            },
+          };
+        }
+        case WS_S2C_LOBBY_CONFIG: {
+          if (bytes.byteLength < 14) {
+            throw new RangeError(
+              `Truncated lobbyConfig frame header (${bytes.byteLength} B)`,
+            );
+          }
+          const configByteLen = view.getUint16(12, true);
+          if (
+            configByteLen === 0 ||
+            configByteLen > MAX_CONFIG_WIRE_BYTES ||
+            bytes.byteLength !== 14 + configByteLen
+          ) {
+            throw new RangeError(
+              `Invalid lobbyConfig frame length: ${bytes.byteLength} (configByteLength=${configByteLen})`,
+            );
+          }
+          const actorSlot = bytes[1] ?? 0;
+          assertByteRange(actorSlot, 0, deps.maxPlayers, 'lobbyConfig.actorSlot');
+          if ((bytes[2] ?? 0) !== 0 || (bytes[3] ?? 0) !== 0) {
+            throw new RangeError('Non-zero lobbyConfig reserved bytes');
+          }
+          return {
+            kind: 'core',
+            frame: {
+              type: 'lobbyConfig',
+              actorSlot,
+              branchId: view.getUint32(4, true),
+              seed: view.getUint32(8, true),
               config: deps.decodeConfig(bytes.subarray(14, 14 + configByteLen)),
             },
           };

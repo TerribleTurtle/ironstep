@@ -314,4 +314,118 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
     });
     expect(defaultBug.desync?.subsystem).toBe('slot2');
   });
+
+  it('round-trips pre-match waiting-room C2S/S2C binary frames and waitingRoom/inLobby HTTP JSON fields', () => {
+    const cfg: VarArenaConfig = { tickHz: 60, playerCount: 4, mapName: 'sector-delta' };
+
+    const readyBytes = ARENA_PROTOCOL.encodeClientLobbyReadyFrame(2, true);
+    expect(readyBytes.byteLength).toBe(6);
+    expect(ARENA_PROTOCOL.decodeClientWsFrame(readyBytes, cfg)).toEqual({
+      type: 'lobbyReady',
+      branchId: 2,
+      ready: true,
+    });
+    const badReady = readyBytes.slice();
+    badReady[1] = 2;
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(badReady, cfg)).toThrow(RangeError);
+
+    const c2sCfgBytes = ARENA_PROTOCOL.encodeClientLobbyConfigFrame({
+      branchId: 2,
+      seed: 0x1234abcd,
+      config: cfg,
+    });
+    expect(ARENA_PROTOCOL.decodeClientWsFrame(c2sCfgBytes, cfg)).toEqual({
+      type: 'lobbyConfig',
+      branchId: 2,
+      seed: 0x1234abcd,
+      config: cfg,
+    });
+
+    const startBytes = ARENA_PROTOCOL.encodeClientLobbyStartFrame(2);
+    expect(startBytes.byteLength).toBe(5);
+    expect(ARENA_PROTOCOL.decodeClientWsFrame(startBytes, cfg)).toEqual({
+      type: 'lobbyStart',
+      branchId: 2,
+    });
+
+    const returnBytes = ARENA_PROTOCOL.encodeClientReturnToLobbyFrame(3);
+    expect(returnBytes.byteLength).toBe(5);
+    expect(ARENA_PROTOCOL.decodeClientWsFrame(returnBytes, cfg)).toEqual({
+      type: 'returnToLobby',
+      branchId: 3,
+    });
+
+    const lobbyStateBytes = ARENA_PROTOCOL.encodeServerLobbyStateFrame({
+      branchId: 2,
+      inLobby: true,
+      readyMask: 0b0101,
+      countdownMs: 60_000,
+    });
+    expect(lobbyStateBytes.byteLength).toBe(12);
+    expect(ARENA_PROTOCOL.decodeServerWsFrame(lobbyStateBytes, cfg)).toEqual({
+      type: 'lobbyState',
+      branchId: 2,
+      inLobby: true,
+      readyMask: 0b0101,
+      countdownMs: 60_000,
+    });
+    const badLobbyFlags = lobbyStateBytes.slice();
+    badLobbyFlags[1] = 0x02;
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badLobbyFlags, cfg)).toThrow(
+      RangeError,
+    );
+    const badLobbyReserved = lobbyStateBytes.slice();
+    badLobbyReserved[3] = 1;
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badLobbyReserved, cfg)).toThrow(
+      RangeError,
+    );
+
+    const s2cCfgBytes = ARENA_PROTOCOL.encodeServerLobbyConfigFrame({
+      actorSlot: 1,
+      branchId: 2,
+      seed: 0xdeadbeef,
+      config: cfg,
+    });
+    expect(ARENA_PROTOCOL.decodeServerWsFrame(s2cCfgBytes, cfg)).toEqual({
+      type: 'lobbyConfig',
+      actorSlot: 1,
+      branchId: 2,
+      seed: 0xdeadbeef,
+      config: cfg,
+    });
+    const badS2cReserved = s2cCfgBytes.slice();
+    badS2cReserved[2] = 1;
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badS2cReserved, cfg)).toThrow(
+      RangeError,
+    );
+
+    expect(
+      parseBaseJoinRoomRequest({
+        seed: 7,
+        playerCount: 2,
+        waitingRoom: true,
+      }),
+    ).toEqual({
+      seed: 7,
+      playerCount: 2,
+      waitingRoom: true,
+    });
+
+    const parsedJoin = ARENA_PROTOCOL.parseJoinRoomResponse({
+      roomId: 'arena-room_1',
+      slot: 1,
+      playerUid: 'uid-1',
+      sessionToken: '0123456789abcdef',
+      role: 'host',
+      simVersion: '1.0.0',
+      seed: 7,
+      configHex: '00',
+      branchId: 0,
+      currentTick: 0,
+      paused: true,
+      matchStatus: 0,
+      inLobby: true,
+    });
+    expect(parsedJoin.inLobby).toBe(true);
+  });
 });
