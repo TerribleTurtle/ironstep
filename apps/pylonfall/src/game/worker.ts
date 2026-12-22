@@ -1,4 +1,4 @@
 import { startSimWorker } from '@terribleturtles/ironstep/runtime';
-import { createSwarmSim } from './sim/swarmSim.ts';
+import { createInspectableSwarmSim } from './sim/inspect.ts';
 
-startSimWorker(createSwarmSim());
+startSimWorker(createInspectableSwarmSim());

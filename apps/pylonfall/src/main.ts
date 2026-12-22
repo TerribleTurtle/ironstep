@@ -49,6 +49,10 @@ import type {
   SwarmWorldDelta,
 } from './game/sim/config.ts';
 import { createInitialHudTelemetry } from './game/sim/hudFormat.ts';
+import type {
+  SwarmQueryRequest,
+  SwarmQueryResponse,
+} from './game/sim/inspect.ts';
 import { exportSwmrReplayFromState } from './game/sim/replay.ts';
 import { DevHud } from './ui/DevHud.ts';
 import type { CoopJoinIntent } from './ui/DevHud.ts';
@@ -290,6 +294,7 @@ async function mountApp(
   let soloPendingBlueprints: readonly PendingBlueprint[] = [];
   let lastHoveredTileX = -1;
   let lastHoveredTileY = -1;
+  let inspectQuerySeq = 0;
 
   const soundEngine = new SoundEngine();
   const haptics = new HapticController({
@@ -316,7 +321,9 @@ async function mountApp(
     SwarmSimConfig,
     SwarmCommand,
     SwarmWorldDelta,
-    SwarmHudTelemetry
+    SwarmHudTelemetry,
+    SwarmQueryRequest,
+    SwarmQueryResponse
   >(worker, {
     onFrame(frame, telemetry, frameKind) {
       latestRootHash = frame.meta.hashes.root;
@@ -471,8 +478,26 @@ async function mountApp(
     onPlacementFeedback(feedback) {
       hudRef?.setPlacementFeedback(feedback);
     },
-    onTileInspect(inspection, source) {
-      hudRef?.setTileInspection(inspection, source);
+    onTileInspectRequest(request, source) {
+      inspectQuerySeq++;
+      const seq = inspectQuerySeq;
+      if (request === null) {
+        hudRef?.setTileInspection(null, source);
+        return;
+      }
+      void host
+        .query(request)
+        .then((inspection) => {
+          if (disposed || seq !== inspectQuerySeq) {
+            return;
+          }
+          hudRef?.setTileInspection(inspection, source);
+        })
+        .catch(() => {
+          if (!disposed && seq === inspectQuerySeq) {
+            hudRef?.setTileInspection(null, source);
+          }
+        });
     },
     onPlacementRejected() {
       soundEngine.play('invalid');
@@ -597,9 +622,11 @@ async function mountApp(
     soloReadyPending = readyGate;
     pausedByLegend = false;
     soloPendingBlueprints = [];
+    inspectQuerySeq++;
     soundEngine.resetSession();
     hudRef?.showError(null);
     hudRef?.setPlacementFeedback(null);
+    hudRef?.setTileInspection(null);
     hudRef?.resetMatchOverlay();
     hudRef?.clearTimelineBookmarks();
     renderer.setSessionConfig(config);
@@ -1250,6 +1277,7 @@ async function mountApp(
   const disposeApp = (): void => {
     if (disposed) return;
     disposed = true;
+    inspectQuerySeq++;
     stopObservingChrome?.();
     stopObservingChrome = null;
     if (viewportSyncRafId !== 0) {

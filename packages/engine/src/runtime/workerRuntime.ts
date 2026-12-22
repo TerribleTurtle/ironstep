@@ -78,9 +78,11 @@ export class WorkerRuntime<
   TCmd extends BaseSimCommand,
   TWorldDelta,
   THud = undefined,
+  TQueryReq = never,
+  TQueryRes = never,
 > {
-  private readonly sim: SimModule<TConfig, TCmd, TWorldDelta, THud>;
-  private readonly transport: WorkerTransport<TWorldDelta, THud, TCmd>;
+  private readonly sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>;
+  private readonly transport: WorkerTransport<TWorldDelta, THud, TCmd, TQueryRes>;
   private readonly scheduler: RuntimeScheduler;
   private readonly bufferPoolSize: number;
   private readonly snapshotIntervalTicks: number;
@@ -122,8 +124,8 @@ export class WorkerRuntime<
   private lastSeekMs = 0;
 
   public constructor(
-    sim: SimModule<TConfig, TCmd, TWorldDelta, THud>,
-    transport: WorkerTransport<TWorldDelta, THud, TCmd>,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    transport: WorkerTransport<TWorldDelta, THud, TCmd, TQueryRes>,
     options: WorkerRuntimeOptions = {},
   ) {
     const bufferPoolSize = options.bufferPoolSize ?? DEFAULT_BUFFER_POOL_SIZE;
@@ -177,7 +179,7 @@ export class WorkerRuntime<
     };
   }
 
-  public handleMessage(message: HostToWorkerMessage<TConfig, TCmd>): void {
+  public handleMessage(message: HostToWorkerMessage<TConfig, TCmd, TQueryReq>): void {
     if (this.disposed) {
       return;
     }
@@ -248,8 +250,15 @@ export class WorkerRuntime<
           return;
 
         case 'exportState':
-          if (!this.isActiveSession(message.sessionId)) return;
-          this.handleExportState(message.requestId, message.includeCommands ?? false);
+          this.handleExportState(
+            message.sessionId,
+            message.requestId,
+            message.includeCommands ?? false,
+          );
+          return;
+
+        case 'query':
+          this.handleQuery(message.sessionId, message.requestId, message.request);
           return;
 
         case 'recycle':
@@ -293,7 +302,10 @@ export class WorkerRuntime<
     paused: boolean,
   ): void {
     this.clearTimer();
+    this.initialized = false;
     this.sessionId = sessionId >>> 0;
+    this.freeBuffers = [];
+    this.timeline.clear(0);
     this.seed = seed >>> 0;
     const resolvedTickHz = validateTickHz(config.tickHz ?? this.defaultTickHz);
     this.tickHz = resolvedTickHz;
@@ -303,7 +315,6 @@ export class WorkerRuntime<
     this.paused = paused;
     this.resetSessionCounters(0);
 
-    this.timeline.clear(0);
     this.sim.init(this.seed, this.config);
     this.sim.setBranchId?.(0);
     this.timeline.saveSnapshot(0, this.sim.serialize(), this.sim.hash());
@@ -316,7 +327,10 @@ export class WorkerRuntime<
   }
 
   private handleLoadSnapshot(
-    message: Extract<HostToWorkerMessage<TConfig, TCmd>, { readonly type: 'loadSnapshot' }>,
+    message: Extract<
+      HostToWorkerMessage<TConfig, TCmd, TQueryReq>,
+      { readonly type: 'loadSnapshot' }
+    >,
   ): void {
     this.clearTimer();
     this.initialized = false;
@@ -682,9 +696,19 @@ export class WorkerRuntime<
     this.emitFrame('seek');
   }
 
-  private handleExportState(requestId: number, includeCommands: boolean): void {
+  private handleExportState(
+    sessionId: number,
+    requestId: number,
+    includeCommands: boolean,
+  ): void {
+    if ((sessionId >>> 0) !== this.sessionId) {
+      return;
+    }
     if (!Number.isInteger(requestId) || requestId < 0) {
       throw new RangeError(`WorkerRuntime.exportState invalid requestId: ${requestId}`);
+    }
+    if (!this.initialized) {
+      throw new Error('WorkerRuntime session is not initialized');
     }
     this.sim.setBranchId?.(this.timeline.branchId);
     const rawBytes = this.sim.serialize();
@@ -709,6 +733,55 @@ export class WorkerRuntime<
       },
       [ownedBytes.buffer],
     );
+  }
+
+  private handleQuery(
+    sessionId: number,
+    requestId: number,
+    request: TQueryReq,
+  ): void {
+    if ((sessionId >>> 0) !== this.sessionId) {
+      return;
+    }
+    if (!Number.isInteger(requestId) || requestId < 0) {
+      throw new RangeError(`WorkerRuntime.query invalid requestId: ${requestId}`);
+    }
+    if (!this.initialized) {
+      this.transport.postMessage({
+        type: 'queryError',
+        sessionId: this.sessionId,
+        requestId,
+        message: 'WorkerRuntime session is not initialized',
+      });
+      return;
+    }
+    const queryFn = this.sim.query;
+    if (queryFn === undefined) {
+      this.transport.postMessage({
+        type: 'queryError',
+        sessionId: this.sessionId,
+        requestId,
+        message: 'SimModule does not implement query()',
+      });
+      return;
+    }
+    try {
+      const result = queryFn.call(this.sim, request);
+      this.transport.postMessage({
+        type: 'queryResult',
+        sessionId: this.sessionId,
+        requestId,
+        result,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.transport.postMessage({
+        type: 'queryError',
+        sessionId: this.sessionId,
+        requestId,
+        message: msg,
+      });
+    }
   }
 
   private handleRecycle(sessionId: number, buf: ArrayBuffer): void {
@@ -812,6 +885,7 @@ export class WorkerRuntime<
   }
 
   private scheduleNextPump(delayMs: number): void {
+    this.clearTimer();
     const clampedDelay = delayMs > 0 ? Math.ceil(delayMs) : 0;
     this.timerHandle = this.scheduler.setTimeout(() => {
       this.timerHandle = null;
@@ -846,7 +920,12 @@ export class WorkerRuntime<
       this.emitFrame('live');
     }
 
-    if (!this.disposed && !this.paused && this.clockMode === 'local') {
+    if (
+      !this.disposed &&
+      !this.paused &&
+      this.clockMode === 'local' &&
+      this.timerHandle === null
+    ) {
       const nextDelay = Math.max(0, this.nextTickDeadlineMs - this.scheduler.now());
       this.scheduleNextPump(nextDelay);
     }
@@ -908,7 +987,7 @@ export class WorkerRuntime<
         ? packed
         : { ...packed, branchId: activeBranch };
 
-    const message: WorkerToHostMessage<TWorldDelta, THud, TCmd> = {
+    const message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes> = {
       type: 'frame',
       sessionId: this.sessionId,
       meta,
@@ -951,18 +1030,20 @@ export interface DedicatedWorkerScopeLike<
   TCmd extends BaseSimCommand,
   TWorldDelta,
   THud = undefined,
+  TQueryReq = never,
+  TQueryRes = never,
 > {
   postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud, TCmd>,
+    message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
     transfer?: Transferable[],
   ): void;
   addEventListener(
     type: 'message',
-    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd>>) => void,
+    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>) => void,
   ): void;
   removeEventListener(
     type: 'message',
-    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd>>) => void,
+    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>) => void,
   ): void;
 }
 
@@ -975,16 +1056,35 @@ export function startSimWorker<
   TCmd extends BaseSimCommand,
   TWorldDelta,
   THud = undefined,
+  TQueryReq = never,
+  TQueryRes = never,
 >(
-  sim: SimModule<TConfig, TCmd, TWorldDelta, THud>,
+  sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
   options?: WorkerRuntimeOptions,
-  scope?: DedicatedWorkerScopeLike<TConfig, TCmd, TWorldDelta, THud>,
-): WorkerRuntime<TConfig, TCmd, TWorldDelta, THud> {
+  scope?: DedicatedWorkerScopeLike<
+    TConfig,
+    TCmd,
+    TWorldDelta,
+    THud,
+    TQueryReq,
+    TQueryRes
+  >,
+): WorkerRuntime<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes> {
   const resolvedScope =
-    scope ?? resolveDedicatedWorkerScope<TConfig, TCmd, TWorldDelta, THud>();
+    scope ??
+    resolveDedicatedWorkerScope<
+      TConfig,
+      TCmd,
+      TWorldDelta,
+      THud,
+      TQueryReq,
+      TQueryRes
+    >();
   const runtime = new WorkerRuntime(sim, resolvedScope, options);
 
-  const onMessage = (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd>>): void => {
+  const onMessage = (
+    event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>,
+  ): void => {
     runtime.handleMessage(event.data);
   };
   resolvedScope.addEventListener('message', onMessage);
@@ -997,7 +1097,16 @@ function resolveDedicatedWorkerScope<
   TCmd extends BaseSimCommand,
   TWorldDelta,
   THud = undefined,
->(): DedicatedWorkerScopeLike<TConfig, TCmd, TWorldDelta, THud> {
+  TQueryReq = never,
+  TQueryRes = never,
+>(): DedicatedWorkerScopeLike<
+  TConfig,
+  TCmd,
+  TWorldDelta,
+  THud,
+  TQueryReq,
+  TQueryRes
+> {
   if (
     typeof DedicatedWorkerGlobalScope !== 'undefined' &&
     globalThis instanceof DedicatedWorkerGlobalScope

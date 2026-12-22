@@ -88,6 +88,8 @@ export interface SimModule<
   TCmd extends BaseSimCommand,
   TWorldDelta,
   THud = undefined,
+  TQueryReq = never,
+  TQueryRes = never,
 > {
   readonly simVersion: string;
   init(seed: number, config: TConfig): void;
@@ -104,6 +106,8 @@ export interface SimModule<
   ): PackedFrameMeta<TWorldDelta, THud>;
   getTick?(): number;
   setBranchId?(branchId: number): void;
+  /** Optional read-only state inspection or picking query (must not mutate deterministic simulation state). */
+  query?(request: TQueryReq): TQueryRes;
 }
 
 export interface RenderFrame<TWorldDelta, THud = undefined> {

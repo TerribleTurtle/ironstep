@@ -12,11 +12,11 @@ packages/
 └── engine/           # @terribleturtles/ironstep (MIT, "files": ["dist"], zero root barrel)
     └── src/
         ├── sim/        # Pure deterministic Q10 math, PRNG + deriveSeed, 24 B StateDigest, 20–60 Hz BaseSimConfig,
-        │               # generational u32 entityHandle, 1 B InputDeltaTracker, floor-pinned Timeline & ReplayCodec
+        │               # optional read-only SimModule.query?, u32 entityHandle, 1 B InputDeltaTracker, Timeline & ReplayCodec
         ├── spatial/    # Optional deterministic octile FlowField & 0-GC SpatialGrid (/sim only)
         ├── protocol/   # Headless binary WS & Catchup v3 framing (u16 configByteLength, custom opcodes)
-        ├── runtime/    # Web Worker host/runtime, 3-buffer Transferable render bridge, frameKind/onLiveTick guard,
-        │               # headless virtual stick, touch gesture/capture, viewport lifecycle & haptics (/sim only)
+        ├── runtime/    # Shared SimHost, Web Worker host/runtime (async query() RPC), zero-Worker DirectSimHost,
+        │               # PresentationDriver, 3-buffer Transferable bridge, frameKind/onLiveTick guard & mobile input (/sim only)
         ├── net/        # Browser LockstepClient, browserSocket, TabTokenLease, TickJitterBuffer
         └── cloudflare/ # Hibernating SQLite LockstepRoomDO (GameLockstepAdapter), QuotaDO (0 setAlarm())
                         # & reusable /api/rooms/* edge router + security guards (roomEdgeRouter, 0 ambient Env)

@@ -40,13 +40,13 @@ import type {
   TeammateCursorState,
 } from '../net/overlayTypes.ts';
 import {
+  BUILDING_CORE,
   BUILDING_DEFS,
   BUILDING_NONE,
   BUILDING_WALL,
   MATCH_STATUS_ACTIVE,
   PLACEABLE_BUILDING_IDS,
   STANDARD_CONFIG,
-  TILE_OPEN,
   UNIT_FLAG_SLOWED,
   UNIT_KIND_COUNT,
   getBuildingDef,
@@ -58,8 +58,7 @@ import type {
   SwarmSimConfig,
   SwarmWorldDelta,
 } from '../sim/config.ts';
-import { inspectMapTile } from '../sim/inspect.ts';
-import type { TileInspection } from '../sim/inspect.ts';
+import type { InspectTileQueryRequest } from '../sim/inspect.ts';
 import {
   evaluateBuildingPlacement,
   projectPowerNetworkWithBlueprints,
@@ -202,9 +201,9 @@ export interface PixiRendererCallbacks {
   ) => void;
   readonly onTogglePause?: () => void;
   readonly onHoverTileChange?: (tileX: number, tileY: number) => void;
-  readonly onTileInspect?: (
-    inspection: TileInspection | null,
-    source?: TileInspectSource,
+  readonly onTileInspectRequest?: (
+    request: InspectTileQueryRequest | null,
+    source: TileInspectSource,
   ) => void;
   readonly onSelectionChange?: (tool: CanvasToolMode, buildingId: PlaceableBuildingId) => void;
   readonly onPlacementFeedback?: (feedback: PlacementFeedbackState | null) => void;
@@ -387,12 +386,10 @@ export class PixiSwarmRenderer
   private pendingBuildingsDelta: SwarmWorldDelta | null = null;
   private lastBuildingsUploadMs = -1;
   private lastTerrainVersion = -1;
+  private worldDeltaSeq = 0;
   private latestTiles: Uint8Array | null = null;
   private latestBuildings: Uint8Array | null = null;
-  private latestBuildingHp: Uint16Array | null = null;
-  private latestBuildingMaxHp: Uint16Array | null = null;
   private latestBuildingPowerState: Uint8Array | null = null;
-  private latestBuildingCapacitor: Uint16Array | null = null;
   private latestPowerLinks: Int32Array = new Int32Array(0);
   private projectedPowerNetwork: ProjectedPowerNetwork | null = null;
   private powerLinksVersion = 0;
@@ -774,6 +771,8 @@ export class PixiSwarmRenderer
     this.pendingBuildingsDelta = null;
     this.lastBuildingsUploadMs = -1;
     this.lastTerrainVersion = -1;
+    this.worldDeltaSeq = 0;
+    this.lastEmittedInspectKey = '';
     this.latestBuildingPowerState = null;
     this.latestPowerLinks = new Int32Array(0);
     this.projectedPowerNetwork = null;
@@ -1318,11 +1317,9 @@ export class PixiSwarmRenderer
       }
     }
 
+    this.worldDeltaSeq = (this.worldDeltaSeq + 1) >>> 0;
     this.latestBuildings = delta.buildings;
-    this.latestBuildingHp = delta.buildingHp;
-    this.latestBuildingMaxHp = delta.buildingMaxHp;
     this.latestBuildingPowerState = delta.buildingPowerState;
-    this.latestBuildingCapacitor = delta.buildingCapacitor;
     this.latestPowerLinks = delta.powerLinks;
     this.powerLinksVersion++;
     if (
@@ -1526,7 +1523,7 @@ export class PixiSwarmRenderer
   }
 
   private emitTileInspection(): void {
-    if (this.callbacks.onTileInspect === undefined) {
+    if (this.callbacks.onTileInspectRequest === undefined) {
       return;
     }
     const source: TileInspectSource = this.keyboardReticleActive ? 'keyboard' : 'pointer';
@@ -1538,52 +1535,44 @@ export class PixiSwarmRenderer
     ) {
       if (this.lastEmittedInspectKey !== '') {
         this.lastEmittedInspectKey = '';
-        this.callbacks.onTileInspect(null, source);
+        this.callbacks.onTileInspectRequest(null, source);
       }
       return;
     }
-    const cell = this.hoverTileY * this.mapWidth + this.hoverTileX;
-    const tile = this.latestTiles?.[cell] ?? TILE_OPEN;
-    const bld = this.latestBuildings?.[cell] ?? BUILDING_NONE;
-    const hp = this.latestBuildingHp?.[cell] ?? 0;
-    const maxHp = this.latestBuildingMaxHp?.[cell] ?? 0;
-    const pwr = this.latestBuildingPowerState?.[cell] ?? 0;
-    const cap = this.latestBuildingCapacitor?.[cell] ?? 0;
     const hoveredBp = this.findPendingBlueprintAt(this.hoverTileX, this.hoverTileY);
     const bpKey =
       hoveredBp === null
         ? 'none'
         : `${hoveredBp.tool}:${hoveredBp.buildingId}:${hoveredBp.playerId}:${hoveredBp.plannerName}:${hoveredBp.paused ? 1 : 0}`;
-    const key = `${source}|${this.hoverTileX}|${this.hoverTileY}|${tile}|${bld}|${hp}|${maxHp}|${pwr}|${cap}|${this.latestCoreHp}|${this.latestCoreMaxHp}|${bpKey}`;
+    const cell = this.hoverTileY * this.mapWidth + this.hoverTileX;
+    const isCoreTile =
+      (this.latestBuildings?.[cell] ?? BUILDING_NONE) === BUILDING_CORE;
+    const coreKey = isCoreTile
+      ? `${this.latestCoreHp}|${this.latestCoreMaxHp}`
+      : 'noncore';
+    const key = `${source}|${this.hoverTileX}|${this.hoverTileY}|${this.worldDeltaSeq}|${coreKey}|${bpKey}`;
     if (key === this.lastEmittedInspectKey) {
       return;
     }
     this.lastEmittedInspectKey = key;
-    const inspection = inspectMapTile({
-      tiles: this.latestTiles,
-      buildings: this.latestBuildings,
-      buildingHp: this.latestBuildingHp,
-      buildingMaxHp: this.latestBuildingMaxHp,
-      buildingPowerState: this.latestBuildingPowerState,
-      buildingCapacitor: this.latestBuildingCapacitor,
-      width: this.mapWidth,
-      height: this.mapHeight,
-      coreHp: this.latestCoreHp,
-      coreMaxHp: this.latestCoreMaxHp,
-      tileX: this.hoverTileX,
-      tileY: this.hoverTileY,
-      plannedBlueprint:
-        hoveredBp === null
-          ? null
-          : {
-              tool: hoveredBp.tool,
-              buildingId: hoveredBp.buildingId,
-              playerId: hoveredBp.playerId,
-              plannerName: hoveredBp.plannerName,
-              paused: hoveredBp.paused,
-            },
-    });
-    this.callbacks.onTileInspect(inspection, source);
+    this.callbacks.onTileInspectRequest(
+      {
+        kind: 'inspectTile',
+        tileX: this.hoverTileX,
+        tileY: this.hoverTileY,
+        plannedBlueprint:
+          hoveredBp === null
+            ? null
+            : {
+                tool: hoveredBp.tool,
+                buildingId: hoveredBp.buildingId,
+                playerId: hoveredBp.playerId,
+                plannerName: hoveredBp.plannerName,
+                paused: hoveredBp.paused,
+              },
+      },
+      source,
+    );
   }
 
   private emitPlacementFeedback(feedback: PlacementFeedbackState | null): void {

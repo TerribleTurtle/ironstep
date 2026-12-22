@@ -1,3 +1,9 @@
+import { DirectSimHost, WorkerHost, WorkerRuntime } from '@terribleturtles/ironstep/runtime';
+import type {
+  HostToWorkerMessage,
+  WorkerLike,
+  WorkerToHostMessage,
+} from '@terribleturtles/ironstep/runtime';
 import { describe, expect, it } from 'vitest';
 import {
   BUILDING_CORE,
@@ -14,6 +20,7 @@ import {
   POWER_STATE_POWERED,
   POWER_STATE_UNPOWERED,
   SIM_TICK_HZ,
+  STANDARD_CONFIG,
   TELEGRAPH_CONFIG,
   TILE_CLIFF,
   TILE_DEFS,
@@ -23,9 +30,23 @@ import {
   TILE_PORTAL,
   TILE_ROUGH,
   TURRET_DEFS,
+  createPlaceBuildingCmd,
+} from './config.ts';
+import type {
+  SwarmCommand,
+  SwarmHudTelemetry,
+  SwarmSimConfig,
+  SwarmWorldDelta,
 } from './config.ts';
 import { formatMatchClock } from './hudFormat.ts';
-import { PLACEABLE_ROLE_META, inspectMapTile } from './inspect.ts';
+import {
+  PLACEABLE_ROLE_META,
+  createInspectableSwarmSim,
+  inspectMapTile,
+  inspectSwarmStateTile,
+} from './inspect.ts';
+import type { SwarmQueryRequest, SwarmQueryResponse } from './inspect.ts';
+import { createSwarmSim } from './swarmSim.ts';
 
 const FIXTURE = {
   width: 8,
@@ -420,5 +441,162 @@ describe('inspectMapTile', () => {
     });
     expect(portal?.stats.some((s) => s.value === `${telegraphSec}s crimson warning`)).toBe(true);
     expect(portal?.description).toContain(`${telegraphSec} seconds`);
+  });
+});
+
+describe('SwarmSim query() RPC proof via DirectSimHost & WorkerHost', () => {
+  it('inspects Core, terrain, placed structures, and planned blueprints via DirectSimHost.query() without mutating sim state', async () => {
+    const rawSim = createSwarmSim();
+    const queryableSim = createInspectableSwarmSim(rawSim);
+    const host = new DirectSimHost(queryableSim);
+
+    host.init(4242, STANDARD_CONFIG, { clockMode: 'local', paused: true });
+    const state = rawSim.getState();
+    const hashBefore = rawSim.hash();
+
+    // 1. Core HQ inspection matches direct inspectSwarmStateTile oracle
+    const coreInspection = await host.query({
+      kind: 'inspectTile',
+      tileX: state.coreTileX,
+      tileY: state.coreTileY,
+    });
+    expect(coreInspection).toEqual(
+      inspectSwarmStateTile(state, state.coreTileX, state.coreTileY),
+    );
+    expect(coreInspection?.title).toBe('Core HQ');
+    expect(coreInspection?.hp).toBe(STANDARD_CONFIG.coreMaxHp);
+
+    // 2. Out-of-bounds returns null cleanly
+    expect(
+      await host.query({ kind: 'inspectTile', tileX: -1, tileY: 0 }),
+    ).toBeNull();
+
+    // 3. Find a buildable open tile inside Core power range, place a Relay Pylon, step, and query
+    const coreRange = BUILDING_DEFS[BUILDING_CORE].relayRangeTiles;
+    let buildX = -1;
+    let buildY = -1;
+    for (let dy = -4; dy <= 4 && buildX < 0; dy++) {
+      for (let dx = -4; dx <= 4 && buildX < 0; dx++) {
+        if (dx * dx + dy * dy > coreRange * coreRange) continue;
+        const tx = state.coreTileX + dx;
+        const ty = state.coreTileY + dy;
+        const cell = ty * state.width + tx;
+        if (
+          state.tiles[cell] === TILE_OPEN &&
+          state.buildings[cell] === BUILDING_NONE
+        ) {
+          buildX = tx;
+          buildY = ty;
+        }
+      }
+    }
+    expect(buildX).toBeGreaterThanOrEqual(0);
+
+    // Query with planned blueprint overlay before building exists
+    const plannedInfo = await host.query({
+      kind: 'inspectTile',
+      tileX: buildX,
+      tileY: buildY,
+      plannedBlueprint: {
+        tool: 'place',
+        buildingId: BUILDING_PYLON,
+        playerId: 1,
+        plannerName: 'Atlas',
+        paused: true,
+      },
+    });
+    expect(plannedInfo?.title).toBe('Relay Pylon');
+    expect(plannedInfo?.statusLabel).toBe('PLANNED · PAUSED');
+    expect(plannedInfo?.subtitle).toContain('Planned by Atlas');
+    expect(rawSim.hash()).toEqual(hashBefore);
+
+    // Place the Relay Pylon and advance 1 tick -> query reads live powered state
+    host.enqueue(createPlaceBuildingCmd(1, 0, 1, buildX, buildY, BUILDING_PYLON));
+    host.stepOnce();
+
+    const hashAfterBuild = rawSim.hash();
+    const builtInfo = await host.query({
+      kind: 'inspectTile',
+      tileX: buildX,
+      tileY: buildY,
+    });
+    expect(builtInfo).toEqual(inspectSwarmStateTile(rawSim.getState(), buildX, buildY));
+    expect(builtInfo?.title).toBe('Relay Pylon');
+    expect(builtInfo?.statusLabel).toBe('POWERED');
+    expect(builtInfo?.hp).toBe(BUILDING_DEFS[BUILDING_PYLON].maxHp);
+    expect(rawSim.hash()).toEqual(hashAfterBuild);
+
+    host.dispose();
+  });
+
+  it('routes tile inspection over WorkerHost.query() -> WorkerRuntime with zero main-thread sim copies', async () => {
+    const queryableSim = createInspectableSwarmSim();
+    let terminated = false;
+    let runtimeRef: WorkerRuntime<
+      SwarmSimConfig,
+      SwarmCommand,
+      SwarmWorldDelta,
+      SwarmHudTelemetry,
+      SwarmQueryRequest,
+      SwarmQueryResponse
+    > | null = null;
+
+    const workerLike: WorkerLike<
+      SwarmSimConfig,
+      SwarmCommand,
+      SwarmWorldDelta,
+      SwarmHudTelemetry,
+      SwarmQueryRequest,
+      SwarmQueryResponse
+    > = {
+      onmessage: null,
+      onerror: null,
+      postMessage(
+        message: HostToWorkerMessage<SwarmSimConfig, SwarmCommand, SwarmQueryRequest>,
+      ) {
+        if (!terminated) {
+          runtimeRef?.handleMessage(message);
+        }
+      },
+      terminate() {
+        terminated = true;
+        runtimeRef?.dispose();
+      },
+    };
+
+    runtimeRef = new WorkerRuntime(queryableSim, {
+      postMessage(
+        message: WorkerToHostMessage<
+          SwarmWorldDelta,
+          SwarmHudTelemetry,
+          SwarmCommand,
+          SwarmQueryResponse
+        >,
+      ) {
+        if (!terminated) {
+          workerLike.onmessage?.(new MessageEvent('message', { data: message }));
+        }
+      },
+    });
+
+    const host = new WorkerHost(workerLike);
+    host.init(9001, STANDARD_CONFIG, { clockMode: 'local', paused: true });
+
+    const coreX = STANDARD_CONFIG.width >> 1;
+    const coreY = STANDARD_CONFIG.height >> 1;
+    const res = await host.query({
+      kind: 'inspectTile',
+      tileX: coreX,
+      tileY: coreY,
+    });
+
+    expect(res?.title).toBe('Core HQ');
+    expect(res?.tileX).toBe(coreX);
+    expect(res?.tileY).toBe(coreY);
+    expect(res?.hp).toBe(STANDARD_CONFIG.coreMaxHp);
+    expect(res?.statusLabel).toBe('POWER SOURCE');
+
+    host.dispose();
+    expect(terminated).toBe(true);
   });
 });
