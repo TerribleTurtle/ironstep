@@ -1,7 +1,10 @@
+import type {
+  CommandPayloadComparator,
+  InputPredictor,
+} from '../sim/inputPredictor.ts';
 import { Timeline } from '../sim/timeline.ts';
 import {
   DEFAULT_TICK_HZ,
-  tickHzToMs,
   validateTickHz,
 } from '../sim/types.ts';
 import type {
@@ -9,9 +12,12 @@ import type {
   BaseSimConfig,
   ClockMode,
   PackedFrameMeta,
+  RollbackConfig,
   SimModule,
 } from '../sim/types.ts';
+import { RollbackDriver } from './rollbackDriver.ts';
 import type {
+  ConfirmedTickEvent,
   HostToWorkerMessage,
   RemoteTickEntry,
   WorkerFrameKind,
@@ -21,6 +27,7 @@ import type {
 } from './workerProtocol.ts';
 
 export type {
+  ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
@@ -34,6 +41,9 @@ export const DEFAULT_BUFFER_POOL_SIZE = 3 as const;
 export const DEFAULT_SNAPSHOT_INTERVAL_TICKS = 40 as const;
 export const DEFAULT_MAX_SNAPSHOTS = 128 as const;
 export const DEFAULT_MAX_STEPS_PER_PUMP = 4 as const;
+export const DEFAULT_MAX_CONFIRMED_EVENTS_PER_FLUSH = 64 as const;
+export const MIN_CLOCK_DILATION_RATE = 0.9 as const;
+export const MAX_CLOCK_DILATION_RATE = 1.1 as const;
 
 export interface RuntimeTimerHandle {
   readonly id: number;
@@ -45,13 +55,21 @@ export interface RuntimeScheduler {
   clearTimeout(handle: RuntimeTimerHandle): void;
 }
 
-export interface WorkerRuntimeOptions {
+export interface WorkerRuntimeOptions<
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> {
   readonly bufferPoolSize?: number;
   readonly snapshotIntervalTicks?: number;
   readonly maxSnapshots?: number;
   readonly maxStepsPerPump?: number;
   readonly tickHz?: number;
   readonly scheduler?: RuntimeScheduler;
+  /** Optional pluggable remote-input predictor for rollback mode (injected in Worker, never across postMessage). */
+  readonly inputPredictor?: InputPredictor<TCmd>;
+  /** Optional custom command payload comparator ignoring tick/seq for rollback prediction matching. */
+  readonly commandComparator?: CommandPayloadComparator<TCmd>;
+  /** Maximum confirmed tick events attached per host flush (defaults to `64`). */
+  readonly maxConfirmedEventsPerFlush?: number;
 }
 
 function createDefaultScheduler(): RuntimeScheduler {
@@ -89,6 +107,20 @@ export class WorkerRuntime<
   private readonly maxStepsPerPump: number;
   private readonly defaultTickHz: number;
   private readonly timeline: Timeline<TCmd>;
+  private readonly inputPredictor: InputPredictor<TCmd> | undefined;
+  private readonly commandComparator: CommandPayloadComparator<TCmd> | undefined;
+  private readonly maxConfirmedEventsPerFlush: number;
+
+  private rollbackDriver: RollbackDriver<
+    TConfig,
+    TCmd,
+    TWorldDelta,
+    THud,
+    TQueryReq,
+    TQueryRes
+  > | null = null;
+  private readonly pendingConfirmedEvents: ConfirmedTickEvent[] = [];
+  private lastEmittedConfirmedTick = -1;
 
   private sessionId = 0;
   private initialized = false;
@@ -96,7 +128,7 @@ export class WorkerRuntime<
   private seed = 0;
   private config: TConfig | null = null;
   private tickHz: number;
-  private tickMs: number;
+  private clockRateMultiplier = 1;
 
   private clockMode: ClockMode = 'local';
   private paused = false;
@@ -126,7 +158,7 @@ export class WorkerRuntime<
   public constructor(
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
     transport: WorkerTransport<TWorldDelta, THud, TCmd, TQueryRes>,
-    options: WorkerRuntimeOptions = {},
+    options: WorkerRuntimeOptions<TCmd> = {},
   ) {
     const bufferPoolSize = options.bufferPoolSize ?? DEFAULT_BUFFER_POOL_SIZE;
     const snapshotIntervalTicks =
@@ -134,6 +166,8 @@ export class WorkerRuntime<
     const maxSnapshots = options.maxSnapshots ?? DEFAULT_MAX_SNAPSHOTS;
     const maxStepsPerPump = options.maxStepsPerPump ?? DEFAULT_MAX_STEPS_PER_PUMP;
     const defaultTickHz = validateTickHz(options.tickHz ?? DEFAULT_TICK_HZ);
+    const maxConfirmedEventsPerFlush =
+      options.maxConfirmedEventsPerFlush ?? DEFAULT_MAX_CONFIRMED_EVENTS_PER_FLUSH;
 
     if (!Number.isInteger(bufferPoolSize) || bufferPoolSize < 1) {
       throw new RangeError(`bufferPoolSize must be >= 1, got ${bufferPoolSize}`);
@@ -146,6 +180,14 @@ export class WorkerRuntime<
     if (!Number.isInteger(maxStepsPerPump) || maxStepsPerPump < 1) {
       throw new RangeError(`maxStepsPerPump must be >= 1, got ${maxStepsPerPump}`);
     }
+    if (
+      !Number.isInteger(maxConfirmedEventsPerFlush) ||
+      maxConfirmedEventsPerFlush < 1
+    ) {
+      throw new RangeError(
+        `maxConfirmedEventsPerFlush must be >= 1, got ${maxConfirmedEventsPerFlush}`,
+      );
+    }
 
     this.sim = sim;
     this.transport = transport;
@@ -155,11 +197,20 @@ export class WorkerRuntime<
     this.maxStepsPerPump = maxStepsPerPump;
     this.defaultTickHz = defaultTickHz;
     this.tickHz = defaultTickHz;
-    this.tickMs = tickHzToMs(defaultTickHz);
     this.timeline = new Timeline<TCmd>({ maxSnapshots });
+    this.inputPredictor = options.inputPredictor;
+    this.commandComparator = options.commandComparator;
+    this.maxConfirmedEventsPerFlush = maxConfirmedEventsPerFlush;
   }
 
   public getTelemetry(): WorkerTelemetry {
+    const confirmedTick =
+      this.clockMode === 'rollback' && this.rollbackDriver !== null
+        ? this.rollbackDriver.getConfirmedTick()
+        : this.currentTick;
+    const rollback =
+      this.rollbackDriver !== null ? this.rollbackDriver.getTelemetry() : undefined;
+
     return {
       sessionId: this.sessionId,
       tick: this.currentTick,
@@ -176,6 +227,8 @@ export class WorkerRuntime<
       droppedFrameCount: this.droppedFrameCount,
       lastSeekTicks: this.lastSeekTicks,
       lastSeekMs: this.lastSeekMs,
+      confirmedTick,
+      ...(rollback !== undefined ? { rollback } : {}),
     };
   }
 
@@ -193,6 +246,7 @@ export class WorkerRuntime<
             message.config,
             message.clockMode ?? 'local',
             message.paused ?? false,
+            message.rollback,
           );
           return;
 
@@ -261,6 +315,16 @@ export class WorkerRuntime<
           this.handleQuery(message.sessionId, message.requestId, message.request);
           return;
 
+        case 'setClockDilation':
+          if (!this.isActiveSession(message.sessionId)) return;
+          this.handleSetClockDilation(message.rateMultiplier);
+          return;
+
+        case 'setInputDelay':
+          if (!this.isActiveSession(message.sessionId)) return;
+          this.handleSetInputDelay(message.inputDelayTicks);
+          return;
+
         case 'recycle':
           this.handleRecycle(message.sessionId, message.buf);
           return;
@@ -287,11 +351,45 @@ export class WorkerRuntime<
     this.clearTimer();
     this.freeBuffers.length = 0;
     this.timeline.clear(0);
+    this.rollbackDriver = null;
+    this.pendingConfirmedEvents.length = 0;
     this.initialized = false;
   }
 
   private isActiveSession(sessionId: number): boolean {
     return this.initialized && (sessionId >>> 0) === this.sessionId;
+  }
+
+  private setupRollbackDriver(
+    clockMode: ClockMode,
+    rollbackConfig: RollbackConfig | undefined,
+    baseTick: number,
+    hashes: ReturnType<SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']>,
+  ): void {
+    const syncTestActive =
+      (rollbackConfig?.syncTest?.fixedFrames ?? 0) > 0 ||
+      rollbackConfig?.syncTest?.chaos === true;
+    if (clockMode === 'rollback' || syncTestActive) {
+      this.rollbackDriver = new RollbackDriver<
+        TConfig,
+        TCmd,
+        TWorldDelta,
+        THud,
+        TQueryReq,
+        TQueryRes
+      >({
+        ...(rollbackConfig !== undefined ? { config: rollbackConfig } : {}),
+        ...(this.inputPredictor !== undefined
+          ? { inputPredictor: this.inputPredictor }
+          : {}),
+        ...(this.commandComparator !== undefined
+          ? { commandComparator: this.commandComparator }
+          : {}),
+      });
+      this.rollbackDriver.reset(baseTick, this.sim, hashes);
+    } else {
+      this.rollbackDriver = null;
+    }
   }
 
   private handleInit(
@@ -300,6 +398,7 @@ export class WorkerRuntime<
     config: TConfig,
     clockMode: ClockMode,
     paused: boolean,
+    rollbackConfig?: RollbackConfig,
   ): void {
     this.clearTimer();
     this.initialized = false;
@@ -309,7 +408,6 @@ export class WorkerRuntime<
     this.seed = seed >>> 0;
     const resolvedTickHz = validateTickHz(config.tickHz ?? this.defaultTickHz);
     this.tickHz = resolvedTickHz;
-    this.tickMs = tickHzToMs(resolvedTickHz);
     this.config = { ...config };
     this.clockMode = clockMode;
     this.paused = paused;
@@ -317,7 +415,9 @@ export class WorkerRuntime<
 
     this.sim.init(this.seed, this.config);
     this.sim.setBranchId?.(0);
-    this.timeline.saveSnapshot(0, this.sim.serialize(), this.sim.hash());
+    const initHashes = this.sim.hash();
+    this.timeline.saveSnapshot(0, this.sim.serialize(), initHashes);
+    this.setupRollbackDriver(clockMode, rollbackConfig, 0, initHashes);
 
     this.allocateBufferPool();
 
@@ -367,7 +467,6 @@ export class WorkerRuntime<
 
     const resolvedTickHz = validateTickHz(message.config.tickHz ?? this.defaultTickHz);
     this.tickHz = resolvedTickHz;
-    this.tickMs = tickHzToMs(resolvedTickHz);
     this.sim.setBranchId?.(nextBranchId);
     this.seed = message.seed >>> 0;
     this.config = { ...message.config };
@@ -395,6 +494,14 @@ export class WorkerRuntime<
       }
     }
 
+    const hydratedHashes = this.currentTick === snapshotTick ? hashes : this.sim.hash();
+    this.setupRollbackDriver(
+      this.clockMode,
+      message.rollback,
+      this.currentTick,
+      hydratedHashes,
+    );
+
     this.initialized = true;
     this.emitFrame('catchup');
     this.syncLocalLoop();
@@ -405,6 +512,9 @@ export class WorkerRuntime<
     this.maxRecordedTick = tick;
     this.activeUnits = 0;
     this.nextLocalSeq = 0;
+    this.clockRateMultiplier = 1;
+    this.pendingConfirmedEvents.length = 0;
+    this.lastEmittedConfirmedTick = tick;
     this.lastSimMs = 0;
     this.simEmaMs = 0;
     this.droppedFrameCount = 0;
@@ -435,19 +545,28 @@ export class WorkerRuntime<
   }
 
   private assertLocalClockForMutation(action: string): void {
-    if (this.clockMode === 'remote') {
+    if (this.clockMode !== 'local') {
       throw new Error(
-        `WorkerRuntime cannot execute local "${action}" while clockMode is "remote"`,
+        `WorkerRuntime cannot execute local "${action}" while clockMode is "${this.clockMode}"`,
       );
     }
   }
 
   private handleEnqueue(command: TCmd, packetBranchId?: number): void {
-    this.assertLocalClockForMutation('enqueue');
+    if (this.clockMode === 'remote') {
+      throw new Error(
+        'WorkerRuntime cannot execute local "enqueue" while clockMode is "remote"',
+      );
+    }
     if (
       packetBranchId !== undefined &&
       !this.timeline.isCurrentBranch(packetBranchId)
     ) {
+      return;
+    }
+
+    if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      this.rollbackDriver.enqueueLocalCommand(command);
       return;
     }
 
@@ -461,7 +580,11 @@ export class WorkerRuntime<
     commands: readonly TCmd[],
     packetBranchId?: number,
   ): void {
-    this.assertLocalClockForMutation('enqueueBatch');
+    if (this.clockMode === 'remote') {
+      throw new Error(
+        'WorkerRuntime cannot execute local "enqueueBatch" while clockMode is "remote"',
+      );
+    }
     if (
       packetBranchId !== undefined &&
       !this.timeline.isCurrentBranch(packetBranchId)
@@ -477,6 +600,16 @@ export class WorkerRuntime<
       }
     }
     if (!hasDefinedCommand) {
+      return;
+    }
+
+    if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i];
+        if (cmd !== undefined) {
+          this.rollbackDriver.enqueueLocalCommand(cmd);
+        }
+      }
       return;
     }
 
@@ -517,12 +650,68 @@ export class WorkerRuntime<
 
   private handleSetPaused(paused: boolean): void {
     if (this.paused === paused) {
+      if (paused && this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+        if (this.rollbackDriver.snapToConfirmed(this.sim)) {
+          this.currentTick = this.rollbackDriver.getConfirmedTick();
+          this.lastPackedWorldVersion = -1;
+          this.emitFrame('seek');
+          return;
+        }
+      }
       this.emitStatus();
       return;
     }
     this.paused = paused;
-    this.syncLocalLoop();
+    if (paused && this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      const snapped = this.rollbackDriver.snapToConfirmed(this.sim);
+      this.syncLocalLoop();
+      if (snapped) {
+        this.currentTick = this.rollbackDriver.getConfirmedTick();
+        this.lastPackedWorldVersion = -1;
+        this.emitFrame('seek');
+        return;
+      }
+    } else {
+      this.syncLocalLoop();
+    }
     this.emitStatus();
+  }
+
+  private handleSetClockDilation(rateMultiplier: number): void {
+    if (!Number.isFinite(rateMultiplier)) {
+      return;
+    }
+    const clamped = Math.max(
+      MIN_CLOCK_DILATION_RATE,
+      Math.min(MAX_CLOCK_DILATION_RATE, rateMultiplier),
+    );
+    if (clamped === this.clockRateMultiplier) {
+      return;
+    }
+    const oldRate = this.clockRateMultiplier;
+    this.clockRateMultiplier = clamped;
+
+    if (
+      this.initialized &&
+      !this.disposed &&
+      !this.paused &&
+      this.isSelfTimedClockMode()
+    ) {
+      const now = this.scheduler.now();
+      const remainingMs = Math.max(0, this.nextTickDeadlineMs - now);
+      const scaledRemaining = remainingMs * (oldRate / clamped);
+      const effectiveTickMs = 1000 / (this.tickHz * clamped);
+      this.loopAnchorMs = now + scaledRemaining - effectiveTickMs;
+      this.loopStepCount = 1;
+      this.nextTickDeadlineMs = now + scaledRemaining;
+      this.scheduleNextPump(scaledRemaining);
+    }
+  }
+
+  private handleSetInputDelay(inputDelayTicks: number): void {
+    if (this.rollbackDriver !== null) {
+      this.rollbackDriver.setInputDelayTicks(inputDelayTicks);
+    }
   }
 
   private handleStepOnce(): void {
@@ -542,6 +731,51 @@ export class WorkerRuntime<
       return;
     }
     if (entries.length === 0) {
+      return;
+    }
+
+    if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      const t0 = this.scheduler.now();
+      const result = this.rollbackDriver.applyAuthoritativeTicks(
+        branchId,
+        entries,
+        this.sim,
+        this.timeline,
+        this.snapshotIntervalTicks,
+        () => this.scheduler.now(),
+        (confirmedTick, hashes) => {
+          this.pushConfirmedEvent(confirmedTick, hashes);
+        },
+        (targetTick) => {
+          const nearest = this.timeline.findNearestSnapshot(targetTick);
+          this.restoreAndReplayHeadless(nearest, targetTick, false);
+        },
+      );
+      if (result.confirmedCount === 0 && !result.didRollback) {
+        return;
+      }
+
+      const prevCurrentTick = this.currentTick;
+      this.maxRecordedTick = this.rollbackDriver.getConfirmedTick();
+      this.currentTick = this.rollbackDriver.getPredictedTick();
+
+      if (result.didRollback) {
+        this.lastPackedWorldVersion = -1;
+        const elapsed = Math.max(0, this.scheduler.now() - t0);
+        this.recordSimTiming(elapsed);
+        this.emitFrame(requestedKind === 'catchup' ? 'catchup' : 'live');
+      } else if (this.currentTick !== prevCurrentTick) {
+        const elapsed = Math.max(0, this.scheduler.now() - t0);
+        this.recordSimTiming(elapsed / Math.max(1, this.currentTick - prevCurrentTick));
+        const resolvedKind: WorkerFrameKind =
+          requestedKind === 'live' && this.currentTick - prevCurrentTick === 1
+            ? 'live'
+            : 'catchup';
+        this.emitFrame(resolvedKind);
+      } else {
+        // Speculative prediction matched: flush confirmed events + telemetry without repacking a redundant frame.
+        this.emitStatus();
+      }
       return;
     }
 
@@ -635,6 +869,11 @@ export class WorkerRuntime<
   }
 
   private handleSeek(rawTargetTick: number, pause: boolean): void {
+    if (this.clockMode === 'rollback') {
+      throw new Error(
+        'WorkerRuntime cannot execute local "seek" while clockMode is "rollback"',
+      );
+    }
     const targetTick = this.clampTick(rawTargetTick);
     const t0 = this.scheduler.now();
 
@@ -688,6 +927,11 @@ export class WorkerRuntime<
     this.maxRecordedTick = targetTick;
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
+    if (this.rollbackDriver !== null) {
+      this.rollbackDriver.resetOnBranch(targetTick, this.sim, this.sim.hash());
+    }
+    this.pendingConfirmedEvents.length = 0;
+    this.lastEmittedConfirmedTick = targetTick;
     if (pause !== undefined) {
       this.paused = pause;
     }
@@ -710,6 +954,27 @@ export class WorkerRuntime<
     if (!this.initialized) {
       throw new Error('WorkerRuntime session is not initialized');
     }
+
+    if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      const confirmed = this.rollbackDriver.exportConfirmedState(this.sim);
+      this.transport.postMessage(
+        {
+          type: 'exportedState',
+          sessionId: this.sessionId,
+          requestId,
+          tick: confirmed.tick,
+          branchId: this.timeline.branchId,
+          minReplayableTick: this.timeline.minReplayableTick,
+          maxRecordedTick: this.maxRecordedTick,
+          hashes: confirmed.hashes,
+          snapshot: confirmed.snapshot,
+          ...(includeCommands ? { commands: this.timeline.getAllCommands() } : {}),
+        },
+        [confirmed.snapshot.buffer],
+      );
+      return;
+    }
+
     this.sim.setBranchId?.(this.timeline.branchId);
     const rawBytes = this.sim.serialize();
     const ownedBytes =
@@ -857,8 +1122,51 @@ export class WorkerRuntime<
     if (this.currentTick > this.maxRecordedTick) {
       this.maxRecordedTick = this.currentTick;
     }
-    this.maybeSaveSnapshot(nextTick);
+    if (this.rollbackDriver !== null) {
+      const hashes = this.sim.hash();
+      const ranSyncTest = this.rollbackDriver.recordAndVerifyLocalTick(
+        this.sim,
+        nextTick,
+        hashes,
+        this.timeline,
+        () => this.scheduler.now(),
+      );
+      if (ranSyncTest) {
+        this.lastPackedWorldVersion = -1;
+      }
+      if (nextTick > 0 && nextTick % this.snapshotIntervalTicks === 0) {
+        this.timeline.saveSnapshot(nextTick, this.sim.serialize(), hashes);
+      }
+    } else {
+      this.maybeSaveSnapshot(nextTick);
+    }
     this.recordSimTiming(elapsed);
+  }
+
+  private stepRollbackSpeculativeTick(): boolean {
+    if (this.rollbackDriver === null) {
+      return false;
+    }
+    const t0 = this.scheduler.now();
+    const stepped = this.rollbackDriver.stepSpeculativeTick(
+      this.sim,
+      this.timeline,
+      () => this.scheduler.now(),
+    );
+    if (!stepped) {
+      return false;
+    }
+    const elapsed = Math.max(0, this.scheduler.now() - t0);
+    this.currentTick = this.rollbackDriver.getPredictedTick();
+    if (this.rollbackDriver.isSyncTestEnabled()) {
+      this.lastPackedWorldVersion = -1;
+    }
+    this.recordSimTiming(elapsed);
+    return true;
+  }
+
+  private isSelfTimedClockMode(): boolean {
+    return this.clockMode === 'local' || this.clockMode === 'rollback';
   }
 
   private maybeSaveSnapshot(tick: number): void {
@@ -875,13 +1183,19 @@ export class WorkerRuntime<
 
   private syncLocalLoop(): void {
     this.clearTimer();
-    if (!this.initialized || this.disposed || this.paused || this.clockMode !== 'local') {
+    if (
+      !this.initialized ||
+      this.disposed ||
+      this.paused ||
+      !this.isSelfTimedClockMode()
+    ) {
       return;
     }
+    const effectiveTickMs = 1000 / (this.tickHz * this.clockRateMultiplier);
     this.loopAnchorMs = this.scheduler.now();
     this.loopStepCount = 1;
-    this.nextTickDeadlineMs = this.loopAnchorMs + 1000 / this.tickHz;
-    this.scheduleNextPump(this.tickMs);
+    this.nextTickDeadlineMs = this.loopAnchorMs + effectiveTickMs;
+    this.scheduleNextPump(effectiveTickMs);
   }
 
   private scheduleNextPump(delayMs: number): void {
@@ -894,26 +1208,57 @@ export class WorkerRuntime<
   }
 
   private pumpLocalLoop(): void {
-    if (!this.initialized || this.disposed || this.paused || this.clockMode !== 'local') {
+    if (
+      !this.initialized ||
+      this.disposed ||
+      this.paused ||
+      !this.isSelfTimedClockMode()
+    ) {
       return;
     }
 
     const now = this.scheduler.now();
+    const effectiveHz = this.tickHz * this.clockRateMultiplier;
+    const effectiveTickMs = 1000 / effectiveHz;
     let steps = 0;
-    while (now >= this.nextTickDeadlineMs && steps < this.maxStepsPerPump) {
-      this.advanceSingleTick();
-      this.loopStepCount++;
-      this.nextTickDeadlineMs =
-        this.loopAnchorMs + (this.loopStepCount * 1000) / this.tickHz;
-      steps++;
+
+    try {
+      while (now >= this.nextTickDeadlineMs && steps < this.maxStepsPerPump) {
+        if (this.clockMode === 'rollback') {
+          const stepped = this.stepRollbackSpeculativeTick();
+          if (!stepped) {
+            // Rollback window is full: hold speculative clock until authoritative confirmation arrives.
+            this.loopAnchorMs = now;
+            this.loopStepCount = 1;
+            this.nextTickDeadlineMs = now + effectiveTickMs;
+            break;
+          }
+        } else {
+          this.advanceSingleTick();
+        }
+        this.loopStepCount++;
+        this.nextTickDeadlineMs =
+          this.loopAnchorMs + (this.loopStepCount * 1000) / effectiveHz;
+        steps++;
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.transport.postMessage({
+        type: 'error',
+        sessionId: this.sessionId,
+        message: msg,
+      });
+      this.paused = true;
+      this.clearTimer();
+      return;
     }
 
     // Clamp drift if the host woke from a long sleep/suspension.
     const afterNow = this.scheduler.now();
-    if (afterNow - this.nextTickDeadlineMs > this.tickMs * this.maxStepsPerPump) {
+    if (afterNow - this.nextTickDeadlineMs > effectiveTickMs * this.maxStepsPerPump) {
       this.loopAnchorMs = afterNow;
       this.loopStepCount = 1;
-      this.nextTickDeadlineMs = afterNow + 1000 / this.tickHz;
+      this.nextTickDeadlineMs = afterNow + effectiveTickMs;
     }
 
     if (steps > 0) {
@@ -923,7 +1268,7 @@ export class WorkerRuntime<
     if (
       !this.disposed &&
       !this.paused &&
-      this.clockMode === 'local' &&
+      this.isSelfTimedClockMode() &&
       this.timerHandle === null
     ) {
       const nextDelay = Math.max(0, this.nextTickDeadlineMs - this.scheduler.now());
@@ -987,6 +1332,16 @@ export class WorkerRuntime<
         ? packed
         : { ...packed, branchId: activeBranch };
 
+    if (
+      this.clockMode !== 'rollback' &&
+      frameKind === 'live' &&
+      meta.tick > this.lastEmittedConfirmedTick
+    ) {
+      this.pushConfirmedEvent(meta.tick, meta.hashes);
+    }
+
+    const confirmedEvents = this.drainPendingConfirmedEvents();
+
     const message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes> = {
       type: 'frame',
       sessionId: this.sessionId,
@@ -994,6 +1349,7 @@ export class WorkerRuntime<
       unitBuf,
       telemetry: this.getTelemetry(),
       frameKind,
+      ...(confirmedEvents !== undefined ? { confirmedEvents } : {}),
     };
     if (transfer !== undefined) {
       this.transport.postMessage(message, transfer);
@@ -1004,11 +1360,42 @@ export class WorkerRuntime<
   }
 
   private emitStatus(): void {
+    const confirmedEvents = this.drainPendingConfirmedEvents();
     this.transport.postMessage({
       type: 'status',
       sessionId: this.sessionId,
       telemetry: this.getTelemetry(),
+      ...(confirmedEvents !== undefined ? { confirmedEvents } : {}),
     });
+  }
+
+  private pushConfirmedEvent(
+    tick: number,
+    hashes: ReturnType<SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']>,
+  ): void {
+    const uTick = tick >>> 0;
+    if (uTick <= this.lastEmittedConfirmedTick) {
+      return;
+    }
+    this.lastEmittedConfirmedTick = uTick;
+    if (this.pendingConfirmedEvents.length >= this.maxConfirmedEventsPerFlush) {
+      this.pendingConfirmedEvents.shift();
+    }
+    this.pendingConfirmedEvents.push({
+      sessionId: this.sessionId,
+      branchId: this.timeline.branchId,
+      tick: uTick,
+      hashes,
+    });
+  }
+
+  private drainPendingConfirmedEvents(): readonly ConfirmedTickEvent[] | undefined {
+    if (this.pendingConfirmedEvents.length === 0) {
+      return undefined;
+    }
+    const batch = this.pendingConfirmedEvents.slice();
+    this.pendingConfirmedEvents.length = 0;
+    return batch;
   }
 
   private clampTick(tick: number): number {
@@ -1060,7 +1447,7 @@ export function startSimWorker<
   TQueryRes = never,
 >(
   sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
-  options?: WorkerRuntimeOptions,
+  options?: WorkerRuntimeOptions<TCmd>,
   scope?: DedicatedWorkerScopeLike<
     TConfig,
     TCmd,

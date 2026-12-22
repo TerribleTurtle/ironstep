@@ -1,0 +1,599 @@
+import { describe, expect, it } from 'vitest';
+import {
+  FNV1A_OFFSET_BASIS,
+  RepeatLastCommandPredictor,
+  createStateDigest,
+  digestsEqual,
+  fnv1aI32,
+  fnv1aU32,
+} from '../sim/index.ts';
+import type {
+  BaseSimCommand,
+  BaseSimConfig,
+  PackedFrameMeta,
+  SimModule,
+  StateDigest,
+} from '../sim/index.ts';
+import { DirectSimHost } from './directSimHost.ts';
+import { PresentationDriver } from './presentationDriver.ts';
+import { WorkerHost } from './workerHost.ts';
+import type { WorkerLike } from './workerHost.ts';
+import { WorkerRuntime } from './workerRuntime.ts';
+import type {
+  ConfirmedTickEvent,
+  HostToWorkerMessage,
+  RuntimeScheduler,
+  RuntimeTimerHandle,
+  WorkerToHostMessage,
+} from './workerRuntime.ts';
+
+interface RbConfig extends BaseSimConfig {
+  readonly maxUnits: number;
+}
+
+interface RbCmd extends BaseSimCommand {
+  readonly dx: number;
+  readonly dy: number;
+}
+
+interface RbWorldDelta {
+  readonly worldVersion: number;
+  readonly sum: number;
+}
+
+const CMD_MOVE = 1 as const;
+const CMD_BUILD_WORLD = 2 as const;
+
+class FakeScheduler implements RuntimeScheduler {
+  private currentMs = 0;
+  private nextId = 1;
+  private readonly timers = new Map<number, { dueMs: number; cb: () => void }>();
+
+  public now(): number {
+    return this.currentMs;
+  }
+
+  public setTimeout(callback: () => void, delayMs: number): RuntimeTimerHandle {
+    const id = this.nextId++;
+    this.timers.set(id, { dueMs: this.currentMs + Math.max(0, delayMs), cb: callback });
+    return { id };
+  }
+
+  public clearTimeout(handle: RuntimeTimerHandle): void {
+    this.timers.delete(handle.id);
+  }
+
+  public advanceBy(ms: number): void {
+    const target = this.currentMs + ms;
+    while (true) {
+      let nextId: number | null = null;
+      let nextDue = Infinity;
+      for (const [id, entry] of this.timers) {
+        if (entry.dueMs <= target && entry.dueMs < nextDue) {
+          nextDue = entry.dueMs;
+          nextId = id;
+        }
+      }
+      if (nextId === null) {
+        break;
+      }
+      const entry = this.timers.get(nextId);
+      this.timers.delete(nextId);
+      if (entry !== undefined) {
+        this.currentMs = entry.dueMs;
+        entry.cb();
+      }
+    }
+    this.currentMs = target;
+  }
+}
+
+class RollbackFixtureSim implements SimModule<RbConfig, RbCmd, RbWorldDelta> {
+  public readonly simVersion = '0.1.0-rb';
+  public serializeIntoCalls = 0;
+  public deserializeInPlaceCalls = 0;
+  public serializeCalls = 0;
+  public deserializeCalls = 0;
+  /** Optional test hook to inject hidden non-serialized state to prove Sync-Test catches bugs. */
+  public injectHiddenDrift = false;
+
+  private seed = 0;
+  private tick = 0;
+  private branchId = 0;
+  private p1x = 0;
+  private p2x = 0;
+  private worldVersion = 1;
+  private hiddenCounter = 0;
+
+  public getMaxSnapshotByteLength(): number {
+    return 24;
+  }
+
+  public init(seed: number, _config: RbConfig): void {
+    this.seed = seed >>> 0;
+    this.tick = 0;
+    this.branchId = 0;
+    this.p1x = 0;
+    this.p2x = 0;
+    this.worldVersion = 1;
+    this.hiddenCounter = 0;
+  }
+
+  public getTick(): number {
+    return this.tick;
+  }
+
+  public setBranchId(branchId: number): void {
+    this.branchId = branchId >>> 0;
+  }
+
+  public step(tick: number, commands: readonly RbCmd[]): void {
+    this.tick = tick >>> 0;
+    if (this.injectHiddenDrift) {
+      this.hiddenCounter = (this.hiddenCounter + 1) | 0;
+    }
+    for (let i = 0; i < commands.length; i += 1) {
+      const cmd = commands[i];
+      if (cmd === undefined) continue;
+      if (cmd.kind === CMD_MOVE) {
+        if (cmd.playerId === 1) {
+          this.p1x = (this.p1x + cmd.dx) | 0;
+        } else if (cmd.playerId === 2) {
+          this.p2x = (this.p2x + cmd.dx) | 0;
+        }
+      } else if (cmd.kind === CMD_BUILD_WORLD) {
+        this.worldVersion = (this.worldVersion + 1) >>> 0;
+        this.p1x = (this.p1x + cmd.dx) | 0;
+      }
+    }
+  }
+
+  public hash(): StateDigest {
+    let h0 = fnv1aU32(FNV1A_OFFSET_BASIS, this.tick);
+    h0 = fnv1aI32(h0, this.p1x);
+    h0 = fnv1aI32(h0, this.p2x);
+    if (this.injectHiddenDrift) {
+      h0 = fnv1aI32(h0, this.hiddenCounter);
+    }
+    const h1 = fnv1aU32(FNV1A_OFFSET_BASIS, this.worldVersion);
+    const h2 = fnv1aU32(FNV1A_OFFSET_BASIS, this.seed);
+    return createStateDigest(h0, h1, h2, 0, 0);
+  }
+
+  public serializeInto(dest: Uint8Array): number {
+    this.serializeIntoCalls += 1;
+    const dv = new DataView(dest.buffer, dest.byteOffset, dest.byteLength);
+    dv.setUint32(0, this.seed, true);
+    dv.setUint32(4, this.tick, true);
+    dv.setInt32(8, this.p1x, true);
+    dv.setInt32(12, this.p2x, true);
+    dv.setUint32(16, this.worldVersion, true);
+    dv.setUint32(20, this.branchId, true);
+    return 24;
+  }
+
+  public serialize(): Uint8Array {
+    this.serializeCalls += 1;
+    const out = new Uint8Array(24);
+    this.serializeInto(out);
+    return out;
+  }
+
+  public deserializeInPlace(src: Uint8Array): void {
+    this.deserializeInPlaceCalls += 1;
+    const dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
+    this.seed = dv.getUint32(0, true);
+    this.tick = dv.getUint32(4, true);
+    this.p1x = dv.getInt32(8, true);
+    this.p2x = dv.getInt32(12, true);
+    this.worldVersion = dv.getUint32(16, true);
+    this.branchId = dv.getUint32(20, true);
+  }
+
+  public deserialize(bytes: Uint8Array): void {
+    this.deserializeCalls += 1;
+    this.deserializeInPlace(bytes);
+  }
+
+  public getRenderBufferByteLength(): number {
+    return 0;
+  }
+
+  public packRenderFrame(
+    _unitBuf: ArrayBuffer,
+    lastWorldVersion: number,
+  ): PackedFrameMeta<RbWorldDelta> {
+    const dirty = lastWorldVersion !== this.worldVersion;
+    return {
+      tick: this.tick,
+      branchId: this.branchId,
+      activeUnits: 2,
+      worldVersion: this.worldVersion,
+      worldDelta: dirty
+        ? { worldVersion: this.worldVersion, sum: (this.p1x + this.p2x) | 0 }
+        : null,
+      hashes: this.hash(),
+    };
+  }
+
+  public getPositions(): { readonly p1x: number; readonly p2x: number } {
+    return { p1x: this.p1x, p2x: this.p2x };
+  }
+}
+
+function createWorkerHarness(
+  sim: RollbackFixtureSim,
+  scheduler: FakeScheduler,
+  options?: {
+    readonly inputPredictor?: RepeatLastCommandPredictor<RbCmd>;
+    readonly onConfirmedTick?: (ev: ConfirmedTickEvent) => void;
+    readonly onError?: (msg: string) => void;
+  },
+): {
+  readonly host: WorkerHost<RbConfig, RbCmd, RbWorldDelta>;
+  readonly runtime: WorkerRuntime<RbConfig, RbCmd, RbWorldDelta>;
+} {
+  let runtimeRef: WorkerRuntime<RbConfig, RbCmd, RbWorldDelta> | null = null;
+  const workerLike: WorkerLike<RbConfig, RbCmd, RbWorldDelta> = {
+    onmessage: null,
+    onerror: null,
+    postMessage(msg: HostToWorkerMessage<RbConfig, RbCmd>) {
+      runtimeRef?.handleMessage(msg);
+    },
+    terminate() {
+      runtimeRef?.dispose();
+    },
+  };
+  const runtime = new WorkerRuntime<RbConfig, RbCmd, RbWorldDelta>(
+    sim,
+    {
+      postMessage(msg: WorkerToHostMessage<RbWorldDelta, undefined, RbCmd>) {
+        workerLike.onmessage?.(
+          new MessageEvent('message', { data: msg }),
+        );
+      },
+    },
+    {
+      scheduler,
+      tickHz: 20,
+      ...(options?.inputPredictor !== undefined
+        ? { inputPredictor: options.inputPredictor }
+        : {}),
+    },
+  );
+  runtimeRef = runtime;
+  const host = new WorkerHost<RbConfig, RbCmd, RbWorldDelta>(workerLike, {
+    tickHz: 20,
+    now: () => scheduler.now(),
+    ...(options?.onConfirmedTick !== undefined
+      ? { onConfirmedTick: (ev) => options.onConfirmedTick?.(ev) }
+      : {}),
+    ...(options?.onError !== undefined ? { onError: options.onError } : {}),
+  });
+  return { host, runtime };
+}
+
+describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHost parity)', () => {
+  it('reconciles 1-for-1 FIFO local commands across -1, 0, and +1 tick server stamping without double execution', () => {
+    const scheduler = new FakeScheduler();
+    const sim = new RollbackFixtureSim();
+    const host = new DirectSimHost(sim, { scheduler, tickHz: 20 });
+
+    host.init(1, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'rollback',
+      paused: false,
+      rollback: { maxRollbackFrames: 16, localPlayerSlot: 1, inputDelayTicks: 0 },
+    });
+
+    // Step 1: exact tick match (scheduled for tick 1, server confirms on tick 1)
+    host.enqueue({ tick: 0, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 5, dy: 0 });
+    scheduler.advanceBy(50); // speculative tick 1 (p1x = 5)
+    expect(sim.getPositions().p1x).toBe(5);
+
+    host.pushRemoteTick(0, 1, [
+      { tick: 1, seq: 99, playerId: 1, kind: CMD_MOVE, dx: 5, dy: 0 },
+    ]);
+    // Exact match -> zero rollback!
+    expect(host.getTelemetry()?.rollback?.rollbackCount).toBe(0);
+    expect(host.getTelemetry()?.confirmedTick).toBe(1);
+    expect(sim.getPositions().p1x).toBe(5);
+
+    // Step 2: server stamps command 1 tick LATE (+1 tick jitter)
+    // Enqueue at tick 1 -> scheduled for tick 2; server confirms tick 2 empty, then tick 3 with dx=7
+    host.enqueue({ tick: 0, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 7, dy: 0 });
+    scheduler.advanceBy(100); // speculative ticks 2 & 3 -> p1x = 5 + 7 = 12
+    expect(sim.getPositions().p1x).toBe(12);
+
+    host.pushRemoteTick(0, 2, []); // tick 2 arrives empty -> slides dx=7 to tick 3, rolls back once
+    expect(host.getTelemetry()?.rollback?.rollbackCount).toBe(1);
+    expect(sim.getPositions().p1x).toBe(12); // still 12 at tick 3 because dx=7 slid to tick 3!
+
+    host.pushRemoteTick(0, 3, [
+      { tick: 3, seq: 100, playerId: 1, kind: CMD_MOVE, dx: 7, dy: 0 },
+    ]);
+    // Because dx=7 slid to tick 3, tick 3 matches with ZERO second rollback!
+    expect(host.getTelemetry()?.rollback?.rollbackCount).toBe(1);
+    expect(host.getTelemetry()?.confirmedTick).toBe(3);
+    expect(sim.getPositions().p1x).toBe(12);
+
+    // Step 3: server stamps command 1 tick EARLY (-1 tick jitter)
+    // Advance speculative to tick 5, enqueue dx=10 scheduled for tick 6, server confirms it on tick 5!
+    scheduler.advanceBy(100); // ticks 4, 5
+    host.enqueue({ tick: 0, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 10, dy: 0 });
+    scheduler.advanceBy(50); // tick 6 executes dx=10 -> p1x = 22
+    expect(sim.getPositions().p1x).toBe(22);
+
+    host.pushRemoteTick(0, 4, []);
+    host.pushRemoteTick(0, 5, [
+      { tick: 5, seq: 101, playerId: 1, kind: CMD_MOVE, dx: 10, dy: 0 },
+    ]);
+    // Tick 5 matched FIFO entry scheduled for tick 6 and removed it from tick 6 -> p1x stays 22 (NOT 32!)
+    expect(sim.getPositions().p1x).toBe(22);
+
+    host.pushRemoteTick(0, 6, []);
+    expect(sim.getPositions().p1x).toBe(22);
+    expect(host.getTelemetry()?.confirmedTick).toBe(6);
+
+    host.dispose();
+  });
+
+  it('rolls back on remote misprediction, invalidates worldVersion, and keeps WorkerHost & DirectSimHost bit-exact', async () => {
+    const schedDirect = new FakeScheduler();
+    const simDirect = new RollbackFixtureSim();
+    const directEvents: ConfirmedTickEvent[] = [];
+    const directHost = new DirectSimHost(simDirect, {
+      scheduler: schedDirect,
+      tickHz: 20,
+      inputPredictor: new RepeatLastCommandPredictor<RbCmd>(),
+      onConfirmedTick: (ev) => directEvents.push(ev),
+    });
+
+    const schedWorker = new FakeScheduler();
+    const simWorker = new RollbackFixtureSim();
+    const workerEvents: ConfirmedTickEvent[] = [];
+    const { host: workerHost } = createWorkerHarness(simWorker, schedWorker, {
+      inputPredictor: new RepeatLastCommandPredictor<RbCmd>(),
+      onConfirmedTick: (ev) => workerEvents.push(ev),
+    });
+
+    const cfg: RbConfig = { maxUnits: 4, tickHz: 20 };
+    const initOpts = {
+      clockMode: 'rollback' as const,
+      paused: false,
+      rollback: { maxRollbackFrames: 16, localPlayerSlot: 1, inputDelayTicks: 0 },
+    };
+    directHost.init(42, cfg, initOpts);
+    workerHost.init(42, cfg, initOpts);
+
+    // Tick 1: remote player 2 moves +3 (confirmed)
+    schedDirect.advanceBy(50);
+    schedWorker.advanceBy(50);
+    const tick1Cmds: RbCmd[] = [
+      { tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 3, dy: 0 },
+    ];
+    directHost.pushRemoteTick(0, 1, tick1Cmds);
+    workerHost.pushRemoteTick(0, 1, tick1Cmds);
+
+    // Advance 3 speculative ticks (ticks 2, 3, 4): RepeatLastCommandPredictor predicts p2 dx=+3 each tick -> p2x = 12
+    schedDirect.advanceBy(150);
+    schedWorker.advanceBy(150);
+    expect(simDirect.getPositions().p2x).toBe(12);
+    expect(simWorker.getPositions().p2x).toBe(12);
+
+    // Authoritative tick 2 arrives: p2 actually changed direction to -2 AND p1 built world (+1 worldVersion)
+    const tick2Cmds: RbCmd[] = [
+      { tick: 2, seq: 0, playerId: 1, kind: CMD_BUILD_WORLD, dx: 1, dy: 0 },
+      { tick: 2, seq: 1, playerId: 2, kind: CMD_MOVE, dx: -2, dy: 0 },
+    ];
+    directHost.pushRemoteTick(0, 2, tick2Cmds);
+    workerHost.pushRemoteTick(0, 2, tick2Cmds);
+
+    // After rollback: tick 1 (+3), tick 2 (-2), predicted tick 3 (-2), predicted tick 4 (-2) => p2x = -3
+    expect(simDirect.getPositions()).toEqual({ p1x: 1, p2x: -3 });
+    expect(simWorker.getPositions()).toEqual({ p1x: 1, p2x: -3 });
+    expect(
+      digestsEqual(
+        directHost.getFrontFrame()!.meta.hashes,
+        workerHost.getFrontFrame()!.meta.hashes,
+      ),
+    ).toBe(true);
+    // worldVersion was invalidated post-rollback so worldDelta was emitted
+    expect(directHost.getFrontFrame()?.meta.worldDelta).not.toBeNull();
+    expect(workerHost.getFrontFrame()?.meta.worldDelta).not.toBeNull();
+
+    // Confirmed events match identically and never exceed confirmedTick (2)
+    expect(directEvents.map((e) => e.tick)).toEqual([1, 2]);
+    expect(workerEvents.map((e) => e.tick)).toEqual([1, 2]);
+    expect(directHost.getConfirmedTick()).toBe(2);
+    expect(workerHost.getConfirmedTick()).toBe(2);
+
+    // exportState() in rollback mode returns strictly CONFIRMED tick (2) + owned .slice() copy + confirmed commands only
+    const expDirect = await directHost.exportState({ includeCommands: true });
+    const expWorker = await workerHost.exportState({ includeCommands: true });
+    expect(expDirect.tick).toBe(2);
+    expect(expDirect.maxRecordedTick).toBe(2);
+    expect(expWorker.tick).toBe(2);
+    expect(expDirect.commands?.length).toBe(3); // tick 1 (1 cmd) + tick 2 (2 cmds)
+    expect(expDirect.snapshot).toEqual(expWorker.snapshot);
+
+    // Mutating speculative state afterwards must NOT mutate the exported snapshot bytes (no ring aliasing!)
+    const savedCopy = expDirect.snapshot.slice();
+    schedDirect.advanceBy(100);
+    expect(expDirect.snapshot).toEqual(savedCopy);
+
+    // Zero-GC snapshot hooks were used
+    expect(simDirect.serializeIntoCalls).toBeGreaterThan(0);
+    expect(simDirect.deserializeInPlaceCalls).toBeGreaterThan(0);
+
+    directHost.dispose();
+    workerHost.dispose();
+  });
+
+  it('snaps speculative state to confirmedTick on pause(true) and blocks local branch/seek/stepOnce in rollback mode', () => {
+    const scheduler = new FakeScheduler();
+    const sim = new RollbackFixtureSim();
+    const errors: string[] = [];
+    const host = new DirectSimHost(sim, {
+      scheduler,
+      tickHz: 20,
+      onError: (m) => errors.push(m),
+    });
+
+    host.init(7, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'rollback',
+      paused: false,
+      rollback: { maxRollbackFrames: 16, localPlayerSlot: 1 },
+    });
+
+    host.enqueue({ tick: 0, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 9, dy: 0 });
+    scheduler.advanceBy(150); // speculative ticks 1, 2, 3 (confirmedTick = 0)
+    expect(host.getTelemetry()?.tick).toBe(3);
+    expect(host.getTelemetry()?.confirmedTick).toBe(0);
+    expect(sim.getPositions().p1x).toBe(9);
+
+    // Local seek, branch, stepOnce are strictly blocked in rollback mode
+    host.stepOnce();
+    host.seek(1, true);
+    host.branch(1, false);
+    expect(errors.length).toBe(3);
+    expect(errors[0]).toContain('rollback');
+
+    // Server pause(true) snaps speculative state back to confirmedTick (0)
+    host.setPaused(true);
+    expect(host.getTelemetry()?.tick).toBe(0);
+    expect(host.getTelemetry()?.confirmedTick).toBe(0);
+    expect(sim.getPositions().p1x).toBe(0);
+
+    host.dispose();
+  });
+
+  it('supports smooth sub-millisecond clock dilation without stalling or skipping ticks', () => {
+    const scheduler = new FakeScheduler();
+    const sim = new RollbackFixtureSim();
+    const host = new DirectSimHost(sim, { scheduler, tickHz: 20 });
+
+    host.init(1, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'rollback',
+      paused: false,
+      rollback: { maxRollbackFrames: 40, localPlayerSlot: 1 },
+    });
+
+    // Dilate +5% faster: over 1000ms at 20Hz nominal (20 ticks), +5% should yield 21 ticks
+    host.setClockDilation(1.05);
+    scheduler.advanceBy(1000);
+    expect(host.getTelemetry()?.tick).toBe(21);
+
+    // Dilate -5% slower: over next 1000ms, should yield ~19 ticks
+    host.setClockDilation(0.95);
+    scheduler.advanceBy(1000);
+    expect(host.getTelemetry()?.tick).toBe(40);
+
+    host.dispose();
+  });
+
+  it('passes Fixed (1..6) and Chaos Nested-Rollback Sync-Test on deterministic sim and catches hidden non-determinism', () => {
+    // 1. Fixed 4-frame Sync-Test in DirectSimHost
+    const sched1 = new FakeScheduler();
+    const sim1 = new RollbackFixtureSim();
+    const errors1: string[] = [];
+    const host1 = new DirectSimHost(sim1, {
+      scheduler: sched1,
+      tickHz: 20,
+      onError: (m) => errors1.push(m),
+    });
+
+    host1.init(123, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'local',
+      paused: false,
+      rollback: { syncTest: { fixedFrames: 4 } },
+    });
+    for (let i = 0; i < 12; i += 1) {
+      host1.enqueue({ tick: 0, seq: 0, playerId: 1, kind: CMD_MOVE, dx: i + 1, dy: 0 });
+      sched1.advanceBy(50);
+    }
+    expect(errors1).toEqual([]);
+    expect(host1.getTelemetry()?.rollback?.syncTestCheckCount).toBeGreaterThanOrEqual(8);
+    host1.dispose();
+
+    // 2. Chaos Nested-Rollback Sync-Test in WorkerHost
+    const sched2 = new FakeScheduler();
+    const sim2 = new RollbackFixtureSim();
+    const errors2: string[] = [];
+    const { host: host2 } = createWorkerHarness(sim2, sched2, {
+      onError: (m) => errors2.push(m),
+    });
+    host2.init(456, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'local',
+      paused: false,
+      rollback: { syncTest: { chaos: true, seed: 0x12345678, maxChaosFrames: 6 } },
+    });
+    for (let i = 0; i < 20; i += 1) {
+      host2.enqueue({ tick: 0, seq: 0, playerId: 1, kind: CMD_MOVE, dx: (i % 3) + 1, dy: 0 });
+      sched2.advanceBy(50);
+    }
+    expect(errors2).toEqual([]);
+    expect(host2.getTelemetry()?.rollback?.syncTestCheckCount).toBeGreaterThanOrEqual(15);
+    host2.dispose();
+
+    // 3. Deliberate hidden non-serialized state MUST be caught by Sync-Test
+    const sched3 = new FakeScheduler();
+    const badSim = new RollbackFixtureSim();
+    badSim.injectHiddenDrift = true;
+    const errors3: string[] = [];
+    const host3 = new DirectSimHost(badSim, {
+      scheduler: sched3,
+      tickHz: 20,
+      onError: (m) => errors3.push(m),
+    });
+    host3.init(789, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'local',
+      paused: false,
+      rollback: { syncTest: { fixedFrames: 2 } },
+    });
+    sched3.advanceBy(200);
+    expect(errors3.length).toBeGreaterThan(0);
+    expect(errors3[0]).toContain('Sync-Test');
+    host3.dispose();
+  });
+
+  it('drains bounded confirmed events through PresentationDriver.onConfirmedTick without duplicates', () => {
+    const scheduler = new FakeScheduler();
+    const sim = new RollbackFixtureSim();
+    const host = new DirectSimHost(sim, { scheduler, tickHz: 20 });
+
+    host.init(1, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'rollback',
+      paused: false,
+      rollback: { maxRollbackFrames: 16, localPlayerSlot: 1 },
+    });
+
+    const presentationConfirmed: number[] = [];
+    const driver = new PresentationDriver({
+      source: host,
+      rafHost: null,
+      now: () => scheduler.now(),
+      onRender: () => undefined,
+      onConfirmedTick: (ev) => {
+        presentationConfirmed.push(ev.tick);
+      },
+    });
+
+    // Speculative steps alone must NOT fire onConfirmedTick
+    scheduler.advanceBy(150);
+    driver.step(150);
+    expect(presentationConfirmed).toEqual([]);
+
+    // Authoritative ticks 1 & 2 arrive -> next animation frame drains ticks 1 & 2 once
+    host.pushRemoteTick(0, 1, []);
+    host.pushRemoteTick(0, 2, []);
+    driver.step(166);
+    expect(presentationConfirmed).toEqual([1, 2]);
+
+    // Subsequent render frames without new confirmed ticks must not re-fire
+    driver.step(182);
+    expect(presentationConfirmed).toEqual([1, 2]);
+
+    driver.dispose();
+    host.dispose();
+  });
+});

@@ -1,4 +1,5 @@
 export type {
+  ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
@@ -7,6 +8,8 @@ export type {
   WorkerToHostMessage,
   WorkerTransport,
 } from './workerProtocol.ts';
+
+export { DEFAULT_MAX_CONFIRMED_EVENTS } from './hostCore.ts';
 
 export { WorkerHost } from './workerHost.ts';
 export type {
@@ -25,9 +28,12 @@ export type { DirectSimHostOptions } from './directSimHost.ts';
 
 export {
   DEFAULT_BUFFER_POOL_SIZE,
+  DEFAULT_MAX_CONFIRMED_EVENTS_PER_FLUSH,
   DEFAULT_MAX_SNAPSHOTS,
   DEFAULT_MAX_STEPS_PER_PUMP,
   DEFAULT_SNAPSHOT_INTERVAL_TICKS,
+  MAX_CLOCK_DILATION_RATE,
+  MIN_CLOCK_DILATION_RATE,
   WorkerRuntime,
   startSimWorker,
 } from './workerRuntime.ts';
@@ -37,6 +43,30 @@ export type {
   RuntimeTimerHandle,
   WorkerRuntimeOptions,
 } from './workerRuntime.ts';
+
+export {
+  DEFAULT_CHAOS_MAX_FRAMES,
+  DEFAULT_CHAOS_SYNC_TEST_SEED,
+  DEFAULT_MAX_ROLLBACK_FRAMES,
+  MAX_INPUT_DELAY_TICKS,
+  MAX_ROLLBACK_FRAMES_LIMIT,
+  MIN_ROLLBACK_FRAMES,
+  RollbackDriver,
+} from './rollbackDriver.ts';
+export type {
+  AuthoritativeBatchResult,
+  ConfirmedTickSnapshot,
+  RollbackDriverOptions,
+} from './rollbackDriver.ts';
+
+export {
+  DEFAULT_VISUAL_SMOOTH_CAPACITY,
+  DEFAULT_VISUAL_SMOOTH_EPSILON,
+  DEFAULT_VISUAL_SMOOTH_HALF_LIFE_MS,
+  DEFAULT_VISUAL_SMOOTH_MAX_SNAP,
+  VisualErrorSmoother,
+} from './visualSmoother.ts';
+export type { VisualErrorSmootherOptions } from './visualSmoother.ts';
 
 export {
   CARDINAL_BIT_DOWN,

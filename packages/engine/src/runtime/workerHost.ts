@@ -3,10 +3,12 @@ import type {
   BaseSimConfig,
   ClockMode,
   RenderFrame,
+  RollbackConfig,
 } from '../sim/types.ts';
 import { SimHostCore } from './hostCore.ts';
 import type { PresentationFrameSource } from './presentationDriver.ts';
 import type {
+  ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
@@ -49,6 +51,10 @@ export interface WorkerHostCallbacks<TWorldDelta, THud = undefined> {
     frame: RenderFrame<TWorldDelta, THud>,
     telemetry: WorkerTelemetry,
   ) => void;
+  readonly onConfirmedTick?: (
+    event: ConfirmedTickEvent,
+    telemetry: WorkerTelemetry,
+  ) => void;
   readonly onStatus?: (telemetry: WorkerTelemetry) => void;
   readonly onError?: (message: string) => void;
 }
@@ -57,11 +63,13 @@ export interface WorkerHostOptions<TWorldDelta, THud = undefined>
   extends WorkerHostCallbacks<TWorldDelta, THud> {
   readonly tickHz?: number;
   readonly now?: () => number;
+  readonly maxConfirmedEvents?: number;
 }
 
 export interface InitSessionOptions {
   readonly clockMode?: ClockMode;
   readonly paused?: boolean;
+  readonly rollback?: RollbackConfig;
 }
 
 export interface InitFromSnapshotOptions<TCmd extends BaseSimCommand> {
@@ -73,6 +81,7 @@ export interface InitFromSnapshotOptions<TCmd extends BaseSimCommand> {
   readonly clockMode?: ClockMode;
   readonly paused?: boolean;
   readonly transferSnapshot?: boolean;
+  readonly rollback?: RollbackConfig;
 }
 
 export interface ExportStateOptions {
@@ -100,6 +109,8 @@ export interface SimHost<
   getFrontFrame(): RenderFrame<TWorldDelta, THud> | null;
   getLastFrameKind(): WorkerFrameKind | null;
   getTelemetry(): WorkerTelemetry | null;
+  getConfirmedTick(): number;
+  drainConfirmedEvents(): readonly ConfirmedTickEvent[];
   getInterpolationAlpha(nowMs?: number): number;
   init(seed: number, config: TConfig, options?: InitSessionOptions): number;
   initFromSnapshot(
@@ -110,6 +121,8 @@ export interface SimHost<
   enqueue(command: TCmd, branchId?: number): void;
   enqueueBatch(commands: readonly TCmd[], branchId?: number): void;
   setPaused(paused: boolean): void;
+  setClockDilation(rateMultiplier: number): void;
+  setInputDelay(inputDelayTicks: number): void;
   stepOnce(): void;
   pushRemoteTick(
     branchId: number,
@@ -213,6 +226,14 @@ export class WorkerHost<
     return this.core.getTelemetry();
   }
 
+  public getConfirmedTick(): number {
+    return this.core.getConfirmedTick();
+  }
+
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+    return this.core.drainConfirmedEvents();
+  }
+
   /**
    * Compute render interpolation factor alpha in [0, 1] since the latest frame arrived.
    * Returns 1 while paused so units stay snapped to their authoritative tick positions.
@@ -247,6 +268,14 @@ export class WorkerHost<
 
   public setPaused(paused: boolean): void {
     this.core.setPaused(paused);
+  }
+
+  public setClockDilation(rateMultiplier: number): void {
+    this.core.setClockDilation(rateMultiplier);
+  }
+
+  public setInputDelay(inputDelayTicks: number): void {
+    this.core.setInputDelay(inputDelayTicks);
   }
 
   public stepOnce(): void {

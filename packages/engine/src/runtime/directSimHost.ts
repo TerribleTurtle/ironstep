@@ -14,6 +14,7 @@ import type {
   WorkerHostOptions,
 } from './workerHost.ts';
 import type {
+  ConfirmedTickEvent,
   ExportedWorkerState,
   HostToWorkerMessage,
   RemoteTickEntry,
@@ -24,9 +25,12 @@ import type {
 import { WorkerRuntime } from './workerRuntime.ts';
 import type { RuntimeScheduler, WorkerRuntimeOptions } from './workerRuntime.ts';
 
-export interface DirectSimHostOptions<TWorldDelta, THud = undefined>
-  extends WorkerHostOptions<TWorldDelta, THud>,
-    WorkerRuntimeOptions {}
+export interface DirectSimHostOptions<
+  TWorldDelta,
+  THud = undefined,
+  TCmd extends BaseSimCommand = BaseSimCommand,
+> extends WorkerHostOptions<TWorldDelta, THud>,
+    WorkerRuntimeOptions<TCmd> {}
 
 /**
  * Zero-Worker, same-thread `SimHost` backed directly by `WorkerRuntime`.
@@ -54,7 +58,7 @@ export class DirectSimHost<
 
   public constructor(
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
-    options: DirectSimHostOptions<TWorldDelta, THud> = {},
+    options: DirectSimHostOptions<TWorldDelta, THud, TCmd> = {},
   ) {
     const inboundQueue: HostToWorkerMessage<TConfig, TCmd, TQueryReq>[] = [];
     const outboundQueue: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>[] =
@@ -94,7 +98,7 @@ export class DirectSimHost<
       },
     };
 
-    const runtimeOptions: WorkerRuntimeOptions = {
+    const runtimeOptions: WorkerRuntimeOptions<TCmd> = {
       ...(options.bufferPoolSize !== undefined
         ? { bufferPoolSize: options.bufferPoolSize }
         : {}),
@@ -108,6 +112,15 @@ export class DirectSimHost<
         ? { maxStepsPerPump: options.maxStepsPerPump }
         : {}),
       ...(options.tickHz !== undefined ? { tickHz: options.tickHz } : {}),
+      ...(options.inputPredictor !== undefined
+        ? { inputPredictor: options.inputPredictor }
+        : {}),
+      ...(options.commandComparator !== undefined
+        ? { commandComparator: options.commandComparator }
+        : {}),
+      ...(options.maxConfirmedEventsPerFlush !== undefined
+        ? { maxConfirmedEventsPerFlush: options.maxConfirmedEventsPerFlush }
+        : {}),
       scheduler: wrappedScheduler,
     };
 
@@ -117,8 +130,14 @@ export class DirectSimHost<
     const hostOptions: WorkerHostOptions<TWorldDelta, THud> = {
       ...(options.tickHz !== undefined ? { tickHz: options.tickHz } : {}),
       ...(resolvedNow !== undefined ? { now: resolvedNow } : {}),
+      ...(options.maxConfirmedEvents !== undefined
+        ? { maxConfirmedEvents: options.maxConfirmedEvents }
+        : {}),
       ...(options.onFrame !== undefined ? { onFrame: options.onFrame } : {}),
       ...(options.onLiveTick !== undefined ? { onLiveTick: options.onLiveTick } : {}),
+      ...(options.onConfirmedTick !== undefined
+        ? { onConfirmedTick: options.onConfirmedTick }
+        : {}),
       ...(options.onStatus !== undefined ? { onStatus: options.onStatus } : {}),
       ...(options.onError !== undefined ? { onError: options.onError } : {}),
     };
@@ -254,6 +273,14 @@ export class DirectSimHost<
     return this.core.getTelemetry();
   }
 
+  public getConfirmedTick(): number {
+    return this.core.getConfirmedTick();
+  }
+
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+    return this.core.drainConfirmedEvents();
+  }
+
   /**
    * Compute render interpolation factor alpha in [0, 1] since the latest frame arrived.
    * Returns 1 while paused so units stay snapped to their authoritative tick positions.
@@ -288,6 +315,14 @@ export class DirectSimHost<
 
   public setPaused(paused: boolean): void {
     this.core.setPaused(paused);
+  }
+
+  public setClockDilation(rateMultiplier: number): void {
+    this.core.setClockDilation(rateMultiplier);
+  }
+
+  public setInputDelay(inputDelayTicks: number): void {
+    this.core.setInputDelay(inputDelayTicks);
   }
 
   public stepOnce(): void {
