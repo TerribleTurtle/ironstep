@@ -1,4 +1,9 @@
 import { Q10_SCALE } from '@terribleturtles/ironstep/sim';
+import type {
+  PackedFrameMeta,
+  SimModule,
+  StateDigest,
+} from '@terribleturtles/ironstep/sim';
 import {
   BUILDING_CORE,
   BUILDING_DEFS,
@@ -32,8 +37,19 @@ import {
   getTileDef,
   getTurretDef,
 } from './config.ts';
-import type { BuildingId, PlaceableBuildingId, TileId } from './config.ts';
+import type {
+  BuildingId,
+  PlaceableBuildingId,
+  SwarmCommand,
+  SwarmHudTelemetry,
+  SwarmSimConfig,
+  SwarmWorldDelta,
+  TileId,
+} from './config.ts';
 import { formatMatchClock } from './hudFormat.ts';
+import type { SwarmState } from './state.ts';
+import { createSwarmSim } from './swarmSim.ts';
+import type { SwarmSim } from './swarmSim.ts';
 
 export type InspectionTone = 'neutral' | 'ok' | 'warn' | 'danger' | 'accent';
 
@@ -709,5 +725,105 @@ export function inspectMapTile(input: InspectTileInput): TileInspection | null {
     stats: tileMeta.stats,
     resourceNote: tileMeta.resourceNote,
     description: tileMeta.description,
+  };
+}
+
+export interface InspectTileQueryRequest {
+  readonly kind: 'inspectTile';
+  readonly tileX: number;
+  readonly tileY: number;
+  readonly plannedBlueprint?: InspectedBlueprintPlan | null;
+}
+
+export type SwarmQueryRequest = InspectTileQueryRequest;
+export type SwarmQueryResponse = TileInspection | null;
+
+/**
+ * Inspect a tile directly against live worker `SwarmState` without copying
+ * simulation arrays onto the main thread.
+ */
+export function inspectSwarmStateTile(
+  state: SwarmState,
+  tileX: number,
+  tileY: number,
+  plannedBlueprint?: InspectedBlueprintPlan | null,
+): TileInspection | null {
+  return inspectMapTile({
+    tiles: state.tiles,
+    buildings: state.buildings,
+    buildingHp: state.buildingHp,
+    buildingMaxHp: state.buildingMaxHp,
+    buildingPowerState: state.buildingPowerState,
+    buildingCapacitor: state.buildingCapacitor,
+    width: state.width,
+    height: state.height,
+    coreHp: state.coreHp,
+    coreMaxHp: state.coreMaxHp,
+    tileX,
+    tileY,
+    plannedBlueprint: plannedBlueprint ?? null,
+  });
+}
+
+/**
+ * Wrap `SwarmSim` with read-only `SimModule.query()` tile inspection support
+ * while keeping core `swarmSim.ts` and immutable replay archives free of UI strings.
+ */
+export function createInspectableSwarmSim(
+  base: SwarmSim = createSwarmSim(),
+): SimModule<
+  SwarmSimConfig,
+  SwarmCommand,
+  SwarmWorldDelta,
+  SwarmHudTelemetry,
+  SwarmQueryRequest,
+  SwarmQueryResponse
+> {
+  return {
+    get simVersion(): string {
+      return base.simVersion;
+    },
+    init(seed: number, config: SwarmSimConfig): void {
+      base.init(seed, config);
+    },
+    step(tick: number, commands: readonly SwarmCommand[]): void {
+      base.step(tick, commands);
+    },
+    hash(): StateDigest {
+      return base.hash();
+    },
+    serialize(): Uint8Array {
+      return base.serialize();
+    },
+    deserialize(bytes: Uint8Array): void {
+      base.deserialize(bytes);
+    },
+    getRenderBufferByteLength(): number {
+      return base.getRenderBufferByteLength();
+    },
+    packRenderFrame(
+      unitBuf: ArrayBuffer,
+      lastWorldVersion: number,
+      lastTerrainVersion?: number,
+    ): PackedFrameMeta<SwarmWorldDelta, SwarmHudTelemetry> {
+      return base.packRenderFrame(unitBuf, lastWorldVersion, lastTerrainVersion);
+    },
+    getTick(): number {
+      return base.getTick();
+    },
+    setBranchId(branchId: number): void {
+      base.setBranchId(branchId);
+    },
+    query(request: SwarmQueryRequest): SwarmQueryResponse {
+      switch (request.kind) {
+        case 'inspectTile':
+          return inspectSwarmStateTile(
+            base.getState(),
+            request.tileX,
+            request.tileY,
+            request.plannedBlueprint ?? null,
+          );
+      }
+    },
   };
 }

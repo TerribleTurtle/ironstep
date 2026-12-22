@@ -13,11 +13,15 @@ export type {
   ExportStateOptions,
   InitFromSnapshotOptions,
   InitSessionOptions,
+  SimHost,
   ViteHotLike,
   WorkerHostCallbacks,
   WorkerHostOptions,
   WorkerLike,
 } from './workerHost.ts';
+
+export { DirectSimHost } from './directSimHost.ts';
+export type { DirectSimHostOptions } from './directSimHost.ts';
 
 export {
   DEFAULT_BUFFER_POOL_SIZE,

@@ -50,6 +50,7 @@ export interface ExportedWorkerState<TCmd extends BaseSimCommand = BaseSimComman
 export type HostToWorkerMessage<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
+  TQueryReq = never,
 > =
   | {
       readonly type: 'init';
@@ -132,6 +133,12 @@ export type HostToWorkerMessage<
       readonly includeCommands?: boolean;
     }
   | {
+      readonly type: 'query';
+      readonly sessionId: number;
+      readonly requestId: number;
+      readonly request: TQueryReq;
+    }
+  | {
       readonly type: 'recycle';
       readonly sessionId: number;
       readonly buf: ArrayBuffer;
@@ -144,6 +151,7 @@ export type WorkerToHostMessage<
   TWorldDelta,
   THud = undefined,
   TCmd extends BaseSimCommand = BaseSimCommand,
+  TQueryRes = never,
 > =
   | {
       readonly type: 'frame';
@@ -162,6 +170,18 @@ export type WorkerToHostMessage<
       readonly type: 'exportedState';
     } & ExportedWorkerState<TCmd>)
   | {
+      readonly type: 'queryResult';
+      readonly sessionId: number;
+      readonly requestId: number;
+      readonly result: TQueryRes;
+    }
+  | {
+      readonly type: 'queryError';
+      readonly sessionId: number;
+      readonly requestId: number;
+      readonly message: string;
+    }
+  | {
       readonly type: 'error';
       readonly sessionId: number;
       readonly message: string;
@@ -171,9 +191,10 @@ export interface WorkerTransport<
   TWorldDelta,
   THud = undefined,
   TCmd extends BaseSimCommand = BaseSimCommand,
+  TQueryRes = never,
 > {
   postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud, TCmd>,
+    message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
     transfer?: Transferable[],
   ): void;
 }
