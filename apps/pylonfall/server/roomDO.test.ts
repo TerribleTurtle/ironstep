@@ -1754,7 +1754,10 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       const guestToken = rigGuest.client.getSessionToken() ?? '';
 
       rigHost.client.sendPause(true);
-      await waitUntil(async () => (await stub.getRoomInspection()).paused);
+      await waitUntil(
+        async () => (await stub.getRoomInspection()).paused,
+        'guards-initial-pause',
+      );
 
       // 1. Premature WS_C2S_CONTINUE_SANDBOX while match is still active must NOT set sandbox_continue=1 or unpause!
       rigHost.sendRawBinary(encodeClientContinueSandboxFrame(0));
@@ -1827,8 +1830,19 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       expect(relayedCursors.length).toBeLessThanOrEqual(2);
 
       // 3. webSocketError followed by webSocketClose on the same player socket must create ONLY 1 Safe-Spot (attachment cleared!)
-      await stub.stepAuthoritativeTicks(2);
-      await waitUntil(() => rigHost.getTick() === 2 && rigGuest.getTick() === 2);
+      const steppedTick = await stub.stepAuthoritativeTicks(2);
+      await waitUntil(
+        () =>
+          rigHost.getTick() === steppedTick &&
+          rigGuest.getTick() === steppedTick,
+        'guards-step-2-ticks',
+        8000,
+        () => ({
+          steppedTick,
+          hostTick: rigHost.getTick(),
+          guestTick: rigGuest.getTick(),
+        }),
+      );
       await runInDurableObject(stub, async (instance, state) => {
         const sockets = state.getWebSockets();
         const guestServerWs = sockets.find((ws) => {
@@ -1858,10 +1872,14 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
         expect(rejoined.slot).toBe(2);
         expect((await stub.getRoomInspection()).safeSpots).toHaveLength(1);
 
+        const rewindTargetTick = steppedTick - 1;
         expect(await rigHost.client.uploadSnapshotNow()).toBe(true);
-        expect(rigHost.client.requestRewind(1, true, 'manual')).toBe(true);
+        expect(
+          rigHost.client.requestRewind(rewindTargetTick, true, 'manual'),
+        ).toBe(true);
         await waitUntil(
           () => rigGuestRejoined.client.getState().rewindProposal !== null,
+          'guards-rewind-proposal',
         );
 
         // 4. Spectator rejection across ALL 10 C2S WebSocket opcodes (0x01 .. 0x0a)
@@ -1875,7 +1893,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
           }),
           encodeClientHeartbeatFrame({
             branchId: 0,
-            tick: 2,
+            tick: steppedTick,
             matchStatus: MATCH_STATUS_VICTORY,
             hashes: {
               root: 0xdeadbeef,
@@ -1889,7 +1907,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
             stateBlob: hostExport.snapshot,
           }),
           encodeClientPauseFrame(0, false),
-          encodeClientRewindVoteFrame(0, 1, true, 'manual'),
+          encodeClientRewindVoteFrame(0, rewindTargetTick, true, 'manual'),
           encodeClientContinueSandboxFrame(0),
           encodeClientRewindCancelFrame(0),
           encodeClientDismissSafeSpotFrame(0, safeSpotId),
@@ -1928,18 +1946,23 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
         expect(postSpecInspect.branchId).toBe(0);
         expect(postSpecInspect.desync).toBeNull();
         expect(postSpecInspect.safeSpots).toHaveLength(1);
-        expect(rigHost.client.getState().rewindProposal?.targetTick).toBe(1);
+        expect(rigHost.client.getState().rewindProposal?.targetTick).toBe(
+          rewindTargetTick,
+        );
         expect(rigHost.client.getTeammateCursors()).toEqual([]);
 
         // Cancel rewind proposal, then reach Victory consensus and verify post-match pause(false) is blocked!
         expect(rigHost.client.cancelOrDeclineRewind()).toBe(true);
-        await waitUntil(() => rigHost.client.getState().rewindProposal === null);
+        await waitUntil(
+          () => rigHost.client.getState().rewindProposal === null,
+          'guards-rewind-cancelled',
+        );
 
         const consensusH = rigHost.getHashes();
         rigHost.sendRawBinary(
           encodeClientHeartbeatFrame({
             branchId: 0,
-            tick: 2,
+            tick: steppedTick,
             matchStatus: MATCH_STATUS_VICTORY,
             hashes: consensusH,
           }),
@@ -1947,7 +1970,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
         rigGuestRejoined.sendRawBinary(
           encodeClientHeartbeatFrame({
             branchId: 0,
-            tick: 2,
+            tick: steppedTick,
             matchStatus: MATCH_STATUS_VICTORY,
             hashes: consensusH,
           }),
@@ -1955,6 +1978,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
         await waitUntil(
           async () =>
             (await stub.getRoomInspection()).matchStatus === MATCH_STATUS_VICTORY,
+          'guards-victory-consensus',
         );
 
         const hostErrBeforeUnpause = rigHost
