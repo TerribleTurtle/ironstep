@@ -16,6 +16,7 @@
     "src/runtime/**/*.test.ts",
     "src/net/**/*.test.ts",
     "src/room/**/*.test.ts",
+    "src/node/**/*.test.ts",
     "src/*.test.ts",
     "../../vitest.config.ts",
     "../../vitest.unit.config.ts",

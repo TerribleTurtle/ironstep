@@ -146,6 +146,7 @@ export class LockstepRoomCore<
   private readonly peerLinkTracker: ServerPeerLinkTracker;
 
   private initialized = false;
+  private disposed = false;
   private roomIdLabel: string;
   private simVersion: string;
   private seed = 1337;
@@ -312,8 +313,19 @@ export class LockstepRoomCore<
   }
 
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     this.metronome.clearTimer();
     this.lobby.clearCountdownTimer();
+    if (this.initialized) {
+      try {
+        this.persistRoomMetaSync();
+      } catch {
+        // Ignore if SQLite handle was already closed externally
+      }
+    }
     this.quotaTracker.flush();
     this.peerAttachments.clear();
   }
@@ -859,7 +871,7 @@ export class LockstepRoomCore<
     message: ArrayBuffer | Uint8Array | string,
     _delivery: FrameDeliveryMode = 'reliable',
   ): void {
-    if (!this.initialized) {
+    if (this.disposed || !this.initialized) {
       return;
     }
     this.quotaTracker.recordWsMessage();
@@ -1288,6 +1300,9 @@ export class LockstepRoomCore<
     code: number,
     reason: string,
   ): void {
+    if (this.disposed) {
+      return;
+    }
     this.lastClockPingByPeer.delete(peer);
     const attachment = this.readPeerAttachment(peer);
     const wasSuperseded = this.supersededPeers.has(peer);
