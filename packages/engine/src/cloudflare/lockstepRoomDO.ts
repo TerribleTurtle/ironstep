@@ -38,12 +38,22 @@ import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
+  PeerLinkStatus,
   StateDigest,
 } from '../sim/types.ts';
 import type {
   LobbyConfigValidationContext,
   LobbyLaunchPolicy,
 } from './lobbyPolicy.ts';
+import {
+  DEFAULT_PEER_LINK_POLICY,
+  ServerPeerLinkTracker,
+} from './peerLinkTracker.ts';
+import type {
+  PeerLinkRoomPolicy,
+  PeerLinkThresholds,
+  PeerLinkTransition,
+} from './peerLinkTracker.ts';
 import {
   computePeerConsensusTarget,
   createRoomFullError,
@@ -111,6 +121,7 @@ export interface RoomInspectionSummary<
   readonly inLobby: boolean;
   readonly lobbyReadyMask: number;
   readonly lobbyCountdownMs: number;
+  readonly peerLinkStatuses: Readonly<Record<number, PeerLinkStatus>>;
 }
 
 export interface UploadSnapshotRpcResult {
@@ -177,6 +188,8 @@ export interface GameLockstepAdapter<
   readonly metaPersistIntervalTicks?: number;
   readonly defaultWaitingRoom?: boolean;
   readonly lobbyPolicy?: LobbyLaunchPolicy<TConfig>;
+  readonly peerLinkPolicy?: PeerLinkRoomPolicy;
+  readonly peerLinkThresholds?: Partial<PeerLinkThresholds>;
   readonly nowMs?: () => number;
   readonly protocol: LockstepProtocolCodec<
     TConfig,
@@ -219,6 +232,12 @@ export interface GameLockstepAdapter<
     ctx: LockstepCustomFrameContext<TConfig, TMatchStatus>,
   ): void;
   onPeerDisconnect?(ctx: LockstepPeerDisconnectContext<TConfig>): void;
+  onPeerLinkTransition?(
+    slot: number,
+    nextState: PeerLinkStatus,
+    tick: number,
+    config: TConfig,
+  ): readonly TCmd[] | null;
   onRoomReset?(config: TConfig): void;
 }
 
@@ -257,6 +276,7 @@ export class LockstepRoomDO<
   private readonly metronome: RoomMetronome;
   private readonly lobby: RoomLobbyController<TConfig>;
   private readonly rewindVote: RoomRewindVoteState;
+  private readonly peerLinkTracker: ServerPeerLinkTracker;
 
   private initialized = false;
   private roomIdLabel = 'room';
@@ -302,6 +322,7 @@ export class LockstepRoomDO<
     this.matchStatus = adapter.activeMatchStatus;
 
     this.store = new RoomSqlStore(this.ctx.storage.sql);
+    this.peerLinkTracker = new ServerPeerLinkTracker(adapter.peerLinkThresholds);
     this.quotaTracker = new RoomQuotaTracker({
       getQuotaBinding: () => this.env.QUOTA_DO,
       getRoomIdLabel: () => this.roomIdLabel,
@@ -312,6 +333,7 @@ export class LockstepRoomDO<
       shouldRun: () => this.shouldRunMetronome(),
       onStepTick: () => this.closeNextTickSync(),
       onStop: (persistMeta) => {
+        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
         if (persistMeta && this.initialized) {
           this.persistRoomMetaSync();
         }
@@ -372,6 +394,12 @@ export class LockstepRoomDO<
         this.ctx.storage.transactionSync(() => {
           this.persistRoomMetaSync();
         });
+        this.peerLinkTracker.reset(
+          this.getConnectedPlayerMask(),
+          this.adapter.protocol.maxPlayers,
+          this.nowMs(),
+          this.shouldRunMetronome(),
+        );
         this.broadcastBinary(this.lobby.encodeStateFrame());
         this.broadcastBinary(
           this.adapter.protocol.encodeServerPauseStateFrame({
@@ -513,6 +541,18 @@ export class LockstepRoomDO<
     }
 
     this.lobby.reconcileAfterRehydrate();
+    const rehydratedMask = this.getConnectedPlayerMask();
+    const claimedSlots = this.initialized
+      ? this.store.readTakenPlayerSlots()
+      : new Set<number>();
+    this.peerLinkTracker.rehydrate(
+      rehydratedMask,
+      claimedSlots,
+      maxPlayers,
+      this.nowMs(),
+      this.shouldRunMetronome(),
+      this.initialized && !this.lobby.inLobby && this.currentTick > 0,
+    );
   }
 
   public async createOrJoinRoom(
@@ -609,6 +649,12 @@ export class LockstepRoomDO<
         this.matchStatus = activeStatus;
         this.endedMatchContinueEnabled = false;
         this.lobby.resetState(startInLobby);
+        this.peerLinkTracker.reset(
+          0,
+          this.adapter.protocol.maxPlayers,
+          this.nowMs(),
+          false,
+        );
       })();
 
       this.pendingRoomInit = initPromise;
@@ -700,6 +746,7 @@ export class LockstepRoomDO<
         inLobby: false,
         lobbyReadyMask: 0,
         lobbyCountdownMs: 0,
+        peerLinkStatuses: {},
       };
     }
 
@@ -722,6 +769,7 @@ export class LockstepRoomDO<
       inLobby: this.lobby.inLobby,
       lobbyReadyMask: this.lobby.readyMask,
       lobbyCountdownMs: this.lobby.getCountdownMs(),
+      peerLinkStatuses: this.peerLinkTracker.getAllStatuses(),
     };
   }
 
@@ -882,6 +930,17 @@ export class LockstepRoomDO<
 
     this.broadcastBinary(this.encodePlayerDirectoryFrameSync(connectedMask));
     this.lobby.onSocketConnected(server, identity.slot);
+
+    if (isActivePlayerAttachment(identity, playerCount)) {
+      const connectTransition = this.peerLinkTracker.onConnect(
+        identity.slot,
+        this.nowMs(),
+        this.isMatchInProgress(),
+      );
+      if (connectTransition !== null) {
+        this.applyPeerLinkTransitionSync(connectTransition);
+      }
+    }
 
     if (this.rewindVote.hasActiveOnBranch(this.branchId)) {
       this.sendBinarySafe(
@@ -1085,6 +1144,7 @@ export class LockstepRoomDO<
           );
           return;
         }
+        this.recordPeerLinkActivitySync(attachment.slot);
         this.syncMetronome();
         return;
       }
@@ -1118,6 +1178,10 @@ export class LockstepRoomDO<
           decoded.hashes,
           decoded.matchStatus,
         );
+        this.recordPeerLinkActivitySync(
+          attachment.slot,
+          Math.max(0, this.currentTick - decoded.tick),
+        );
         return;
       }
 
@@ -1148,7 +1212,9 @@ export class LockstepRoomDO<
           decoded.rootHash,
           decoded.stateBlob,
         );
-        if (!res.accepted && res.reason !== undefined && res.reason !== 'stale_branch') {
+        if (res.accepted) {
+          this.recordPeerLinkActivitySync(attachment.slot);
+        } else if (res.reason !== undefined && res.reason !== 'stale_branch') {
           this.sendBinarySafe(
             ws,
             this.adapter.protocol.encodeServerErrorFrame(
@@ -1325,6 +1391,7 @@ export class LockstepRoomDO<
         if (!this.shouldRunMetronome() || decoded.branchId !== this.branchId) {
           return;
         }
+        this.recordPeerLinkActivitySync(attachment.slot);
         const now = this.nowMs();
         const lastPingMs = this.lastClockPingBySocket.get(ws);
         if (lastPingMs !== undefined && now - lastPingMs < CLOCK_PING_COOLDOWN_MS) {
@@ -1409,6 +1476,18 @@ export class LockstepRoomDO<
           }),
           ws,
         );
+      }
+
+      const disconnectPlayerCount = this.adapter.getPlayerCount(this.roomConfig);
+      if (isActivePlayerAttachment(attachment, disconnectPlayerCount)) {
+        const disconnectTransition = this.peerLinkTracker.onDisconnect(
+          attachment.slot,
+          this.nowMs(),
+          this.isMatchInProgress(),
+        );
+        if (disconnectTransition !== null) {
+          this.applyPeerLinkTransitionSync(disconnectTransition, ws);
+        }
       }
     }
 
@@ -1658,19 +1737,20 @@ export class LockstepRoomDO<
     );
   }
 
-  private broadcastPendingCommandsSync(): void {
-    this.broadcastBinary(this.encodePendingCommandsFrameSync());
+  private broadcastPendingCommandsSync(excludeWs?: WebSocket): void {
+    this.broadcastBinary(this.encodePendingCommandsFrameSync(), excludeWs);
   }
 
   private enqueueAuthoritativeCommandsSync(
     playerSlot: number,
     commands: readonly TCmd[],
+    excludeWs?: WebSocket,
   ): void {
     if (commands.length === 0) {
       return;
     }
     const targetTick = (this.currentTick + 1) >>> 0;
-    const isPausedQueue = !this.shouldRunMetronome();
+    const isPausedQueue = !this.shouldRunMetronome(excludeWs);
 
     const incomingStamped: TCmd[] = [];
     let candidateSeq = this.nextPendingSeq;
@@ -1744,7 +1824,7 @@ export class LockstepRoomDO<
       this.store.updatePendingCommandsBlob(pendingBlob);
       this.pendingCommands = canonicalNext;
       this.nextPendingSeq = canonicalNext.length >>> 0;
-      this.broadcastBinary(pendingFrame);
+      this.broadcastBinary(pendingFrame, excludeWs);
       return;
     }
 
@@ -1789,6 +1869,92 @@ export class LockstepRoomDO<
     this.nextPendingSeq = 0;
     this.currentTick = closedTick;
     this.broadcastBinary(frame);
+
+    if (this.isMatchInProgress() && !this.paused) {
+      const transitions = this.peerLinkTracker.sweep(
+        this.nowMs(),
+        this.getConnectedPlayerMask(),
+      );
+      for (let i = 0; i < transitions.length; i++) {
+        const transition = transitions[i];
+        if (transition !== undefined) {
+          this.applyPeerLinkTransitionSync(transition);
+        }
+      }
+    }
+  }
+
+  private isMatchInProgress(): boolean {
+    if (!this.initialized || this.lobby.inLobby || this.activeDesync !== null) {
+      return false;
+    }
+    return (
+      this.matchStatus === this.adapter.activeMatchStatus ||
+      this.endedMatchContinueEnabled
+    );
+  }
+
+  private resolvePeerLinkPolicy(): PeerLinkRoomPolicy {
+    return this.adapter.peerLinkPolicy ?? DEFAULT_PEER_LINK_POLICY;
+  }
+
+  private recordPeerLinkActivitySync(
+    slot: number,
+    heartbeatLagTicks?: number,
+  ): void {
+    const transition = this.peerLinkTracker.recordActivity(
+      slot,
+      this.nowMs(),
+      this.isMatchInProgress(),
+      heartbeatLagTicks,
+    );
+    if (transition !== null) {
+      this.applyPeerLinkTransitionSync(transition);
+    }
+  }
+
+  private applyPeerLinkTransitionSync(
+    transition: PeerLinkTransition,
+    excludeWs?: WebSocket,
+  ): void {
+    if (!this.isMatchInProgress()) {
+      return;
+    }
+
+    const hook = this.adapter.onPeerLinkTransition;
+    if (hook !== undefined) {
+      try {
+        const returned = hook.call(
+          this.adapter,
+          transition.slot,
+          transition.nextStatus,
+          this.currentTick,
+          this.roomConfig,
+        );
+        if (returned !== null && returned.length > 0) {
+          this.enqueueAuthoritativeCommandsSync(
+            transition.slot,
+            returned,
+            excludeWs,
+          );
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(
+          `[LockstepRoomDO] onPeerLinkTransition rejected for slot ${transition.slot} (${transition.nextStatus}): ${msg}`,
+        );
+      }
+    }
+
+    const policy = this.resolvePeerLinkPolicy();
+    if (
+      policy === 'pause' &&
+      !this.paused &&
+      (transition.nextStatus === 'stalled' ||
+        transition.nextStatus === 'disconnected')
+    ) {
+      this.setPausedStateSync(true, 0, excludeWs);
+    }
   }
 
   private shouldRunMetronome(excludeWs?: WebSocket): boolean {
@@ -1810,7 +1976,9 @@ export class LockstepRoomDO<
   }
 
   private syncMetronome(excludeWs?: WebSocket): void {
-    this.metronome.sync(this.shouldRunMetronome(excludeWs));
+    const running = this.shouldRunMetronome(excludeWs);
+    this.peerLinkTracker.setActiveTicking(running, this.nowMs());
+    this.metronome.sync(running);
   }
 
   private persistRoomMetaSync(): void {
@@ -1836,7 +2004,11 @@ export class LockstepRoomDO<
     });
   }
 
-  protected setPausedStateSync(nextPaused: boolean, actorSlot: number): void {
+  protected setPausedStateSync(
+    nextPaused: boolean,
+    actorSlot: number,
+    excludeWs?: WebSocket,
+  ): void {
     if (
       !nextPaused &&
       (this.activeDesync !== null ||
@@ -1851,7 +2023,7 @@ export class LockstepRoomDO<
       actorSlot,
       this.adapter.protocol.maxPlayers,
     );
-    this.syncMetronome();
+    this.syncMetronome(excludeWs);
     this.persistRoomMetaSync();
     this.broadcastBinary(
       this.adapter.protocol.encodeServerPauseStateFrame({
@@ -1861,9 +2033,10 @@ export class LockstepRoomDO<
         branchId: this.branchId,
         currentTick: this.currentTick,
       }),
+      excludeWs,
     );
     if (this.paused && this.pendingCommands.length > 0) {
-      this.broadcastPendingCommandsSync();
+      this.broadcastPendingCommandsSync(excludeWs);
     }
   }
 
@@ -1893,6 +2066,7 @@ export class LockstepRoomDO<
       this.store.upsertRoomDesync(desyncRecord);
       this.persistRoomMetaSync();
     });
+    this.peerLinkTracker.setActiveTicking(false, this.nowMs());
     this.metronome.stop(false);
     this.broadcastBinary(
       this.adapter.protocol.encodeServerDesyncAlertFrame({
@@ -2025,6 +2199,7 @@ export class LockstepRoomDO<
         this.matchStatus = reportedStatus;
         this.paused = true;
         this.pausedBySlot = 0;
+        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
         this.metronome.stop(true);
         this.broadcastBinary(
           this.adapter.protocol.encodeServerPauseStateFrame({
@@ -2287,9 +2462,16 @@ export class LockstepRoomDO<
     this.rewindVote.clear();
     this.tickHeartbeats.clear();
     this.adapter.onRoomReset?.(input.config);
+    const shouldRun = this.shouldRunMetronome();
+    this.peerLinkTracker.reset(
+      this.getConnectedPlayerMask(),
+      this.adapter.protocol.maxPlayers,
+      this.nowMs(),
+      shouldRun,
+    );
 
     // Restart metronome if needed so any tickHz change takes effect immediately
-    this.metronome.restart(this.shouldRunMetronome());
+    this.metronome.restart(shouldRun);
 
     this.broadcastBinary(
       this.adapter.protocol.encodeServerRoomResetFrame({
@@ -2340,6 +2522,10 @@ export class LockstepRoomDO<
     this.nextPendingSeq = 0;
     this.rewindVote.clear();
     this.tickHeartbeats.clear();
+    this.peerLinkTracker.onRewind(
+      this.nowMs(),
+      this.shouldRunMetronome(excludeWs),
+    );
 
     this.syncMetronome(excludeWs);
 
