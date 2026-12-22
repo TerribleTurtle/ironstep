@@ -1,4 +1,8 @@
-import type { NullSwarmRoomState } from '../game/net/roomClient.ts';
+import { summarizeNullSwarmNetTransport } from '../game/net/roomClient.ts';
+import type {
+  NullSwarmRoomState,
+  PeerLinkState,
+} from '../game/net/roomClient.ts';
 import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
@@ -72,6 +76,7 @@ export interface NullSwarmHudCallbacks {
   readonly onLeaveLobby: () => void;
   readonly onReturnToLobby: () => void;
   readonly onLeaveRoom: () => void;
+  readonly onToggleP2p?: (enabled: boolean) => void;
   readonly onRewindSafeSpot: (tick: number) => void;
   readonly onExportDiagnostics?: () => void;
   readonly onPickDraft: (choice: 1 | 2 | 3) => void;
@@ -173,6 +178,7 @@ export class NullSwarmHud {
   private readonly xpProgressEl: HTMLProgressElement;
   private readonly clockEl: HTMLSpanElement;
   private readonly subMetaEl: HTMLSpanElement;
+  private readonly netBadgeEl: HTMLSpanElement;
   private readonly killsEl: HTMLSpanElement;
   private readonly levelEl: HTMLSpanElement;
   private readonly arsenalGridEl: HTMLDivElement;
@@ -211,6 +217,7 @@ export class NullSwarmHud {
   private suppressedDraftTick = -1;
   private lastRebootCount = -1;
   private lastRebootVictory = false;
+  private p2pEnabled = false;
   private toastTimerId: number | null = null;
   private crateBannerTimerId: number | null = null;
 
@@ -321,9 +328,16 @@ export class NullSwarmHud {
     this.clockEl = clockEl;
     this.subMetaEl = subMetaEl;
 
-    // Top-right: Kills, Level, compact Reboot chip, and single Pause/Gear button
+    // Top-right: Network badge (Co-op), Kills, Level, compact Reboot chip, and single Pause/Gear button
     const hudRight = document.createElement('div');
     hudRight.className = 'ns-hud-right';
+
+    const netBadge = document.createElement('span');
+    netBadge.className = 'ns-stat-chip ns-net-badge';
+    netBadge.setAttribute('data-transport', 'relay');
+    netBadge.textContent = 'RELAY';
+    netBadge.hidden = true;
+    this.netBadgeEl = netBadge;
 
     const killsChip = document.createElement('span');
     killsChip.className = 'ns-stat-chip ns-stat-kills';
@@ -370,7 +384,7 @@ export class NullSwarmHud {
     menuBtn.appendChild(menuKbd);
     menuBtn.addEventListener('click', () => this.openPauseMenu(false));
 
-    hudRight.append(killsChip, levelChip, rebootBtn, menuBtn);
+    hudRight.append(netBadge, killsChip, levelChip, rebootBtn, menuBtn);
 
     topbar.append(hudLeft, hudCenter, hudRight);
     hud.appendChild(topbar);
@@ -470,6 +484,9 @@ export class NullSwarmHud {
         callbacks.onJoinRoom(roomId, playerCount, stageLayout);
       },
       onLeaveRoom: callbacks.onLeaveRoom,
+      ...(callbacks.onToggleP2p !== undefined
+        ? { onToggleP2p: callbacks.onToggleP2p }
+        : {}),
       onRewindSafeSpot: callbacks.onRewindSafeSpot,
       ...(callbacks.onExportDiagnostics !== undefined
         ? { onExportDiagnostics: callbacks.onExportDiagnostics }
@@ -493,6 +510,9 @@ export class NullSwarmHud {
       onLobbyReadyToggle: callbacks.onLobbyReadyToggle,
       onLobbyStart: callbacks.onLobbyStart,
       onLeaveLobby: callbacks.onLeaveLobby,
+      ...(callbacks.onToggleP2p !== undefined
+        ? { onToggleP2p: callbacks.onToggleP2p }
+        : {}),
       onStageSelectionChange: (layoutId) => {
         this.pauseSettingsDialog.setSelectedStageLayout(layoutId);
       },
@@ -744,6 +764,12 @@ export class NullSwarmHud {
     this.pauseSettingsDialog.setThemeName(name);
   }
 
+  public setP2pEnabled(enabled: boolean): void {
+    this.p2pEnabled = enabled;
+    this.stageLobbyDialog.setP2pEnabled(enabled);
+    this.pauseSettingsDialog.setP2pEnabled(enabled);
+  }
+
   public isAnyModalOpen(): boolean {
     return (
       this.stageLobbyDialog.isOpen() ||
@@ -817,12 +843,24 @@ export class NullSwarmHud {
     roomState: NullSwarmRoomState | null,
     seed: number,
     isMatchEndConfirmed = true,
+    peerLinks: readonly PeerLinkState[] = [],
   ): void {
     this.stageLobbyDialog.setLastSeed(seed);
     const isCoop = roomState !== null && roomState.phase === 'connected';
     const isHost = isCoop && roomState !== null && roomState.role === 'host';
-    this.stageLobbyDialog.syncCoopLobby(roomState);
+    this.stageLobbyDialog.syncCoopLobby(roomState, this.p2pEnabled, peerLinks);
     this.topbarEl.setAttribute('data-match-state', paused ? 'paused' : 'live');
+    this.netBadgeEl.hidden = !isCoop;
+    if (isCoop) {
+      const transport = summarizeNullSwarmNetTransport(
+        roomState,
+        peerLinks,
+        this.p2pEnabled,
+      );
+      this.netBadgeEl.setAttribute('data-transport', transport.mode);
+      this.netBadgeEl.textContent = transport.label;
+      this.netBadgeEl.title = transport.title;
+    }
 
     if (hud !== undefined) {
       this.clockEl.textContent = formatClock(hud.waveClockTicks);
@@ -1030,6 +1068,8 @@ export class NullSwarmHud {
       isCoop,
       paused,
       roomState,
+      p2pEnabled: this.p2pEnabled,
+      peerLinks,
       ...(hud !== undefined
         ? {
             reboot: {

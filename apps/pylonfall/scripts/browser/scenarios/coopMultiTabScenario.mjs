@@ -202,6 +202,133 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
       `Expected Host-only Launch Now & read-only Guest/Spectator lobby controls, got hLaunch=${lobbyTabs.h.readyLaunchVisible} gLaunch=${lobbyTabs.g.readyLaunchVisible} gSizeDis=${lobbyTabs.g.readySquadSizeDisabled} sToggle=${lobbyTabs.s.readyToggleVisible}`,
     );
 
+    // 2a. Opt-in Direct P2P (Low Ping) default-off, peer-IP notice, spectator/5P auto-Relay clamp,
+    //     and live 3-tab Chromium Host+Guest P2P upgrade while Spectator remains on RELAY
+    const readP2pUi = async (cdp) =>
+      await evalJs(
+        cdp,
+        `(() => {
+          const readyToggle = document.getElementById('pf-ready-p2p-toggle');
+          const readyNote = document.getElementById('pf-ready-p2p-note')?.textContent?.trim() ?? '';
+          const readyBadge = document.querySelector('.pf-ready-p2p-row .pf-p2p-badge');
+          const menuToggle = document.getElementById('pf-coop-p2p-check');
+          const rosterBadge = document.querySelector('.pf-roster-transport-badge');
+          return {
+            readyChecked: readyToggle instanceof HTMLInputElement ? readyToggle.checked : null,
+            readyDisabled: readyToggle instanceof HTMLInputElement ? readyToggle.disabled : null,
+            readyNote,
+            readyTransport: readyBadge?.getAttribute('data-transport') ?? '',
+            readyBadgeText: readyBadge?.textContent?.trim() ?? '',
+            menuChecked: menuToggle instanceof HTMLInputElement ? menuToggle.checked : null,
+            rosterTransport: rosterBadge?.getAttribute('data-transport') ?? '',
+            rosterBadgeText: rosterBadge?.textContent?.trim() ?? '',
+          };
+        })()`,
+      );
+
+    const [hP2pInit, gP2pInit, sP2pInit] = await Promise.all([
+      readP2pUi(hostCdp),
+      readP2pUi(guestTab.cdp),
+      readP2pUi(specTab.cdp),
+    ]);
+    check(
+      hP2pInit.readyChecked === false &&
+        hP2pInit.readyDisabled === false &&
+        hP2pInit.readyNote.includes('IP') &&
+        hP2pInit.rosterTransport === 'relay' &&
+        hP2pInit.rosterBadgeText === 'RELAY' &&
+        gP2pInit.readyChecked === false &&
+        sP2pInit.readyDisabled === true &&
+        sP2pInit.rosterTransport === 'relay',
+      `Expected P2P off by default with peer-IP notice, RELAY badge, and Spectator clamped to Relay, got h=${JSON.stringify(hP2pInit)} g=${JSON.stringify(gP2pInit)} s=${JSON.stringify(sP2pInit)}`,
+    );
+
+    // Briefly set Squad Size to 5 -> confirm 5-8P auto-Relay clamp disables P2P toggle, then restore to 4
+    await evalJs(
+      hostCdp,
+      `(() => {
+        const sel = document.getElementById('pf-ready-squad-size');
+        if (sel instanceof HTMLSelectElement) {
+          sel.value = '5';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    const fivePlayerClamp = await pollCoopCondition(
+      async () => {
+        const [h, g] = await Promise.all([readP2pUi(hostCdp), readP2pUi(guestTab.cdp)]);
+        return h.readyDisabled === true && g.readyDisabled === true ? { h, g } : null;
+      },
+      12000,
+      '5P Auto-Relay P2P clamp across Host and Guest',
+    );
+    check(
+      fivePlayerClamp.h.readyNote.includes('5–8P') &&
+        fivePlayerClamp.h.rosterTransport === 'relay',
+      `Expected 5P squad size to clamp Direct P2P to Auto-Relay, got ${JSON.stringify(fivePlayerClamp.h)}`,
+    );
+    await evalJs(
+      hostCdp,
+      `(() => {
+        const sel = document.getElementById('pf-ready-squad-size');
+        if (sel instanceof HTMLSelectElement) {
+          sel.value = '4';
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`,
+    );
+    await pollCoopCondition(
+      async () => {
+        const [h, g] = await Promise.all([readP2pUi(hostCdp), readP2pUi(guestTab.cdp)]);
+        return h.readyDisabled === false && g.readyDisabled === false ? { h, g } : null;
+      },
+      12000,
+      '4P Direct P2P toggle re-enabled on Host and Guest',
+    );
+
+    // Enable Direct P2P on Host & Guest -> confirm live Chromium RTCDataChannel upgrade to P2P while Spectator stays RELAY!
+    await evalJs(
+      hostCdp,
+      `(() => {
+        const el = document.getElementById('pf-ready-p2p-toggle');
+        if (el instanceof HTMLInputElement) el.click();
+      })()`,
+    );
+    await evalJs(
+      guestTab.cdp,
+      `(() => {
+        const el = document.getElementById('pf-ready-p2p-toggle');
+        if (el instanceof HTMLInputElement) el.click();
+      })()`,
+    );
+    const p2pUpgraded = await pollUntil(
+      async () => {
+        const [h, g, s] = await Promise.all([
+          readP2pUi(hostCdp),
+          readP2pUi(guestTab.cdp),
+          readP2pUi(specTab.cdp),
+        ]);
+        return h.rosterTransport === 'p2p' &&
+          g.rosterTransport === 'p2p' &&
+          s.rosterTransport === 'relay'
+          ? { h, g, s }
+          : null;
+      },
+      {
+        timeoutMs: 12000,
+        intervalMs: 80,
+        description: '3-tab Chromium Host+Guest P2P upgrade with Spectator on RELAY',
+        throwOnTimeout: false,
+      },
+    );
+    check(
+      p2pUpgraded !== null &&
+        p2pUpgraded.h.rosterBadgeText === 'P2P' &&
+        p2pUpgraded.g.rosterBadgeText === 'P2P' &&
+        p2pUpgraded.s.rosterBadgeText === 'RELAY',
+      `Expected Host & Guest to upgrade to P2P while Spectator stays RELAY, got ${JSON.stringify(p2pUpgraded)}`,
+    );
+
     // 2b. Host changes Layout (Open) & Squad Size (3 -> 4) live in Waiting Room -> Guest sees live sync
     await clickButtonByPrefix(hostCdp, 'Open', '.pf-ready-card');
     await pollCoopCondition(
@@ -668,6 +795,72 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await clearBadInternetConditions(guestTab.cdp);
     await sleep(160);
 
+    // 4c. Export .swmr replay after P2P lockstep + jitter + rewind, test live P2P -> WS fallback on Guest,
+    //     and verify exported .swmr header & lossless local import on Guest before closing Guest tab!
+    await setMenuPopover(hostCdp, true);
+    await evalJs(
+      hostCdp,
+      `(() => {
+        window.__pfCapturedSwmrBlob = null;
+        if (!window.__pfOrigCreateObjectURL) {
+          window.__pfOrigCreateObjectURL = URL.createObjectURL.bind(URL);
+        }
+        URL.createObjectURL = (blob) => {
+          window.__pfCapturedSwmrBlob = blob;
+          return window.__pfOrigCreateObjectURL(blob);
+        };
+      })()`,
+    );
+    await clickButtonByPrefix(hostCdp, 'Export Replay', '#pf-player-menu');
+    const capturedSwmr = await pollUntil(
+      async () =>
+        await evalJs(
+          hostCdp,
+          `(async () => {
+            const blob = window.__pfCapturedSwmrBlob;
+            if (!(blob instanceof Blob) || blob.size < 64) return null;
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+            return { size: bytes.byteLength, magic };
+          })()`,
+        ),
+      { timeoutMs: 8000, intervalMs: 60, throwOnTimeout: false },
+    );
+    check(
+      capturedSwmr !== null && capturedSwmr.magic === 'SWMR' && capturedSwmr.size >= 100,
+      `Expected P2P Co-op .swmr replay export to emit valid SWMR binary (>=100 B), got ${JSON.stringify(capturedSwmr)}`,
+    );
+    await setMenuPopover(hostCdp, false);
+
+    // Live WS fallback: Guest disables Direct P2P in Game Menu -> BOTH Host and Guest fall back to RELAY cleanly
+    await setMenuPopover(guestTab.cdp, true);
+    await evalJs(
+      guestTab.cdp,
+      `(() => {
+        const el = document.getElementById('pf-coop-p2p-check');
+        if (el instanceof HTMLInputElement && el.checked) el.click();
+      })()`,
+    );
+    const pfFallback = await pollUntil(
+      async () => {
+        const [h, g] = await Promise.all([readP2pUi(hostCdp), readP2pUi(guestTab.cdp)]);
+        return h.rosterTransport === 'relay' && g.rosterTransport === 'relay' ? { h, g } : null;
+      },
+      { timeoutMs: 8000, intervalMs: 80, throwOnTimeout: false },
+    );
+    check(
+      pfFallback !== null &&
+        pfFallback.h.rosterBadgeText === 'RELAY' &&
+        pfFallback.g.rosterBadgeText === 'RELAY',
+      `Expected live P2P disable on Guest to fall back both Host & Guest to RELAY, got ${JSON.stringify(pfFallback)}`,
+    );
+    await setMenuPopover(guestTab.cdp, false);
+    await Promise.all([
+      evalJs(hostCdp, `window.localStorage.removeItem('pylonfall.net.p2p')`),
+      evalJs(guestTab.cdp, `window.localStorage.removeItem('pylonfall.net.p2p')`),
+      evalJs(specTab.cdp, `window.localStorage.removeItem('pylonfall.net.p2p')`),
+    ]);
+
     // 5. Guest tab closes -> named Safe-Spot disconnect banner + Offline roster chip -> Host clicks Dismiss -> Host Reset (New Seed) keeps Co-op Room & Spectator intact on Branch #2
     await guestTab.close();
     guestTab = null;
@@ -738,13 +931,18 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     }
     if (guestTab !== null) {
       await clearBadInternetConditions(guestTab.cdp);
+      await evalJs(guestTab.cdp, `window.localStorage.removeItem('pylonfall.net.p2p')`).catch(() => {});
+    }
+    await evalJs(hostCdp, `window.localStorage.removeItem('pylonfall.net.p2p')`).catch(() => {});
+    if (specTab !== null) {
+      await evalJs(specTab.cdp, `window.localStorage.removeItem('pylonfall.net.p2p')`).catch(() => {});
     }
     await guestTab?.close();
     await specTab?.close();
   }
 
   return {
-    name: 'Multi-Tab Co-op Room Sizing (4P), Spectator, Paused Blueprints, Rewind, ~150ms Jitter & Host Reset',
+    name: 'Multi-Tab Co-op Lockstep+P2P (4P/5P Clamp, Spectator, Paused Blueprints, Rewind, .swmr, WS Fallback & Host Reset)',
     failures,
     ...(reproDumpPath !== null ? { reproDumpPath } : {}),
   };

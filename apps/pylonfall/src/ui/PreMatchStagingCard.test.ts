@@ -1,9 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  MATCH_STATUS_ACTIVE,
   PRESET_LARGE,
   PRESET_STANDARD,
   PRESET_STRESS,
+  STANDARD_CONFIG,
+  createCompetitiveConfig,
 } from '../game/sim/config.ts';
+import {
+  resolvePylonP2pPreference,
+  summarizePylonNetTransport,
+} from '../game/net/roomClient.ts';
 import {
   computeLobbyCountdownRemainingMs,
   formatReadyWaveBriefing,
@@ -74,5 +81,65 @@ describe('PreMatchStagingCard helpers', () => {
     const briefing = formatReadyWaveBriefing();
     expect(briefing).toContain('Wave 1 strikes');
     expect(briefing).toContain('Start (Space)');
+  });
+
+  it('defaults P2P to off, honors ?p2p=1 override, and auto-clamps 5-8P and spectators to RELAY', () => {
+    expect(resolvePylonP2pPreference('', null)).toBe(false);
+    expect(resolvePylonP2pPreference('', '1')).toBe(true);
+    expect(resolvePylonP2pPreference('?p2p=1', '0')).toBe(true);
+    expect(resolvePylonP2pPreference('?p2p=0', '1')).toBe(false);
+
+    const makeCoopState = (playerCount: number, role: 'host' | 'guest' | 'spectator') => ({
+      phase: 'connected' as const,
+      roomId: 'canyon-p2p1',
+      slot: role === 'spectator' ? 0 : 1,
+      role,
+      playerUid: 'uid-1',
+      connectedPlayerCount: 2,
+      connectedMask: 0b11,
+      uploaderSlot: 1,
+      seed: 1337,
+      config: createCompetitiveConfig(STANDARD_CONFIG, playerCount),
+      branchId: 0,
+      serverTick: 0,
+      appliedTick: 0,
+      paused: true,
+      pausedBySlot: 0,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      spectatorCount: role === 'spectator' ? 1 : 0,
+      players: [],
+      usedSnapshotFallback: false,
+      hydratedSnapshotTick: null,
+      latestSafeSpots: [],
+      rewindProposal: null,
+      desyncAlert: null,
+      lobby: { inLobby: true, readyMask: 0, countdownMs: 0, countdownSyncedAtMs: 0 },
+      lastError: null,
+    });
+
+    const p2pLinks = [
+      { slot: 1, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 12, jitterMs: 2, lastConfirmedTick: 0, ticksBehind: 0 },
+      { slot: 2, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 16, jitterMs: 2, lastConfirmedTick: 0, ticksBehind: 0 },
+    ];
+    expect(summarizePylonNetTransport(makeCoopState(4, 'host'), p2pLinks, true)).toMatchObject({
+      mode: 'p2p',
+      label: 'P2P',
+      clampedReason: null,
+    });
+    expect(summarizePylonNetTransport(makeCoopState(4, 'host'), p2pLinks, false)).toMatchObject({
+      mode: 'relay',
+      label: 'RELAY',
+      clampedReason: null,
+    });
+    expect(summarizePylonNetTransport(makeCoopState(5, 'host'), p2pLinks, true)).toMatchObject({
+      mode: 'relay',
+      label: 'RELAY',
+      clampedReason: 'team_size',
+    });
+    expect(summarizePylonNetTransport(makeCoopState(2, 'spectator'), p2pLinks, true)).toMatchObject({
+      mode: 'relay',
+      label: 'RELAY',
+      clampedReason: 'spectator',
+    });
   });
 });

@@ -286,6 +286,30 @@ body,
   color: var(--ns-cyan);
 }
 
+.ns-net-badge {
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.45);
+}
+
+.ns-net-badge[hidden] {
+  display: none;
+}
+
+.ns-net-badge[data-transport='p2p'] {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.72);
+  background: rgba(6, 78, 59, 0.55);
+}
+
+.ns-net-badge[data-transport='mixed'] {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(120, 53, 15, 0.5);
+}
+
 .ns-hud-chip-btn {
   display: inline-flex;
   align-items: center;
@@ -820,6 +844,91 @@ body,
   align-items: center;
   gap: 6px;
   margin-left: auto;
+}
+
+.ns-p2p-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(9, 10, 15, 0.52);
+}
+
+.ns-coop-p2p-row {
+  margin-top: 8px;
+}
+
+.ns-p2p-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ns-p2p-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 28px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--ns-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ns-p2p-checkbox {
+  inline-size: 16px;
+  block-size: 16px;
+  margin: 0;
+  accent-color: var(--ns-cyan);
+  cursor: pointer;
+}
+
+.ns-p2p-checkbox:focus-visible {
+  outline: 2px solid var(--ns-cyan);
+  outline-offset: 2px;
+}
+
+.ns-p2p-checkbox:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ns-p2p-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.75);
+}
+
+.ns-p2p-pill[hidden] {
+  display: none;
+}
+
+.ns-p2p-pill[data-transport='p2p'] {
+  border-color: rgba(34, 197, 94, 0.75);
+  background: rgba(6, 78, 59, 0.55);
+  color: #86efac;
+}
+
+.ns-p2p-pill[data-transport='mixed'] {
+  border-color: rgba(245, 158, 11, 0.75);
+  background: rgba(120, 53, 15, 0.5);
+  color: #fde68a;
+}
+
+.ns-p2p-note {
+  font-size: 0.75rem;
+  color: var(--ns-muted);
+  line-height: 1.35;
 }
 
 .ns-lobby-roster {

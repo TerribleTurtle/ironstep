@@ -35,6 +35,14 @@ import {
   formatDisconnectReason,
   toWebSocketOrigin,
 } from '@terribleturtles/ironstep/net';
+import type {
+  CreateRtcPeerConnectionFn,
+  RoomSocketConnection,
+  RtcDataChannelLike,
+  RtcIceCandidateLike,
+  RtcPeerConnectionLike,
+  RtcSessionDescriptionLike,
+} from '@terribleturtles/ironstep/net';
 import {
   CLOSE_REASON_SUPERSEDED,
   bytesToHex,
@@ -2786,6 +2794,440 @@ describe('RoomClient extracted helpers (TabTokenLease, TickJitterBuffer, browser
     expect(overlays.sendCursorHover(10, 11, 'place', BUILDING_WALL, 80, 80)).toBe(true);
     expect(overlays.sendCursorHover(10, 11, 'place', BUILDING_WALL, 80, 80)).toBe(false);
     expect(dispatched).toHaveLength(1);
+
+    // Early P2P teammate input hints render immediate ghosts and clear on drained canonical ticks
+    const hintCmd = createPlaceBuildingCmd(25, 1, 2, 30, 31, BUILDING_PYLON);
+    overlays.applyPeerInputHints(2, 25, [hintCmd], 1, 22);
+    expect(overlays.getPendingBlueprints()).toHaveLength(2);
+    expect(
+      overlays.getPendingBlueprints().some(
+        (bp) => bp.tileX === 30 && bp.tileY === 31 && bp.playerId === 2 && !bp.paused,
+      ),
+    ).toBe(true);
+    overlays.handleDrainedTickCommands([hintCmd]);
+    expect(
+      overlays.getPendingBlueprints().some((bp) => bp.tileX === 30 && bp.tileY === 31),
+    ).toBe(false);
+
     overlays.clearAll();
+  });
+});
+
+describe('RoomClient Wave 3B Lockstep+P2P (custom CURSOR, early ghosts, spectator/5-8P clamp, .swmr replay)', () => {
+  function createFakeP2pFactory(): CreateRtcPeerConnectionFn {
+    const allPcs: FakePc[] = [];
+    let nextId = 1;
+
+    class FakeDc implements RtcDataChannelLike {
+      public readonly label: string;
+      public readyState: 'connecting' | 'open' | 'closing' | 'closed' = 'connecting';
+      public binaryType = 'arraybuffer';
+      public onopen: (() => void) | null = null;
+      public onclose: (() => void) | null = null;
+      public onerror: ((event: unknown) => void) | null = null;
+      public onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+      public peer: FakeDc | null = null;
+
+      public constructor(label: string) {
+        this.label = label;
+      }
+
+      public open(): void {
+        if (this.readyState !== 'connecting') return;
+        this.readyState = 'open';
+        this.onopen?.();
+      }
+
+      public send(data: Uint8Array): void {
+        if (this.readyState !== 'open' || this.peer === null || this.peer.readyState !== 'open') {
+          return;
+        }
+        const copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        this.peer.onmessage?.({ data: copy });
+      }
+
+      public close(): void {
+        if (this.readyState === 'closed') return;
+        this.readyState = 'closed';
+        this.onclose?.();
+        const other = this.peer;
+        this.peer = null;
+        if (other !== null && other.readyState !== 'closed') {
+          other.peer = null;
+          other.readyState = 'closed';
+          other.onclose?.();
+        }
+      }
+    }
+
+    class FakePc implements RtcPeerConnectionLike {
+      public readonly id: number;
+      public connectionState = 'new';
+      public iceConnectionState = 'new';
+      public signalingState = 'stable';
+      public onicecandidate:
+        | ((event: { readonly candidate: RtcIceCandidateLike | null }) => void)
+        | null = null;
+      public ondatachannel: ((event: { readonly channel: RtcDataChannelLike }) => void) | null = null;
+      public onconnectionstatechange: (() => void) | null = null;
+      public oniceconnectionstatechange: (() => void) | null = null;
+      public dc: FakeDc | null = null;
+      public closed = false;
+
+      public constructor(id: number) {
+        this.id = id;
+        allPcs.push(this);
+      }
+
+      public createDataChannel(label: string): RtcDataChannelLike {
+        const ch = new FakeDc(label);
+        this.dc = ch;
+        return ch;
+      }
+
+      public async createOffer(): Promise<RtcSessionDescriptionLike> {
+        return { type: 'offer', sdp: `offer:${this.id}` };
+      }
+
+      public async createAnswer(): Promise<RtcSessionDescriptionLike> {
+        return { type: 'answer', sdp: `answer:${this.id}` };
+      }
+
+      public async setLocalDescription(): Promise<void> {}
+
+      public async setRemoteDescription(desc: RtcSessionDescriptionLike): Promise<void> {
+        if (desc.type === 'answer') {
+          const remoteId = Number.parseInt(desc.sdp.split(':')[1] ?? '0', 10);
+          const remote = allPcs.find((p) => p.id === remoteId);
+          if (remote !== undefined && this.dc !== null && !this.closed && !remote.closed) {
+            const rdc = new FakeDc(this.dc.label);
+            remote.dc = rdc;
+            this.dc.peer = rdc;
+            rdc.peer = this.dc;
+            remote.ondatachannel?.({ channel: rdc });
+            this.dc.open();
+            rdc.open();
+          }
+        }
+      }
+
+      public async addIceCandidate(): Promise<void> {}
+
+      public close(): void {
+        this.closed = true;
+        this.dc?.close();
+      }
+    }
+
+    return () => new FakePc(nextId++);
+  }
+
+  it('routes CURSOR over P2P with 0 WS cursor frames when covered, feeds onPeerInputHint ghosts, falls back on spectators, and exports verifiable .swmr', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 2);
+    const seed = 9191;
+    const createPc = createFakeP2pFactory();
+    const sockets = new Map<number, RoomSocketHandlers>();
+    let wsCursorFramesSent = 0;
+
+    const clientRefs: { 1?: RoomClient; 2?: RoomClient } = {};
+    const w1 = createInMemoryWorkerHost({
+      onFrame(tick, branchId, sessionId, rootHash) {
+        clientRefs[1]?.notifySimFrame(
+          sessionId,
+          tick,
+          branchId,
+          { root: rootHash, slots: [rootHash, rootHash, rootHash, rootHash, rootHash] },
+          MATCH_STATUS_ACTIVE,
+        );
+      },
+    });
+    const w2 = createInMemoryWorkerHost({
+      onFrame(tick, branchId, sessionId, rootHash) {
+        clientRefs[2]?.notifySimFrame(
+          sessionId,
+          tick,
+          branchId,
+          { root: rootHash, slots: [rootHash, rootHash, rootHash, rootHash, rootHash] },
+          MATCH_STATUS_ACTIVE,
+        );
+      },
+    });
+
+    const catchupBytes = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed,
+      config,
+      branchId: 0,
+      currentTick: 0,
+      paused: false,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+
+    const makeFetch = (slot: 1 | 2) => async (url: string) => {
+      if (url.endsWith('/join')) {
+        const resp: JoinRoomResponse = {
+          roomId: 'pf-p2p-unit',
+          slot,
+          playerUid: `uid-${slot}`,
+          sessionToken: `${slot}`.repeat(64),
+          role: slot === 1 ? 'host' : 'guest',
+          simVersion: SIM_VERSION,
+          seed,
+          configHex: bytesToHex(writeSwarmConfigLE(config)),
+          branchId: 0,
+          currentTick: 0,
+          paused: false,
+          matchStatus: MATCH_STATUS_ACTIVE,
+        };
+        return Response.json(resp);
+      }
+      return new Response(new Uint8Array(catchupBytes), { status: 200 });
+    };
+
+    const makeSocket = (slot: 1 | 2) => async (
+      _wsUrl: string,
+      _protocols: readonly string[],
+      handlers: RoomSocketHandlers,
+    ): Promise<RoomSocketConnection> => {
+      sockets.set(slot, handlers);
+      handlers.onOpen();
+      return {
+        send(data) {
+          if (typeof data === 'string') return;
+          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          const decoded = decodeClientWsFrame(bytes, config);
+          if (decoded.type === 'rtcSignal') {
+            sockets.get(decoded.toSlot)?.onMessage(
+              PYLON_PROTOCOL_CODEC.encodeServerRtcSignalFrame({
+                branchId: decoded.branchId,
+                fromSlot: slot,
+                signalKind: decoded.signalKind,
+                payload: decoded.payload,
+              }),
+            );
+          } else if (decoded.type === 'cursor') {
+            wsCursorFramesSent++;
+          }
+        },
+        close() {
+          sockets.delete(slot);
+        },
+      };
+    };
+
+    const c1 = new RoomClient(w1.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      cursorThrottleMs: 0,
+      p2p: { enabled: false, createPeerConnection: createPc },
+      fetchFn: makeFetch(1),
+      openSocketFn: makeSocket(1),
+    });
+    const c2 = new RoomClient(w2.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      cursorThrottleMs: 0,
+      p2p: { enabled: false, createPeerConnection: createPc },
+      fetchFn: makeFetch(2),
+      openSocketFn: makeSocket(2),
+    });
+    clientRefs[1] = c1;
+    clientRefs[2] = c2;
+
+    expect(c1.isP2pEnabled()).toBe(false);
+    await c1.connect('pf-p2p-unit');
+    await c2.connect('pf-p2p-unit');
+
+    sockets.get(1)?.onMessage(
+      encodeServerWelcomeFrame({
+        slot: 1,
+        role: 'host',
+        paused: false,
+        matchStatus: MATCH_STATUS_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed,
+        branchId: 0,
+        currentTick: 0,
+        config,
+      }),
+    );
+    sockets.get(2)?.onMessage(
+      encodeServerWelcomeFrame({
+        slot: 2,
+        role: 'guest',
+        paused: false,
+        matchStatus: MATCH_STATUS_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed,
+        branchId: 0,
+        currentTick: 0,
+        config,
+      }),
+    );
+    await flushAsyncTurns();
+
+    // Opt in on both peers -> full P2P coverage established
+    c1.setP2pEnabled(true);
+    c2.setP2pEnabled(true);
+    await flushAsyncTurns(16);
+    expect(c1.hasFullP2pCoverage()).toBe(true);
+    expect(c2.hasFullP2pCoverage()).toBe(true);
+
+    // 1. P2P custom CURSOR: 0 WS cursor frames sent, Guest receives teammate cursor directly over P2P!
+    wsCursorFramesSent = 0;
+    expect(c1.sendCursorHover(18, 22, 'place', BUILDING_PYLON)).toBe(true);
+    await flushAsyncTurns();
+    expect(wsCursorFramesSent).toBe(0);
+    expect(c2.getTeammateCursors()).toHaveLength(1);
+    expect(c2.getTeammateCursors()[0]).toMatchObject({
+      slot: 1,
+      tool: 'place',
+      buildingId: BUILDING_PYLON,
+      tileX: 18,
+      tileY: 22,
+    });
+
+    // 2. Early teammate ghost via onPeerInputHint -> RoomOverlays, cleared once canonical WS tick drains!
+    expect(c1.sendTileAction('place', 34, 40, BUILDING_WALL)).toBe(true);
+    await flushAsyncTurns();
+    expect(
+      c2.getPendingBlueprints().some(
+        (bp) => bp.tileX === 34 && bp.tileY === 40 && bp.playerId === 1 && !bp.paused,
+      ),
+    ).toBe(true);
+
+    const placeCmd = createPlaceBuildingCmd(1, 0, 1, 34, 40, BUILDING_WALL);
+    const tick1 = encodeServerTickFrame(0, 1, [placeCmd], config).frame;
+    sockets.get(1)?.onMessage(tick1);
+    sockets.get(2)?.onMessage(tick1);
+    await flushAsyncTurns();
+    expect(
+      c2.getPendingBlueprints().some((bp) => bp.tileX === 34 && bp.tileY === 40),
+    ).toBe(false);
+
+    // 3. When a spectator joins, hasFullP2pCoverage() drops to false and CURSOR falls back to WS
+    sockets.get(1)?.onMessage(
+      encodeServerPlayerDirectoryFrame({
+        branchId: 0,
+        playerCount: 2,
+        spectatorCount: 1,
+        players: [
+          { slot: 1, role: 'host', connected: true, displayName: 'Atlas' },
+          { slot: 2, role: 'guest', connected: true, displayName: 'Lyra' },
+        ],
+      }),
+    );
+    await flushAsyncTurns();
+    expect(c1.hasFullP2pCoverage()).toBe(false);
+    expect(c1.sendCursorHover(19, 23, 'place', BUILDING_WALL)).toBe(true);
+    expect(wsCursorFramesSent).toBe(1);
+
+    // 4. Export .swmr replay and verify bit-exact headless replay!
+    const exported = await c1.exportFullSwmrReplay();
+    const verified = runHeadlessSwmrReplay(exported.bytes);
+    expect(verified.rootHashMatches).toBe(true);
+
+    c1.dispose();
+    c2.dispose();
+    w1.host.dispose();
+    w2.host.dispose();
+  });
+
+  it('auto-clamps 5-8P rooms to WS Relay even when P2P is opted in', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 5);
+    const seed = 5555;
+    const createPc = createFakeP2pFactory();
+    const sockets = new Map<number, RoomSocketHandlers>();
+    let c1Ref: RoomClient | null = null;
+    const w1 = createInMemoryWorkerHost({
+      onFrame(tick, branchId, sessionId, rootHash) {
+        c1Ref?.notifySimFrame(
+          sessionId,
+          tick,
+          branchId,
+          { root: rootHash, slots: [rootHash, rootHash, rootHash, rootHash, rootHash] },
+          MATCH_STATUS_ACTIVE,
+        );
+      },
+    });
+    const catchupBytes = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed,
+      config,
+      branchId: 0,
+      currentTick: 0,
+      paused: false,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+
+    const c1 = new RoomClient(w1.host, {
+      baseOrigin: 'http://relay.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      p2p: { enabled: true, createPeerConnection: createPc },
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          return Response.json({
+            roomId: 'pf-5p-clamp',
+            slot: 1,
+            playerUid: 'uid-1',
+            sessionToken: '1'.repeat(64),
+            role: 'host',
+            simVersion: SIM_VERSION,
+            seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: MATCH_STATUS_ACTIVE,
+          });
+        }
+        return new Response(new Uint8Array(catchupBytes), { status: 200 });
+      },
+      openSocketFn: async (_wsUrl, _protocols, handlers) => {
+        sockets.set(1, handlers);
+        handlers.onOpen();
+        return {
+          send() {},
+          close() {
+            sockets.delete(1);
+          },
+        };
+      },
+    });
+    c1Ref = c1;
+
+    await c1.connect('pf-5p-clamp');
+    sockets.get(1)?.onMessage(
+      encodeServerWelcomeFrame({
+        slot: 1,
+        role: 'host',
+        paused: false,
+        matchStatus: MATCH_STATUS_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed,
+        branchId: 0,
+        currentTick: 0,
+        config,
+      }),
+    );
+    await flushAsyncTurns();
+    expect(c1.hasFullP2pCoverage()).toBe(false);
+    expect(c1.getPeerLinkStates().every((p) => p.transport === 'relay')).toBe(true);
+
+    c1.dispose();
+    w1.host.dispose();
   });
 });

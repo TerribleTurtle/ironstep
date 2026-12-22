@@ -1,6 +1,7 @@
 import type { WorkerTelemetry } from '@terribleturtles/ironstep/runtime';
 import type { RewindProposalReason } from '@terribleturtles/ironstep/protocol';
-import type { RoomClientState } from '../game/net/roomClient.ts';
+import { summarizePylonNetTransport } from '../game/net/roomClient.ts';
+import type { PeerLinkState, RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
   CanvasToolMode,
@@ -127,6 +128,7 @@ export interface DevHudCallbacks {
   readonly onLobbyStart?: () => void;
   readonly onReturnToLobby?: () => void;
   readonly onLeaveCoopRoom?: () => void;
+  readonly onToggleP2p?: (enabled: boolean) => void;
   readonly onApproveCoopRewind?: () => void;
   readonly onCancelOrDeclineCoopRewind?: () => void;
   readonly onDismissSafeSpot?: (safeSpotId: number) => void;
@@ -173,6 +175,8 @@ export interface DevHudSnapshot {
   readonly rootHash: number;
   readonly telemetry: WorkerTelemetry | null;
   readonly coopState?: RoomClientState;
+  readonly p2pEnabled?: boolean;
+  readonly peerLinks?: readonly PeerLinkState[];
 }
 
 function formatTileInspectionAnnouncement(inspection: TileInspection): string {
@@ -414,6 +418,7 @@ export class DevHud {
       onResetMap: () => this.callbacks.onResetMap(),
       onJoinCoopRoom: (intent) => this.callbacks.onJoinCoopRoom?.(intent),
       onLeaveCoopRoom: () => this.callbacks.onLeaveCoopRoom?.(),
+      onToggleP2p: (enabled) => this.callbacks.onToggleP2p?.(enabled),
       onApproveCoopRewind: () => this.callbacks.onApproveCoopRewind?.(),
       onCancelOrDeclineCoopRewind: () => this.callbacks.onCancelOrDeclineCoopRewind?.(),
       onTriggerSafeSpot: () => this.triggerSafeSpotRewind(),
@@ -663,6 +668,7 @@ export class DevHud {
       onLobbyConfigChange: (config) => this.callbacks.onLobbyConfigChange?.(config),
       onLobbyReadyToggle: (ready) => this.callbacks.onLobbyReadyToggle?.(ready),
       onLobbyStart: () => this.callbacks.onLobbyStart?.(),
+      onToggleP2p: (enabled) => this.callbacks.onToggleP2p?.(enabled),
       onCountdownTick: (remMs) => {
         setTextIfChanged(
           this.statePill,
@@ -1158,6 +1164,8 @@ export class DevHud {
       presetId: snapshot.presetId,
       mapLayoutId: snapshot.mapLayoutId,
       coopState: topCoop,
+      p2pEnabled: snapshot.p2pEnabled ?? false,
+      peerLinks: snapshot.peerLinks ?? [],
     });
 
     this.timeline.update({
@@ -1343,7 +1351,11 @@ export class DevHud {
     });
 
     // Compact Subrail Co-op Player Roster
-    this.updateCoopRosterBar(topCoop);
+    this.updateCoopRosterBar(
+      topCoop,
+      snapshot.p2pEnabled ?? false,
+      snapshot.peerLinks ?? [],
+    );
 
     // Always-visible top-rail co-op controls (rewind vote + desync / Safe-Spot alerts)
     const topProposal = topCoop?.rewindProposal ?? null;
@@ -1513,6 +1525,8 @@ export class DevHud {
       devDrawerOpen: this.devDrawerOpen,
       telemetry: snap.telemetry,
       coopState: snap.coopState,
+      p2pEnabled: snap.p2pEnabled ?? false,
+      peerLinks: snap.peerLinks ?? [],
     };
   }
 
@@ -1553,7 +1567,11 @@ export class DevHud {
     picker.click();
   }
 
-  private updateCoopRosterBar(coop: RoomClientState | undefined): void {
+  private updateCoopRosterBar(
+    coop: RoomClientState | undefined,
+    p2pEnabled: boolean,
+    peerLinks: readonly PeerLinkState[],
+  ): void {
     if (coop === undefined || coop.phase !== 'connected') {
       if (!this.coopRosterBar.hidden) {
         this.coopRosterBar.hidden = true;
@@ -1562,10 +1580,26 @@ export class DevHud {
       return;
     }
 
+    const transportSummary = summarizePylonNetTransport(
+      coop,
+      peerLinks,
+      p2pEnabled,
+    );
+    const peerTransportBySlot = new Map<number, string>();
+    for (let i = 0; i < peerLinks.length; i++) {
+      const link = peerLinks[i];
+      if (link !== undefined) {
+        peerTransportBySlot.set(link.slot, link.transport);
+      }
+    }
+
     const playersKey = coop.players
-      .map((p) => `${p.slot}:${p.role}:${p.connected ? 1 : 0}:${p.displayName}`)
+      .map(
+        (p) =>
+          `${p.slot}:${p.role}:${p.connected ? 1 : 0}:${peerTransportBySlot.get(p.slot) ?? 'relay'}:${p.displayName}`,
+      )
       .join('|');
-    const rosterKey = `${coop.roomId ?? ''}|${coop.slot}|${coop.role ?? ''}|${coop.config.playerCount}|${coop.spectatorCount}|${playersKey}`;
+    const rosterKey = `${coop.roomId ?? ''}|${coop.slot}|${coop.role ?? ''}|${coop.config.playerCount}|${coop.spectatorCount}|${transportSummary.mode}|${transportSummary.label}|${playersKey}`;
     if (this.coopRosterBar.hidden) {
       this.coopRosterBar.hidden = false;
     }
@@ -1583,6 +1617,15 @@ export class DevHud {
     roomTag.setAttribute('translate', 'no');
     this.coopRosterBar.appendChild(roomTag);
 
+    const transportBadge = createEl(
+      'span',
+      'pf-roster-transport-badge',
+      transportSummary.label,
+    );
+    transportBadge.dataset['transport'] = transportSummary.mode;
+    transportBadge.title = transportSummary.title;
+    this.coopRosterBar.appendChild(transportBadge);
+
     for (let i = 0; i < coop.players.length; i++) {
       const player = coop.players[i];
       if (player === undefined) continue;
@@ -1591,6 +1634,7 @@ export class DevHud {
       chip.style.setProperty('--slot-color', slotTheme.hex);
       chip.dataset['slot'] = String(player.slot);
       chip.dataset['connected'] = player.connected ? 'true' : 'false';
+      chip.dataset['transport'] = peerTransportBySlot.get(player.slot) ?? 'relay';
 
       const swatch = createEl('span', 'pf-roster-swatch');
       swatch.setAttribute('aria-hidden', 'true');

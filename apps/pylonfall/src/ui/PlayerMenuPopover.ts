@@ -4,7 +4,12 @@ import {
   MAX_ROOM_ID_LEN,
   sanitizeDisplayName,
 } from '@terribleturtles/ironstep/protocol';
-import type { RoomClientState } from '../game/net/roomClient.ts';
+import {
+  PYLONFALL_P2P_MAX_PLAYERS,
+  PYLONFALL_P2P_PRIVACY_NOTICE,
+  summarizePylonNetTransport,
+} from '../game/net/roomClient.ts';
+import type { PeerLinkState, RoomClientState } from '../game/net/roomClient.ts';
 import {
   MAP_LAYOUT_DEFS,
   MAP_LAYOUT_IDS,
@@ -128,6 +133,8 @@ export interface PlayerMenuUpdateInput {
   readonly devDrawerOpen: boolean;
   readonly telemetry: WorkerTelemetry | null;
   readonly coopState: RoomClientState | undefined;
+  readonly p2pEnabled?: boolean;
+  readonly peerLinks?: readonly PeerLinkState[];
 }
 
 export interface PlayerMenuPopoverCallbacks {
@@ -138,6 +145,7 @@ export interface PlayerMenuPopoverCallbacks {
   readonly onResetMap: () => void;
   readonly onJoinCoopRoom?: (intent: PlayerMenuCoopIntent) => void;
   readonly onLeaveCoopRoom?: () => void;
+  readonly onToggleP2p?: (enabled: boolean) => void;
   readonly onApproveCoopRewind?: () => void;
   readonly onCancelOrDeclineCoopRewind?: () => void;
   readonly onTriggerSafeSpot: () => void;
@@ -170,6 +178,9 @@ export class PlayerMenuPopover {
   private readonly coopSizeSelect: HTMLSelectElement;
   private readonly coopRoomInput: HTMLInputElement;
   private readonly coopSpectatorCheck: HTMLInputElement;
+  private readonly coopP2pCheck: HTMLInputElement;
+  private readonly coopP2pBadge: HTMLSpanElement;
+  private readonly coopP2pNote: HTMLSpanElement;
   private readonly coopCopyStatus: HTMLSpanElement;
   private readonly coopCopyInviteBtn: HTMLButtonElement;
   private readonly coopConnectBtn: HTMLButtonElement;
@@ -348,6 +359,30 @@ export class PlayerMenuPopover {
     inviteWrap.append(this.coopCopyStatus, this.coopCopyInviteBtn);
     coopOptionsRow.append(spectatorLabel, inviteWrap);
 
+    const coopP2pBox = createEl('div', 'pf-coop-p2p-box');
+    const coopP2pHead = createEl('div', 'pf-p2p-head');
+    const coopP2pLabel = createEl('label', 'pf-coop-check-label pf-p2p-check-label');
+    this.coopP2pCheck = createEl('input', 'pf-coop-checkbox');
+    this.coopP2pCheck.id = 'pf-coop-p2p-check';
+    this.coopP2pCheck.type = 'checkbox';
+    this.coopP2pCheck.checked = false;
+    this.coopP2pCheck.setAttribute('aria-describedby', 'pf-coop-p2p-note');
+    coopP2pLabel.append(
+      this.coopP2pCheck,
+      createEl('span', undefined, 'Direct P2P (Low Ping)'),
+    );
+    this.coopP2pBadge = createEl('span', 'pf-p2p-badge', 'RELAY');
+    this.coopP2pBadge.dataset['transport'] = 'relay';
+    this.coopP2pBadge.hidden = true;
+    coopP2pHead.append(coopP2pLabel, this.coopP2pBadge);
+    this.coopP2pNote = createEl(
+      'span',
+      'pf-p2p-note',
+      PYLONFALL_P2P_PRIVACY_NOTICE,
+    );
+    this.coopP2pNote.id = 'pf-coop-p2p-note';
+    coopP2pBox.append(coopP2pHead, this.coopP2pNote);
+
     this.coopStatusReadout = createEl(
       'span',
       'pf-coop-status',
@@ -394,6 +429,7 @@ export class PlayerMenuPopover {
       coopLabel,
       coopFormRow,
       coopOptionsRow,
+      coopP2pBox,
       this.coopStatusReadout,
       coopActionsRow,
     );
@@ -686,6 +722,46 @@ export class PlayerMenuPopover {
 
       this.coopBugBundleBtn.hidden = !isCoopConnected && coop.desyncAlert === null;
     }
+
+    const p2pEnabled = input.p2pEnabled ?? false;
+    const isSpectatorTarget =
+      isCoopConnected && coop !== undefined
+        ? coop.role === 'spectator'
+        : this.coopSpectatorCheck.checked;
+    const rawDraftSize = Number.parseInt(this.coopSizeSelect.value || '2', 10);
+    const effectiveTeamSize =
+      isCoopConnected && coop !== undefined
+        ? coop.config.playerCount
+        : Number.isFinite(rawDraftSize)
+          ? rawDraftSize
+          : MIN_COOP_TEAM_SIZE;
+    const p2pClampedBySize =
+      !isSpectatorTarget && effectiveTeamSize > PYLONFALL_P2P_MAX_PLAYERS;
+    const p2pClamped = isSpectatorTarget || p2pClampedBySize;
+    setDisabledIfChanged(this.coopP2pCheck, p2pClamped);
+    const targetP2pChecked = !p2pClamped && p2pEnabled;
+    if (this.coopP2pCheck.checked !== targetP2pChecked) {
+      this.coopP2pCheck.checked = targetP2pChecked;
+    }
+    setTextIfChanged(
+      this.coopP2pNote,
+      isSpectatorTarget
+        ? 'Spectators always use WS Relay.'
+        : p2pClampedBySize
+          ? 'Auto-Relay for 5–8P rooms (Direct P2P supports 2–4P).'
+          : PYLONFALL_P2P_PRIVACY_NOTICE,
+    );
+    this.coopP2pBadge.hidden = !isCoopConnected;
+    if (isCoopConnected) {
+      const transport = summarizePylonNetTransport(
+        coop,
+        input.peerLinks ?? [],
+        p2pEnabled,
+      );
+      setDataIfChanged(this.coopP2pBadge, 'transport', transport.mode);
+      setTextIfChanged(this.coopP2pBadge, transport.label);
+      this.coopP2pBadge.title = transport.title;
+    }
   }
 
   private bindEvents(): void {
@@ -748,6 +824,15 @@ export class PlayerMenuPopover {
       if (latest !== null) {
         this.render(latest);
       }
+    });
+    this.coopSizeSelect.addEventListener('change', () => {
+      const latest = this.callbacks.getLatestInput();
+      if (latest !== null) {
+        this.render(latest);
+      }
+    });
+    this.coopP2pCheck.addEventListener('change', () => {
+      this.callbacks.onToggleP2p?.(this.coopP2pCheck.checked);
     });
 
     const showCopyFeedback = (label: string): void => {

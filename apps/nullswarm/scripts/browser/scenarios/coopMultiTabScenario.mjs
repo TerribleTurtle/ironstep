@@ -147,6 +147,79 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
       `Expected P1 (2/2) & P2 (2/2) in Waiting Room with Deploy Now hidden for Guest, got host="${synced.h.roomInfo}" guest="${synced.g.roomInfo}" guestLaunch=${synced.g.lobbyLaunchVisible}`,
     );
 
+    // Opt-in Direct P2P (Low Ping) verification: verify default-off + peer-IP notice + RELAY badge,
+    // then enable on both Host & Guest in Waiting Room and confirm live Chromium RTCDataChannel upgrade -> P2P!
+    const readP2pUi = async (cdp) =>
+      await evalJs(
+        cdp,
+        `(() => {
+          const lobbyToggle = document.getElementById('ns-lobby-p2p-toggle');
+          const lobbyNote = document.getElementById('ns-lobby-p2p-note')?.textContent?.trim() ?? '';
+          const lobbyPill = document.querySelector('.ns-lobby-p2p-row .ns-p2p-pill');
+          const coopToggle = document.getElementById('ns-coop-p2p-toggle');
+          const hudBadge = document.querySelector('.ns-net-badge');
+          return {
+            lobbyChecked: lobbyToggle instanceof HTMLInputElement ? lobbyToggle.checked : null,
+            coopChecked: coopToggle instanceof HTMLInputElement ? coopToggle.checked : null,
+            lobbyNote,
+            lobbyTransport: lobbyPill?.getAttribute('data-transport') ?? '',
+            lobbyPillText: lobbyPill?.textContent?.trim() ?? '',
+            hudVisible: hudBadge instanceof HTMLElement ? !hudBadge.hidden : false,
+            hudTransport: hudBadge?.getAttribute('data-transport') ?? '',
+            hudText: hudBadge?.textContent?.trim() ?? '',
+          };
+        })()`,
+      );
+
+    const [hostP2pInit, guestP2pInit] = await Promise.all([
+      readP2pUi(hostCdp),
+      readP2pUi(guestTab.cdp),
+    ]);
+    check(
+      hostP2pInit.lobbyChecked === false &&
+        guestP2pInit.lobbyChecked === false &&
+        hostP2pInit.lobbyNote.includes('IP') &&
+        hostP2pInit.hudVisible &&
+        hostP2pInit.hudTransport === 'relay' &&
+        hostP2pInit.hudText === 'RELAY' &&
+        guestP2pInit.hudTransport === 'relay',
+      `Expected Direct P2P off by default with peer-IP notice & RELAY HUD badge, got host=${JSON.stringify(hostP2pInit)} guest=${JSON.stringify(guestP2pInit)}`,
+    );
+
+    await clickSelectorTrusted(hostCdp, '#ns-lobby-p2p-toggle');
+    await clickSelectorTrusted(guestTab.cdp, '#ns-lobby-p2p-toggle');
+    const p2pConnected = await pollUntil(
+      async () => {
+        const [h, g] = await Promise.all([readP2pUi(hostCdp), readP2pUi(guestTab.cdp)]);
+        return h.lobbyChecked === true &&
+          g.lobbyChecked === true &&
+          h.lobbyTransport === 'p2p' &&
+          g.lobbyTransport === 'p2p' &&
+          h.hudTransport === 'p2p' &&
+          g.hudTransport === 'p2p'
+          ? { h, g }
+          : null;
+      },
+      {
+        timeoutMs: 12000,
+        intervalMs: 80,
+        description: '2-tab Chromium WebRTC DataChannel P2P upgrade in Null Swarm Waiting Room',
+        throwOnTimeout: false,
+      },
+    );
+    const [hostP2pAfter, guestP2pAfter] = await Promise.all([
+      readP2pUi(hostCdp),
+      readP2pUi(guestTab.cdp),
+    ]);
+    check(
+      p2pConnected !== null &&
+        hostP2pAfter.hudText === 'P2P' &&
+        guestP2pAfter.hudText === 'P2P' &&
+        hostP2pAfter.coopChecked === true &&
+        guestP2pAfter.coopChecked === true,
+      `Expected live 2-tab Chromium RTCDataChannel upgrade to P2P on both tabs, got host=${JSON.stringify(hostP2pAfter)} guest=${JSON.stringify(guestP2pAfter)}`,
+    );
+
     // Host switches stage card live to Open Field (3) -> Guest stage card & #ns-coop-stage update live
     await clickSelectorTrusted(
       hostCdp,
@@ -406,6 +479,103 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     await clearBadInternetConditions(guestTab.cdp);
     await sleep(160);
 
+    // Export & headlessly verify room .nswm replay after P2P combat + Smart System Rollback
+    await clickSelectorTrusted(hostCdp, 'button.ns-btn-menu');
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-pause-dialog', true);
+    await clickButtonByPrefix(hostCdp, 'Scorecard', 'dialog.ns-pause-dialog');
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-scorecard-dialog', true);
+    await evalJs(
+      hostCdp,
+      `(() => {
+        window.__nsCapturedCoopNswmBlob = null;
+        if (!window.__nsOrigCreateObjectURL) {
+          window.__nsOrigCreateObjectURL = URL.createObjectURL.bind(URL);
+        }
+        URL.createObjectURL = (blob) => {
+          window.__nsCapturedCoopNswmBlob = blob;
+          return window.__nsOrigCreateObjectURL(blob);
+        };
+      })()`,
+    );
+    await clickButtonByPrefix(hostCdp, 'Export .nswm', 'dialog.ns-scorecard-dialog');
+    const coopExported = await pollUntil(
+      async () => {
+        const h = await readHud(hostCdp);
+        return h.scorecardReplayStatus.includes('Exported room .nswm') ? h : null;
+      },
+      { timeoutMs: 8000, intervalMs: 60, throwOnTimeout: false },
+    );
+    check(
+      coopExported !== null,
+      `Expected P2P co-op Export .nswm to succeed, got "${(await readHud(hostCdp)).scorecardReplayStatus}"`,
+    );
+    if (coopExported !== null) {
+      await evalJs(
+        hostCdp,
+        `(async () => {
+          const blob = window.__nsCapturedCoopNswmBlob;
+          const fileInput = document.querySelector('dialog.ns-scorecard-dialog input[type="file"]');
+          if (!(blob instanceof Blob) || !(fileInput instanceof HTMLInputElement)) {
+            throw new Error('Missing exported co-op .nswm blob or file input');
+          }
+          const buf = await blob.arrayBuffer();
+          const file = new File([buf], 'coop-p2p.nswm', { type: 'application/octet-stream' });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`,
+      );
+      const coopVerified = await pollUntil(
+        async () => {
+          const h = await readHud(hostCdp);
+          return h.scorecardReplayStatus.includes('VERIFIED coop-p2p.nswm') ? h : null;
+        },
+        { timeoutMs: 8000, intervalMs: 60, throwOnTimeout: false },
+      );
+      check(
+        coopVerified !== null && coopVerified.scorecardReplayTone === 'ok',
+        `Expected P2P co-op .nswm replay to verify bit-identically, got "${(await readHud(hostCdp)).scorecardReplayStatus}"`,
+      );
+    }
+    await clickButtonByPrefix(hostCdp, 'Resume', 'dialog.ns-scorecard-dialog');
+    await waitForOverlaySettled(hostCdp, 'dialog.ns-scorecard-dialog', false);
+
+    // Live WS fallback verification: Guest disables Direct P2P in Pause Co-op panel -> BOTH tabs fall back to RELAY cleanly
+    await clickSelectorTrusted(guestTab.cdp, 'button.ns-btn-menu');
+    await waitForOverlaySettled(guestTab.cdp, 'dialog.ns-pause-dialog', true);
+    await evalJs(
+      guestTab.cdp,
+      `(() => {
+        const det = document.querySelector('details.ns-coop-panel');
+        if (det instanceof HTMLDetailsElement) det.open = true;
+      })()`,
+    );
+    await clickSelectorTrusted(guestTab.cdp, '#ns-coop-p2p-toggle');
+    const p2pFallback = await pollUntil(
+      async () => {
+        const [h, g] = await Promise.all([readP2pUi(hostCdp), readP2pUi(guestTab.cdp)]);
+        return g.coopChecked === false &&
+          h.hudTransport === 'relay' &&
+          g.hudTransport === 'relay'
+          ? { h, g }
+          : null;
+      },
+      { timeoutMs: 8000, intervalMs: 80, throwOnTimeout: false },
+    );
+    check(
+      p2pFallback !== null &&
+        p2pFallback.h.hudText === 'RELAY' &&
+        p2pFallback.g.hudText === 'RELAY',
+      `Expected live P2P disable on Guest to fall back both tabs cleanly to RELAY, got ${JSON.stringify(p2pFallback)}`,
+    );
+    await clickButtonByPrefix(guestTab.cdp, 'Resume', 'dialog.ns-pause-dialog');
+    await waitForOverlaySettled(guestTab.cdp, 'dialog.ns-pause-dialog', false);
+    await Promise.all([
+      evalJs(hostCdp, `window.localStorage.removeItem('nullswarm.net.p2p')`),
+      evalJs(guestTab.cdp, `window.localStorage.removeItem('nullswarm.net.p2p')`),
+    ]);
+
     // Close Guest tab -> verify Host surfaces disconnect Safe-Spot in Co-op panel
     await guestTab.close();
     guestTab = null;
@@ -435,12 +605,14 @@ export async function runCoopMultiTabScenario(hostCdp, chrome, url, attachCdpMon
     }
     if (guestTab !== null) {
       await clearBadInternetConditions(guestTab.cdp);
+      await evalJs(guestTab.cdp, `window.localStorage.removeItem('nullswarm.net.p2p')`).catch(() => {});
     }
+    await evalJs(hostCdp, `window.localStorage.removeItem('nullswarm.net.p2p')`).catch(() => {});
     await guestTab?.close();
   }
 
   return {
-    name: 'Multi-Tab 2P Co-op Lockstep (delta sync, 0-freeze draft, ~150ms jitter, Smart System Rollback & Safe-Spot)',
+    name: 'Multi-Tab 2P Co-op Rollback+P2P (opt-in RTCDataChannel, .nswm replay, WS fallback, ~150ms jitter & Safe-Spot)',
     failures,
     ...(reproDumpPath !== null ? { reproDumpPath } : {}),
   };

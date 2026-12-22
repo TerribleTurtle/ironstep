@@ -11,8 +11,12 @@ import {
 } from './game/net/blueprintPlanner.ts';
 import type { PendingBlueprint } from './game/net/overlayTypes.ts';
 import { isValidRoomId } from '@terribleturtles/ironstep/protocol';
-import { RoomClient } from './game/net/roomClient.ts';
-import type { TabBroadcastChannel } from './game/net/roomClient.ts';
+import {
+  PYLONFALL_P2P_STORAGE_KEY,
+  RoomClient,
+  resolvePylonP2pPreference,
+} from './game/net/roomClient.ts';
+import type { PeerLinkState, TabBroadcastChannel } from './game/net/roomClient.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
 import type { CanvasToolMode, PaintToolMode } from './game/render/pixiRenderer.ts';
 import { JUICE_THEME } from './game/render/theme.ts';
@@ -251,6 +255,22 @@ function writePersistedShakeEnabled(enabled: boolean): void {
   }
 }
 
+function readPersistedP2pRaw(): string | null {
+  try {
+    return window.localStorage.getItem(PYLONFALL_P2P_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedP2pEnabled(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(PYLONFALL_P2P_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore restricted storage cleanly
+  }
+}
+
 interface AppRuntimeHandle {
   dispose(): void;
 }
@@ -289,6 +309,11 @@ async function mountApp(
   let hudRef: DevHud | null = null;
   let roomClientRef: RoomClient | null = null;
   let shakeEnabled = readPersistedShakeEnabled();
+  let p2pEnabled = resolvePylonP2pPreference(
+    window.location.search,
+    readPersistedP2pRaw(),
+  );
+  let latestPeerLinks: readonly PeerLinkState[] = [];
   let soloReadyPending = false;
   let pausedByLegend = false;
   let soloPendingBlueprints: readonly PendingBlueprint[] = [];
@@ -633,6 +658,7 @@ async function mountApp(
   };
 
   const roomClient = new RoomClient(host, {
+    p2p: p2pEnabled,
     readStoredToken: readStoredRoomToken,
     writeStoredToken: writeStoredRoomToken,
     createTabChannel: createBrowserTabChannel,
@@ -647,6 +673,9 @@ async function mountApp(
     },
     onSessionConfig(seed, config) {
       applySessionConfig(seed, config, false);
+    },
+    onPeerLinkStateChange(_peer, allPeers) {
+      latestPeerLinks = allPeers;
     },
     onError(message) {
       hudRef?.showError(message);
@@ -665,6 +694,7 @@ async function mountApp(
     if (roomClient.getState().phase !== 'disconnected') {
       roomClient.disconnect();
     }
+    latestPeerLinks = [];
     applySessionConfig(
       seed,
       {
@@ -974,7 +1004,14 @@ async function mountApp(
     },
     onLeaveCoopRoom() {
       roomClient.disconnect();
+      latestPeerLinks = [];
       startSession(currentPresetId, currentSeed, true);
+    },
+    onToggleP2p(enabled) {
+      p2pEnabled = enabled;
+      writePersistedP2pEnabled(enabled);
+      roomClient.setP2pEnabled(enabled);
+      latestPeerLinks = roomClient.getPeerLinkStates();
     },
     onApproveCoopRewind() {
       roomClient.approvePendingRewind();
@@ -1270,6 +1307,8 @@ async function mountApp(
         rootHash: latestRootHash,
         telemetry,
         coopState: roomClient.getState(),
+        p2pEnabled,
+        peerLinks: latestPeerLinks,
       });
     },
   });

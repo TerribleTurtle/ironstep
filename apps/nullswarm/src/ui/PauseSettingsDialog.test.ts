@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { summarizeNullSwarmNetTransport } from '../game/net/roomClient.ts';
 import type { NullSwarmRoomState } from '../game/net/roomClient.ts';
 import {
   MATCH_STATUS_ACTIVE,
@@ -80,5 +81,20 @@ describe('PauseSettingsDialog formatPauseRoomInfo', () => {
       safeSpotTick: 750,
       safeSpotLabel: 'Safe-Spot @t750',
     });
+  });
+
+  it('clamps spectator and disabled P2P sessions to RELAY transport badge', () => {
+    const peerLinks = [
+      { slot: 1, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 10, jitterMs: 1, lastConfirmedTick: 10, ticksBehind: 0 },
+      { slot: 2, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 15, jitterMs: 2, lastConfirmedTick: 10, ticksBehind: 0 },
+    ];
+    expect(summarizeNullSwarmNetTransport(makeRoomState(), peerLinks, false).label).toBe('RELAY');
+    expect(
+      summarizeNullSwarmNetTransport(
+        makeRoomState({ role: 'spectator', slot: 0 }),
+        peerLinks,
+        true,
+      ).label,
+    ).toBe('RELAY');
   });
 });

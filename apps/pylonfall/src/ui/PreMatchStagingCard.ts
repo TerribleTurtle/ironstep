@@ -2,7 +2,15 @@ import {
   countMaskBits,
   hasSlotInMask,
 } from '@terribleturtles/ironstep/protocol';
-import type { LockstepLobbyState, RoomClientState } from '../game/net/roomClient.ts';
+import {
+  PYLONFALL_P2P_PRIVACY_NOTICE,
+  summarizePylonNetTransport,
+} from '../game/net/roomClient.ts';
+import type {
+  LockstepLobbyState,
+  PeerLinkState,
+  RoomClientState,
+} from '../game/net/roomClient.ts';
 import { getPlayerSlotTheme } from '../game/render/theme.ts';
 import {
   MAP_LAYOUT_DEFS,
@@ -80,6 +88,8 @@ export interface PreMatchStagingUpdateInput {
   readonly presetId: number;
   readonly mapLayoutId: MapLayoutId;
   readonly coopState: RoomClientState | undefined;
+  readonly p2pEnabled?: boolean;
+  readonly peerLinks?: readonly PeerLinkState[];
 }
 
 export interface PreMatchStagingCardCallbacks {
@@ -101,6 +111,7 @@ export interface PreMatchStagingCardCallbacks {
   }) => void;
   readonly onLobbyReadyToggle?: (ready: boolean) => void;
   readonly onLobbyStart?: () => void;
+  readonly onToggleP2p?: (enabled: boolean) => void;
   readonly onCountdownTick?: (remainingMs: number) => void;
 }
 
@@ -130,6 +141,10 @@ export class PreMatchStagingCard {
   private readonly inviteBtn: HTMLButtonElement;
   private readonly joinBtn: HTMLButtonElement;
   private readonly lobbyRoster: HTMLDivElement;
+  private readonly lobbyP2pRow: HTMLDivElement;
+  private readonly lobbyP2pToggle: HTMLInputElement;
+  private readonly lobbyP2pBadge: HTMLSpanElement;
+  private readonly lobbyP2pNote: HTMLSpanElement;
   private readonly lobbyCountdown: HTMLDivElement;
   private readonly lobbyActions: HTMLDivElement;
   private readonly toggleBtn: HTMLButtonElement;
@@ -293,6 +308,30 @@ export class PreMatchStagingCard {
     this.lobbyRoster.setAttribute('aria-label', 'Co-op lobby squad roster');
     this.lobbyRoster.hidden = true;
 
+    this.lobbyP2pRow = createEl('div', 'pf-ready-p2p-row');
+    this.lobbyP2pRow.hidden = true;
+    const lobbyP2pHead = createEl('div', 'pf-p2p-head');
+    const lobbyP2pLabel = createEl('label', 'pf-coop-check-label pf-p2p-check-label');
+    this.lobbyP2pToggle = createEl('input', 'pf-coop-checkbox');
+    this.lobbyP2pToggle.id = 'pf-ready-p2p-toggle';
+    this.lobbyP2pToggle.type = 'checkbox';
+    this.lobbyP2pToggle.checked = false;
+    this.lobbyP2pToggle.setAttribute('aria-describedby', 'pf-ready-p2p-note');
+    lobbyP2pLabel.append(
+      this.lobbyP2pToggle,
+      createEl('span', undefined, 'Direct P2P (Low Ping)'),
+    );
+    this.lobbyP2pBadge = createEl('span', 'pf-p2p-badge', 'RELAY');
+    this.lobbyP2pBadge.dataset['transport'] = 'relay';
+    lobbyP2pHead.append(lobbyP2pLabel, this.lobbyP2pBadge);
+    this.lobbyP2pNote = createEl(
+      'span',
+      'pf-p2p-note',
+      PYLONFALL_P2P_PRIVACY_NOTICE,
+    );
+    this.lobbyP2pNote.id = 'pf-ready-p2p-note';
+    this.lobbyP2pRow.append(lobbyP2pHead, this.lobbyP2pNote);
+
     this.lobbyCountdown = createEl(
       'div',
       'pf-ready-countdown',
@@ -334,6 +373,7 @@ export class PreMatchStagingCard {
       this.descEl,
       this.soloSquadRow,
       this.lobbyRoster,
+      this.lobbyP2pRow,
       this.lobbyCountdown,
       this.lobbyActions,
     );
@@ -380,6 +420,7 @@ export class PreMatchStagingCard {
     this.startBtn.hidden = isCoopLobby;
     this.soloSquadRow.hidden = isCoopLobby;
     this.lobbyRoster.hidden = !isCoopLobby;
+    this.lobbyP2pRow.hidden = !isCoopLobby;
     this.lobbyCountdown.hidden = !isCoopLobby;
     this.lobbyActions.hidden = !isCoopLobby;
 
@@ -458,6 +499,28 @@ export class PreMatchStagingCard {
       }
 
       this.updateLobbyRoster(coopState);
+      const p2pEnabled = input.p2pEnabled ?? false;
+      const transport = summarizePylonNetTransport(
+        coopState,
+        input.peerLinks ?? [],
+        p2pEnabled,
+      );
+      const p2pClamped = transport.clampedReason !== null;
+      setDisabledIfChanged(this.lobbyP2pToggle, p2pClamped);
+      const targetChecked = !p2pClamped && p2pEnabled;
+      if (this.lobbyP2pToggle.checked !== targetChecked) {
+        this.lobbyP2pToggle.checked = targetChecked;
+      }
+      setDataIfChanged(this.lobbyP2pBadge, 'transport', transport.mode);
+      setTextIfChanged(this.lobbyP2pBadge, transport.label);
+      this.lobbyP2pBadge.title = transport.title;
+      const p2pNoteText =
+        transport.clampedReason === 'spectator'
+          ? 'Spectators always use WS Relay.'
+          : transport.clampedReason === 'team_size'
+            ? 'Auto-Relay for 5–8P rooms (Direct P2P supports 2–4P).'
+            : PYLONFALL_P2P_PRIVACY_NOTICE;
+      setTextIfChanged(this.lobbyP2pNote, p2pNoteText);
       this.refreshLobbyCountdownDisplay(coopState);
 
       const isLobbySpectator = coopState.role === 'spectator';
@@ -738,6 +801,9 @@ export class PreMatchStagingCard {
     });
     this.launchBtn.addEventListener('click', () => {
       this.callbacks.onLobbyStart?.();
+    });
+    this.lobbyP2pToggle.addEventListener('change', () => {
+      this.callbacks.onToggleP2p?.(this.lobbyP2pToggle.checked);
     });
     this.squadSizeSelect.addEventListener('change', () => {
       const parsed = Number.parseInt(this.squadSizeSelect.value, 10);

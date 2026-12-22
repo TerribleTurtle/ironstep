@@ -225,6 +225,72 @@ export class RoomOverlays {
     });
   }
 
+  /**
+   * Renders early (~0.5x RTT) teammate placement/removal ghosts delivered via
+   * WebRTC P2P input hints (`0xd1`). Cleared automatically on `handleDrainedTickCommands`
+   * when the canonical WS tick arrives, or pruned on TTL expiry.
+   */
+  public applyPeerInputHints(
+    senderSlot: number,
+    hintTick: number,
+    commands: readonly SwarmCommand[],
+    selfSlot: number,
+    appliedTick: number,
+  ): void {
+    if (senderSlot < 1 || senderSlot === selfSlot || commands.length === 0) {
+      return;
+    }
+    const baseTick = Math.max(appliedTick, hintTick);
+    const expiresAtTick = baseTick + NET_TUNING.pendingOverlayTtlTicks;
+    let next = this.pendingBlueprints;
+    let changed = false;
+
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i];
+      if (cmd === undefined || cmd.playerId !== senderSlot) {
+        continue;
+      }
+      if (cmd.kind !== CMD_PLACE_BUILDING && cmd.kind !== CMD_REMOVE_BUILDING) {
+        continue;
+      }
+      const tool: BlueprintToolMode =
+        cmd.kind === CMD_PLACE_BUILDING ? 'place' : 'remove';
+      const buildingId =
+        cmd.kind === CMD_PLACE_BUILDING
+          ? coercePlaceableBuildingId(cmd.arg0)
+          : BUILDING_WALL;
+
+      if (!changed) {
+        next = this.pendingBlueprints.slice();
+        changed = true;
+      }
+      const filteredIdx = next.findIndex(
+        (item) => item.tileX === cmd.tileX && item.tileY === cmd.tileY,
+      );
+      const bp: PendingBlueprint = {
+        tileX: cmd.tileX,
+        tileY: cmd.tileY,
+        tool,
+        buildingId,
+        playerId: senderSlot,
+        plannerName: this.resolvePlayerName(senderSlot),
+        paused: false,
+        createdTick: appliedTick,
+        expiresAtTick,
+      };
+      if (filteredIdx !== -1) {
+        next[filteredIdx] = bp;
+      } else {
+        next.push(bp);
+      }
+    }
+
+    if (changed) {
+      this.pendingBlueprints = next;
+      this.onPendingBlueprintsChange?.(this.pendingBlueprints);
+    }
+  }
+
   public handleDrainedTickCommands(commands: readonly SwarmCommand[]): void {
     this.clearBlueprintsConfirmedByCommands(commands);
     if (this.onPlacementFlashes === undefined || commands.length === 0) {
