@@ -218,7 +218,7 @@ describe('Wave 1: Infinite Seeded Stages, Off-Screen Spawns, Smooth Movement & F
     const hdr = inspectNullSwarmSnapshotHeader(snap, SIM_VERSION);
     expect(hdr.magic).toBe(SNAPSHOT_MAGIC);
     expect(hdr.formatVersion).toBe(SNAPSHOT_FORMAT_VERSION);
-    expect(SNAPSHOT_FORMAT_VERSION).toBe(3);
+    expect(SNAPSHOT_FORMAT_VERSION).toBe(4);
     const restored = createNullSwarmSim();
     restored.deserialize(snap);
     expect(digestsEqual(sim.hash(), restored.hash())).toBe(true);

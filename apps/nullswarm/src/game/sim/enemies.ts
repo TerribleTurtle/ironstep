@@ -327,6 +327,7 @@ function stepKernelWardenAi(
         if (
           (state.runnerInvulnTicks[p] ?? 0) > 0 ||
           (state.runnerRebootShieldTicks[p] ?? 0) > 0 ||
+          (state.runnerLagShieldTicks[p] ?? 0) > 0 ||
           (state.runnerDashTicks[p] ?? 0) > 0
         ) {
           continue;
@@ -537,6 +538,7 @@ export function stepEnemies(state: NullSwarmState): void {
       newDSq <= contactDistSq &&
       (state.runnerInvulnTicks[targetP] ?? 0) === 0 &&
       (state.runnerRebootShieldTicks[targetP] ?? 0) === 0 &&
+      (state.runnerLagShieldTicks[targetP] ?? 0) === 0 &&
       (state.runnerDashTicks[targetP] ?? 0) === 0
     ) {
       const dmg = computeEnemyDamage(kind, tier);

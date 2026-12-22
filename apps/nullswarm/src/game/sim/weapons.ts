@@ -689,7 +689,9 @@ export function stepRunnerWeapons(state: NullSwarmState): boolean {
   let anyKilled = false;
 
   for (let p = 0; p < pCount; p++) {
-    if ((state.runnerHp[p] ?? 0) <= 0) continue;
+    if ((state.runnerHp[p] ?? 0) <= 0 || (state.runnerLagShieldTicks[p] ?? 0) > 0) {
+      continue;
+    }
     const rx = state.runnerPosX[p] ?? 0;
     const ry = state.runnerPosY[p] ?? 0;
     const wBase = p * WEAPON_COUNT;
@@ -905,6 +907,7 @@ export function stepProjectiles(state: NullSwarmState): boolean {
           if (
             (state.runnerInvulnTicks[p] ?? 0) === 0 &&
             (state.runnerRebootShieldTicks[p] ?? 0) === 0 &&
+            (state.runnerLagShieldTicks[p] ?? 0) === 0 &&
             (state.runnerDashTicks[p] ?? 0) === 0
           ) {
             const dmg = state.projDamage[i] ?? 1;

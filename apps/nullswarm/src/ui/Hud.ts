@@ -73,6 +73,7 @@ export interface NullSwarmHudCallbacks {
   readonly onReturnToLobby: () => void;
   readonly onLeaveRoom: () => void;
   readonly onRewindSafeSpot: (tick: number) => void;
+  readonly onExportDiagnostics?: () => void;
   readonly onPickDraft: (choice: 1 | 2 | 3) => void;
 }
 
@@ -470,6 +471,9 @@ export class NullSwarmHud {
       },
       onLeaveRoom: callbacks.onLeaveRoom,
       onRewindSafeSpot: callbacks.onRewindSafeSpot,
+      ...(callbacks.onExportDiagnostics !== undefined
+        ? { onExportDiagnostics: callbacks.onExportDiagnostics }
+        : {}),
       onWillOpen: () => this.touchControls.reset(),
     });
     this.pauseSettingsDialog = pauseSettingsDialog;
@@ -812,6 +816,7 @@ export class NullSwarmHud {
     localSlot: number,
     roomState: NullSwarmRoomState | null,
     seed: number,
+    isMatchEndConfirmed = true,
   ): void {
     this.stageLobbyDialog.setLastSeed(seed);
     const isCoop = roomState !== null && roomState.phase === 'connected';
@@ -1005,17 +1010,19 @@ export class NullSwarmHud {
       }
       this.rebootBtn.disabled = !isVictory && hud.rebootCharges <= 0;
 
-      // Sync native Cyber Scorecard <dialog> automatically on Victory / Defeat
-      const scorecardWasOpen = this.scorecardDialog.isOpen();
-      this.scorecardDialog.sync({
-        hud,
-        localSlot,
-        seed,
-        isCoop,
-        isHost,
-      });
-      if (!scorecardWasOpen && this.scorecardDialog.isOpen()) {
-        this.touchControls.reset();
+      // Sync native Cyber Scorecard <dialog> automatically on confirmed Victory / Defeat
+      if (isMatchEndConfirmed) {
+        const scorecardWasOpen = this.scorecardDialog.isOpen();
+        this.scorecardDialog.sync({
+          hud,
+          localSlot,
+          seed,
+          isCoop,
+          isHost,
+        });
+        if (!scorecardWasOpen && this.scorecardDialog.isOpen()) {
+          this.touchControls.reset();
+        }
       }
     }
 

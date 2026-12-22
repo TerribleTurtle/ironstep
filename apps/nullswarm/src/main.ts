@@ -192,6 +192,18 @@ function downloadNswm(filename: string, bytes: Uint8Array): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function downloadDiagnosticJson(filename: string, jsonText: string): void {
+  const blob = new Blob([jsonText], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function mapKeyToMoveBit(code: string): number {
   switch (code) {
     case 'KeyW':
@@ -222,6 +234,10 @@ export function mountApp(mountEl: HTMLElement): () => void {
 
   let paused = false;
   let lastSeenCrateTick = -1;
+  let lastRollbackCount = 0;
+  let lastSpeculativeHapticTick = -1;
+  let pendingMatchEndTick = -1;
+  let pendingConfirmedRebootHapticTick = -1;
   let wasInLobby = false;
   let lastRoomPhase: NullSwarmRoomState['phase'] = 'disconnected';
 
@@ -280,6 +296,10 @@ export function mountApp(mountEl: HTMLElement): () => void {
     }
     if (roomClient === null) return;
     lastSeenCrateTick = -1;
+    lastRollbackCount = 0;
+    lastSpeculativeHapticTick = -1;
+    pendingMatchEndTick = -1;
+    pendingConfirmedRebootHapticTick = -1;
     clearAllMoveInputs();
     inputTracker.reset(0);
     hud.scorecardDialog.reset();
@@ -401,6 +421,40 @@ export function mountApp(mountEl: HTMLElement): () => void {
         const msg = `Export failed: ${err instanceof Error ? err.message : String(err)}`;
         hud.setStatusMessage(msg);
         hud.scorecardDialog.setReplayStatus(msg, false);
+      }
+    })();
+  }
+
+  function exportCurrentDiagnostics(): void {
+    if (roomClient === null || !roomClient.isConnected()) {
+      hud.setStatusMessage('Join a co-op room to export diagnostics');
+      return;
+    }
+    const activeClient = roomClient;
+    void (async () => {
+      try {
+        const bundle = await activeClient.exportDesyncBugBundle();
+        const jsonText = JSON.stringify(bundle, null, 2);
+        const roomLabel = bundle.serverBundle.roomId || 'room';
+        downloadDiagnosticJson(
+          `nullswarm-diag-${roomLabel}-t${bundle.clientTick}.json`,
+          jsonText,
+        );
+        if (
+          typeof navigator !== 'undefined' &&
+          navigator.clipboard !== undefined &&
+          typeof navigator.clipboard.writeText === 'function'
+        ) {
+          void navigator.clipboard.writeText(jsonText).catch(() => {});
+        }
+        const sub = bundle.desyncSubsystem ?? 'nominal';
+        hud.setStatusMessage(
+          `Exported diagnostics (${roomLabel} · t=${bundle.clientTick} · ${sub})`,
+        );
+      } catch (err: unknown) {
+        hud.setStatusMessage(
+          `Diagnostics export failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     })();
   }
@@ -603,6 +657,10 @@ export function mountApp(mountEl: HTMLElement): () => void {
         hud.setStatusMessage(`Proposed Safe-Spot rewind to tick ${tick}`);
       }
     },
+    onExportDiagnostics: () => {
+      sound.unlock();
+      exportCurrentDiagnostics();
+    },
     onPickDraft: (choice) => {
       submitDraftPick(choice);
     },
@@ -635,10 +693,29 @@ export function mountApp(mountEl: HTMLElement): () => void {
     onFrame: (frame, telemetry, frameKind) => {
       latestHud = frame.meta.hud;
       const coop = isCoopActive();
+      const isRollback = telemetry.clockMode === 'rollback';
+      const effectiveConfirmedTick = isRollback
+        ? (telemetry.confirmedTick ?? 0)
+        : frame.meta.tick;
       paused = coop ? telemetry.paused : telemetry.paused || hud.isAnyModalOpen();
       const localSlot = getLocalSlot();
 
+      if (isRollback) {
+        const rbCount = telemetry.rollback?.rollbackCount ?? 0;
+        if (rbCount > lastRollbackCount) {
+          lastRollbackCount = rbCount;
+          renderer.markRollbackCorrection();
+          sound.invalidateSpeculativeAfter(effectiveConfirmedTick);
+          if (pendingConfirmedRebootHapticTick > effectiveConfirmedTick) {
+            pendingConfirmedRebootHapticTick = -1;
+          }
+        }
+      }
+
       if (frameKind !== 'live') {
+        lastSpeculativeHapticTick = frame.meta.tick;
+        pendingMatchEndTick = -1;
+        pendingConfirmedRebootHapticTick = -1;
         sound.syncWatermark(
           frame.meta.tick,
           latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE,
@@ -653,6 +730,7 @@ export function mountApp(mountEl: HTMLElement): () => void {
           latestHud.lastCrateReveal,
         );
 
+        // Gate Supply Crate reveals to confirmed ticks in rollback mode so mispredicted pickups never pop phantom modals
         if (
           latestHud.matchStatus === MATCH_STATUS_ACTIVE &&
           shouldTriggerCrateReveal(
@@ -660,7 +738,8 @@ export function mountApp(mountEl: HTMLElement): () => void {
             localSlot,
             lastSeenCrateTick,
           ) &&
-          latestHud.lastCrateReveal !== null
+          latestHud.lastCrateReveal !== null &&
+          latestHud.lastCrateReveal.tick <= effectiveConfirmedTick
         ) {
           lastSeenCrateTick = latestHud.lastCrateReveal.tick;
           if (!coop && latestHud.runners.length === 1) {
@@ -674,7 +753,25 @@ export function mountApp(mountEl: HTMLElement): () => void {
         }
       }
 
-      hud.update(latestHud, paused, localSlot, latestRoomState, currentSeed);
+      if (latestHud === undefined || latestHud.matchStatus === MATCH_STATUS_ACTIVE) {
+        pendingMatchEndTick = -1;
+      } else if (pendingMatchEndTick < 0 || latestHud.tick < pendingMatchEndTick) {
+        pendingMatchEndTick = latestHud.tick;
+      }
+
+      const isMatchEndConfirmed =
+        latestHud === undefined ||
+        latestHud.matchStatus === MATCH_STATUS_ACTIVE ||
+        (pendingMatchEndTick >= 0 && effectiveConfirmedTick >= pendingMatchEndTick);
+
+      hud.update(
+        latestHud,
+        paused,
+        localSlot,
+        latestRoomState,
+        currentSeed,
+        isMatchEndConfirmed,
+      );
 
       // 1P solo: pause immediately whenever a modal (such as Level-Up Draft or Scorecard) opens
       if (latestHud !== undefined && !coop) {
@@ -706,14 +803,50 @@ export function mountApp(mountEl: HTMLElement): () => void {
         );
       }
     },
-    onLiveTick: (frame) => {
+    onConfirmedTick: (event) => {
+      const matchStatus = latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE;
+      const targetMatchEndTick =
+        matchStatus !== MATCH_STATUS_ACTIVE && pendingMatchEndTick >= 0
+          ? pendingMatchEndTick
+          : event.tick;
+      sound.flushConfirmedTick(event.tick, matchStatus, targetMatchEndTick);
+      if (
+        pendingConfirmedRebootHapticTick >= 0 &&
+        event.tick >= pendingConfirmedRebootHapticTick
+      ) {
+        pendingConfirmedRebootHapticTick = -1;
+        haptics.trigger('heavy');
+      }
+      if (isCoopActive() && roomClient !== null) {
+        roomClient.notifyConfirmedTick(
+          event.sessionId,
+          event.tick,
+          event.branchId,
+          event.hashes,
+          matchStatus,
+        );
+      }
+    },
+    onLiveTick: (frame, telemetry) => {
       const fxEvents = frame.meta.fxEvents;
+      const isRollback = telemetry.clockMode === 'rollback';
       sound.processSimFrame(
         frame.meta.tick,
         fxEvents,
         frame.meta.hud?.matchStatus ?? MATCH_STATUS_ACTIVE,
+        isRollback ? (telemetry.confirmedTick ?? 0) : undefined,
       );
-      if (fxEvents !== undefined && fxEvents !== null && fxEvents.length >= FX_STRIDE_I32) {
+      const isFreshHapticTick =
+        !isRollback || frame.meta.tick > lastSpeculativeHapticTick;
+      if (isFreshHapticTick) {
+        lastSpeculativeHapticTick = frame.meta.tick;
+      }
+      if (
+        isFreshHapticTick &&
+        fxEvents !== undefined &&
+        fxEvents !== null &&
+        fxEvents.length >= FX_STRIDE_I32
+      ) {
         let rebootEmp = false;
         let runnerHit = false;
         let dash = false;
@@ -730,7 +863,11 @@ export function mountApp(mountEl: HTMLElement): () => void {
           }
         }
         if (rebootEmp) {
-          haptics.trigger('heavy');
+          if (!isRollback || (telemetry.confirmedTick ?? 0) >= frame.meta.tick) {
+            haptics.trigger('heavy');
+          } else {
+            pendingConfirmedRebootHapticTick = frame.meta.tick;
+          }
         } else if (runnerHit) {
           haptics.trigger('warning');
         } else if (dash) {
@@ -756,6 +893,13 @@ export function mountApp(mountEl: HTMLElement): () => void {
       currentSeed = seed >>> 0;
       currentStageLayout = config.stageLayout;
       hud.setSelectedStageLayout(config.stageLayout);
+    },
+    onPeerLinkStateChange: (peer) => {
+      if (peer.status === 'stalled' || peer.status === 'disconnected') {
+        hud.setStatusMessage(`P${peer.slot} link ${peer.status} — Lag-Shield active`);
+      } else if (peer.status === 'nominal') {
+        hud.setStatusMessage(`P${peer.slot} link restored`);
+      }
     },
     onStateChange: (state) => {
       const prevInLobby = wasInLobby;
@@ -788,6 +932,10 @@ export function mountApp(mountEl: HTMLElement): () => void {
       } else if (!prevInLobby && nextInLobby) {
         clearAllMoveInputs();
         lastSeenCrateTick = -1;
+        lastRollbackCount = 0;
+        lastSpeculativeHapticTick = -1;
+        pendingMatchEndTick = -1;
+        pendingConfirmedRebootHapticTick = -1;
         hud.scorecardDialog.reset();
         hud.resetCrateBanner();
         hud.resetDraftSuppression();
@@ -851,6 +999,10 @@ export function mountApp(mountEl: HTMLElement): () => void {
     sound.resetSession();
     localSeq = 1;
     lastSeenCrateTick = -1;
+    lastRollbackCount = 0;
+    lastSpeculativeHapticTick = -1;
+    pendingMatchEndTick = -1;
+    pendingConfirmedRebootHapticTick = -1;
     paused = startPaused;
     renderer.setFocusSlot(1);
     host.init(currentSeed, cfg, { clockMode: 'local', paused: startPaused });

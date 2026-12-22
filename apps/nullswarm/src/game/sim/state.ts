@@ -85,6 +85,17 @@ export interface SystemRestoreRing {
   readonly totalStaticBytes: number;
 }
 
+/**
+ * Pre-allocated cold-chunk byte cache for a single `SystemRestoreSlot`.
+ * Avoids re-serializing unchanged 4-slot restore chunks on every 30 Hz rollback tick.
+ */
+export interface RestoreSlotColdChunk {
+  readonly bytes: Uint8Array;
+  readonly view: DataView;
+  byteLength: number;
+  dirty: boolean;
+}
+
 export interface NullSwarmState {
   readonly config: NullSwarmConfig;
   readonly seed: number;
@@ -92,6 +103,7 @@ export interface NullSwarmState {
   readonly prng: Prng;
   readonly spatialGrid: SpatialGrid;
   readonly restoreRing: SystemRestoreRing;
+  readonly restoreRingCache: readonly RestoreSlotColdChunk[];
 
   gridOriginX: number;
   gridOriginY: number;
@@ -141,6 +153,8 @@ export interface NullSwarmState {
   readonly runnerDashCooldown: Uint16Array;
   readonly runnerInvulnTicks: Uint16Array;
   readonly runnerRebootShieldTicks: Uint16Array;
+  readonly runnerLagShieldTicks: Uint16Array;
+  readonly runnerLagShieldCooldown: Uint16Array;
   readonly runnerWeaponCooldown: Uint16Array; // Legacy alias kept synced with Pulse Shard cooldown
   readonly runnerWeaponCooldowns: Uint16Array; // MAX_PLAYER_COUNT * WEAPON_COUNT
   readonly runnerWeaponLevels: Uint8Array; // MAX_PLAYER_COUNT * WEAPON_COUNT
@@ -293,6 +307,23 @@ export function resetEnemyHandlePool(
   state.freeHandleTop = maxEnemies;
 }
 
+function createRestoreRingColdCache(maxEnemies: number): readonly RestoreSlotColdChunk[] {
+  // Max bytes for a single serialized SystemRestoreSlot:
+  // 1 (valid) + 48 (scalars+PRNG) + MAX_PLAYER_COUNT * 14 + maxEnemies * 11
+  const maxSlotBytes = 1 + 48 + MAX_PLAYER_COUNT * 14 + maxEnemies * 11;
+  const chunks: RestoreSlotColdChunk[] = [];
+  for (let i = 0; i < RESTORE_TOTAL_SLOT_COUNT; i++) {
+    const bytes = new Uint8Array(maxSlotBytes);
+    chunks.push({
+      bytes,
+      view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+      byteLength: 0,
+      dirty: true,
+    });
+  }
+  return chunks;
+}
+
 export function createNullSwarmState(
   seed: number,
   config: NullSwarmConfig,
@@ -310,6 +341,7 @@ export function createNullSwarmState(
     prng: new Prng(seed >>> 0),
     spatialGrid: new SpatialGrid(config.width, config.height, maxEnemies, Q10_SHIFT),
     restoreRing: createSystemRestoreRing(maxEnemies),
+    restoreRingCache: createRestoreRingColdCache(maxEnemies),
 
     gridOriginX: -(config.width >> 1) << Q10_SHIFT,
     gridOriginY: -(config.height >> 1) << Q10_SHIFT,
@@ -356,6 +388,8 @@ export function createNullSwarmState(
     runnerDashCooldown: new Uint16Array(MAX_PLAYER_COUNT),
     runnerInvulnTicks: new Uint16Array(MAX_PLAYER_COUNT),
     runnerRebootShieldTicks: new Uint16Array(MAX_PLAYER_COUNT),
+    runnerLagShieldTicks: new Uint16Array(MAX_PLAYER_COUNT),
+    runnerLagShieldCooldown: new Uint16Array(MAX_PLAYER_COUNT),
     runnerWeaponCooldown: new Uint16Array(MAX_PLAYER_COUNT),
     runnerWeaponCooldowns: new Uint16Array(MAX_PLAYER_COUNT * WEAPON_COUNT),
     runnerWeaponLevels: new Uint8Array(MAX_PLAYER_COUNT * WEAPON_COUNT),
@@ -619,6 +653,10 @@ export function captureRestorePoint(
 
   if (!asPin) {
     ring.rollingWriteCursor = (ring.rollingWriteCursor + 1) % RESTORE_ROLLING_SLOT_COUNT;
+  }
+  const cacheChunk = state.restoreRingCache[slotIndex];
+  if (cacheChunk !== undefined) {
+    cacheChunk.dirty = true;
   }
 }
 
