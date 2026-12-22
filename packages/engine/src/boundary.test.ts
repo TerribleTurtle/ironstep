@@ -31,6 +31,7 @@ const EXPECTED_SUBPATHS = [
   './runtime',
   './net',
   './cloudflare',
+  './node',
 ] as const;
 
 const ENGINE_SRC_ROOT = resolve(import.meta.dirname);
@@ -46,7 +47,9 @@ const ENGINE_SPATIAL_ROOT = join(ENGINE_SRC_ROOT, 'spatial');
 const ENGINE_PROTOCOL_ROOT = join(ENGINE_SRC_ROOT, 'protocol');
 const ENGINE_NET_ROOT = join(ENGINE_SRC_ROOT, 'net');
 const ENGINE_RUNTIME_ROOT = join(ENGINE_SRC_ROOT, 'runtime');
+const ENGINE_ROOM_ROOT = join(ENGINE_SRC_ROOT, 'room');
 const ENGINE_CLOUDFLARE_ROOT = join(ENGINE_SRC_ROOT, 'cloudflare');
+const ENGINE_NODE_ROOT = join(ENGINE_SRC_ROOT, 'node');
 const GAME_SIM_ROOT = join(PYLONFALL_SRC_ROOT, 'game', 'sim');
 
 const SIM_DIRS = [
@@ -160,6 +163,9 @@ function normalizeSpecifierTarget(importerFile: string, spec: string): string {
   ) {
     return 'packages/engine/src/cloudflare';
   }
+  if (spec === `${ENGINE_PKG}/node` || spec.startsWith(`${ENGINE_PKG}/node/`)) {
+    return 'packages/engine/src/node';
+  }
   return spec.replace(/^\/+/, '');
 }
 
@@ -245,11 +251,21 @@ function isPixiTarget(spec: string, target: string): boolean {
   return matchesPrefix(spec, 'pixi.js') || matchesPrefix(target, 'pixi.js');
 }
 
+function isNodeBuiltinOrSubpath(spec: string, target: string): boolean {
+  return (
+    spec.startsWith('node:') ||
+    target.startsWith('node:') ||
+    matchesPrefix(target, 'packages/engine/src/node')
+  );
+}
+
 function isForbiddenForClientSrc(spec: string, target: string): boolean {
   return (
     isRootEngineBarrel(spec) ||
     isAppServerTarget(target) ||
-    isCloudflareBuiltinOrSubpath(spec, target)
+    isCloudflareBuiltinOrSubpath(spec, target) ||
+    isNodeBuiltinOrSubpath(spec, target) ||
+    matchesPrefix(target, 'packages/engine/src/room')
   );
 }
 
@@ -336,10 +352,31 @@ function isForbiddenForServer(spec: string, target: string): boolean {
   );
 }
 
+function isAllowedForEngineRoom(spec: string, target: string): boolean {
+  return (
+    !spec.startsWith('cloudflare:') &&
+    !spec.startsWith('node:') &&
+    (matchesPrefix(target, 'packages/engine/src/room') ||
+      matchesPrefix(target, 'packages/engine/src/sim') ||
+      matchesPrefix(target, 'packages/engine/src/protocol'))
+  );
+}
+
+function isAllowedForEngineNode(spec: string, target: string): boolean {
+  return (
+    spec.startsWith('node:') ||
+    matchesPrefix(target, 'packages/engine/src/node') ||
+    matchesPrefix(target, 'packages/engine/src/room') ||
+    matchesPrefix(target, 'packages/engine/src/sim') ||
+    matchesPrefix(target, 'packages/engine/src/protocol')
+  );
+}
+
 function isAllowedForEngineCloudflare(spec: string, target: string): boolean {
   return (
     spec === 'cloudflare:workers' ||
     matchesPrefix(target, 'packages/engine/src/cloudflare') ||
+    matchesPrefix(target, 'packages/engine/src/room') ||
     matchesPrefix(target, 'packages/engine/src/sim') ||
     matchesPrefix(target, 'packages/engine/src/protocol')
   );
@@ -434,7 +471,7 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
-describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity', () => {
+describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity', () => {
   it('locks core fixed-timestep and packed render-stride constants', () => {
     expect(DEFAULT_TICK_HZ).toBe(20);
     expect(DEFAULT_TICK_MS).toBe(50);
@@ -455,7 +492,7 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
     expect(UNIT_STRIDE_BYTES).toBe(24);
   });
 
-  it('locks @terribleturtles/ironstep package.json to files:["dist"], zero root barrel, optional workers-types peer, and 6 ordered subpath exports', () => {
+  it('locks @terribleturtles/ironstep package.json to files:["dist"], zero root barrel, optional workers-types & @types/node peers, and 7 ordered subpath exports', () => {
     const rawPkg: unknown = JSON.parse(
       readFileSync(join(ENGINE_PKG_ROOT, 'package.json'), 'utf8'),
     );
@@ -483,6 +520,14 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
       isPlainRecord(peerMeta) &&
         isPlainRecord(peerMeta['@cloudflare/workers-types']) &&
         peerMeta['@cloudflare/workers-types']['optional'] === true,
+    ).toBe(true);
+    expect(
+      isPlainRecord(peerDeps) && typeof peerDeps['@types/node'] === 'string',
+    ).toBe(true);
+    expect(
+      isPlainRecord(peerMeta) &&
+        isPlainRecord(peerMeta['@types/node']) &&
+        peerMeta['@types/node']['optional'] === true,
     ).toBe(true);
 
     const exportsMap = rawPkg['exports'];
@@ -533,6 +578,12 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
             '@cloudflare/workers-types',
           );
           expect(dtsSource, `${relPath} must not import cloudflare:*`).not.toContain('cloudflare:');
+          if (!relPath.startsWith('node/')) {
+            expect(dtsSource, `${relPath} must not reference @types/node`).not.toContain(
+              '@types/node',
+            );
+            expect(dtsSource, `${relPath} must not import node:*`).not.toContain('node:');
+          }
         }
       }
     } catch {
@@ -813,6 +864,19 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
           normalizeSpecifierTarget(file, `${ENGINE_PKG}/cloudflare`),
         ),
       ).toBe(true);
+      expect(isForbiddenForClientSrc('node:http', 'node:http')).toBe(true);
+      expect(
+        isForbiddenForClientSrc(
+          `${ENGINE_PKG}/node`,
+          normalizeSpecifierTarget(file, `${ENGINE_PKG}/node`),
+        ),
+      ).toBe(true);
+      expect(
+        isForbiddenForClientSrc(
+          '../room/lockstepRoomCore.ts',
+          'packages/engine/src/room/lockstepRoomCore.ts',
+        ),
+      ).toBe(true);
     }
 
     const serverFile = join(PYLONFALL_SERVER_ROOT, 'index.ts');
@@ -1020,13 +1084,22 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
     expect(violations).toEqual([]);
   });
 
-  it('locks packages/engine/src/cloudflare/** (/cloudflare) to cloudflare:workers + ../sim + ../protocol with zero ambient Env and zero setAlarm()', () => {
+  it('locks packages/engine/src/room/** (runtime-free core), packages/engine/src/cloudflare/** (/cloudflare), and packages/engine/src/node/** (/node) with zero ambient Env and zero setAlarm()', () => {
+    const engineRoomFiles = collectProductionTsFiles(ENGINE_ROOM_ROOT);
     const engineCloudflareFiles = collectProductionTsFiles(ENGINE_CLOUDFLARE_ROOT);
+    const engineNodeFiles = collectProductionTsFiles(ENGINE_NODE_ROOT);
     const appServerFiles = listWorkspaceAppDirs().flatMap((dir) =>
       collectProductionTsFiles(join(dir, 'server')),
     );
-    const allServerFiles = [...engineCloudflareFiles, ...appServerFiles];
+    const allServerFiles = [
+      ...engineRoomFiles,
+      ...engineCloudflareFiles,
+      ...engineNodeFiles,
+      ...appServerFiles,
+    ];
+    expect(engineRoomFiles.length).toBeGreaterThan(0);
     expect(engineCloudflareFiles.length).toBeGreaterThan(0);
+    expect(engineNodeFiles.length).toBeGreaterThan(0);
     expect(appServerFiles.length).toBeGreaterThan(0);
 
     const violations: string[] = [];
@@ -1045,11 +1118,46 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
       }
     }
 
+    for (const file of engineRoomFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (!isAllowedForEngineRoom(spec, target)) {
+          violations.push(
+            `${relative(REPO_ROOT, file)} imports disallowed "${spec}" (-> ${target})`,
+          );
+        }
+      }
+      for (const label of findPatternViolations(content, FORBIDDEN_BROWSER_GLOBAL_PATTERNS)) {
+        violations.push(`${relative(REPO_ROOT, file)} references forbidden browser global ${label}`);
+      }
+      const codeOnly = extractCodeOnly(content);
+      if (/\bEnv\b/.test(codeOnly)) {
+        violations.push(`${relative(REPO_ROOT, file)} references ambient Env`);
+      }
+    }
+
     for (const file of engineCloudflareFiles) {
       const content = readFileSync(file, 'utf8');
       for (const spec of extractImportSpecifiers(content)) {
         const target = normalizeSpecifierTarget(file, spec);
         if (!isAllowedForEngineCloudflare(spec, target)) {
+          violations.push(
+            `${relative(REPO_ROOT, file)} imports disallowed "${spec}" (-> ${target})`,
+          );
+        }
+      }
+      const codeOnly = extractCodeOnly(content);
+      if (/\bEnv\b/.test(codeOnly)) {
+        violations.push(`${relative(REPO_ROOT, file)} references ambient Env`);
+      }
+    }
+
+    for (const file of engineNodeFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const spec of extractImportSpecifiers(content)) {
+        const target = normalizeSpecifierTarget(file, spec);
+        if (!isAllowedForEngineNode(spec, target)) {
           violations.push(
             `${relative(REPO_ROOT, file)} imports disallowed "${spec}" (-> ${target})`,
           );
@@ -1112,6 +1220,7 @@ const ENGINE_README_PATH = join(ENGINE_PKG_ROOT, 'README.md');
 
 const CLIENT_SUBPATHS = ['./sim', './spatial', './protocol', './runtime', './net'] as const;
 const CLOUDFLARE_SUBPATHS = ['./cloudflare'] as const;
+const NODE_SUBPATHS = ['./node'] as const;
 
 const API_TYPE_FORMAT_FLAGS =
   ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.InTypeAlias;
@@ -1124,7 +1233,9 @@ function normalizeTypeString(raw: string): string {
     .trim();
 }
 
-function loadEngineProgram(tsconfigFile: 'tsconfig.client.json' | 'tsconfig.cloudflare.json'): ts.Program {
+function loadEngineProgram(
+  tsconfigFile: 'tsconfig.client.json' | 'tsconfig.cloudflare.json' | 'tsconfig.node.json',
+): ts.Program {
   const configPath = join(ENGINE_PKG_ROOT, tsconfigFile);
   const readResult = ts.readConfigFile(configPath, (path) => ts.sys.readFile(path));
   if (readResult.error !== undefined) {
@@ -1288,6 +1399,7 @@ function collectSubpathApiLines(program: ts.Program, subpath: string): string[] 
 function buildEngineApiSurfaceSnapshot(): string {
   const clientProgram = loadEngineProgram('tsconfig.client.json');
   const cloudflareProgram = loadEngineProgram('tsconfig.cloudflare.json');
+  const nodeProgram = loadEngineProgram('tsconfig.node.json');
 
   const sections: string[] = [
     '# @terribleturtles/ironstep Public API Surface',
@@ -1299,6 +1411,9 @@ function buildEngineApiSurfaceSnapshot(): string {
   }
   for (const subpath of CLOUDFLARE_SUBPATHS) {
     sections.push('', ...collectSubpathApiLines(cloudflareProgram, subpath));
+  }
+  for (const subpath of NODE_SUBPATHS) {
+    sections.push('', ...collectSubpathApiLines(nodeProgram, subpath));
   }
 
   return `${sections.join('\n')}\n`;
@@ -1369,7 +1484,7 @@ function findGenreTermViolations(relPath: string, content: string): string[] {
 }
 
 describe('engine public API surface & genre-agnostic terminology guardrails', () => {
-  it('locks the 6-subpath @terribleturtles/ironstep public API surface against packages/engine/api-surface.txt', () => {
+  it('locks the 7-subpath @terribleturtles/ironstep public API surface against packages/engine/api-surface.txt', () => {
     const actual = buildEngineApiSurfaceSnapshot();
     expect(actual).not.toMatch(/import\("/);
     expect(actual).not.toContain('C:\\');

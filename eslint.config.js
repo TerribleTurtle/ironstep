@@ -47,7 +47,7 @@ const HEADLESS_FORBIDDEN_GLOBAL_PROPS = ['globalThis', 'self'].flatMap((object) 
 
 const NO_ROOT_ENGINE_BARREL_PATTERN = {
   regex: `^${ENGINE_PKG}$`,
-  message: `${ENGINE_PKG} has no root barrel; import an explicit subpath (/sim, /spatial, /protocol, /runtime, /net, or /cloudflare).`,
+  message: `${ENGINE_PKG} has no root barrel; import an explicit subpath (/sim, /spatial, /protocol, /runtime, /net, /cloudflare, or /node).`,
 };
 
 const NO_RELATIVE_ENGINE_ESCAPE_PATTERN = {
@@ -65,16 +65,19 @@ const CLIENT_SERVER_RESTRICTED_PATTERNS = [
     group: [
       'cloudflare:workers',
       'cloudflare:*',
+      'node:*',
       `${ENGINE_PKG}/cloudflare`,
       `${ENGINE_PKG}/cloudflare/**`,
+      `${ENGINE_PKG}/node`,
+      `${ENGINE_PKG}/node/**`,
     ],
     message:
-      'Client and non-Cloudflare engine modules must never import cloudflare:* or /cloudflare Durable Object modules.',
+      'Client and non-server engine modules must never import cloudflare:*, node:*, /cloudflare, or /node server modules.',
   },
   {
-    regex: '(?:^|/)cloudflare(?:/|$)',
+    regex: '(?:^|/)(?:cloudflare|node|room)(?:/|$)',
     message:
-      'Client and non-Cloudflare engine modules must never import /cloudflare Durable Object modules.',
+      'Client and non-server engine modules must never import /cloudflare, /node, or internal /room server modules.',
   },
 ];
 
@@ -144,14 +147,70 @@ const SERVER_ENGINE_RESTRICTED_PATTERNS = [
       'packages/engine/src/cloudflare/ must remain genre-agnostic and never import from apps/ or game/.',
   },
   {
-    regex: '(?:^|/)(?:spatial|runtime|net)(?:/|$)',
+    regex: '(?:^|/)(?:spatial|runtime|net|node)(?:/|$)',
     message:
-      'packages/engine/src/cloudflare/ must remain map-free and headless (only cloudflare:workers, ./ siblings, and ../sim or ../protocol).',
+      'packages/engine/src/cloudflare/ must remain map-free and headless (only cloudflare:workers, ./ siblings, and ../sim, ../protocol, or ../room).',
+  },
+  {
+    group: ['node:*'],
+    message:
+      'packages/engine/src/cloudflare/ must never import node:* modules.',
+  },
+  {
+    regex: '^\\.\\./(?!(?:sim|protocol|room)(?:/|$))',
+    message:
+      'packages/engine/src/cloudflare/ may only import cloudflare:workers, sibling ./ modules, and ../sim/, ../protocol/, or ../room/.',
+  },
+];
+
+const ROOM_CORE_RESTRICTED_PATTERNS = [
+  ...SERVER_PROD_RESTRICTED_PATTERNS,
+  {
+    group: [
+      'cloudflare:workers',
+      'cloudflare:*',
+      'node:*',
+      `${ENGINE_PKG}/cloudflare`,
+      `${ENGINE_PKG}/cloudflare/**`,
+      `${ENGINE_PKG}/node`,
+      `${ENGINE_PKG}/node/**`,
+    ],
+    message:
+      'packages/engine/src/room/ must remain runtime-agnostic (0 cloudflare:*, 0 node:*, only ../sim, ../protocol, and ./ siblings).',
+  },
+  {
+    regex: '(?:^|/)(?:apps|game|spatial|runtime|net|cloudflare|node)(?:/|$)',
+    message:
+      'packages/engine/src/room/ may only import sibling ./ modules, ../sim/, and ../protocol/.',
   },
   {
     regex: '^\\.\\./(?!(?:sim|protocol)(?:/|$))',
     message:
-      'packages/engine/src/cloudflare/ may only import cloudflare:workers, sibling ./ modules, and ../sim/ or ../protocol/.',
+      'packages/engine/src/room/ may only import sibling ./ modules, ../sim/, and ../protocol/.',
+  },
+];
+
+const NODE_ENGINE_RESTRICTED_PATTERNS = [
+  ...SERVER_PROD_RESTRICTED_PATTERNS,
+  {
+    group: [
+      'cloudflare:workers',
+      'cloudflare:*',
+      `${ENGINE_PKG}/cloudflare`,
+      `${ENGINE_PKG}/cloudflare/**`,
+    ],
+    message:
+      'packages/engine/src/node/ must never import cloudflare:* or /cloudflare Durable Object modules.',
+  },
+  {
+    regex: '(?:^|/)(?:apps|game|spatial|runtime|net|cloudflare)(?:/|$)',
+    message:
+      'packages/engine/src/node/ may only import node:*, sibling ./ modules, ../sim/, ../protocol/, or ../room/.',
+  },
+  {
+    regex: '^\\.\\./(?!(?:sim|protocol|room)(?:/|$))',
+    message:
+      'packages/engine/src/node/ may only import node:*, sibling ./ modules, ../sim/, ../protocol/, or ../room/.',
   },
 ];
 
@@ -481,6 +540,8 @@ export default tseslint.config(
   {
     name: 'boundary/server-headless',
     files: [
+      'packages/engine/src/room/**/*.ts',
+      'packages/engine/src/node/**/*.ts',
       'packages/engine/src/cloudflare/**/*.ts',
       'apps/*/server/**/*.ts',
       'apps/*/cloudflare.config.ts',
@@ -513,6 +574,27 @@ export default tseslint.config(
     },
   },
   {
+    name: 'boundary/engine-room',
+    files: ['packages/engine/src/room/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [...ROOM_CORE_RESTRICTED_PATTERNS],
+        },
+      ],
+      'no-restricted-globals': [
+        'error',
+        ...HEADLESS_FORBIDDEN_BROWSER_GLOBALS.map((name) => ({
+          name,
+          message: `Runtime-agnostic packages/engine/src/room/ modules must never reference browser/network global ${name}.`,
+        })),
+      ],
+      'no-restricted-properties': ['error', ...HEADLESS_FORBIDDEN_GLOBAL_PROPS],
+    },
+  },
+  {
     name: 'boundary/engine-cloudflare',
     files: ['packages/engine/src/cloudflare/**/*.ts'],
     ignores: ['**/*.test.ts'],
@@ -521,6 +603,24 @@ export default tseslint.config(
         'error',
         {
           patterns: [...SERVER_ENGINE_RESTRICTED_PATTERNS],
+        },
+      ],
+    },
+  },
+  {
+    name: 'boundary/engine-node',
+    files: ['packages/engine/src/node/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    languageOptions: {
+      globals: {
+        ...globals.node,
+      },
+    },
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [...NODE_ENGINE_RESTRICTED_PATTERNS],
         },
       ],
     },

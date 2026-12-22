@@ -1,13 +1,20 @@
-import {
-  extractWsSessionToken,
-  isValidRoomId,
-} from '../protocol/index.ts';
+import { extractWsSessionToken } from '../protocol/index.ts';
 import type { BaseJoinRoomRequest } from '../protocol/index.ts';
+import {
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+  MAX_JOIN_JSON_BYTES,
+  NO_INDEX_ROBOTS_TAG,
+  isAllowedSecFetchSite,
+  isJsonContentType,
+  parseCatchupQueryParams,
+  parseRoomApiRoute,
+} from '../room/roomHttpCore.ts';
+import type { ParsedRoomApiRoute } from '../room/roomHttpCore.ts';
+import { secondsUntilNextUtcDay } from '../room/roomTime.ts';
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
 } from './lockstepRoomDO.ts';
-import { secondsUntilNextUtcDay } from './quotaDO.ts';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
   extractBearerToken,
@@ -16,9 +23,14 @@ import {
   parseRoomRpcError,
 } from './roomHelpers.ts';
 
-export const NO_INDEX_ROBOTS_TAG = 'noindex, nofollow, noarchive' as const;
-export const MAX_JOIN_JSON_BYTES = 16 * 1024;
-export const EDGE_RATE_LIMIT_RETRY_AFTER_SEC = '60' as const;
+export {
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+  MAX_JOIN_JSON_BYTES,
+  NO_INDEX_ROBOTS_TAG,
+  isJsonContentType,
+  parseRoomApiRoute,
+};
+export type { ParsedRoomApiRoute };
 
 export interface EdgeRateLimiterLike {
   limit(options: { readonly key: string }): Promise<{ readonly success: boolean }>;
@@ -39,11 +51,6 @@ export interface RoomEdgeStubLike<
   getCatchupBundleBytes(options?: CatchupQueryOptions): Promise<Uint8Array>;
   getRoomInspection(): Promise<TInspection>;
   exportBugBundle(roomId: string): Promise<TBugBundle>;
-}
-
-export interface ParsedRoomApiRoute {
-  readonly roomId: string;
-  readonly action: string;
 }
 
 export interface RoomEdgeRouteOptions<
@@ -142,36 +149,6 @@ export async function checkEdgeRateLimit(
     });
     return true;
   }
-}
-
-/** Check whether a `Content-Type` header specifies the `application/json` media type. */
-export function isJsonContentType(contentTypeHeader: string | null): boolean {
-  if (contentTypeHeader === null) {
-    return false;
-  }
-  const mediaType = (contentTypeHeader.split(';', 1)[0] ?? '')
-    .trim()
-    .toLowerCase();
-  return mediaType === 'application/json';
-}
-
-/** Parse `/api/rooms/:roomId/:action` when `roomId` passes `isValidRoomId()`. */
-export function parseRoomApiRoute(pathname: string): ParsedRoomApiRoute | null {
-  const prefix = '/api/rooms/';
-  if (!pathname.startsWith(prefix)) {
-    return null;
-  }
-  const rest = pathname.slice(prefix.length);
-  const slashIdx = rest.indexOf('/');
-  if (slashIdx <= 0) {
-    return null;
-  }
-  const roomId = rest.slice(0, slashIdx);
-  const action = rest.slice(slashIdx + 1);
-  if (!isValidRoomId(roomId) || action.length === 0) {
-    return null;
-  }
-  return { roomId, action };
 }
 
 /** Stream a request body up to `maxBytes`, canceling early and returning `'too_large'` if exceeded. */
@@ -315,15 +292,7 @@ export async function handleRoomEdgeRoute<
           403,
         );
       }
-      const secFetchSite = request.headers
-        .get('Sec-Fetch-Site')
-        ?.trim()
-        .toLowerCase();
-      if (
-        secFetchSite !== undefined &&
-        secFetchSite !== 'same-origin' &&
-        secFetchSite !== 'none'
-      ) {
+      if (!isAllowedSecFetchSite(request.headers.get('Sec-Fetch-Site'))) {
         return jsonNoStore(
           { error: 'Cross-site join request rejected' },
           403,
@@ -398,16 +367,10 @@ export async function handleRoomEdgeRoute<
     }
 
     if (parsed.action === 'catchup' && request.method === 'GET') {
-      const ignoreSnapshots = url.searchParams.get('ignoreSnapshots') === '1';
-      const rawFrom = url.searchParams.get('fromTick');
-      const parsedFrom =
-        rawFrom !== null && /^\d+$/.test(rawFrom)
-          ? Number.parseInt(rawFrom, 10)
-          : undefined;
-      const catchupOptions: CatchupQueryOptions = {
-        ...(ignoreSnapshots ? { ignoreSnapshots: true } : {}),
-        ...(parsedFrom !== undefined ? { fromTick: parsedFrom } : {}),
-      };
+      const catchupOptions: CatchupQueryOptions = parseCatchupQueryParams(
+        url.searchParams.get('ignoreSnapshots'),
+        url.searchParams.get('fromTick'),
+      );
       const stub = options.getRoomStub(parsed.roomId);
       const bytes = await stub.getCatchupBundleBytes(catchupOptions);
       return new Response(bytes, {
