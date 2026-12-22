@@ -1,4 +1,4 @@
-import { toUint8Array } from '../protocol/index.ts';
+import { coerceBinaryPayload } from '../protocol/index.ts';
 
 export type RoomSqlValue = ArrayBuffer | Uint8Array | string | number | null;
 
@@ -63,9 +63,9 @@ export function readSqlNullableNumber(
 }
 
 export function readSqlBlob(row: RoomSqlRow, column: string): Uint8Array {
-  const val = row[column];
-  if (val instanceof ArrayBuffer || val instanceof Uint8Array) {
-    return toUint8Array(val);
+  const bytes = coerceBinaryPayload(row[column]);
+  if (bytes !== null) {
+    return bytes;
   }
   throw new TypeError(`Expected BLOB column "${column}" in SQL row`);
 }
@@ -78,8 +78,9 @@ export function readSqlNullableBlob(
   if (val === null || val === undefined) {
     return null;
   }
-  if (val instanceof ArrayBuffer || val instanceof Uint8Array) {
-    return toUint8Array(val);
+  const bytes = coerceBinaryPayload(val);
+  if (bytes !== null) {
+    return bytes;
   }
   throw new TypeError(`Expected nullable BLOB column "${column}" in SQL row`);
 }

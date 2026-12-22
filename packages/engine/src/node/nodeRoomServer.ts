@@ -241,6 +241,47 @@ function readHeaderSingle(
   return null;
 }
 
+const VALID_HOST_HEADER_RE = /^[A-Za-z0-9.\-:[\]]+$/;
+const FETCH_ALLOWED_METHODS = new Set([
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'DELETE',
+  'PATCH',
+  'OPTIONS',
+]);
+
+function sanitizeHostHeader(rawHost: string | null): string | null {
+  if (rawHost === null) {
+    return 'localhost';
+  }
+  const trimmed = rawHost.trim();
+  if (trimmed.length === 0 || !VALID_HOST_HEADER_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function resolveNodeRequestScheme(
+  req: IncomingMessage,
+  trustProxyHeaders: boolean,
+): 'http' | 'https' {
+  if (trustProxyHeaders) {
+    const xfProto = readHeaderSingle(req.headers['x-forwarded-proto']);
+    if (xfProto !== null) {
+      const first = xfProto.split(',', 1)[0]?.trim().toLowerCase();
+      if (first === 'https') return 'https';
+      if (first === 'http') return 'http';
+    }
+  }
+  const sock = req.socket;
+  if ('encrypted' in sock && Boolean(sock.encrypted)) {
+    return 'https';
+  }
+  return 'http';
+}
+
 async function readNodeIncomingBody(
   req: IncomingMessage,
   maxBytes: number,
@@ -257,6 +298,17 @@ async function readNodeIncomingBody(
     let total = 0;
     let settled = false;
 
+    const finish = (value: Uint8Array | 'too_large'): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     req.on('data', (chunk: Buffer | string) => {
       if (settled) return;
       const bytes =
@@ -265,16 +317,13 @@ async function readNodeIncomingBody(
           : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
       total += bytes.byteLength;
       if (total > maxBytes) {
-        settled = true;
         req.resume();
-        resolve('too_large');
+        finish('too_large');
         return;
       }
       chunks.push(bytes);
     });
     req.on('end', () => {
-      if (settled) return;
-      settled = true;
       const merged = new Uint8Array(total);
       let offset = 0;
       for (let i = 0; i < chunks.length; i++) {
@@ -284,12 +333,18 @@ async function readNodeIncomingBody(
           offset += part.byteLength;
         }
       }
-      resolve(merged);
+      finish(merged);
+    });
+    req.on('aborted', () => {
+      fail(new Error('Request stream aborted by client'));
+    });
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        fail(new Error('Request stream closed prematurely'));
+      }
     });
     req.on('error', (err: Error) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
+      fail(err);
     });
   });
 }
@@ -434,6 +489,7 @@ export class NodeRoomServer<
 
     const entry = await this.getOrOpenEntry(roomId);
     if (!entry.core.isInitialized()) {
+      this.releaseIfUninitialized(roomId, entry);
       return {
         ok: false,
         status: 404,
@@ -476,7 +532,30 @@ export class NodeRoomServer<
     socket: NodeWebSocketLike,
     headers: NodeWsUpgradeHeaders,
   ): Promise<NodeWsAttachResult> {
-    const auth = await this.authenticateWsUpgrade(roomId, headers);
+    let auth: NodeWsUpgradeAuthResult<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    >;
+    try {
+      auth = await this.authenticateWsUpgrade(roomId, headers);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        socket.close(1011, msg.slice(0, 120));
+      } catch {
+        // Ignore already-closed socket
+      }
+      return {
+        accepted: false,
+        status: 404,
+        error: msg,
+      };
+    }
+
     if (!auth.ok) {
       try {
         socket.close(1008, auth.error.slice(0, 120));
@@ -490,8 +569,16 @@ export class NodeRoomServer<
       };
     }
 
+    if (socket.readyState !== NODE_WS_READY_STATE_OPEN) {
+      return {
+        accepted: false,
+        status: 400,
+        error: 'WebSocket closed before authentication completed',
+      };
+    }
+
     const entry = this.rooms.get(roomId);
-    if (entry === undefined) {
+    if (entry === undefined || entry.disposed || entry.core !== auth.core) {
       try {
         socket.close(1011, 'Room unavailable');
       } catch {
@@ -507,23 +594,27 @@ export class NodeRoomServer<
     entry.lastActivityAtMs = this.nowMs();
     entry.sockets.add(socket);
 
+    let closeHandled = false;
+    const handleDisconnectOnce = (code: number, reason: string): void => {
+      if (closeHandled) return;
+      closeHandled = true;
+      entry.sockets.delete(socket);
+      if (entry.disposed) return;
+      entry.lastActivityAtMs = this.nowMs();
+      entry.core.handlePeerClose(socket, code, reason);
+    };
+
     wireNodeWebSocketEvents(socket, {
       onMessage: (data) => {
-        if (entry.disposed) return;
+        if (entry.disposed || closeHandled) return;
         entry.lastActivityAtMs = this.nowMs();
         entry.core.handlePeerMessage(socket, data);
       },
       onClose: (code, reason) => {
-        entry.sockets.delete(socket);
-        if (entry.disposed) return;
-        entry.lastActivityAtMs = this.nowMs();
-        entry.core.handlePeerClose(socket, code, reason);
+        handleDisconnectOnce(code, reason);
       },
       onError: () => {
-        entry.sockets.delete(socket);
-        if (entry.disposed) return;
-        entry.lastActivityAtMs = this.nowMs();
-        entry.core.handlePeerClose(socket, 1011, 'WebSocket transport error');
+        handleDisconnectOnce(1011, 'WebSocket transport error');
       },
     });
 
@@ -622,10 +713,17 @@ export class NodeRoomServer<
         );
         const entry = await this.getOrOpenEntry(parsed.roomId);
         entry.lastActivityAtMs = this.nowMs();
-        const joined = await entry.core.createOrJoinRoom(parsed.roomId, joinReq, {
-          creatorIpHash: ipHash,
-        });
-        return jsonNoStoreResponse(joined);
+        try {
+          const joined = await entry.core.createOrJoinRoom(
+            parsed.roomId,
+            joinReq,
+            { creatorIpHash: ipHash },
+          );
+          return jsonNoStoreResponse(joined);
+        } catch (err: unknown) {
+          this.releaseIfUninitialized(parsed.roomId, entry);
+          throw err;
+        }
       }
 
       if (parsed.action === 'catchup' && request.method === 'GET') {
@@ -635,32 +733,44 @@ export class NodeRoomServer<
         );
         const entry = await this.getOrOpenEntry(parsed.roomId);
         entry.lastActivityAtMs = this.nowMs();
-        const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        return withNodeSecurityHeaders(
-          new Response(copy, {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Cache-Control': 'no-store',
-            },
-          }),
-        );
+        try {
+          const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          return withNodeSecurityHeaders(
+            new Response(copy, {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'Cache-Control': 'no-store',
+              },
+            }),
+          );
+        } finally {
+          this.releaseIfUninitialized(parsed.roomId, entry);
+        }
       }
 
       if (parsed.action === 'status' && request.method === 'GET') {
         const entry = await this.getOrOpenEntry(parsed.roomId);
         entry.lastActivityAtMs = this.nowMs();
-        const summary = await entry.core.getRoomInspection();
-        return jsonNoStoreResponse(summary);
+        try {
+          const summary = await entry.core.getRoomInspection();
+          return jsonNoStoreResponse(summary);
+        } finally {
+          this.releaseIfUninitialized(parsed.roomId, entry);
+        }
       }
 
       if (parsed.action === 'bug-bundle' && request.method === 'GET') {
         const entry = await this.getOrOpenEntry(parsed.roomId);
         entry.lastActivityAtMs = this.nowMs();
-        const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
-        return jsonNoStoreResponse(bugBundle);
+        try {
+          const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
+          return jsonNoStoreResponse(bugBundle);
+        } finally {
+          this.releaseIfUninitialized(parsed.roomId, entry);
+        }
       }
 
       return jsonNoStoreResponse({ error: 'Not Found' }, 404);
@@ -686,52 +796,94 @@ export class NodeRoomServer<
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const method = req.method ?? 'GET';
-    const hostHeader = readHeaderSingle(req.headers.host) ?? 'localhost';
-    const rawUrl = req.url ?? '/';
-    const fullUrl = `http://${hostHeader}${rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`}`;
-
-    const headers = new Headers();
-    for (const [key, value] of Object.entries(req.headers)) {
-      const single = readHeaderSingle(value);
-      if (single !== null) {
-        headers.set(key, single);
-      }
-    }
-
+    const method = (req.method ?? 'GET').toUpperCase();
     let response: Response;
-    if (method === 'GET' || method === 'HEAD') {
-      const fetchReq = new Request(fullUrl, { method, headers });
-      response = await this.handleFetch(
-        fetchReq,
-        req.socket.remoteAddress ?? undefined,
-      );
-    } else {
-      const bodyBytes = await readNodeIncomingBody(req, this.maxJoinJsonBytes);
-      if (bodyBytes === 'too_large') {
-        response = jsonNoStoreResponse(
-          { error: 'Join request payload too large' },
-          413,
-        );
+    let forceCloseConnection = false;
+
+    try {
+      if (!FETCH_ALLOWED_METHODS.has(method)) {
+        response = jsonNoStoreResponse({ error: 'Method Not Allowed' }, 405);
       } else {
-        const bodyCopy = new Uint8Array(bodyBytes.byteLength);
-        bodyCopy.set(bodyBytes);
-        const fetchReq = new Request(fullUrl, {
-          method,
-          headers,
-          body: bodyCopy,
-        });
-        response = await this.handleFetch(
-          fetchReq,
-          req.socket.remoteAddress ?? undefined,
-        );
+        const safeHost = sanitizeHostHeader(readHeaderSingle(req.headers.host));
+        if (safeHost === null) {
+          response = jsonNoStoreResponse({ error: 'Invalid Host header' }, 400);
+        } else {
+          const scheme = resolveNodeRequestScheme(
+            req,
+            this.options.trustProxyHeaders === true,
+          );
+          const rawUrl = req.url ?? '/';
+          const fullUrl = `${scheme}://${safeHost}${rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`}`;
+
+          const headers = new Headers();
+          for (const [key, value] of Object.entries(req.headers)) {
+            const single = readHeaderSingle(value);
+            if (single !== null) {
+              headers.set(key, single);
+            }
+          }
+
+          if (method === 'GET' || method === 'HEAD') {
+            const fetchReq = new Request(fullUrl, { method, headers });
+            response = await this.handleFetch(
+              fetchReq,
+              req.socket.remoteAddress ?? undefined,
+            );
+          } else {
+            const bodyBytes = await readNodeIncomingBody(
+              req,
+              this.maxJoinJsonBytes,
+            );
+            if (bodyBytes === 'too_large') {
+              forceCloseConnection = true;
+              response = jsonNoStoreResponse(
+                { error: 'Join request payload too large' },
+                413,
+              );
+            } else {
+              const bodyCopy = new Uint8Array(bodyBytes.byteLength);
+              bodyCopy.set(bodyBytes);
+              const fetchReq = new Request(fullUrl, {
+                method,
+                headers,
+                body: bodyCopy,
+              });
+              response = await this.handleFetch(
+                fetchReq,
+                req.socket.remoteAddress ?? undefined,
+              );
+            }
+          }
+        }
       }
+    } catch (err: unknown) {
+      if (res.destroyed || res.writableEnded) {
+        return;
+      }
+      const isBadUrl = err instanceof TypeError;
+      response = jsonNoStoreResponse(
+        {
+          error: isBadUrl ? 'Malformed HTTP request' : 'Internal Server Error',
+        },
+        isBadUrl ? 400 : 500,
+      );
+      forceCloseConnection = true;
     }
 
+    if (res.destroyed || res.writableEnded) {
+      return;
+    }
     res.statusCode = response.status;
     response.headers.forEach((value, key) => {
       res.setHeader(key, value);
     });
+    if (forceCloseConnection) {
+      res.setHeader('Connection', 'close');
+    }
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
     const outBytes = new Uint8Array(await response.arrayBuffer());
     res.end(outBytes);
   }
@@ -802,7 +954,7 @@ export class NodeRoomServer<
       return true;
     }
     if (expectedOrigin === null) {
-      return true;
+      return false;
     }
     return originHeader === expectedOrigin;
   }
@@ -873,7 +1025,7 @@ export class NodeRoomServer<
       const sockets = new Set<NodeWebSocketLike>();
       const attachments = new WeakMap<NodeWebSocketLike, SocketAttachment>();
 
-      const core = new LockstepRoomCore<
+      let core: LockstepRoomCore<
         TConfig,
         TCmd,
         TJoinReq,
@@ -881,59 +1033,77 @@ export class NodeRoomServer<
         TMatchStatus,
         TCustomC2S,
         NodeWebSocketLike
-      >({
-        adapter: this.options.adapter,
-        sql: sqlPort,
-        roomIdLabel: roomId,
-        host: {
-          getOpenPeers: () => {
-            const open: NodeWebSocketLike[] = [];
-            for (const ws of sockets) {
-              if (ws.readyState === NODE_WS_READY_STATE_OPEN) {
-                open.push(ws);
+      >;
+      try {
+        core = new LockstepRoomCore<
+          TConfig,
+          TCmd,
+          TJoinReq,
+          TSlotLabel,
+          TMatchStatus,
+          TCustomC2S,
+          NodeWebSocketLike
+        >({
+          adapter: this.options.adapter,
+          sql: sqlPort,
+          roomIdLabel: roomId,
+          host: {
+            getOpenPeers: () => {
+              const open: NodeWebSocketLike[] = [];
+              for (const ws of sockets) {
+                if (ws.readyState === NODE_WS_READY_STATE_OPEN) {
+                  open.push(ws);
+                }
               }
-            }
-            return open;
-          },
-          readPeerAttachment: (ws) => attachments.get(ws) ?? null,
-          writePeerAttachment: (ws, attachment) => {
-            if (attachment === null) {
-              attachments.delete(ws);
-            } else {
-              attachments.set(ws, attachment);
-            }
-          },
-          sendBinary: (ws, bytes) => {
-            if (ws.readyState !== NODE_WS_READY_STATE_OPEN) return;
-            try {
-              ws.send(bytes);
-            } catch {
-              // Ignore closed-socket send errors
-            }
-          },
-          sendText: (ws, text) => {
-            if (ws.readyState !== NODE_WS_READY_STATE_OPEN) return;
-            try {
-              ws.send(text);
-            } catch {
-              // Ignore closed-socket send errors
-            }
-          },
-          closePeer: (ws, code, reason) => {
-            sockets.delete(ws);
-            try {
-              if (isSendableCloseCode(code)) {
-                ws.close(code, reason);
+              return open;
+            },
+            readPeerAttachment: (ws) => attachments.get(ws) ?? null,
+            writePeerAttachment: (ws, attachment) => {
+              if (attachment === null) {
+                attachments.delete(ws);
               } else {
-                ws.close();
+                attachments.set(ws, attachment);
               }
-            } catch {
-              // Ignore already-closed sockets
-            }
+            },
+            sendBinary: (ws, bytes) => {
+              if (ws.readyState !== NODE_WS_READY_STATE_OPEN) return;
+              try {
+                ws.send(bytes);
+              } catch {
+                // Ignore closed-socket send errors
+              }
+            },
+            sendText: (ws, text) => {
+              if (ws.readyState !== NODE_WS_READY_STATE_OPEN) return;
+              try {
+                ws.send(text);
+              } catch {
+                // Ignore closed-socket send errors
+              }
+            },
+            closePeer: (ws, code, reason) => {
+              sockets.delete(ws);
+              try {
+                if (isSendableCloseCode(code)) {
+                  ws.close(code, reason);
+                } else {
+                  ws.close();
+                }
+              } catch {
+                // Ignore already-closed sockets
+              }
+            },
           },
-        },
-      });
-      core.rehydrateFromStorageSync();
+        });
+        core.rehydrateFromStorageSync();
+      } catch (err: unknown) {
+        try {
+          closeSql?.();
+        } catch {
+          // Preserve rehydrate error
+        }
+        throw err;
+      }
 
       const entry: ManagedRoomEntry<
         TConfig,
@@ -965,6 +1135,27 @@ export class NodeRoomServer<
     }
   }
 
+  private releaseIfUninitialized(
+    roomId: string,
+    entry: ManagedRoomEntry<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    >,
+  ): void {
+    if (
+      !entry.disposed &&
+      !entry.core.isInitialized() &&
+      entry.sockets.size === 0 &&
+      this.rooms.get(roomId) === entry
+    ) {
+      this.disposeEntry(roomId, entry);
+    }
+  }
+
   private disposeEntry(
     roomId: string,
     entry: ManagedRoomEntry<
@@ -979,6 +1170,10 @@ export class NodeRoomServer<
     entry.disposed = true;
     this.rooms.delete(roomId);
     entry.core.dispose();
-    entry.closeSql?.();
+    try {
+      entry.closeSql?.();
+    } catch {
+      // Continue cleanup of remaining rooms during shutdown/eviction
+    }
   }
 }

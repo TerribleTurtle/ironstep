@@ -191,14 +191,64 @@ function adaptCloudflareLockstepAdapter<
   TCustomC2S,
   WebSocket
 > {
-  const {
-    handleCustomFrame,
-    onPeerDisconnect,
-    ...rest
-  } = adapter;
+  const validateLobbyConfig = adapter.validateLobbyConfig;
+  const mergePausedCommands = adapter.mergePausedCommands;
+  const handleCustomFrame = adapter.handleCustomFrame;
+  const onPeerDisconnect = adapter.onPeerDisconnect;
+  const onPeerLinkTransition = adapter.onPeerLinkTransition;
+  const onRoomReset = adapter.onRoomReset;
+  const nowMs = adapter.nowMs;
 
   return {
-    ...rest,
+    simVersion: adapter.simVersion,
+    activeMatchStatus: adapter.activeMatchStatus,
+    ...(adapter.defaultTickHz !== undefined
+      ? { defaultTickHz: adapter.defaultTickHz }
+      : {}),
+    ...(adapter.metaPersistIntervalTicks !== undefined
+      ? { metaPersistIntervalTicks: adapter.metaPersistIntervalTicks }
+      : {}),
+    ...(adapter.defaultWaitingRoom !== undefined
+      ? { defaultWaitingRoom: adapter.defaultWaitingRoom }
+      : {}),
+    ...(adapter.lobbyPolicy !== undefined
+      ? { lobbyPolicy: adapter.lobbyPolicy }
+      : {}),
+    ...(adapter.peerLinkPolicy !== undefined
+      ? { peerLinkPolicy: adapter.peerLinkPolicy }
+      : {}),
+    ...(adapter.peerLinkThresholds !== undefined
+      ? { peerLinkThresholds: adapter.peerLinkThresholds }
+      : {}),
+    ...(nowMs !== undefined ? { nowMs: () => nowMs.call(adapter) } : {}),
+    protocol: adapter.protocol,
+    createDefaultConfig: () => adapter.createDefaultConfig(),
+    createRoomConfig: (request) => adapter.createRoomConfig(request),
+    ...(validateLobbyConfig !== undefined
+      ? {
+          validateLobbyConfig: (nextConfig, ctx) =>
+            validateLobbyConfig.call(adapter, nextConfig, ctx),
+        }
+      : {}),
+    getPlayerCount: (config) => adapter.getPlayerCount(config),
+    configsEqual: (a, b) => adapter.configsEqual(a, b),
+    stampIngressCommand: (cmd, tick, seq, playerSlot, config) =>
+      adapter.stampIngressCommand(cmd, tick, seq, playerSlot, config),
+    inspectSnapshotHeader: (stateBlob, expectedSimVersion) =>
+      adapter.inspectSnapshotHeader(stateBlob, expectedSimVersion),
+    encodeReplayCommandStream: (commands, config) =>
+      adapter.encodeReplayCommandStream(commands, config),
+    ...(mergePausedCommands !== undefined
+      ? {
+          mergePausedCommands: (existingPending, incomingStamped, config) =>
+            mergePausedCommands.call(
+              adapter,
+              existingPending,
+              incomingStamped,
+              config,
+            ),
+        }
+      : {}),
     ...(handleCustomFrame !== undefined
       ? {
           handleCustomFrame: (frame, coreCtx) => {
@@ -241,6 +291,17 @@ function adaptCloudflareLockstepAdapter<
                 coreCtx.broadcastBinary(bytes, excludeWs),
             });
           },
+        }
+      : {}),
+    ...(onPeerLinkTransition !== undefined
+      ? {
+          onPeerLinkTransition: (slot, nextState, tick, config) =>
+            onPeerLinkTransition.call(adapter, slot, nextState, tick, config),
+        }
+      : {}),
+    ...(onRoomReset !== undefined
+      ? {
+          onRoomReset: (config) => onRoomReset.call(adapter, config),
         }
       : {}),
   };

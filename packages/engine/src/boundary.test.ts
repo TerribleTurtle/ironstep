@@ -471,7 +471,7 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
-describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity', () => {
+describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity', () => {
   it('locks core fixed-timestep and packed render-stride constants', () => {
     expect(DEFAULT_TICK_HZ).toBe(20);
     expect(DEFAULT_TICK_MS).toBe(50);
@@ -862,6 +862,19 @@ describe('workspace monorepo 6-subpath engine boundaries, packaging & sim purity
         isForbiddenForClientSrc(
           `${ENGINE_PKG}/cloudflare`,
           normalizeSpecifierTarget(file, `${ENGINE_PKG}/cloudflare`),
+        ),
+      ).toBe(true);
+      expect(isForbiddenForClientSrc('node:http', 'node:http')).toBe(true);
+      expect(
+        isForbiddenForClientSrc(
+          `${ENGINE_PKG}/node`,
+          normalizeSpecifierTarget(file, `${ENGINE_PKG}/node`),
+        ),
+      ).toBe(true);
+      expect(
+        isForbiddenForClientSrc(
+          '../room/lockstepRoomCore.ts',
+          'packages/engine/src/room/lockstepRoomCore.ts',
         ),
       ).toBe(true);
     }

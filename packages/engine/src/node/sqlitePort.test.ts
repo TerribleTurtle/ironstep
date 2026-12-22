@@ -4,8 +4,10 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { RoomSqlStore } from '../room/roomStore.ts';
 import {
+  createSqliteRoomPort,
   openNodeSqliteRoomPort,
 } from './sqlitePort.ts';
+import type { SyncSqliteDatabaseLike } from './sqlitePort.ts';
 
 describe('NodeRoomServer SQLite port (node:sqlite DatabaseSync)', () => {
   it('supports atomic transactionSync rollback, nested SAVEPOINT rollback, RETURNING id, and Uint8Array BLOB round-trips', async () => {
@@ -61,6 +63,36 @@ describe('NodeRoomServer SQLite port (node:sqlite DatabaseSync)', () => {
     } finally {
       managed.close();
     }
+  });
+
+  it('does not leak txDepth when BEGIN IMMEDIATE throws on a busy database', () => {
+    const executedSql: string[] = [];
+    let failNextBegin = true;
+    const fakeDb: SyncSqliteDatabaseLike = {
+      exec(sql: string) {
+        executedSql.push(sql);
+        if (sql === 'BEGIN IMMEDIATE' && failNextBegin) {
+          failNextBegin = false;
+          throw new Error('SQLITE_BUSY');
+        }
+      },
+      prepare() {
+        return {
+          all: () => [],
+          get: () => undefined,
+          run: () => undefined,
+        };
+      },
+    };
+    const port = createSqliteRoomPort(fakeDb);
+
+    expect(() => port.transactionSync(() => 'never')).toThrow('SQLITE_BUSY');
+    expect(port.transactionSync(() => 'ok')).toBe('ok');
+    expect(executedSql).toEqual([
+      'BEGIN IMMEDIATE',
+      'BEGIN IMMEDIATE',
+      'COMMIT',
+    ]);
   });
 
   it('persists room state to a file-backed WAL SQLite DB and rehydrates cleanly after close/reopen', async () => {

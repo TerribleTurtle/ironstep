@@ -1,3 +1,4 @@
+import { coerceBinaryPayload } from '../protocol/index.ts';
 import { isSendableCloseCode } from '../room/roomHelpers.ts';
 
 const UTF8_DECODER = new TextDecoder();
@@ -48,42 +49,18 @@ export function coerceNodeWsMessage(
   if (typeof raw === 'string') {
     return raw;
   }
-  if (raw instanceof Uint8Array) {
-    if (isBinary === false) {
-      return UTF8_DECODER.decode(raw);
-    }
-    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-  }
-  if (raw instanceof ArrayBuffer) {
-    if (isBinary === false) {
-      return UTF8_DECODER.decode(new Uint8Array(raw));
-    }
-    return new Uint8Array(raw);
-  }
-  if (ArrayBuffer.isView(raw)) {
-    const view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-    return isBinary === false ? UTF8_DECODER.decode(view) : view;
+  const single = coerceBinaryPayload(raw);
+  if (single !== null) {
+    return isBinary === false ? UTF8_DECODER.decode(single) : single;
   }
   if (Array.isArray(raw)) {
     let total = 0;
     const parts: Uint8Array[] = [];
     for (let i = 0; i < raw.length; i++) {
-      const chunk = raw[i];
-      if (chunk instanceof Uint8Array) {
-        parts.push(chunk);
-        total += chunk.byteLength;
-      } else if (chunk instanceof ArrayBuffer) {
-        const u8 = new Uint8Array(chunk);
-        parts.push(u8);
-        total += u8.byteLength;
-      } else if (ArrayBuffer.isView(chunk)) {
-        const u8 = new Uint8Array(
-          chunk.buffer,
-          chunk.byteOffset,
-          chunk.byteLength,
-        );
-        parts.push(u8);
-        total += u8.byteLength;
+      const part = coerceBinaryPayload(raw[i]);
+      if (part !== null) {
+        parts.push(part);
+        total += part.byteLength;
       }
     }
     const merged = new Uint8Array(total);
@@ -104,16 +81,9 @@ export function coerceNodeWsCloseReason(raw: unknown): string {
   if (typeof raw === 'string') {
     return raw;
   }
-  if (raw instanceof Uint8Array) {
-    return UTF8_DECODER.decode(raw);
-  }
-  if (raw instanceof ArrayBuffer) {
-    return UTF8_DECODER.decode(new Uint8Array(raw));
-  }
-  if (ArrayBuffer.isView(raw)) {
-    return UTF8_DECODER.decode(
-      new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
-    );
+  const binary = coerceBinaryPayload(raw);
+  if (binary !== null) {
+    return UTF8_DECODER.decode(binary);
   }
   return '';
 }
@@ -202,6 +172,7 @@ export interface InMemoryPeerPair {
  */
 export function createInMemoryPeerPair(): InMemoryPeerPair {
   let serverReadyState: number = NODE_WS_READY_STATE_OPEN;
+  let clientOpened = false;
   let clientClosed = false;
   let clientHandlers: InMemoryClientSocketHandlers | null = null;
   const pendingToClient: (Uint8Array | string)[] = [];
@@ -221,7 +192,7 @@ export function createInMemoryPeerPair(): InMemoryPeerPair {
     const cloned = typeof payload === 'string' ? payload : payload.slice();
     queueMicrotask(() => {
       if (clientClosed) return;
-      if (clientHandlers !== null) {
+      if (clientOpened && clientHandlers !== null) {
         clientHandlers.onMessage(cloned);
       } else {
         pendingToClient.push(cloned);
@@ -277,6 +248,7 @@ export function createInMemoryPeerPair(): InMemoryPeerPair {
         return;
       }
       handlers.onOpen();
+      clientOpened = true;
       while (pendingToClient.length > 0 && !clientClosed) {
         const next = pendingToClient.shift();
         if (next !== undefined) {

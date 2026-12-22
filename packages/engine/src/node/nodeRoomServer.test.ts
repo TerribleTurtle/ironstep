@@ -33,6 +33,8 @@ import type {
   StateDigest,
 } from '../sim/types.ts';
 import {
+  NODE_WS_READY_STATE_CLOSED,
+  NODE_WS_READY_STATE_OPEN,
   NO_INDEX_ROBOTS_TAG,
   NodeRoomServer,
   coerceNodeWsCloseReason,
@@ -322,6 +324,141 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       await new Promise<void>((resolve, reject) =>
         httpServer.close((err) => (err ? reject(err) : resolve())),
       );
+    }
+  });
+
+  it('releases uninitialized room probes, enforces fail-closed WS origin, rejects dead-socket attach, and deduplicates error+close', async () => {
+    let closedSqlCount = 0;
+    const server = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      maxRooms: 1,
+      openRoomSql: async () => {
+        const managed = await openNodeSqliteRoomPort(':memory:');
+        return {
+          port: managed.port,
+          close: () => {
+            closedSqlCount++;
+            managed.close();
+          },
+        };
+      },
+      parseJoinRequest: parseBaseJoinRoomRequest,
+    });
+
+    try {
+      // 3 probes on nonexistent rooms must NOT exhaust maxRooms=1 or leak SQLite handles
+      for (const probeId of ['probe-1', 'probe-2', 'probe-3']) {
+        const res = await server.handleFetch(
+          new Request(`http://node.local/api/rooms/${probeId}/status`),
+          '127.0.0.1',
+        );
+        expect(res.status).toBe(200);
+      }
+      expect(server.activeRoomCount).toBe(0);
+      expect(closedSqlCount).toBe(3);
+
+      // Creating a real room still succeeds under maxRooms=1
+      const joinRes = await server.handleFetch(
+        new Request('http://node.local/api/rooms/real-room/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playerCount: 2, seed: 42 }),
+        }),
+        '127.0.0.1',
+      );
+      expect(joinRes.status).toBe(200);
+      const joinedRaw: unknown = await joinRes.json();
+      expect(isPlainRecord(joinedRaw)).toBe(true);
+      if (!isPlainRecord(joinedRaw)) return;
+      const token = String(joinedRaw['sessionToken']);
+
+      // Cross-origin browser WS without expectedOrigin fails closed (403)
+      const badOriginAuth = await server.authenticateWsUpgrade('real-room', {
+        protocolHeader: `lockstep.v1, token.${token}`,
+        originHeader: 'https://evil.example',
+      });
+      expect(badOriginAuth.ok).toBe(false);
+      if (!badOriginAuth.ok) {
+        expect(badOriginAuth.status).toBe(403);
+      }
+
+      // Attach live peer, then attempt attach with already-closed socket: live peer must stay open
+      const livePair = createInMemoryPeerPair();
+      const liveClientClosed: number[] = [];
+      livePair.connectClient({
+        onOpen: () => {},
+        onMessage: () => {},
+        onClose: (code) => liveClientClosed.push(code),
+        onError: () => {},
+      });
+      const liveAttached = await server.attachWebSocket(
+        'real-room',
+        livePair.serverSocket,
+        {
+          protocolHeader: `lockstep.v1, token.${token}`,
+          originHeader: 'http://node.local',
+          expectedOrigin: 'http://node.local',
+        },
+      );
+      expect(liveAttached.accepted).toBe(true);
+
+      const deadSocket: NodeWebSocketLike = {
+        readyState: NODE_WS_READY_STATE_CLOSED,
+        send: () => {},
+        close: () => {},
+        on: () => {},
+      };
+      const deadAttached = await server.attachWebSocket('real-room', deadSocket, {
+        protocolHeader: `lockstep.v1, token.${token}`,
+        originHeader: 'http://node.local',
+        expectedOrigin: 'http://node.local',
+      });
+      expect(deadAttached.accepted).toBe(false);
+      await flushMicrotasks();
+      expect(liveClientClosed).toEqual([]);
+      expect(server.getRoomCore('real-room')?.getOpenPeerCount()).toBe(1);
+
+      // error followed by close on a ws-style socket only triggers disconnect once
+      const listeners = new Map<string, ((...args: readonly unknown[]) => void)[]>();
+      let openState: number = NODE_WS_READY_STATE_OPEN;
+      let closeCalls = 0;
+      const wsLike: NodeWebSocketLike = {
+        get readyState() {
+          return openState;
+        },
+        send: () => {},
+        close: () => {
+          closeCalls++;
+          openState = NODE_WS_READY_STATE_CLOSED;
+        },
+        on(event, fn) {
+          const list = listeners.get(event) ?? [];
+          list.push(fn);
+          listeners.set(event, list);
+        },
+      };
+      const join2Res = await server.handleFetch(
+        new Request('http://node.local/api/rooms/real-room/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        '127.0.0.1',
+      );
+      const join2Raw: unknown = await join2Res.json();
+      expect(isPlainRecord(join2Raw)).toBe(true);
+      if (!isPlainRecord(join2Raw)) return;
+      const attach2 = await server.attachWebSocket('real-room', wsLike, {
+        protocolHeader: `lockstep.v1, token.${String(join2Raw['sessionToken'])}`,
+        originHeader: 'http://node.local',
+        expectedOrigin: 'http://node.local',
+      });
+      expect(attach2.accepted).toBe(true);
+      for (const fn of listeners.get('error') ?? []) fn(new Error('boom'));
+      for (const fn of listeners.get('close') ?? []) fn(1006, '');
+      expect(closeCalls).toBe(1);
+    } finally {
+      await server.close();
     }
   });
 

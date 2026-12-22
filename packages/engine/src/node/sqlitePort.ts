@@ -1,3 +1,4 @@
+import { coerceBinaryPayload } from '../protocol/index.ts';
 import type { RoomSqlPort, RoomSqlRow } from '../room/sqlPort.ts';
 
 export type SyncSqliteBinding = string | number | Uint8Array | null;
@@ -45,17 +46,17 @@ function normalizeSqlBindings(
       val === null ||
       val === undefined ||
       typeof val === 'string' ||
-      typeof val === 'number' ||
-      val instanceof Uint8Array
+      typeof val === 'number'
     ) {
       out.push(val ?? null);
-    } else if (val instanceof ArrayBuffer) {
-      out.push(new Uint8Array(val));
-    } else if (ArrayBuffer.isView(val)) {
-      out.push(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
-    } else {
-      throw new TypeError(`Unsupported SQLite binding type: ${typeof val}`);
+      continue;
     }
+    const binary = coerceBinaryPayload(val);
+    if (binary !== null) {
+      out.push(binary);
+      continue;
+    }
+    throw new TypeError(`Unsupported SQLite binding type: ${typeof val}`);
   }
   return out;
 }
@@ -69,19 +70,16 @@ function coerceSqlRow(raw: unknown): RoomSqlRow {
     if (
       value === null ||
       typeof value === 'string' ||
-      typeof value === 'number' ||
-      value instanceof Uint8Array ||
-      value instanceof ArrayBuffer
+      typeof value === 'number'
     ) {
       out[key] = value;
     } else if (typeof value === 'bigint') {
       out[key] = Number(value);
-    } else if (ArrayBuffer.isView(value)) {
-      out[key] = new Uint8Array(
-        value.buffer,
-        value.byteOffset,
-        value.byteLength,
-      );
+    } else {
+      const binary = coerceBinaryPayload(value);
+      if (binary !== null) {
+        out[key] = binary;
+      }
     }
   }
   return out;
@@ -116,9 +114,10 @@ export function createSqliteRoomPort(db: SyncSqliteDatabaseLike): RoomSqlPort {
       db.exec(sql);
     },
     transactionSync<T>(fn: () => T): T {
-      const depth = txDepth++;
+      const depth = txDepth;
       const savepoint = `ironstep_sp_${depth}`;
       db.exec(depth === 0 ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`);
+      txDepth = depth + 1;
       try {
         const result = fn();
         db.exec(depth === 0 ? 'COMMIT' : `RELEASE SAVEPOINT ${savepoint}`);
@@ -135,7 +134,7 @@ export function createSqliteRoomPort(db: SyncSqliteDatabaseLike): RoomSqlPort {
         }
         throw err;
       } finally {
-        txDepth--;
+        txDepth = depth;
       }
     },
   };
@@ -155,15 +154,24 @@ export async function openNodeSqliteRoomPort(
   const sqliteMod = await import('node:sqlite');
   const db = new sqliteMod.DatabaseSync(location);
 
-  const busyTimeoutMs = Math.max(
-    0,
-    Math.trunc(options.busyTimeoutMs ?? 5_000),
-  );
-  if (busyTimeoutMs > 0) {
-    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
-  }
-  if (location !== ':memory:' && options.walMode !== false) {
-    db.exec('PRAGMA journal_mode = WAL;');
+  try {
+    const busyTimeoutMs = Math.max(
+      0,
+      Math.trunc(options.busyTimeoutMs ?? 5_000),
+    );
+    if (busyTimeoutMs > 0) {
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+    }
+    if (location !== ':memory:' && options.walMode !== false) {
+      db.exec('PRAGMA journal_mode = WAL;');
+    }
+  } catch (err: unknown) {
+    try {
+      db.close();
+    } catch {
+      // Preserve initial PRAGMA error
+    }
+    throw err;
   }
 
   return {
