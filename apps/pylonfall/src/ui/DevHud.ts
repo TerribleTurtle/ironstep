@@ -927,7 +927,11 @@ export class DevHud {
       'pf-btn-sm pf-ready-join-btn',
       'Open Game Menu to enter an existing Co-op room code',
     );
-    this.readySoloSquadRow.append(this.readyInviteBtn, this.readyJoinBtn);
+    this.readySoloSquadRow.append(
+      this.readyStartBtn,
+      this.readyInviteBtn,
+      this.readyJoinBtn,
+    );
 
     this.readyLobbyRoster = createEl('div', 'pf-ready-roster');
     this.readyLobbyRoster.setAttribute('aria-label', 'Co-op lobby squad roster');
@@ -972,7 +976,6 @@ export class DevHud {
       readyHeader,
       readySetupRow,
       this.readyDescEl,
-      this.readyStartBtn,
       this.readySoloSquadRow,
       this.readyLobbyRoster,
       this.readyLobbyCountdown,

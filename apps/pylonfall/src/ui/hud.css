@@ -1722,16 +1722,25 @@ body,
   color: var(--text-secondary);
 }
 
+.pf-ready-solo-squad-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 6px;
+}
+
 .pf-ready-start-btn {
-  inline-size: 100%;
+  flex: 1 1 200px;
   min-block-size: 36px;
   font-weight: 700;
 }
 
-.pf-ready-solo-squad-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+.pf-ready-invite-btn,
+.pf-ready-join-btn {
+  flex: 0 0 auto;
+  min-block-size: 36px;
+  padding-inline: 10px;
+  white-space: nowrap;
 }
 
 .pf-ready-roster {
