@@ -654,6 +654,7 @@ export class WorkerRuntime<
         if (this.rollbackDriver.snapToConfirmed(this.sim)) {
           this.currentTick = this.rollbackDriver.getConfirmedTick();
           this.lastPackedWorldVersion = -1;
+          this.lastPackedTerrainVersion = -1;
           this.emitFrame('seek');
           return;
         }
@@ -668,6 +669,7 @@ export class WorkerRuntime<
       if (snapped) {
         this.currentTick = this.rollbackDriver.getConfirmedTick();
         this.lastPackedWorldVersion = -1;
+        this.lastPackedTerrainVersion = -1;
         this.emitFrame('seek');
         return;
       }
@@ -736,6 +738,7 @@ export class WorkerRuntime<
 
     if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
       const t0 = this.scheduler.now();
+      const emitConfirmed = requestedKind === 'live';
       const result = this.rollbackDriver.applyAuthoritativeTicks(
         branchId,
         entries,
@@ -744,7 +747,9 @@ export class WorkerRuntime<
         this.snapshotIntervalTicks,
         () => this.scheduler.now(),
         (confirmedTick, hashes) => {
-          this.pushConfirmedEvent(confirmedTick, hashes);
+          if (emitConfirmed) {
+            this.pushConfirmedEvent(confirmedTick, hashes);
+          }
         },
         (targetTick) => {
           const nearest = this.timeline.findNearestSnapshot(targetTick);
@@ -757,10 +762,14 @@ export class WorkerRuntime<
 
       const prevCurrentTick = this.currentTick;
       this.maxRecordedTick = this.rollbackDriver.getConfirmedTick();
+      if (!emitConfirmed && this.maxRecordedTick > this.lastEmittedConfirmedTick) {
+        this.lastEmittedConfirmedTick = this.maxRecordedTick;
+      }
       this.currentTick = this.rollbackDriver.getPredictedTick();
 
       if (result.didRollback) {
         this.lastPackedWorldVersion = -1;
+        this.lastPackedTerrainVersion = -1;
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed);
         this.emitFrame(requestedKind === 'catchup' ? 'catchup' : 'live');
@@ -1133,6 +1142,7 @@ export class WorkerRuntime<
       );
       if (ranSyncTest) {
         this.lastPackedWorldVersion = -1;
+        this.lastPackedTerrainVersion = -1;
       }
       if (nextTick > 0 && nextTick % this.snapshotIntervalTicks === 0) {
         this.timeline.saveSnapshot(nextTick, this.sim.serialize(), hashes);
@@ -1160,6 +1170,7 @@ export class WorkerRuntime<
     this.currentTick = this.rollbackDriver.getPredictedTick();
     if (this.rollbackDriver.isSyncTestEnabled()) {
       this.lastPackedWorldVersion = -1;
+      this.lastPackedTerrainVersion = -1;
     }
     this.recordSimTiming(elapsed);
     return true;

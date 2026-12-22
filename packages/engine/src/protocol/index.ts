@@ -26,6 +26,7 @@ import {
   MAX_ROOM_ID_LEN,
   MAX_SUPPORTED_PLAYERS,
   NET_TUNING,
+  WS_C2S_CLOCK_PING,
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
   WS_C2S_HEARTBEAT,
@@ -43,6 +44,7 @@ import {
   WS_ERR_INVALID_REWIND,
   WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
+  WS_S2C_CLOCK_PONG,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
   WS_S2C_HASH_CHECK,
@@ -84,6 +86,7 @@ import {
 import type {
   BaseJoinRoomRequest,
   CatchupTickEntry,
+  ClientClockPingPayload,
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
   ClientSnapshotUploadPayload,
@@ -104,6 +107,7 @@ import type {
   RoomSafeSpotRecord,
   RoomSnapshotRecord,
   RoomTickCommandRow,
+  ServerClockPongPayload,
   ServerDesyncAlertPayload,
   ServerLobbyConfigPayload,
   ServerLobbyStatePayload,
@@ -122,6 +126,7 @@ import type {
 } from './types.ts';
 import {
   createWsFrameCodecs,
+  encodeClientClockPingFrame,
   encodeClientDismissSafeSpotFrame,
   encodeClientHeartbeatFrame,
   encodeClientLobbyReadyFrame,
@@ -131,6 +136,7 @@ import {
   encodeClientRewindCancelFrame,
   encodeClientRewindVoteFrame,
   encodeClientSnapshotUploadFrame,
+  encodeServerClockPongFrame,
   encodeServerErrorFrame,
   encodeServerHashCheckFrame,
   encodeServerLobbyStateFrame,
@@ -161,6 +167,7 @@ export {
   NET_TUNING,
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
+  WS_C2S_CLOCK_PING,
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
   WS_C2S_HEARTBEAT,
@@ -178,6 +185,7 @@ export {
   WS_ERR_INVALID_REWIND,
   WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
+  WS_S2C_CLOCK_PONG,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
   WS_S2C_HASH_CHECK,
@@ -200,6 +208,7 @@ export {
   coerceBinaryPayload,
   countMaskBits,
   decodeRewindReasonCode,
+  encodeClientClockPingFrame,
   encodeClientDismissSafeSpotFrame,
   encodeClientHeartbeatFrame,
   encodeClientLobbyReadyFrame,
@@ -210,6 +219,7 @@ export {
   encodeClientRewindVoteFrame,
   encodeClientSnapshotUploadFrame,
   encodeRewindReasonCode,
+  encodeServerClockPongFrame,
   encodeServerErrorFrame,
   encodeServerHashCheckFrame,
   encodeServerLobbyStateFrame,
@@ -242,6 +252,7 @@ export {
 export type {
   BaseJoinRoomRequest,
   CatchupTickEntry,
+  ClientClockPingPayload,
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
   ClientSnapshotUploadPayload,
@@ -262,6 +273,7 @@ export type {
   RoomSafeSpotRecord,
   RoomSnapshotRecord,
   RoomTickCommandRow,
+  ServerClockPongPayload,
   ServerDesyncAlertPayload,
   ServerLobbyConfigPayload,
   ServerLobbyStatePayload,
@@ -348,6 +360,7 @@ export interface LockstepProtocolCodec<
   encodeClientLobbyConfigFrame(payload: ClientLobbyConfigPayload<TConfig>): Uint8Array;
   encodeClientLobbyStartFrame(branchId: number): Uint8Array;
   encodeClientReturnToLobbyFrame(branchId: number): Uint8Array;
+  encodeClientClockPingFrame(payload: ClientClockPingPayload): Uint8Array;
   decodeClientWsFrameTagged(
     bytes: Uint8Array,
     config?: TConfig,
@@ -388,6 +401,7 @@ export interface LockstepProtocolCodec<
   encodeServerRoomResetFrame(payload: ServerRoomResetPayload<TConfig>): Uint8Array;
   encodeServerLobbyStateFrame(payload: ServerLobbyStatePayload): Uint8Array;
   encodeServerLobbyConfigFrame(payload: ServerLobbyConfigPayload<TConfig>): Uint8Array;
+  encodeServerClockPongFrame(payload: ServerClockPongPayload): Uint8Array;
   decodeServerWsFrameTagged(
     bytes: Uint8Array,
     config?: TConfig,
@@ -553,6 +567,7 @@ export function createLockstepProtocolCodec<
     encodeClientLobbyConfigFrame: wsCodecs.encodeClientLobbyConfigFrame,
     encodeClientLobbyStartFrame,
     encodeClientReturnToLobbyFrame,
+    encodeClientClockPingFrame,
     decodeClientWsFrameTagged: wsCodecs.decodeClientWsFrameTagged,
     decodeClientWsFrame: wsCodecs.decodeClientWsFrame,
     encodeServerTickFrame: wsCodecs.encodeServerTickFrame,
@@ -573,6 +588,7 @@ export function createLockstepProtocolCodec<
     encodeServerRoomResetFrame: wsCodecs.encodeServerRoomResetFrame,
     encodeServerLobbyStateFrame,
     encodeServerLobbyConfigFrame: wsCodecs.encodeServerLobbyConfigFrame,
+    encodeServerClockPongFrame,
     decodeServerWsFrameTagged: wsCodecs.decodeServerWsFrameTagged,
     decodeServerWsFrame: wsCodecs.decodeServerWsFrame,
     encodeCatchupBundle: catchupCodecs.encodeCatchupBundle,

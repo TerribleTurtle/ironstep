@@ -596,4 +596,37 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     driver.dispose();
     host.dispose();
   });
+
+  it('suppresses historical confirmedEvents during pushRemoteCatchup in rollback mode and resumes cleanly on subsequent live ticks', () => {
+    const scheduler = new FakeScheduler();
+    const sim = new RollbackFixtureSim();
+    const confirmedTicks: number[] = [];
+    const host = new DirectSimHost(sim, {
+      scheduler,
+      tickHz: 20,
+      onConfirmedTick: (ev) => confirmedTicks.push(ev.tick),
+    });
+
+    host.init(1, { maxUnits: 4, tickHz: 20 }, {
+      clockMode: 'rollback',
+      paused: false,
+      rollback: { maxRollbackFrames: 16, localPlayerSlot: 1 },
+    });
+
+    // Historical catchup replay (ticks 1..10) must NOT fire historical confirmed events
+    host.pushRemoteCatchup(0, [
+      { tick: 5, commands: [{ tick: 5, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 2, dy: 0 }] },
+      { tick: 10, commands: [{ tick: 10, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 3, dy: 0 }] },
+    ]);
+    expect(host.getConfirmedTick()).toBe(10);
+    expect(confirmedTicks).toEqual([]);
+    expect(host.drainConfirmedEvents()).toEqual([]);
+
+    // Next live tick (11) fires cleanly
+    host.pushRemoteTick(0, 11, []);
+    expect(host.getConfirmedTick()).toBe(11);
+    expect(confirmedTicks).toEqual([11]);
+
+    host.dispose();
+  });
 });
