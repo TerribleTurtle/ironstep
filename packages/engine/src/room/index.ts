@@ -158,6 +158,12 @@ export type {
 } from './roomStore.ts';
 
 export {
+  CLOCK_PING_COOLDOWN_MS,
+  LockstepRoomCore,
+} from './lockstepRoomCore.ts';
+export type { LockstepRoomCoreOptions } from './lockstepRoomCore.ts';
+
+export {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
   MAX_JOIN_JSON_BYTES,
   NO_INDEX_ROBOTS_TAG,
