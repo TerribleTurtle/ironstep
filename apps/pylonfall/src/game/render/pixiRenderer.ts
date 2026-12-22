@@ -10,17 +10,8 @@ import {
   Texture,
   TextureSource,
 } from 'pixi.js';
-import {
-  TouchPointerSession,
-  createViewportLifecycle,
-  lerpQ10ToFloat,
-  tryReleasePointerCapture,
-  trySetPointerCapture,
-} from '@terribleturtles/ironstep/runtime';
-import type {
-  PinchStepResult,
-  ViewportLifecycleHandle,
-} from '@terribleturtles/ironstep/runtime';
+import { lerpQ10ToFloat } from '@terribleturtles/ironstep/runtime';
+import type { PinchStepResult } from '@terribleturtles/ironstep/runtime';
 import {
   UNIT_STRIDE_BYTES,
   UNIT_STRIDE_I32,
@@ -29,11 +20,7 @@ import type {
   RenderFrame,
   RendererModule,
 } from '@terribleturtles/ironstep/sim';
-import {
-  applyLocalPausedBlueprint,
-  computeReservedBlueprintCredits,
-} from '../net/blueprintPlanner.ts';
-import type { LocalPausedBlueprintAction } from '../net/blueprintPlanner.ts';
+import { computeReservedBlueprintCredits } from '../net/blueprintPlanner.ts';
 import type {
   PendingBlueprint,
   PlacementFlashEvent,
@@ -41,11 +28,8 @@ import type {
 } from '../net/overlayTypes.ts';
 import {
   BUILDING_CORE,
-  BUILDING_DEFS,
   BUILDING_NONE,
-  BUILDING_WALL,
   MATCH_STATUS_ACTIVE,
-  PLACEABLE_BUILDING_IDS,
   STANDARD_CONFIG,
   UNIT_FLAG_SLOWED,
   UNIT_KIND_COUNT,
@@ -67,6 +51,7 @@ import type {
   PlacementEvaluation,
   ProjectedPowerNetwork,
 } from '../sim/placement.ts';
+import { CanvasInputController } from './CanvasInputController.ts';
 import {
   clientToTile as projectClientToTile,
   computeSafeCenterCamera,
@@ -76,38 +61,13 @@ import {
   zoomCameraAtClientPoint,
 } from './camera.ts';
 import type { CameraState, HudSafeInsets, ViewportMetrics } from './camera.ts';
-import {
-  TOUCH_TAP_SLOP_PX,
-  classifyCanvasKeyDown,
-  createInitialTouchGestureState,
-  isEditableElement,
-  reduceTouchPointerDown,
-  reduceTouchPointerEnd,
-  reduceTouchPointerMove,
-  shouldClearHoverOnPointerLeave,
-  shouldReleasePointerHoverSuppression,
-  shouldShowPlacementFeedback,
-  stepKeyboardReticleTile,
-} from './canvasInput.ts';
 import type {
-  CanvasKeyAction,
-  CanvasKeyInputState,
   CanvasToolMode,
   PaintToolMode,
   PlacementFeedbackState,
   TileInspectSource,
-  TouchGestureEffect,
-  TouchGesturePhase,
-  TouchGestureState,
-  TouchPointerDownInput,
-  TouchPointerEndInput,
-  TouchPointerMoveInput,
 } from './canvasInput.ts';
-import {
-  FxOverlay,
-  allocateFxRingSlot,
-  computeTraumaShakeOffset,
-} from './fxOverlay.ts';
+import { FxOverlay } from './fxOverlay.ts';
 import {
   bakeBuildingsCanvas,
   bakeTerrainCanvas,
@@ -121,24 +81,17 @@ import {
   extractStarterOreCoords,
   shouldUploadBuildingsNow,
 } from './proceduralBakers.ts';
-import type { CoreHpBarLayout } from './proceduralBakers.ts';
 import {
   MAX_ACTIVE_PLACEMENT_FLASHES,
-  computePlacementFlashEnvelope,
-  computeTeammateCursorAlpha,
   drawHoverCursorOverlay,
   drawPendingBlueprintsOverlay,
   drawTeammateOverlay,
 } from './tacticalOverlay.ts';
 import type { ActivePlacementFlash } from './tacticalOverlay.ts';
 import {
-  computeOffscreenEdgeArrow,
   renderEdgeArrowsOverlay,
   renderTelegraphOverlay,
-  resolveOpeningPreviewPortalMask,
-  resolveTelegraphedPortalMask,
 } from './telegraphOverlay.ts';
-import type { OffscreenEdgeArrow } from './telegraphOverlay.ts';
 import {
   CAMERA_THEME,
   CURSOR_THEME,
@@ -149,48 +102,7 @@ import {
   getUnitArchetypeTheme,
 } from './theme.ts';
 
-export {
-  TILE_PX,
-  TOUCH_TAP_SLOP_PX,
-  allocateFxRingSlot,
-  applyLocalPausedBlueprint,
-  classifyCanvasKeyDown,
-  computeCoreHpBarLayout,
-  computeOffscreenEdgeArrow,
-  computePlacementFlashEnvelope,
-  computeReservedBlueprintCredits,
-  computeTeammateCursorAlpha,
-  computeTraumaShakeOffset,
-  createArchetypeAtlasTextures,
-  createInitialTouchGestureState,
-  reduceTouchPointerDown,
-  reduceTouchPointerEnd,
-  reduceTouchPointerMove,
-  resolveOpeningPreviewPortalMask,
-  resolveTelegraphedPortalMask,
-  shouldClearHoverOnPointerLeave,
-  shouldReleasePointerHoverSuppression,
-  shouldShowPlacementFeedback,
-  shouldUploadBuildingsNow,
-  stepKeyboardReticleTile,
-};
-export type {
-  CanvasKeyAction,
-  CanvasKeyInputState,
-  CanvasToolMode,
-  CoreHpBarLayout,
-  LocalPausedBlueprintAction,
-  OffscreenEdgeArrow,
-  PaintToolMode,
-  PlacementFeedbackState,
-  TileInspectSource,
-  TouchGestureEffect,
-  TouchGesturePhase,
-  TouchGestureState,
-  TouchPointerDownInput,
-  TouchPointerEndInput,
-  TouchPointerMoveInput,
-};
+export type { CanvasToolMode, PaintToolMode };
 
 export interface PixiRendererCallbacks {
   readonly onTileAction?: (
@@ -377,7 +289,7 @@ export class PixiSwarmRenderer
   private slowMarkerCount = 0;
 
   private readonly int32ViewCache = new WeakMap<ArrayBuffer, Int32Array>();
-  private readonly hotkeyToBuilding: ReadonlyMap<string, PlaceableBuildingId>;
+  private readonly input: CanvasInputController;
 
   private mapWidth = STANDARD_CONFIG.width;
   private mapHeight = STANDARD_CONFIG.height;
@@ -432,31 +344,6 @@ export class PixiSwarmRenderer
   private userAdjustedCamera = false;
   private pendingResizeRecenter = false;
 
-  private activeTool: CanvasToolMode = 'place';
-  private selectedBuildingId: PlaceableBuildingId = BUILDING_WALL;
-  private hoverTileX = -1;
-  private hoverTileY = -1;
-  private lastPointerClientX = 0;
-  private lastPointerClientY = 0;
-  private hasPointerInCanvas = false;
-  private keyboardReticleActive = false;
-  private suppressPointerHover = false;
-  private lastPointerDownMs = -1000;
-  private viewportLifecycle: ViewportLifecycleHandle | null = null;
-
-  private readonly heldKeys = new Set<string>();
-  private readonly touchSession = new TouchPointerSession();
-  private pendingTouchTool: CanvasToolMode = 'inspect';
-  private pendingTouchTileX = -1;
-  private pendingTouchTileY = -1;
-
-  private dragMode: 'none' | 'pan' | 'place' | 'remove' = 'none';
-  private activeDragPointerId = -1;
-  private lastPanClientX = 0;
-  private lastPanClientY = 0;
-  private lastPaintTileX = -1;
-  private lastPaintTileY = -1;
-
   private initialized = false;
   private disposed = false;
 
@@ -468,16 +355,43 @@ export class PixiSwarmRenderer
     this.worldContainer.eventMode = 'none';
     this.worldContainer.interactiveChildren = false;
 
-    const hotkeys = new Map<string, PlaceableBuildingId>();
-    for (let i = 0; i < PLACEABLE_BUILDING_IDS.length; i++) {
-      const id = PLACEABLE_BUILDING_IDS[i];
-      if (id === undefined) continue;
-      const key = BUILDING_DEFS[id].hotkey;
-      if (key.length > 0) {
-        hotkeys.set(`Digit${key}`, id);
-      }
-    }
-    this.hotkeyToBuilding = hotkeys;
+    this.input = new CanvasInputController(options, {
+      getMapWidth: () => this.mapWidth,
+      getMapHeight: () => this.mapHeight,
+      getCameraZoom: () => this.zoom,
+      clientToTile: (clientX, clientY) => this.clientToTile(clientX, clientY),
+      panCameraByClientDelta: (dx, dy) => this.applyCameraPanDelta(dx, dy),
+      panCameraByWorldDelta: (dx, dy) => this.applyCameraWorldDelta(dx, dy),
+      zoomCameraAtClientPoint: (clientX, clientY, factor) =>
+        this.zoomAtClientPoint(clientX, clientY, factor),
+      applyTwoFingerPinch: (pinch) => this.applyTwoFingerPinch(pinch),
+      centerOnCore: () => this.centerOnCore(),
+      onViewportResize: () => this.syncViewportSize(),
+      isPlacementValid: (tx, ty, buildingId) => {
+        const evaluation = this.evaluateHoverPlacement(tx, ty, buildingId);
+        return evaluation === null || evaluation.valid;
+      },
+      notifyPlacementRejected: (tx, ty) => {
+        const nowMs = performance.now();
+        this.rejectedFlashUntilMs = nowMs + CURSOR_THEME.rejectFlashDurationMs;
+        this.rejectedFeedbackUntilMs = nowMs + CURSOR_THEME.rejectFeedbackDurationMs;
+        this.rejectedFlashTileX = tx;
+        this.rejectedFlashTileY = ty;
+        this.rejectedPulseSeq++;
+        this.redrawHoverCursor(nowMs);
+        this.callbacks.onPlacementRejected?.();
+      },
+      onHoverTileUpdated: (tx, ty) => {
+        if (
+          this.rejectedFeedbackUntilMs > 0 &&
+          (tx !== this.rejectedFlashTileX || ty !== this.rejectedFlashTileY)
+        ) {
+          this.rejectedFeedbackUntilMs = 0;
+        }
+        this.redrawHoverCursor();
+      },
+      redrawHoverCursor: () => this.redrawHoverCursor(),
+    });
 
     this.terrainCanvas = createOffscreenCanvas(
       this.mapWidth * TILE_PX,
@@ -613,8 +527,8 @@ export class PixiSwarmRenderer
       ).matches;
     }
 
-    this.bindInputListeners();
     this.initialized = true;
+    this.input.attach(this.app.canvas, this.hostElement);
     this.fitArenaToViewport();
   }
 
@@ -627,22 +541,19 @@ export class PixiSwarmRenderer
   }
 
   public setTool(tool: CanvasToolMode): void {
-    this.activeTool = tool;
-    this.redrawHoverCursor();
+    this.input.setTool(tool);
   }
 
   public getTool(): CanvasToolMode {
-    return this.activeTool;
+    return this.input.getTool();
   }
 
   public setSelectedBuilding(buildingId: PlaceableBuildingId): void {
-    this.selectedBuildingId = buildingId;
-    this.activeTool = 'place';
-    this.redrawHoverCursor();
+    this.input.setSelectedBuilding(buildingId);
   }
 
   public getSelectedBuilding(): PlaceableBuildingId {
-    return this.selectedBuildingId;
+    return this.input.getSelectedBuilding();
   }
 
   public setShakeEnabled(enabled: boolean): void {
@@ -666,7 +577,7 @@ export class PixiSwarmRenderer
       this.mapHeight,
       this.pendingBlueprintsHasGeometry,
     );
-    if (this.hoverTileX >= 0 && this.hoverTileY >= 0) {
+    if (this.input.hoverTileX >= 0 && this.input.hoverTileY >= 0) {
       this.redrawHoverCursor();
     }
   }
@@ -857,7 +768,7 @@ export class PixiSwarmRenderer
     this.userAdjustedCamera = false;
     this.pendingResizeRecenter = false;
     this.applyCameraTransform();
-    this.refreshHoverFromLastPointer();
+    this.input.refreshHoverFromLastPointer();
   }
 
   public centerOnCore(): void {
@@ -873,69 +784,16 @@ export class PixiSwarmRenderer
     this.camY = centered.camY;
     this.clampCamera();
     this.applyCameraTransform();
-    this.refreshHoverFromLastPointer();
+    this.input.refreshHoverFromLastPointer();
   }
 
   public cancelActiveInteraction(): boolean {
-    const hadDrag = this.dragMode !== 'none';
-    const hadTouch =
-      this.touchSession.activeCount > 0 ||
-      this.touchSession.gestureState.phase !== 'idle';
-    const hadReticle = this.keyboardReticleActive;
-    if (hadTouch) {
-      this.touchSession.reset(this.initialized ? this.app.canvas : null);
-    }
-    if (hadDrag) {
-      const dragId = this.activeDragPointerId;
-      this.dragMode = 'none';
-      this.activeDragPointerId = -1;
-      this.lastPaintTileX = -1;
-      this.lastPaintTileY = -1;
-      if (this.initialized && dragId >= 0) {
-        tryReleasePointerCapture(this.app.canvas, dragId);
-      }
-    }
-    if (hadReticle) {
-      this.keyboardReticleActive = false;
-      this.suppressPointerHover = false;
-      if (!this.hasPointerInCanvas) {
-        this.updateHoverTile(-1, -1);
-        return true;
-      }
-    }
-    if (hadDrag || hadTouch || hadReticle) {
-      this.redrawHoverCursor();
-      return true;
-    }
-    return false;
+    return this.input.cancelActiveInteraction();
   }
 
   public updateCamera(dtSec: number): void {
     if (!this.initialized || this.disposed) return;
-    if (this.callbacks.isInputBlocked?.() === true) {
-      this.heldKeys.clear();
-      return;
-    }
-
-    let moveX = 0;
-    let moveY = 0;
-    if (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp')) moveY -= 1;
-    if (this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown')) moveY += 1;
-    if (this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft')) moveX -= 1;
-    if (this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight')) moveX += 1;
-
-    if (moveX !== 0 || moveY !== 0) {
-      const invLen =
-        moveX !== 0 && moveY !== 0 ? CAMERA_THEME.diagonalNormFactor : 1;
-      const step = (CAMERA_THEME.panSpeedPxPerSec / this.zoom) * dtSec * invLen;
-      this.camX += moveX * step;
-      this.camY += moveY * step;
-      this.userAdjustedCamera = true;
-      this.pendingResizeRecenter = false;
-      this.clampCamera();
-      this.applyCameraTransform();
-      this.refreshHoverFromLastPointer();
-    }
+    this.input.updateCamera(dtSec);
   }
 
   public render(
@@ -1010,13 +868,13 @@ export class PixiSwarmRenderer
       this.rejectedFeedbackUntilMs = 0;
       cursorNeedsRedraw = true;
     }
-    if (cursorNeedsRedraw && (this.hoverTileX >= 0 || this.rejectedFlashTileX >= 0)) {
+    if (cursorNeedsRedraw && (this.input.hoverTileX >= 0 || this.rejectedFlashTileX >= 0)) {
       this.redrawHoverCursor(nowMs);
       if (this.rejectedFlashUntilMs === 0 && this.rejectedFeedbackUntilMs === 0) {
         this.rejectedFlashTileX = -1;
         this.rejectedFlashTileY = -1;
       }
-    } else if (coreHpChanged && this.hoverTileX >= 0) {
+    } else if (coreHpChanged && this.input.hoverTileX >= 0) {
       this.emitTileInspection();
     }
 
@@ -1189,9 +1047,7 @@ export class PixiSwarmRenderer
       return;
     }
     this.disposed = true;
-    this.unbindInputListeners();
-    this.heldKeys.clear();
-    this.touchSession.reset(this.initialized ? this.app.canvas : null);
+    this.input.detach();
 
     for (let i = 0; i < this.archetypeContainers.length; i++) {
       const c = this.archetypeContainers[i];
@@ -1295,10 +1151,7 @@ export class PixiSwarmRenderer
       this.lastTerrainVersion = -1;
       this.lastBuildingsUploadMs = -1;
       this.hasAutoCentered = false;
-      if (this.keyboardReticleActive && this.hoverTileX >= 0 && this.hoverTileY >= 0) {
-        this.hoverTileX = Math.max(0, Math.min(this.mapWidth - 1, this.hoverTileX));
-        this.hoverTileY = Math.max(0, Math.min(this.mapHeight - 1, this.hoverTileY));
-      }
+      this.input.clampKeyboardReticleToMap(this.mapWidth, this.mapHeight);
     }
 
     const terrainVersionChanged = delta.terrainVersion !== this.lastTerrainVersion;
@@ -1443,8 +1296,8 @@ export class PixiSwarmRenderer
       suppressForPreview || buildings === null || powerLinks.length < 2
         ? -1
         : this.resolvePowerLinkFocusCell(
-            this.hoverTileX,
-            this.hoverTileY,
+            this.input.hoverTileX,
+            this.input.hoverTileY,
             buildings,
           );
     const key =
@@ -1526,12 +1379,16 @@ export class PixiSwarmRenderer
     if (this.callbacks.onTileInspectRequest === undefined) {
       return;
     }
-    const source: TileInspectSource = this.keyboardReticleActive ? 'keyboard' : 'pointer';
+    const hoverTileX = this.input.hoverTileX;
+    const hoverTileY = this.input.hoverTileY;
+    const source: TileInspectSource = this.input.isKeyboardReticleActive
+      ? 'keyboard'
+      : 'pointer';
     if (
-      this.hoverTileX < 0 ||
-      this.hoverTileY < 0 ||
-      this.hoverTileX >= this.mapWidth ||
-      this.hoverTileY >= this.mapHeight
+      hoverTileX < 0 ||
+      hoverTileY < 0 ||
+      hoverTileX >= this.mapWidth ||
+      hoverTileY >= this.mapHeight
     ) {
       if (this.lastEmittedInspectKey !== '') {
         this.lastEmittedInspectKey = '';
@@ -1539,18 +1396,18 @@ export class PixiSwarmRenderer
       }
       return;
     }
-    const hoveredBp = this.findPendingBlueprintAt(this.hoverTileX, this.hoverTileY);
+    const hoveredBp = this.findPendingBlueprintAt(hoverTileX, hoverTileY);
     const bpKey =
       hoveredBp === null
         ? 'none'
         : `${hoveredBp.tool}:${hoveredBp.buildingId}:${hoveredBp.playerId}:${hoveredBp.plannerName}:${hoveredBp.paused ? 1 : 0}`;
-    const cell = this.hoverTileY * this.mapWidth + this.hoverTileX;
+    const cell = hoverTileY * this.mapWidth + hoverTileX;
     const isCoreTile =
       (this.latestBuildings?.[cell] ?? BUILDING_NONE) === BUILDING_CORE;
     const coreKey = isCoreTile
       ? `${this.latestCoreHp}|${this.latestCoreMaxHp}`
       : 'noncore';
-    const key = `${source}|${this.hoverTileX}|${this.hoverTileY}|${this.worldDeltaSeq}|${coreKey}|${bpKey}`;
+    const key = `${source}|${hoverTileX}|${hoverTileY}|${this.worldDeltaSeq}|${coreKey}|${bpKey}`;
     if (key === this.lastEmittedInspectKey) {
       return;
     }
@@ -1558,8 +1415,8 @@ export class PixiSwarmRenderer
     this.callbacks.onTileInspectRequest(
       {
         kind: 'inspectTile',
-        tileX: this.hoverTileX,
-        tileY: this.hoverTileY,
+        tileX: hoverTileX,
+        tileY: hoverTileY,
         plannedBlueprint:
           hoveredBp === null
             ? null
@@ -1588,31 +1445,31 @@ export class PixiSwarmRenderer
   }
 
   private redrawHoverCursor(nowMs: number = performance.now()): void {
+    const hoverTileX = this.input.hoverTileX;
+    const hoverTileY = this.input.hoverTileY;
+    const activeTool = this.input.getTool();
+    const selectedBuildingId = this.input.getSelectedBuilding();
     const inBounds =
-      this.hoverTileX >= 0 &&
-      this.hoverTileY >= 0 &&
-      this.hoverTileX < this.mapWidth &&
-      this.hoverTileY < this.mapHeight;
+      hoverTileX >= 0 &&
+      hoverTileY >= 0 &&
+      hoverTileX < this.mapWidth &&
+      hoverTileY < this.mapHeight;
 
     if (inBounds) {
       this.emitTileInspection();
     }
 
     const hoveredBuildingId = inBounds
-      ? (this.latestBuildings?.[this.hoverTileY * this.mapWidth + this.hoverTileX] ??
+      ? (this.latestBuildings?.[hoverTileY * this.mapWidth + hoverTileX] ??
         BUILDING_NONE)
       : BUILDING_NONE;
     const hasPlannedBuildAtHover =
       inBounds &&
-      this.activeTool === 'remove' &&
-      this.findPendingBlueprintAt(this.hoverTileX, this.hoverTileY)?.tool === 'place';
+      activeTool === 'remove' &&
+      this.findPendingBlueprintAt(hoverTileX, hoverTileY)?.tool === 'place';
     const evaluation =
-      inBounds && this.activeTool === 'place'
-        ? this.evaluateHoverPlacement(
-            this.hoverTileX,
-            this.hoverTileY,
-            this.selectedBuildingId,
-          )
+      inBounds && activeTool === 'place'
+        ? this.evaluateHoverPlacement(hoverTileX, hoverTileY, selectedBuildingId)
         : null;
     const hasPreviewLinks =
       evaluation !== null && evaluation.previewLinks.length > 0;
@@ -1621,14 +1478,14 @@ export class PixiSwarmRenderer
     const result = drawHoverCursorOverlay(this.cursorGraphics, {
       mapWidth: this.mapWidth,
       mapHeight: this.mapHeight,
-      hoverTileX: this.hoverTileX,
-      hoverTileY: this.hoverTileY,
-      activeTool: this.activeTool,
-      selectedBuildingId: this.selectedBuildingId,
+      hoverTileX,
+      hoverTileY,
+      activeTool,
+      selectedBuildingId,
       hoveredBuildingId,
       hasPlannedBuildAtHover,
       evaluation,
-      keyboardReticleActive: this.keyboardReticleActive,
+      keyboardReticleActive: this.input.isKeyboardReticleActive,
       rejectedFlashUntilMs: this.rejectedFlashUntilMs,
       rejectedFeedbackUntilMs: this.rejectedFeedbackUntilMs,
       rejectedFlashTileX: this.rejectedFlashTileX,
@@ -1719,7 +1576,7 @@ export class PixiSwarmRenderer
       return;
     }
     this.applyCameraTransform();
-    this.refreshHoverFromLastPointer();
+    this.input.refreshHoverFromLastPointer();
   }
 
   private applyCameraTransform(nowMs: number = performance.now()): void {
@@ -1745,32 +1602,6 @@ export class PixiSwarmRenderer
     );
   }
 
-  private updateHoverTile(tx: number, ty: number): void {
-    if (tx !== this.hoverTileX || ty !== this.hoverTileY) {
-      if (
-        this.rejectedFeedbackUntilMs > 0 &&
-        (tx !== this.rejectedFlashTileX || ty !== this.rejectedFlashTileY)
-      ) {
-        this.rejectedFeedbackUntilMs = 0;
-      }
-      this.hoverTileX = tx;
-      this.hoverTileY = ty;
-      this.redrawHoverCursor();
-      this.callbacks.onHoverTileChange?.(tx, ty);
-    }
-  }
-
-  private refreshHoverFromLastPointer(): void {
-    if (!this.initialized || !this.hasPointerInCanvas || this.suppressPointerHover) {
-      return;
-    }
-    const { tx, ty } = this.clientToTile(
-      this.lastPointerClientX,
-      this.lastPointerClientY,
-    );
-    this.updateHoverTile(tx, ty);
-  }
-
   private zoomAtClientPoint(
     clientX: number,
     clientY: number,
@@ -1793,389 +1624,18 @@ export class PixiSwarmRenderer
     this.pendingResizeRecenter = false;
     this.clampCamera();
     this.applyCameraTransform();
-    this.refreshHoverFromLastPointer();
+    this.input.refreshHoverFromLastPointer();
   }
 
-  private emitTileStroke(
-    tool: PaintToolMode,
-    toTx: number,
-    toTy: number,
-    isInitialClick: boolean,
-  ): void {
-    if (this.lastPaintTileX === -1 || this.lastPaintTileY === -1) {
-      this.emitSingleTile(tool, toTx, toTy, isInitialClick);
-      this.lastPaintTileX = toTx;
-      this.lastPaintTileY = toTy;
-      return;
-    }
-
-    // Bresenham line interpolation so rapid wall-drags never leave diagonal gaps
-    let x0 = this.lastPaintTileX;
-    let y0 = this.lastPaintTileY;
-    const dx = Math.abs(toTx - x0);
-    const dy = Math.abs(toTy - y0);
-    const sx = x0 < toTx ? 1 : -1;
-    const sy = y0 < toTy ? 1 : -1;
-    let err = dx - dy;
-
-    while (true) {
-      this.emitSingleTile(tool, x0, y0, false);
-      if (x0 === toTx && y0 === toTy) break;
-      const e2 = err * 2;
-      if (e2 > -dy) {
-        err -= dy;
-        x0 += sx;
-      }
-      if (e2 < dx) {
-        err += dx;
-        y0 += sy;
-      }
-    }
-
-    this.lastPaintTileX = toTx;
-    this.lastPaintTileY = toTy;
+  private applyCameraWorldDelta(dxWorld: number, dyWorld: number): void {
+    this.camX += dxWorld;
+    this.camY += dyWorld;
+    this.userAdjustedCamera = true;
+    this.pendingResizeRecenter = false;
+    this.clampCamera();
+    this.applyCameraTransform();
+    this.input.refreshHoverFromLastPointer();
   }
-
-  private emitSingleTile(
-    tool: PaintToolMode,
-    tx: number,
-    ty: number,
-    isInitialClick: boolean,
-  ): void {
-    if (
-      this.callbacks.isInputBlocked?.() === true ||
-      this.callbacks.isReadOnly?.() === true
-    ) {
-      return;
-    }
-    if (tx < 0 || ty < 0 || tx >= this.mapWidth || ty >= this.mapHeight) {
-      return;
-    }
-    if (tool === 'place') {
-      const evaluation = this.evaluateHoverPlacement(tx, ty, this.selectedBuildingId);
-      if (evaluation !== null && !evaluation.valid) {
-        if (isInitialClick) {
-          const nowMs = performance.now();
-          this.rejectedFlashUntilMs = nowMs + CURSOR_THEME.rejectFlashDurationMs;
-          this.rejectedFeedbackUntilMs = nowMs + CURSOR_THEME.rejectFeedbackDurationMs;
-          this.rejectedFlashTileX = tx;
-          this.rejectedFlashTileY = ty;
-          this.rejectedPulseSeq++;
-          this.redrawHoverCursor(nowMs);
-          this.callbacks.onPlacementRejected?.();
-        }
-        return;
-      }
-    }
-    this.callbacks.onTileAction?.(tool, tx, ty, this.selectedBuildingId);
-  }
-
-  private selectBuildingHotkey(buildingId: PlaceableBuildingId): void {
-    this.setSelectedBuilding(buildingId);
-    this.callbacks.onSelectionChange?.(this.activeTool, this.selectedBuildingId);
-  }
-
-  private readonly onCanvasFocus = (): void => {
-    if (!this.initialized || this.disposed) return;
-    if (performance.now() - this.lastPointerDownMs < 150) {
-      return;
-    }
-    this.keyboardReticleActive = true;
-    this.suppressPointerHover = true;
-    this.heldKeys.delete('ArrowUp');
-    this.heldKeys.delete('ArrowDown');
-    this.heldKeys.delete('ArrowLeft');
-    this.heldKeys.delete('ArrowRight');
-    if (
-      this.hoverTileX < 0 ||
-      this.hoverTileY < 0 ||
-      this.hoverTileX >= this.mapWidth ||
-      this.hoverTileY >= this.mapHeight
-    ) {
-      this.hoverTileX = this.mapWidth >> 1;
-      this.hoverTileY = this.mapHeight >> 1;
-    }
-    this.redrawHoverCursor();
-  };
-
-  private readonly onCanvasBlur = (): void => {
-    const wasKeyboard = this.keyboardReticleActive;
-    this.keyboardReticleActive = false;
-    this.suppressPointerHover = false;
-    this.lastPointerDownMs = -1000;
-    if (wasKeyboard && !this.hasPointerInCanvas && this.dragMode === 'none') {
-      this.updateHoverTile(-1, -1);
-    } else if (wasKeyboard) {
-      this.redrawHoverCursor();
-    }
-  };
-
-  private readonly onKeyDown = (event: KeyboardEvent): void => {
-    const isInputBlocked = this.callbacks.isInputBlocked?.() === true;
-    if (isInputBlocked) {
-      this.heldKeys.clear();
-      return;
-    }
-    const isReadOnly = this.callbacks.isReadOnly?.() === true;
-    const canvasFocused =
-      this.initialized && document.activeElement === this.app.canvas;
-    const hotkeyBuilding = this.hotkeyToBuilding.get(event.code);
-
-    const action = classifyCanvasKeyDown({
-      code: event.code,
-      repeat: event.repeat,
-      ctrlKey: event.ctrlKey,
-      metaKey: event.metaKey,
-      altKey: event.altKey,
-      canvasFocused,
-      isEditable: isEditableElement(event.target),
-      isInputBlocked,
-      isReadOnly,
-      hasBuildingHotkey: hotkeyBuilding !== undefined,
-    });
-
-    switch (action) {
-      case 'ignore':
-        return;
-      case 'cancel':
-        this.cancelActiveInteraction();
-        return;
-      case 'reticle_step': {
-        event.preventDefault();
-        this.heldKeys.delete('ArrowUp');
-        this.heldKeys.delete('ArrowDown');
-        this.heldKeys.delete('ArrowLeft');
-        this.heldKeys.delete('ArrowRight');
-        this.keyboardReticleActive = true;
-        this.suppressPointerHover = true;
-        const next = stepKeyboardReticleTile(
-          this.hoverTileX,
-          this.hoverTileY,
-          event.code,
-          this.mapWidth,
-          this.mapHeight,
-        );
-        if (next !== null) {
-          if (next.tx !== this.hoverTileX || next.ty !== this.hoverTileY) {
-            this.updateHoverTile(next.tx, next.ty);
-          } else {
-            this.redrawHoverCursor();
-          }
-        }
-        return;
-      }
-      case 'reticle_place_or_remove':
-        event.preventDefault();
-        this.keyboardReticleActive = true;
-        this.suppressPointerHover = true;
-        if (
-          this.hoverTileX < 0 ||
-          this.hoverTileY < 0 ||
-          this.hoverTileX >= this.mapWidth ||
-          this.hoverTileY >= this.mapHeight
-        ) {
-          this.hoverTileX = this.mapWidth >> 1;
-          this.hoverTileY = this.mapHeight >> 1;
-          this.redrawHoverCursor();
-        }
-        if (this.activeTool === 'place') {
-          this.emitSingleTile(
-            'place',
-            this.hoverTileX,
-            this.hoverTileY,
-            !event.repeat,
-          );
-        } else if (this.activeTool === 'remove') {
-          this.emitSingleTile(
-            'remove',
-            this.hoverTileX,
-            this.hoverTileY,
-            !event.repeat,
-          );
-        }
-        return;
-      case 'reticle_remove':
-        event.preventDefault();
-        this.keyboardReticleActive = true;
-        this.suppressPointerHover = true;
-        if (
-          this.hoverTileX < 0 ||
-          this.hoverTileY < 0 ||
-          this.hoverTileX >= this.mapWidth ||
-          this.hoverTileY >= this.mapHeight
-        ) {
-          this.hoverTileX = this.mapWidth >> 1;
-          this.hoverTileY = this.mapHeight >> 1;
-          this.redrawHoverCursor();
-        }
-        this.emitSingleTile(
-          'remove',
-          this.hoverTileX,
-          this.hoverTileY,
-          !event.repeat,
-        );
-        return;
-      case 'toggle_pause':
-        event.preventDefault();
-        if (!event.repeat) {
-          this.callbacks.onTogglePause?.();
-        }
-        return;
-      case 'center_camera':
-        this.centerOnCore();
-        return;
-      case 'select_building':
-        if (hotkeyBuilding !== undefined) {
-          this.selectBuildingHotkey(hotkeyBuilding);
-        }
-        return;
-      case 'select_remove':
-        this.setTool('remove');
-        this.callbacks.onSelectionChange?.(this.activeTool, this.selectedBuildingId);
-        return;
-      case 'pan_key':
-        this.heldKeys.add(event.code);
-        return;
-    }
-  };
-
-  private readonly onKeyUp = (event: KeyboardEvent): void => {
-    this.heldKeys.delete(event.code);
-  };
-
-  private readonly handleViewportBlur = (): void => {
-    this.heldKeys.clear();
-    if (this.initialized && this.activeDragPointerId >= 0) {
-      tryReleasePointerCapture(this.app.canvas, this.activeDragPointerId);
-    }
-    this.dragMode = 'none';
-    this.activeDragPointerId = -1;
-    this.lastPaintTileX = -1;
-    this.lastPaintTileY = -1;
-    this.touchSession.reset(this.initialized ? this.app.canvas : null);
-  };
-
-  private readonly onContextMenu = (event: MouseEvent): void => {
-    event.preventDefault();
-  };
-
-  private readonly onWheel = (event: WheelEvent): void => {
-    event.preventDefault();
-    this.lastPointerClientX = event.clientX;
-    this.lastPointerClientY = event.clientY;
-    this.hasPointerInCanvas = true;
-    // Trackpad pinch gestures report ctrlKey=true with smaller deltaY values.
-    const sensitivity = event.ctrlKey
-      ? CAMERA_THEME.wheelSensitivityPinch
-      : CAMERA_THEME.wheelSensitivityMouse;
-    const clampedDelta = Math.max(
-      -CAMERA_THEME.wheelDeltaClamp,
-      Math.min(CAMERA_THEME.wheelDeltaClamp, event.deltaY),
-    );
-    const factor = Math.exp(-clampedDelta * sensitivity);
-    this.zoomAtClientPoint(event.clientX, event.clientY, factor);
-  };
-
-  private readonly onPointerDown = (event: PointerEvent): void => {
-    if (this.callbacks.isInputBlocked?.() === true) {
-      return;
-    }
-    trySetPointerCapture(this.app.canvas, event.pointerId);
-    this.lastPointerDownMs = performance.now();
-    const wasKeyboardReticle = this.keyboardReticleActive;
-    this.keyboardReticleActive = false;
-    this.suppressPointerHover = false;
-    this.lastPointerClientX = event.clientX;
-    this.lastPointerClientY = event.clientY;
-    this.hasPointerInCanvas = true;
-    if (wasKeyboardReticle) {
-      this.redrawHoverCursor();
-    }
-
-    if (event.pointerType === 'touch') {
-      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-      const readOnly = this.callbacks.isReadOnly?.() === true;
-      const effectiveTool: CanvasToolMode =
-        readOnly || this.activeTool === 'inspect' ? 'inspect' : this.activeTool;
-      const wasIdle =
-        this.touchSession.activeCount === 0 &&
-        this.touchSession.gestureState.phase === 'idle';
-      if (wasIdle) {
-        this.pendingTouchTool = effectiveTool;
-        this.pendingTouchTileX = tx;
-        this.pendingTouchTileY = ty;
-      }
-      const action = this.touchSession.onPointerDown(
-        event.pointerId,
-        event.clientX,
-        event.clientY,
-        effectiveTool === 'inspect' ? 'pan' : 'suppress_on_slop',
-      );
-      if (action.kind === 'enter_pinch') {
-        this.dragMode = 'none';
-        this.activeDragPointerId = -1;
-      } else if (
-        this.touchSession.gestureState.phase === 'pending_tap' &&
-        this.pendingTouchTool !== 'inspect'
-      ) {
-        this.updateHoverTile(tx, ty);
-      }
-      return;
-    }
-
-    if (event.button === 1 || (event.button === 0 && event.shiftKey)) {
-      this.dragMode = 'pan';
-      this.activeDragPointerId = event.pointerId;
-      this.lastPanClientX = event.clientX;
-      this.lastPanClientY = event.clientY;
-      return;
-    }
-
-    const readOnly = this.callbacks.isReadOnly?.() === true;
-
-    if (event.button === 2) {
-      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-      this.updateHoverTile(tx, ty);
-      if (readOnly) {
-        return;
-      }
-      this.dragMode = 'remove';
-      this.activeDragPointerId = event.pointerId;
-      this.lastPaintTileX = -1;
-      this.lastPaintTileY = -1;
-      this.emitTileStroke('remove', tx, ty, true);
-      return;
-    }
-
-    if (event.button === 0) {
-      const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-      this.updateHoverTile(tx, ty);
-      if (readOnly) {
-        this.dragMode = 'none';
-        this.activeDragPointerId = -1;
-        this.lastPaintTileX = -1;
-        this.lastPaintTileY = -1;
-        return;
-      }
-      let tool: PaintToolMode;
-      if (event.altKey) {
-        tool = 'remove';
-      } else if (this.activeTool === 'inspect') {
-        this.dragMode = 'none';
-        this.activeDragPointerId = -1;
-        this.lastPaintTileX = -1;
-        this.lastPaintTileY = -1;
-        return;
-      } else {
-        tool = this.activeTool;
-      }
-      this.dragMode = tool;
-      this.activeDragPointerId = event.pointerId;
-      this.lastPaintTileX = -1;
-      this.lastPaintTileY = -1;
-      this.emitTileStroke(tool, tx, ty, true);
-    }
-  };
 
   private applyCameraPanDelta(dx: number, dy: number): void {
     const next = panCameraByClientDelta(
@@ -2190,147 +1650,8 @@ export class PixiSwarmRenderer
     this.pendingResizeRecenter = false;
     this.clampCamera();
     this.applyCameraTransform();
-    this.refreshHoverFromLastPointer();
+    this.input.refreshHoverFromLastPointer();
   }
-
-  private readonly onPointerMove = (event: PointerEvent): void => {
-    if (event.pointerType === 'touch') {
-      if (!this.touchSession.hasPointer(event.pointerId)) {
-        return;
-      }
-      this.suppressPointerHover = false;
-      this.keyboardReticleActive = false;
-      this.lastPointerClientX = event.clientX;
-      this.lastPointerClientY = event.clientY;
-      this.hasPointerInCanvas = true;
-      const step = this.touchSession.onPointerMove(
-        event.pointerId,
-        event.clientX,
-        event.clientY,
-      );
-      if (step.action.kind === 'pinch_move' && step.pinch !== null) {
-        this.applyTwoFingerPinch(step.pinch);
-      } else if (step.action.kind === 'pan_delta') {
-        this.applyCameraPanDelta(step.action.dx, step.action.dy);
-      }
-      return;
-    }
-
-    if (
-      !shouldReleasePointerHoverSuppression(
-        this.suppressPointerHover,
-        this.hasPointerInCanvas,
-        this.lastPointerClientX,
-        this.lastPointerClientY,
-        event.clientX,
-        event.clientY,
-      )
-    ) {
-      return;
-    }
-    const wasKeyboardReticle = this.keyboardReticleActive;
-    this.suppressPointerHover = false;
-    this.keyboardReticleActive = false;
-    this.lastPointerClientX = event.clientX;
-    this.lastPointerClientY = event.clientY;
-    this.hasPointerInCanvas = true;
-
-    const { tx, ty } = this.clientToTile(event.clientX, event.clientY);
-    if (tx !== this.hoverTileX || ty !== this.hoverTileY) {
-      this.updateHoverTile(tx, ty);
-    } else if (wasKeyboardReticle) {
-      this.redrawHoverCursor();
-    }
-
-    if (event.pointerId !== this.activeDragPointerId) {
-      return;
-    }
-
-    if (this.dragMode === 'pan') {
-      const dx = event.clientX - this.lastPanClientX;
-      const dy = event.clientY - this.lastPanClientY;
-      this.lastPanClientX = event.clientX;
-      this.lastPanClientY = event.clientY;
-      this.applyCameraPanDelta(dx, dy);
-      return;
-    }
-
-    if (
-      (this.dragMode === 'place' || this.dragMode === 'remove') &&
-      (tx !== this.lastPaintTileX || ty !== this.lastPaintTileY)
-    ) {
-      this.emitTileStroke(this.dragMode, tx, ty, false);
-    }
-  };
-
-  private readonly onPointerUpOrCancel = (event: PointerEvent): void => {
-    if (event.pointerType === 'touch') {
-      const action = this.touchSession.onPointerEnd(
-        event.pointerId,
-        event.clientX,
-        event.clientY,
-        {
-          isCancel: event.type === 'pointercancel',
-          isBlocked: this.callbacks.isInputBlocked?.() === true,
-        },
-      );
-      if (action.kind === 'tap_commit') {
-        const readOnly = this.callbacks.isReadOnly?.() === true;
-        if (
-          !readOnly &&
-          (this.pendingTouchTool === 'place' || this.pendingTouchTool === 'remove')
-        ) {
-          this.updateHoverTile(this.pendingTouchTileX, this.pendingTouchTileY);
-          this.lastPaintTileX = -1;
-          this.lastPaintTileY = -1;
-          this.emitTileStroke(
-            this.pendingTouchTool,
-            this.pendingTouchTileX,
-            this.pendingTouchTileY,
-            true,
-          );
-        } else if (this.pendingTouchTool === 'inspect') {
-          const { tx, ty } = this.clientToTile(action.endX, action.endY);
-          this.updateHoverTile(tx, ty);
-        }
-      }
-    }
-    if (event.pointerId === this.activeDragPointerId) {
-      this.dragMode = 'none';
-      this.activeDragPointerId = -1;
-      this.lastPaintTileX = -1;
-      this.lastPaintTileY = -1;
-    }
-    tryReleasePointerCapture(this.app.canvas, event.pointerId);
-  };
-
-  private readonly onLostPointerCapture = (event: PointerEvent): void => {
-    if (event.pointerType === 'touch' || this.touchSession.hasPointer(event.pointerId)) {
-      this.touchSession.onLostPointerCapture(event.pointerId);
-    }
-    if (event.pointerId === this.activeDragPointerId) {
-      this.dragMode = 'none';
-      this.activeDragPointerId = -1;
-      this.lastPaintTileX = -1;
-      this.lastPaintTileY = -1;
-    }
-  };
-
-  private readonly onPointerLeave = (event: PointerEvent): void => {
-    this.hasPointerInCanvas = false;
-    this.lastPointerDownMs = -1000;
-    if (
-      shouldClearHoverOnPointerLeave(
-        event.pointerType,
-        this.activeTool,
-        this.callbacks.isReadOnly?.() === true,
-        this.dragMode !== 'none',
-        this.keyboardReticleActive,
-      )
-    ) {
-      this.updateHoverTile(-1, -1);
-    }
-  };
 
   private applyTwoFingerPinch(pinch: PinchStepResult): void {
     const next = panCameraByClientDelta(
@@ -2348,60 +1669,7 @@ export class PixiSwarmRenderer
     this.zoomAtClientPoint(pinch.midX, pinch.midY, pinch.scaleFactor);
     if (this.zoom === prevZoom) {
       this.applyCameraTransform();
-      this.refreshHoverFromLastPointer();
+      this.input.refreshHoverFromLastPointer();
     }
-  }
-
-  private bindInputListeners(): void {
-    const canvas = this.app.canvas;
-    window.addEventListener('keydown', this.onKeyDown);
-    window.addEventListener('keyup', this.onKeyUp);
-    this.viewportLifecycle?.dispose();
-    this.viewportLifecycle = createViewportLifecycle({
-      element: this.hostElement,
-      onResize: () => {
-        this.syncViewportSize();
-      },
-      onOrientationSettle: () => {
-        this.syncViewportSize();
-      },
-      onBlur: this.handleViewportBlur,
-      onVisibilityChange: (hidden) => {
-        if (hidden) {
-          this.handleViewportBlur();
-        }
-      },
-    });
-    canvas.addEventListener('focus', this.onCanvasFocus);
-    canvas.addEventListener('blur', this.onCanvasBlur);
-    canvas.addEventListener('contextmenu', this.onContextMenu);
-    canvas.addEventListener('wheel', this.onWheel, { passive: false });
-    canvas.addEventListener('pointerdown', this.onPointerDown);
-    canvas.addEventListener('pointermove', this.onPointerMove);
-    canvas.addEventListener('pointerup', this.onPointerUpOrCancel);
-    canvas.addEventListener('pointercancel', this.onPointerUpOrCancel);
-    canvas.addEventListener('lostpointercapture', this.onLostPointerCapture);
-    canvas.addEventListener('pointerleave', this.onPointerLeave);
-  }
-
-  private unbindInputListeners(): void {
-    window.removeEventListener('keydown', this.onKeyDown);
-    window.removeEventListener('keyup', this.onKeyUp);
-    if (this.viewportLifecycle !== null) {
-      this.viewportLifecycle.dispose();
-      this.viewportLifecycle = null;
-    }
-    if (!this.initialized) return;
-    const canvas = this.app.canvas;
-    canvas.removeEventListener('focus', this.onCanvasFocus);
-    canvas.removeEventListener('blur', this.onCanvasBlur);
-    canvas.removeEventListener('contextmenu', this.onContextMenu);
-    canvas.removeEventListener('wheel', this.onWheel);
-    canvas.removeEventListener('pointerdown', this.onPointerDown);
-    canvas.removeEventListener('pointermove', this.onPointerMove);
-    canvas.removeEventListener('pointerup', this.onPointerUpOrCancel);
-    canvas.removeEventListener('pointercancel', this.onPointerUpOrCancel);
-    canvas.removeEventListener('lostpointercapture', this.onLostPointerCapture);
-    canvas.removeEventListener('pointerleave', this.onPointerLeave);
   }
 }
