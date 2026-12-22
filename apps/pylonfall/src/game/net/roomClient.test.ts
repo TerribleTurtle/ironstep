@@ -29,23 +29,19 @@ import type {
 } from '../sim/config.ts';
 import { createSwarmSim } from '../sim/swarmSim.ts';
 import {
+  TabTokenLease,
+  TickJitterBuffer,
+  fingerprintRoomToken,
+  formatDisconnectReason,
+  toWebSocketOrigin,
+} from '@terribleturtles/ironstep/net';
+import {
   CLOSE_REASON_SUPERSEDED,
   bytesToHex,
-  decodeClientWsFrame,
-  encodeCatchupBundle,
-  encodeServerHashCheckFrame,
-  encodeServerLobbyConfigFrame,
-  encodeServerLobbyStateFrame,
-  encodeServerPauseStateFrame,
+} from '@terribleturtles/ironstep/protocol';
+import {
+  PYLON_PROTOCOL_CODEC,
   encodeServerPeerCursorFrame,
-  encodeServerPendingCommandsFrame,
-  encodeServerPlayerDirectoryFrame,
-  encodeServerRemoteBranchFrame,
-  encodeServerRewindProposalFrame,
-  encodeServerRoomResetFrame,
-  encodeServerSafeSpotFrame,
-  encodeServerTickFrame,
-  encodeServerWelcomeFrame,
 } from './protocol.ts';
 import type {
   CatchupTickEntry,
@@ -53,11 +49,6 @@ import type {
   JoinRoomRequest,
   JoinRoomResponse,
 } from './protocol.ts';
-import {
-  formatDisconnectReason,
-  toWebSocketOrigin,
-} from './browserSocket.ts';
-import { TickJitterBuffer } from './jitterBuffer.ts';
 import { RoomClient } from './roomClient.ts';
 import type {
   PlacementFlashEvent,
@@ -67,10 +58,27 @@ import type {
   TabBroadcastChannel,
 } from './roomClient.ts';
 import { RoomOverlays } from './roomOverlays.ts';
-import {
-  TabTokenLease,
-  fingerprintRoomToken,
-} from './tabTokenLease.ts';
+
+const decodeClientWsFrame: typeof PYLON_PROTOCOL_CODEC.decodeClientWsFrame = (
+  bytes,
+  config,
+) => PYLON_PROTOCOL_CODEC.decodeClientWsFrame(bytes, config);
+
+const {
+  encodeCatchupBundle,
+  encodeServerHashCheckFrame,
+  encodeServerLobbyConfigFrame,
+  encodeServerLobbyStateFrame,
+  encodeServerPauseStateFrame,
+  encodeServerPendingCommandsFrame,
+  encodeServerPlayerDirectoryFrame,
+  encodeServerRemoteBranchFrame,
+  encodeServerRewindProposalFrame,
+  encodeServerRoomResetFrame,
+  encodeServerSafeSpotFrame,
+  encodeServerTickFrame,
+  encodeServerWelcomeFrame,
+} = PYLON_PROTOCOL_CODEC;
 
 const CLIENT_TEST_FIXTURES = {
   roomId: 'unit-relay-01',
@@ -2686,7 +2694,7 @@ describe('RoomClient extracted helpers (TabTokenLease, TickJitterBuffer, browser
   it('drains TickJitterBuffer bursts, flushAll single/batch modes, and ignores stale ticks', () => {
     const singles: CatchupTickEntry[] = [];
     const batches: Array<readonly CatchupTickEntry[]> = [];
-    const jitter = new TickJitterBuffer(2, {
+    const jitter = new TickJitterBuffer<SwarmCommand>(2, {
       isDisposed: () => false,
       onDrainSingle: (entry) => {
         singles.push(entry);

@@ -2,8 +2,8 @@ import type { WorkerTelemetry } from '@terribleturtles/ironstep/runtime';
 import {
   countMaskBits,
   hasSlotInMask,
-} from '../game/net/protocol.ts';
-import type { RewindProposalReason } from '../game/net/protocol.ts';
+} from '@terribleturtles/ironstep/protocol';
+import type { RewindProposalReason } from '@terribleturtles/ironstep/protocol';
 import type { LockstepLobbyState, RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {

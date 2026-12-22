@@ -125,10 +125,9 @@ const SERVER_PROD_RESTRICTED_PATTERNS = [
       'Production server modules must never import the browser Worker entrypoint src/game/worker.ts.',
   },
   {
-    regex:
-      '(?:^|/)game/net/(?:roomClient|browserSocket|tabTokenLease|jitterBuffer|roomOverlays)(?:\\.[^/]+)?$',
+    regex: '(?:^|/)game/net/(?:roomClient|roomOverlays)(?:\\.[^/]+)?$',
     message:
-      'Production server modules must never import browser-only net clients (roomClient, browserSocket, tabTokenLease, jitterBuffer, roomOverlays).',
+      'Production server modules must never import browser-only net clients (roomClient, roomOverlays).',
   },
 ];
 

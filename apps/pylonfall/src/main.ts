@@ -10,7 +10,7 @@ import {
   computeReservedBlueprintCredits,
 } from './game/net/blueprintPlanner.ts';
 import type { PendingBlueprint } from './game/net/overlayTypes.ts';
-import { isValidRoomId } from './game/net/protocol.ts';
+import { isValidRoomId } from '@terribleturtles/ironstep/protocol';
 import { RoomClient } from './game/net/roomClient.ts';
 import type { TabBroadcastChannel } from './game/net/roomClient.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';

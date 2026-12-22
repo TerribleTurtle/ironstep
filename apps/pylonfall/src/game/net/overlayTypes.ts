@@ -1,5 +1,5 @@
 import type { PlaceableBuildingId } from '../sim/config.ts';
-import type { PeerCursorTool } from './protocolTypes.ts';
+import type { PeerCursorTool } from './protocol.ts';
 
 export type BlueprintToolMode = 'place' | 'remove';
 

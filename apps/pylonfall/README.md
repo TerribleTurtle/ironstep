@@ -62,7 +62,7 @@ scripts/
 ├── build-sim-archive.mjs # Standalone single-chunk headless sim/v<semver>.js ES bundle builder + write-once
 │                         # cf r2 objects freeze & SHA-256 verification bridge (createRequire cf resolution)
 ├── verify-browser.mjs    # Thin CLI entrypoint for zero-dep CDP real-Chrome pixel-truth, audio, a11y & heap checks
-└── browser/              # App wrapper over root scripts/browser/{cdpHarness,pngPixels}.mjs + theme predicates & 4 scenarios
+└── browser/              # App wrapper over root scripts/browser/{cdpHarness,pngPixels,pageHelpers}.mjs + theme predicates & 4 scenarios
 server/
 ├── index.ts          # Edge HTTP & WebSocket router (/sim/v<semver>.js, /api/{challenges,leaderboards}/* behind
 │                     # ENABLE_LEADERBOARDS, delegating /api/rooms/* + edge headers/404 seal to /cloudflare roomEdgeRouter)
@@ -70,11 +70,10 @@ server/
 ├── quotaDO.ts        # Pylon Fall QuotaDO<Env> binding over @terribleturtles/ironstep/cloudflare
 ├── roomDO.ts         # Pylon Fall RoomDO + createPylonLockstepAdapter() over @terribleturtles/ironstep/cloudflare
 ├── roomHelpers.ts    # Pylon Fall command/bounds validators, preset config builder, and salted IP hashing
-├── roomSchema.ts     # Pylon Fall SWARM_DIGEST_SLOT_LABELS wrapper over @terribleturtles/ironstep/cloudflare
 └── simArchive.ts     # Immutable Workers Static Assets + R2 headless sim archive hosting & UTC challenges
 src/
 ├── game/
-│   ├── audio/        # Zero-asset procedural Web Audio synth (SFX_CONFIG, SoundEngine)
+│   ├── audio/        # Zero-asset procedural Web Audio synth (sfxConfig.ts, SoundEngine over @terribleturtles/ironstep/runtime)
 │   ├── net/          # Pylon Fall wire & overlay adapters (PYLON_PROTOCOL_CODEC, RoomClient, RoomOverlays)
 │   ├── sim/          # Acyclic sim modules (SIM_VERSION = '0.4.0', SIM_TICK_HZ = 20, Snapshot v7, SWMR v1)
 │   ├── render/       # PixiJS v8 renderer facade (camera, theme, canvasInput, proceduralBakers, overlays)
