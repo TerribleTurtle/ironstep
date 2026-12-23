@@ -211,6 +211,12 @@ export interface RoomHostPort<TPeer = unknown> {
   /** Close a peer connection safely with a valid WebSocket close code and reason. */
   closePeer(peer: TPeer, code: number, reason: string): void;
 
+  /** Optional timer scheduler override for deterministic tests and virtual-clock simulations. */
+  setTimer?(callback: () => void, delayMs: number): unknown;
+
+  /** Optional timer cancellation companion to `setTimer`. */
+  clearTimer?(handle: unknown): void;
+
   /** Optional background-task hook (e.g. Cloudflare `ctx.waitUntil`). */
   waitUntil?(promise: Promise<unknown>): void;
 }

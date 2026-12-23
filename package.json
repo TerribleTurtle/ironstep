@@ -29,6 +29,8 @@
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "lint": "eslint .",
     "test:only": "vitest run --config vitest.unit.config.ts && vitest run --config vitest.workers.config.ts && vitest run --config apps/nullswarm/vitest.workers.config.ts",
+    "test:chaos": "vitest run --config vitest.unit.config.ts packages/engine/src/chaosSoak.test.ts packages/engine/src/step6cBenchmarks.test.ts",
+    "bench:step6c": "node -e \"import('node:child_process').then((cp) => { const r = cp.spawnSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.unit.config.ts', 'packages/engine/src/step6cBenchmarks.test.ts'], { stdio: 'inherit', env: { ...process.env, WRITE_BENCHMARKS: '1' } }); process.exit(r.status ?? 1); })\"",
     "test": "npm run build:engine && npm run test:only",
     "test:browser": "npm run test:browser -w apps/pylonfall && npm run test:browser -w apps/nullswarm",
     "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run test:only && npm run build:vite -w apps/pylonfall && npm run build:vite -w apps/nullswarm"

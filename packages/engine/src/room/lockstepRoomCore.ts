@@ -109,6 +109,7 @@ export interface LockstepRoomCoreOptions<
   readonly sql: RoomSqlPort;
   readonly host: RoomHostPort<TPeer>;
   readonly roomIdLabel?: string;
+  readonly nowMs?: () => number;
   readonly getQuotaBinding?: () => QuotaNamespaceBinding | undefined;
 }
 
@@ -141,6 +142,7 @@ export class LockstepRoomCore<
   >;
 
   private readonly host: RoomHostPort<TPeer>;
+  private readonly nowMsOverride: (() => number) | undefined;
   private readonly store: RoomSqlStore;
   private readonly quotaTracker: RoomQuotaTracker;
   private readonly metronome: RoomMetronome;
@@ -190,10 +192,29 @@ export class LockstepRoomCore<
     const { adapter, sql, host } = options;
     this.adapter = adapter;
     this.host = host;
+    this.nowMsOverride = options.nowMs;
     this.roomIdLabel = options.roomIdLabel ?? 'room';
     this.simVersion = adapter.simVersion;
     this.roomConfig = adapter.createDefaultConfig();
     this.matchStatus = adapter.activeMatchStatus;
+
+    const customNowMs = options.nowMs ?? adapter.nowMs;
+    const hostSetTimer = host.setTimer;
+    const hostClearTimer = host.clearTimer;
+    if ((hostSetTimer === undefined) !== (hostClearTimer === undefined)) {
+      throw new TypeError(
+        'RoomHostPort must provide both setTimer and clearTimer together',
+      );
+    }
+    const hasCustomTimers =
+      hostSetTimer !== undefined && hostClearTimer !== undefined;
+    const hostTimers = hasCustomTimers
+      ? {
+          setTimer: (fn: () => void, delayMs: number) =>
+            hostSetTimer.call(host, fn, delayMs),
+          clearTimer: (handle: unknown) => hostClearTimer.call(host, handle),
+        }
+      : {};
 
     this.store = new RoomSqlStore(sql);
     this.peerLinkTracker = new ServerPeerLinkTracker(adapter.peerLinkThresholds);
@@ -219,6 +240,10 @@ export class LockstepRoomCore<
         }
         this.quotaTracker.flush();
       },
+      // Only couple custom nowMs into RoomMetronome when virtual timers are also injected,
+      // keeping real-timer metronomes on monotonic performance.now().
+      ...(hasCustomTimers && customNowMs !== undefined ? { nowMs: customNowMs } : {}),
+      ...hostTimers,
     });
     const validateLobby = adapter.validateLobbyConfig;
     this.lobby = new RoomLobbyController<TConfig, TPeer>({
@@ -242,6 +267,7 @@ export class LockstepRoomCore<
         this.getConnectedPlayerCount(excludePeer),
       getDesignatedUploaderSlot: () => this.getDesignatedUploaderSlot(),
       nowMs: () => this.nowMs(),
+      ...hostTimers,
       requirePlayerRole: (peer, attachment, msg) =>
         this.requirePlayerRole(peer, attachment, msg),
       encodeConfig: (cfg) => this.adapter.protocol.encodeConfig(cfg),
@@ -1636,6 +1662,9 @@ export class LockstepRoomCore<
   }
 
   private nowMs(): number {
+    if (this.nowMsOverride !== undefined) {
+      return this.nowMsOverride();
+    }
     return this.adapter.nowMs !== undefined ? this.adapter.nowMs() : Date.now();
   }
 
