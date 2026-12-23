@@ -4,6 +4,8 @@ import type {
 } from '../sim/inputPredictor.ts';
 import { Timeline } from '../sim/timeline.ts';
 import {
+  DEFAULT_BUDGET_SNAPSHOT_BYTES,
+  DEFAULT_BUDGET_STEP_RATIO,
   DEFAULT_TICK_HZ,
   validateTickHz,
 } from '../sim/types.ts';
@@ -11,6 +13,9 @@ import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
+  DevBudgetAdvisorCallback,
+  DevBudgetAdvisorConfig,
+  DevBudgetWarning,
   PackedFrameMeta,
   RollbackConfig,
   SimModule,
@@ -85,6 +90,10 @@ export interface WorkerRuntimeOptions<
   ) => Uint8Array;
   /** Optional callback fired inside the runtime when a Sync-Test hash mismatch emits a repro bundle. */
   readonly onSyncTestMismatch?: (bundle: SyncTestReproBundle<TCmd>) => void;
+  /** Optional opt-in dev budget advisor callback (zero-cost when omitted). */
+  readonly onBudgetWarning?: DevBudgetAdvisorCallback;
+  /** Optional thresholds for the opt-in dev budget advisor. */
+  readonly budgetAdvisor?: DevBudgetAdvisorConfig;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -141,6 +150,17 @@ export class WorkerRuntime<
   private readonly onSyncTestMismatch:
     | ((bundle: SyncTestReproBundle<TCmd>) => void)
     | undefined;
+  private readonly onBudgetWarning: DevBudgetAdvisorCallback | undefined;
+  private readonly runtimeBudgetAdvisorConfig: DevBudgetAdvisorConfig | undefined;
+
+  private budgetAdvisorActive = false;
+  private hostBudgetAdvisorActive = false;
+  private budgetStepRatio: number = DEFAULT_BUDGET_STEP_RATIO;
+  private budgetMaxSnapshotBytes: number = DEFAULT_BUDGET_SNAPSHOT_BYTES;
+  private budgetStepCooldownTicks: number = DEFAULT_TICK_HZ;
+  private lastStepBudgetWarnTick = -1;
+  private warnedMissingSerializeInto = false;
+  private lastWarnedSnapshotBytes = 0;
 
   private rollbackDriver: RollbackDriver<
     TConfig,
@@ -248,6 +268,8 @@ export class WorkerRuntime<
     this.encodeConfig = options.encodeConfig;
     this.encodeReplayCommandStream = options.encodeReplayCommandStream;
     this.onSyncTestMismatch = options.onSyncTestMismatch;
+    this.onBudgetWarning = options.onBudgetWarning;
+    this.runtimeBudgetAdvisorConfig = options.budgetAdvisor;
   }
 
   public getTelemetry(): WorkerTelemetry {
@@ -294,6 +316,7 @@ export class WorkerRuntime<
             message.clockMode ?? 'local',
             message.paused ?? false,
             message.rollback,
+            message.budgetAdvisor,
           );
           return;
 
@@ -487,6 +510,7 @@ export class WorkerRuntime<
     clockMode: ClockMode,
     paused: boolean,
     rollbackConfig?: RollbackConfig,
+    hostBudgetAdvisor?: DevBudgetAdvisorConfig | true,
   ): void {
     this.clearTimer();
     this.initialized = false;
@@ -508,16 +532,19 @@ export class WorkerRuntime<
     this.clockMode = clockMode;
     this.paused = paused;
     this.resetSessionCounters(0);
+    this.configureBudgetAdvisor(hostBudgetAdvisor);
 
     this.sim.init(this.seed, this.config);
     this.sim.setBranchId?.(0);
     const initHashes = this.sim.hash();
-    this.timeline.saveSnapshot(0, this.sim.serialize(), initHashes);
+    const initSnapshot = this.sim.serialize();
+    this.timeline.saveSnapshot(0, initSnapshot, initHashes);
     this.setupRollbackDriver(clockMode, rollbackConfig, 0, initHashes);
 
     this.allocateBufferPool();
 
     this.initialized = true;
+    this.checkSessionBudgetOnInit(initSnapshot.byteLength);
     this.emitFrame('seek');
     this.syncLocalLoop();
   }
@@ -577,6 +604,7 @@ export class WorkerRuntime<
     this.clockMode = message.clockMode ?? 'remote';
     this.paused = message.paused ?? false;
     this.resetSessionCounters(snapshotTick);
+    this.configureBudgetAdvisor(message.budgetAdvisor);
 
     this.timeline.hydrateFromSnapshot(
       snapshotTick,
@@ -585,6 +613,7 @@ export class WorkerRuntime<
       nextBranchId,
     );
     this.allocateBufferPool();
+    this.checkSessionBudgetOnInit(message.snapshot.byteLength);
 
     const catchupTicks = message.catchupTicks;
     if (catchupTicks !== undefined && catchupTicks.length > 0) {
@@ -907,10 +936,22 @@ export class WorkerRuntime<
         this.lastPackedTerrainVersion = -1;
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed);
+        if (this.budgetAdvisorActive) {
+          this.checkSnapshotSizeBudget(
+            this.rollbackDriver.getLastSnapshotBytes(),
+            this.currentTick,
+          );
+        }
         this.emitFrame(requestedKind === 'catchup' ? 'catchup' : 'live');
       } else if (this.currentTick !== prevCurrentTick) {
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed / Math.max(1, this.currentTick - prevCurrentTick));
+        if (this.budgetAdvisorActive) {
+          this.checkSnapshotSizeBudget(
+            this.rollbackDriver.getLastSnapshotBytes(),
+            this.currentTick,
+          );
+        }
         const resolvedKind: WorkerFrameKind =
           requestedKind === 'live' && this.currentTick - prevCurrentTick === 1
             ? 'live'
@@ -918,6 +959,12 @@ export class WorkerRuntime<
         this.emitFrame(resolvedKind);
       } else {
         // Speculative prediction matched: flush confirmed events + telemetry without repacking a redundant frame.
+        if (this.budgetAdvisorActive) {
+          this.checkSnapshotSizeBudget(
+            this.rollbackDriver.getLastSnapshotBytes(),
+            this.currentTick,
+          );
+        }
         this.emitStatus();
       }
       return;
@@ -1037,6 +1084,7 @@ export class WorkerRuntime<
 
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
+    this.lastStepBudgetWarnTick = -1;
     if (pause) {
       this.paused = true;
     }
@@ -1071,6 +1119,7 @@ export class WorkerRuntime<
     this.maxRecordedTick = targetTick;
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
+    this.lastStepBudgetWarnTick = -1;
     if (this.rollbackDriver !== null) {
       this.rollbackDriver.resetOnBranch(targetTick, this.sim, this.sim.hash());
     }
@@ -1280,7 +1329,11 @@ export class WorkerRuntime<
         this.lastPackedTerrainVersion = -1;
       }
       if (nextTick > 0 && nextTick % this.snapshotIntervalTicks === 0) {
-        this.timeline.saveSnapshot(nextTick, this.sim.serialize(), hashes);
+        const snap = this.sim.serialize();
+        this.timeline.saveSnapshot(nextTick, snap, hashes);
+        if (this.budgetAdvisorActive) {
+          this.checkSnapshotSizeBudget(snap.byteLength, nextTick);
+        }
       }
     } else {
       this.maybeSaveSnapshot(nextTick);
@@ -1308,6 +1361,12 @@ export class WorkerRuntime<
       this.lastPackedTerrainVersion = -1;
     }
     this.recordSimTiming(elapsed);
+    if (this.budgetAdvisorActive) {
+      this.checkSnapshotSizeBudget(
+        this.rollbackDriver.getLastSnapshotBytes(),
+        this.currentTick,
+      );
+    }
     return true;
   }
 
@@ -1317,7 +1376,11 @@ export class WorkerRuntime<
 
   private maybeSaveSnapshot(tick: number): void {
     if (tick > 0 && tick % this.snapshotIntervalTicks === 0) {
-      this.timeline.saveSnapshot(tick, this.sim.serialize(), this.sim.hash());
+      const snap = this.sim.serialize();
+      this.timeline.saveSnapshot(tick, snap, this.sim.hash());
+      if (this.budgetAdvisorActive) {
+        this.checkSnapshotSizeBudget(snap.byteLength, tick);
+      }
     }
   }
 
@@ -1325,6 +1388,122 @@ export class WorkerRuntime<
     this.lastSimMs = elapsedMs;
     this.simEmaMs =
       this.simEmaMs === 0 ? elapsedMs : this.simEmaMs * 0.85 + elapsedMs * 0.15;
+    if (this.budgetAdvisorActive) {
+      this.checkStepBudget(elapsedMs);
+    }
+  }
+
+  private configureBudgetAdvisor(
+    hostConfig: DevBudgetAdvisorConfig | true | undefined,
+  ): void {
+    this.hostBudgetAdvisorActive = hostConfig !== undefined;
+    this.budgetAdvisorActive =
+      this.hostBudgetAdvisorActive || this.onBudgetWarning !== undefined;
+    this.lastStepBudgetWarnTick = -1;
+    this.warnedMissingSerializeInto = false;
+    this.lastWarnedSnapshotBytes = 0;
+    if (!this.budgetAdvisorActive) {
+      return;
+    }
+    const merged: DevBudgetAdvisorConfig = {
+      ...(this.runtimeBudgetAdvisorConfig ?? {}),
+      ...(hostConfig !== undefined && hostConfig !== true ? hostConfig : {}),
+    };
+    const rawRatio = merged.stepBudgetRatio;
+    this.budgetStepRatio =
+      rawRatio !== undefined && Number.isFinite(rawRatio) && rawRatio > 0 && rawRatio <= 1
+        ? rawRatio
+        : DEFAULT_BUDGET_STEP_RATIO;
+    const rawMaxBytes = merged.maxSnapshotBytes;
+    this.budgetMaxSnapshotBytes =
+      rawMaxBytes !== undefined && Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1
+        ? Math.trunc(rawMaxBytes)
+        : DEFAULT_BUDGET_SNAPSHOT_BYTES;
+    const rawCooldown = merged.stepWarningCooldownTicks;
+    this.budgetStepCooldownTicks =
+      rawCooldown !== undefined && Number.isFinite(rawCooldown) && rawCooldown >= 0
+        ? Math.trunc(rawCooldown)
+        : this.tickHz;
+  }
+
+  private emitBudgetWarning(warning: DevBudgetWarning): void {
+    if (this.hostBudgetAdvisorActive) {
+      this.transport.postMessage({
+        type: 'budgetWarning',
+        sessionId: this.sessionId,
+        warning,
+      });
+    }
+    this.onBudgetWarning?.(warning);
+  }
+
+  private checkSessionBudgetOnInit(initialSnapshotBytes: number): void {
+    if (!this.budgetAdvisorActive) {
+      return;
+    }
+    if (!this.warnedMissingSerializeInto && this.sim.serializeInto === undefined) {
+      this.warnedMissingSerializeInto = true;
+      this.emitBudgetWarning({
+        code: 'missing_serialize_into',
+        severity: 'warn',
+        message:
+          'SimModule does not implement serializeInto(); rollback and timeline snapshots will allocate per tick.',
+        measured: 0,
+        threshold: 1,
+        tick: this.currentTick,
+      });
+    }
+    const declaredMax = this.sim.getMaxSnapshotByteLength?.();
+    const observedBytes =
+      declaredMax !== undefined && Number.isFinite(declaredMax)
+        ? Math.max(initialSnapshotBytes, Math.trunc(declaredMax))
+        : initialSnapshotBytes;
+    this.checkSnapshotSizeBudget(observedBytes, this.currentTick);
+  }
+
+  private checkSnapshotSizeBudget(byteLength: number, tick: number): void {
+    if (byteLength <= this.budgetMaxSnapshotBytes) {
+      return;
+    }
+    if (
+      this.lastWarnedSnapshotBytes > 0 &&
+      byteLength < Math.ceil(this.lastWarnedSnapshotBytes * 1.25)
+    ) {
+      return;
+    }
+    this.lastWarnedSnapshotBytes = byteLength;
+    this.emitBudgetWarning({
+      code: 'snapshot_oversized',
+      severity: 'warn',
+      message: `Snapshot size ${byteLength} B exceeds ${this.budgetMaxSnapshotBytes} B budget; consider compacting SoA state or enabling compression.`,
+      measured: byteLength,
+      threshold: this.budgetMaxSnapshotBytes,
+      tick,
+    });
+  }
+
+  private checkStepBudget(elapsedMs: number): void {
+    const tickPeriodMs = 1000 / this.tickHz;
+    const thresholdMs = tickPeriodMs * this.budgetStepRatio;
+    if (elapsedMs <= thresholdMs) {
+      return;
+    }
+    if (
+      this.lastStepBudgetWarnTick >= 0 &&
+      this.currentTick >= this.lastStepBudgetWarnTick &&
+      this.currentTick - this.lastStepBudgetWarnTick < this.budgetStepCooldownTicks
+    ) {
+      return;
+    }
+    this.lastStepBudgetWarnTick = this.currentTick;
+    this.emitBudgetWarning({
+      code: 'step_budget_exceeded',
+      severity: 'warn',
+      message: `Sim step took ${elapsedMs.toFixed(2)} ms (> ${Math.round(this.budgetStepRatio * 100)}% of ${tickPeriodMs.toFixed(1)} ms tick budget at ${this.tickHz} Hz).`,
+      measured: elapsedMs,
+      threshold: thresholdMs,
+      tick: this.currentTick,
+    });
   }
 
   private syncLocalLoop(): void {

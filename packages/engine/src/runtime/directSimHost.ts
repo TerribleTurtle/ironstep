@@ -155,6 +155,12 @@ export class DirectSimHost<
       ...(options.onSyncTestMismatch !== undefined
         ? { onSyncTestMismatch: options.onSyncTestMismatch }
         : {}),
+      ...(options.onBudgetWarning !== undefined
+        ? { onBudgetWarning: options.onBudgetWarning }
+        : {}),
+      ...(options.budgetAdvisor !== undefined
+        ? { budgetAdvisor: options.budgetAdvisor }
+        : {}),
     };
 
     const flushPendingRecycles = (): void => {

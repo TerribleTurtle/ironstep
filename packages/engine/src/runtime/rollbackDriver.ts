@@ -204,6 +204,7 @@ export class RollbackDriver<
   private windowClampCount = 0;
   private lastRollbackMs = 0;
   private syncTestCheckCount = 0;
+  private lastSnapshotBytes = 0;
 
   public constructor(options: RollbackDriverOptions<TCmd> = {}) {
     const cfg = options.config;
@@ -274,6 +275,21 @@ export class RollbackDriver<
     return this.syncTestFixedFrames > 0 || this.syncTestChaos;
   }
 
+  /** Byte length of the most recent snapshot captured into the rollback ring. */
+  public getLastSnapshotBytes(): number {
+    return this.lastSnapshotBytes;
+  }
+
+  private saveRingSnapshot(
+    tick: number,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    hashes: StateDigest,
+  ): number {
+    const written = this.ring.saveFromSim(tick, sim, hashes);
+    this.lastSnapshotBytes = written;
+    return written;
+  }
+
   /** Update session metadata recorded into any future `SyncTestReproBundle` on mismatch. */
   public setReproContext(context: RollbackReproContext<TCmd>): void {
     if (context.seed !== undefined) {
@@ -333,7 +349,7 @@ export class RollbackDriver<
   ): void {
     const uTick = baseTick >>> 0;
     this.ring.clear();
-    this.ring.saveFromSim(uTick, sim, hashes);
+    this.saveRingSnapshot(uTick, sim, hashes);
     this.confirmedTick = uTick;
     this.predictedTick = uTick;
     this.nextSpeculativeSeq = 0;
@@ -369,7 +385,7 @@ export class RollbackDriver<
   ): void {
     const uTick = targetTick >>> 0;
     this.ring.clear();
-    this.ring.saveFromSim(uTick, sim, hashes);
+    this.saveRingSnapshot(uTick, sim, hashes);
     this.confirmedTick = uTick;
     this.predictedTick = uTick;
     this.executedTicks.fill(-1);
@@ -423,7 +439,7 @@ export class RollbackDriver<
 
     sim.step(nextTick, cmds);
     const hashes = sim.hash();
-    this.ring.saveFromSim(nextTick, sim, hashes);
+    this.saveRingSnapshot(nextTick, sim, hashes);
     this.predictedTick = nextTick;
 
     if (this.isSyncTestEnabled()) {
@@ -454,7 +470,7 @@ export class RollbackDriver<
     nowMs: () => number,
   ): boolean {
     const uTick = tick >>> 0;
-    this.ring.saveFromSim(uTick, sim, hashes);
+    this.saveRingSnapshot(uTick, sim, hashes);
     this.confirmedTick = uTick;
     this.predictedTick = uTick;
 
@@ -625,7 +641,7 @@ export class RollbackDriver<
       const specCmds = this.buildSpeculativeCommandsForTick(t);
       this.storeExecutedCommands(t, specCmds);
       sim.step(t, specCmds);
-      this.ring.saveFromSim(t, sim, sim.hash());
+      this.saveRingSnapshot(t, sim, sim.hash());
     }
 
     const elapsedMs = Math.max(0, nowMs() - t0);
@@ -743,7 +759,7 @@ export class RollbackDriver<
           const authCmds = timeline.getCommandsForTick(t);
           sim.step(t, authCmds);
           const hashes = sim.hash();
-          this.ring.saveFromSim(t, sim, hashes);
+          this.saveRingSnapshot(t, sim, hashes);
           this.confirmedTick = t;
           this.predictedTick = t;
           confirmedCount += 1;
@@ -770,7 +786,7 @@ export class RollbackDriver<
 
     if (!this.ring.restoreIntoSim(rollbackBaseTick, sim)) {
       restoreFromTimelineFallback(rollbackBaseTick);
-      this.ring.saveFromSim(rollbackBaseTick, sim, sim.hash());
+      this.saveRingSnapshot(rollbackBaseTick, sim, sim.hash());
     }
     this.ring.invalidateAfter(rollbackBaseTick);
     this.clearExecutedAfter(rollbackBaseTick);
@@ -780,7 +796,7 @@ export class RollbackDriver<
       const authCmds = timeline.getCommandsForTick(t);
       sim.step(t, authCmds);
       const hashes = sim.hash();
-      this.ring.saveFromSim(t, sim, hashes);
+      this.saveRingSnapshot(t, sim, hashes);
       this.confirmedTick = t;
       confirmedCount += 1;
       this.maybeSaveTimelineSnapshotFromRing(
@@ -804,7 +820,7 @@ export class RollbackDriver<
       const specCmds = this.buildSpeculativeCommandsForTick(t);
       this.storeExecutedCommands(t, specCmds);
       sim.step(t, specCmds);
-      this.ring.saveFromSim(t, sim, sim.hash());
+      this.saveRingSnapshot(t, sim, sim.hash());
       this.predictedTick = t;
     }
 
@@ -1119,7 +1135,7 @@ export class RollbackDriver<
       for (let t = base2 + 1; t <= currentTick; t += 1) {
         sim.step(t, getCommandsForTick(t));
         const stepHashes = sim.hash();
-        this.ring.saveFromSim(t, sim, stepHashes);
+        this.saveRingSnapshot(t, sim, stepHashes);
         totalResim += 1;
       }
       deepest = Math.max(d1, d2);

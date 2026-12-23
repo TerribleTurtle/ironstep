@@ -30,6 +30,7 @@ import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
+  DevBudgetAdvisorCallback,
   PeerLinkState,
   PeerLinkStatus,
   PeerLinkTransport,
@@ -204,6 +205,8 @@ export class LockstepClient<
         state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
       ) => void)
     | undefined;
+  private readonly onBudgetWarning: DevBudgetAdvisorCallback | undefined;
+  private lastWarnedP2pRoomKey: string | null = null;
   private readonly p2pOptions: LockstepP2pOptions;
   private readonly p2pMaxPlayers: number;
   private readonly p2pEnableTickGossip: boolean;
@@ -356,6 +359,7 @@ export class LockstepClient<
     this.onCustomServerFrame = options.onCustomServerFrame;
     this.onPeerInputHint = options.onPeerInputHint;
     this.onCustomPeerFrame = options.onCustomPeerFrame;
+    this.onBudgetWarning = options.onBudgetWarning;
 
     if (typeof options.p2p === 'object' && options.p2p !== null) {
       this.p2pOptions = options.p2p;
@@ -365,6 +369,21 @@ export class LockstepClient<
       this.p2pEnabled = options.p2p === true;
     }
     const rawMaxP2p = this.p2pOptions.maxPlayers ?? DEFAULT_RTC_MAX_PLAYERS;
+    if (
+      this.onBudgetWarning !== undefined &&
+      this.p2pEnabled &&
+      Number.isFinite(rawMaxP2p) &&
+      Math.trunc(rawMaxP2p) > DEFAULT_RTC_MAX_PLAYERS
+    ) {
+      const requested = Math.trunc(rawMaxP2p);
+      this.onBudgetWarning({
+        code: 'p2p_full_mesh_limit',
+        severity: 'warn',
+        message: `Requested full-mesh P2P maxPlayers=${requested} exceeds ${DEFAULT_RTC_MAX_PLAYERS}; clamping to ${DEFAULT_RTC_MAX_PLAYERS}P and falling back to WS relay above ${DEFAULT_RTC_MAX_PLAYERS} players.`,
+        measured: requested,
+        threshold: DEFAULT_RTC_MAX_PLAYERS,
+      });
+    }
     this.p2pMaxPlayers = Math.max(
       2,
       Math.min(
@@ -2115,6 +2134,7 @@ export class LockstepClient<
     this.tabTokenLease.clearClaim();
     this.stopClockPingLoop();
     this.teardownP2pMesh(options.closeSocketReason !== undefined);
+    this.lastWarnedP2pRoomKey = null;
     this.p2pGossipAppliedHashes.clear();
     this.seenPeerHints.clear();
     this.highestDispatchedTick = 0;
@@ -2315,6 +2335,7 @@ export class LockstepClient<
   }
 
   private syncP2pMeshState(): void {
+    const effectivePlayers = this.getEffectivePlayerCount();
     const eligible =
       !this.disposed &&
       this.p2pEnabled &&
@@ -2323,7 +2344,31 @@ export class LockstepClient<
       this.socket !== null &&
       this.slot >= 1 &&
       this.role !== 'spectator' &&
-      this.getEffectivePlayerCount() <= this.p2pMaxPlayers;
+      effectivePlayers <= this.p2pMaxPlayers;
+
+    if (effectivePlayers <= this.p2pMaxPlayers) {
+      this.lastWarnedP2pRoomKey = null;
+    } else if (
+      this.onBudgetWarning !== undefined &&
+      !this.disposed &&
+      this.p2pEnabled &&
+      this.phase === 'connected' &&
+      !this.hydrating &&
+      this.role !== 'spectator'
+    ) {
+      const warnKey = `${this.roomId ?? ''}:${effectivePlayers}`;
+      if (this.lastWarnedP2pRoomKey !== warnKey) {
+        this.lastWarnedP2pRoomKey = warnKey;
+        this.onBudgetWarning({
+          code: 'p2p_full_mesh_limit',
+          severity: 'warn',
+          message: `Room has ${effectivePlayers} players (> ${this.p2pMaxPlayers} full-mesh P2P limit); auto-clamping to WS relay.`,
+          measured: effectivePlayers,
+          threshold: this.p2pMaxPlayers,
+          tick: this.appliedTick,
+        });
+      }
+    }
 
     if (!eligible) {
       if (this.p2pMesh !== null) {

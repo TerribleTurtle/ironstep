@@ -2,6 +2,8 @@ import { DEFAULT_TICK_HZ, tickHzToMs, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
+  DevBudgetAdvisorCallback,
+  DevBudgetAdvisorConfig,
   RenderFrame,
   SyncTestReproBundle,
 } from '../sim/types.ts';
@@ -84,6 +86,8 @@ export class SimHostCore<
     THud,
     TCmd
   >['onSyncTestMismatch'];
+  private readonly onBudgetWarning: DevBudgetAdvisorCallback | undefined;
+  private readonly budgetAdvisorConfig: DevBudgetAdvisorConfig | undefined;
   private readonly maxConfirmedEvents: number;
 
   private sessionId = 0;
@@ -117,6 +121,8 @@ export class SimHostCore<
     this.onStatus = options.onStatus;
     this.onError = options.onError;
     this.onSyncTestMismatch = options.onSyncTestMismatch;
+    this.onBudgetWarning = options.onBudgetWarning;
+    this.budgetAdvisorConfig = options.budgetAdvisor;
     const rawMaxConfirmed = options.maxConfirmedEvents ?? DEFAULT_MAX_CONFIRMED_EVENTS;
     if (!Number.isInteger(rawMaxConfirmed) || rawMaxConfirmed < 1) {
       throw new RangeError(
@@ -193,6 +199,9 @@ export class SimHostCore<
       ...(options.clockMode !== undefined ? { clockMode: options.clockMode } : {}),
       ...(options.paused !== undefined ? { paused: options.paused } : {}),
       ...(options.rollback !== undefined ? { rollback: options.rollback } : {}),
+      ...(this.onBudgetWarning !== undefined
+        ? { budgetAdvisor: this.budgetAdvisorConfig ?? true }
+        : {}),
     };
     this.sender.postMessage(msg);
     return sessionId;
@@ -223,6 +232,9 @@ export class SimHostCore<
       clockMode: options.clockMode ?? 'remote',
       ...(options.paused !== undefined ? { paused: options.paused } : {}),
       ...(options.rollback !== undefined ? { rollback: options.rollback } : {}),
+      ...(this.onBudgetWarning !== undefined
+        ? { budgetAdvisor: this.budgetAdvisorConfig ?? true }
+        : {}),
     };
 
     if (
@@ -536,6 +548,13 @@ export class SimHostCore<
       if (pending !== undefined && pending.sessionId === this.sessionId) {
         this.pendingQueries.delete(message.requestId);
         pending.reject(new Error(message.message));
+      }
+      return;
+    }
+
+    if (message.type === 'budgetWarning') {
+      if (!this.disposed && (message.sessionId >>> 0) === this.sessionId) {
+        this.onBudgetWarning?.(message.warning);
       }
       return;
     }

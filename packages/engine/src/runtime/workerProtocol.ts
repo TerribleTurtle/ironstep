@@ -2,6 +2,8 @@ import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
+  DevBudgetAdvisorConfig,
+  DevBudgetWarning,
   PackedFrameMeta,
   RollbackConfig,
   RollbackTelemetry,
@@ -79,6 +81,7 @@ export type HostToWorkerMessage<
       readonly clockMode?: ClockMode;
       readonly paused?: boolean;
       readonly rollback?: RollbackConfig;
+      readonly budgetAdvisor?: DevBudgetAdvisorConfig | true;
     }
   | {
       readonly type: 'loadSnapshot';
@@ -93,6 +96,7 @@ export type HostToWorkerMessage<
       readonly clockMode?: ClockMode;
       readonly paused?: boolean;
       readonly rollback?: RollbackConfig;
+      readonly budgetAdvisor?: DevBudgetAdvisorConfig | true;
     }
   | {
       readonly type: 'enqueue';
@@ -220,6 +224,11 @@ export type WorkerToHostMessage<
       readonly sessionId: number;
       readonly requestId: number;
       readonly message: string;
+    }
+  | {
+      readonly type: 'budgetWarning';
+      readonly sessionId: number;
+      readonly warning: DevBudgetWarning;
     }
   | {
       readonly type: 'error';
