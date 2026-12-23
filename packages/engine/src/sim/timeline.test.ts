@@ -283,6 +283,41 @@ describe('timeline.ts command log, snapshot ring buffer, and branchId rewind', (
 
     timeline.clear(0);
     expect(timeline.getSnapshotCount()).toBe(0);
+    expect(timeline.getTotalSnapshotBytes()).toBe(0);
+  });
+
+  it('enforces maxTotalSnapshotBytes budget on ring snapshots while keeping floor snapshot pinned', () => {
+    const timeline = new Timeline<TestCmd>({
+      maxSnapshots: 16,
+      maxTotalSnapshotBytes: 250,
+    });
+    const dummyHashes = createStateDigest(1, 2, 3, 4, 5);
+
+    timeline.saveSnapshot(0, new Uint8Array(100), dummyHashes);
+    timeline.saveSnapshot(10, new Uint8Array(100), dummyHashes);
+    timeline.saveSnapshot(20, new Uint8Array(100), dummyHashes);
+    expect(timeline.listSnapshotTicks()).toEqual([0, 10, 20]);
+    expect(timeline.getTotalSnapshotBytes()).toBe(300); // 100 floor + 200 ring
+
+    // Adding a 3rd 100-byte ring snapshot exceeds 250 B ring cap -> evicts tick 10
+    timeline.saveSnapshot(30, new Uint8Array(100), dummyHashes);
+    expect(timeline.listSnapshotTicks()).toEqual([0, 20, 30]);
+    expect(timeline.getTotalSnapshotBytes()).toBe(300);
+
+    // Overwriting tick 30 with 200 B exceeds 250 B -> evicts tick 20
+    timeline.saveSnapshot(30, new Uint8Array(200), dummyHashes);
+    expect(timeline.listSnapshotTicks()).toEqual([0, 30]);
+    expect(timeline.getTotalSnapshotBytes()).toBe(300);
+
+    // Single snapshot larger than maxTotalSnapshotBytes must NOT wipe valid historical ring snapshots
+    timeline.saveSnapshot(40, new Uint8Array(500), dummyHashes);
+    expect(timeline.listSnapshotTicks()).toEqual([0, 30]);
+    expect(timeline.getTotalSnapshotBytes()).toBe(300);
+
+    // Branching back to tick 15 drops tick 30 and updates byte counter accurately
+    timeline.branchAt(15);
+    expect(timeline.listSnapshotTicks()).toEqual([0]);
+    expect(timeline.getTotalSnapshotBytes()).toBe(100);
   });
 
   it('satisfies canonical ordering, range-partition, snapshot-ring, and branch-replay properties across a deterministic PBT corpus', () => {

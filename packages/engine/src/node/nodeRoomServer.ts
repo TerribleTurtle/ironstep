@@ -44,6 +44,39 @@ export interface NodeWsUpgradeHeaders {
   readonly authorizationHeader?: string | null;
   readonly originHeader?: string | null;
   readonly expectedOrigin?: string | null;
+  readonly remoteIp?: string | null;
+  readonly forwardedForHeader?: string | null;
+}
+
+export interface NodeRoomSqlOpenContext {
+  /**
+   * `true` for room creation/join paths (`POST /join`, `getOrOpenRoom`);
+   * `false` for read/upgrade lookups (`GET /status`, `/catchup`, `/bug-bundle`, WS upgrade).
+   * Returning `null` when `createIfMissing === false` short-circuits with `404` without
+   * creating an empty database file on disk.
+   */
+  readonly createIfMissing: boolean;
+}
+
+export type NodeRoomRateLimitAction =
+  | 'join'
+  | 'catchup'
+  | 'status'
+  | 'bug-bundle'
+  | 'ws';
+
+export interface NodeRoomRateLimitInput {
+  readonly action: NodeRoomRateLimitAction;
+  readonly roomId: string;
+  readonly clientIp: string;
+  readonly method: string;
+}
+
+export interface NodeRoomRateLimitDecision {
+  readonly allowed: boolean;
+  readonly status?: 429 | 503;
+  readonly message?: string;
+  readonly retryAfterSeconds?: number;
 }
 
 export type NodeWsUpgradeAuthResult<
@@ -71,7 +104,7 @@ export type NodeWsUpgradeAuthResult<
     }
   | {
       readonly ok: false;
-      readonly status: 400 | 401 | 403 | 404;
+      readonly status: 400 | 401 | 403 | 404 | 429 | 503;
       readonly error: string;
     };
 
@@ -83,7 +116,7 @@ export type NodeWsAttachResult =
     }
   | {
       readonly accepted: false;
-      readonly status: 400 | 401 | 403 | 404;
+      readonly status: 400 | 401 | 403 | 404 | 429 | 503;
       readonly error: string;
     };
 
@@ -108,10 +141,32 @@ export interface NodeRoomServerOptions<
    * Open or return the synchronous `RoomSqlPort` backing a given `roomId`.
    * Return `{ port, close }` (`ManagedRoomSqlPort`) if the server should close the
    * database handle on room eviction or `server.close()`.
+   * Return `null` when `context.createIfMissing === false` and no persisted room exists.
    */
   readonly openRoomSql: (
     roomId: string,
-  ) => RoomSqlPort | ManagedRoomSqlPort | Promise<RoomSqlPort | ManagedRoomSqlPort>;
+    context: NodeRoomSqlOpenContext,
+  ) =>
+    | RoomSqlPort
+    | ManagedRoomSqlPort
+    | null
+    | Promise<RoomSqlPort | ManagedRoomSqlPort | null>;
+  /**
+   * Optional fast existence probe invoked before `openRoomSql` on read/WS-upgrade paths
+   * so unauthenticated 404 probes never open or create SQLite files on disk.
+   */
+  readonly roomExists?: (roomId: string) => boolean | Promise<boolean>;
+  /**
+   * Optional per-request rate-limiter hook invoked before opening room storage.
+   */
+  readonly checkRateLimit?: (
+    input: NodeRoomRateLimitInput,
+  ) => NodeRoomRateLimitDecision | Promise<NodeRoomRateLimitDecision>;
+  /**
+   * Require a valid room session `Authorization: Bearer <token>` on read endpoints
+   * (`GET /catchup`, `/status`, `/bug-bundle`). Defaults to `false` (public-by-roomId).
+   */
+  readonly requireAuthOnRead?: boolean;
   readonly parseJoinRequest: (rawBody: unknown) => TJoinReq;
   readonly ipHashSaltPrefix?: string;
   readonly maxRooms?: number;
@@ -381,7 +436,7 @@ export class NodeRoomServer<
   private readonly pendingOpens = new Map<
     string,
     Promise<
-      ManagedRoomEntry<TConfig, TCmd, TJoinReq, TSlotLabel, TMatchStatus, TCustomC2S>
+      ManagedRoomEntry<TConfig, TCmd, TJoinReq, TSlotLabel, TMatchStatus, TCustomC2S> | null
     >
   >();
   private closed = false;
@@ -487,9 +542,35 @@ export class NodeRoomServer<
       };
     }
 
-    const entry = await this.getOrOpenEntry(roomId);
-    if (!entry.core.isInitialized()) {
-      this.releaseIfUninitialized(roomId, entry);
+    if (this.options.checkRateLimit !== undefined) {
+      let rawClientIp = headers.remoteIp ?? '127.0.0.1';
+      if (
+        this.options.trustProxyHeaders === true &&
+        headers.forwardedForHeader !== null &&
+        headers.forwardedForHeader !== undefined
+      ) {
+        const first = headers.forwardedForHeader.split(',', 1)[0]?.trim();
+        if (first !== undefined && first.length > 0) {
+          rawClientIp = first;
+        }
+      }
+      const decision = await this.options.checkRateLimit({
+        action: 'ws',
+        roomId,
+        clientIp: normalizeClientIpForRateLimit(rawClientIp),
+        method: 'GET',
+      });
+      if (!decision.allowed) {
+        return {
+          ok: false,
+          status: decision.status ?? 429,
+          error: decision.message ?? 'Rate limit exceeded',
+        };
+      }
+    }
+
+    const entry = await this.getExistingEntry(roomId);
+    if (entry === null) {
       return {
         ok: false,
         status: 404,
@@ -569,6 +650,29 @@ export class NodeRoomServer<
       };
     }
 
+    return this.attachAuthenticatedWebSocket(socket, auth);
+  }
+
+  /**
+   * Attach an upgraded WebSocket using a result already returned by
+   * `authenticateWsUpgrade()`, avoiding duplicate token checks and duplicate
+   * `checkRateLimit` accounting on HTTP `upgrade` -> `101` flows.
+   */
+  public attachAuthenticatedWebSocket(
+    socket: NodeWebSocketLike,
+    auth: Extract<
+      NodeWsUpgradeAuthResult<
+        TConfig,
+        TCmd,
+        TJoinReq,
+        TSlotLabel,
+        TMatchStatus,
+        TCustomC2S
+      >,
+      { readonly ok: true }
+    >,
+  ): NodeWsAttachResult {
+    const { roomId } = auth;
     if (socket.readyState !== NODE_WS_READY_STATE_OPEN) {
       return {
         accepted: false,
@@ -629,18 +733,32 @@ export class NodeRoomServer<
   /**
    * Handle standard Fetch `Request` -> `Response` for `/api/rooms/:roomId/*`
    * (matching Cloudflare `roomEdgeRouter` routes, security headers, CSRF checks,
-   * and `/api/*` `404` sealing).
+   * and `/api/*` `404` sealing). Returns `404` for non-`/api/` paths; use
+   * `handleApiFetch()` when composing with static-asset or custom routes.
    */
   public async handleFetch(
     request: Request,
     remoteIp?: string,
   ): Promise<Response> {
+    const response = await this.handleApiFetch(request, remoteIp);
+    return response ?? jsonNoStoreResponse({ error: 'Not Found' }, 404);
+  }
+
+  /**
+   * Handle `/api/rooms/:roomId/*` and seal unknown `/api/*` paths with `404`,
+   * returning `null` for non-`/api/` paths so callers can fall through to static
+   * asset or app handlers (matching Cloudflare `handleRoomEdgeRoute()`).
+   */
+  public async handleApiFetch(
+    request: Request,
+    remoteIp?: string,
+  ): Promise<Response | null> {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/rooms/')) {
       if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
         return jsonNoStoreResponse({ error: 'Not Found' }, 404);
       }
-      return jsonNoStoreResponse({ error: 'Not Found' }, 404);
+      return null;
     }
 
     const parsed = parseRoomApiRoute(url.pathname);
@@ -665,6 +783,35 @@ export class NodeRoomServer<
     }
 
     const clientIpKey = this.resolveClientIp(request.headers, remoteIp);
+
+    if (this.options.checkRateLimit !== undefined) {
+      const rateLimitAction: NodeRoomRateLimitAction | null =
+        parsed.action === 'join' ||
+        parsed.action === 'catchup' ||
+        parsed.action === 'status' ||
+        parsed.action === 'bug-bundle'
+          ? parsed.action
+          : null;
+      if (rateLimitAction !== null) {
+        const decision = await this.options.checkRateLimit({
+          action: rateLimitAction,
+          roomId: parsed.roomId,
+          clientIp: clientIpKey,
+          method: request.method,
+        });
+        if (!decision.allowed) {
+          const retryAfter =
+            decision.retryAfterSeconds !== undefined
+              ? String(Math.max(1, Math.trunc(decision.retryAfterSeconds)))
+              : String(secondsUntilNextUtcDay());
+          return jsonNoStoreResponse(
+            { error: decision.message ?? 'Rate limit exceeded' },
+            decision.status ?? 429,
+            { 'Retry-After': retryAfter },
+          );
+        }
+      }
+    }
 
     try {
       if (parsed.action === 'join' && request.method === 'POST') {
@@ -727,34 +874,74 @@ export class NodeRoomServer<
       }
 
       if (parsed.action === 'catchup' && request.method === 'GET') {
+        const readToken = this.extractRequiredReadToken(request);
+        if (readToken === 'missing') {
+          return jsonNoStoreResponse(
+            { error: 'Missing or malformed session token' },
+            401,
+          );
+        }
         const catchupOptions = parseCatchupQueryParams(
           url.searchParams.get('ignoreSnapshots'),
           url.searchParams.get('fromTick'),
         );
-        const entry = await this.getOrOpenEntry(parsed.roomId);
-        entry.lastActivityAtMs = this.nowMs();
-        try {
-          const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          return withNodeSecurityHeaders(
-            new Response(copy, {
-              status: 200,
-              headers: {
-                'Content-Type': 'application/octet-stream',
-                'Cache-Control': 'no-store',
-              },
-            }),
+        const entry = await this.getExistingEntry(parsed.roomId);
+        if (entry === null) {
+          return jsonNoStoreResponse(
+            { error: 'Room has not been initialized yet; POST /join first' },
+            404,
           );
-        } finally {
-          this.releaseIfUninitialized(parsed.roomId, entry);
         }
+        const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
+        if (authErr !== null) {
+          return authErr;
+        }
+        entry.lastActivityAtMs = this.nowMs();
+        const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        return withNodeSecurityHeaders(
+          new Response(copy, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Cache-Control': 'no-store',
+            },
+          }),
+        );
       }
 
       if (parsed.action === 'status' && request.method === 'GET') {
-        const entry = await this.getOrOpenEntry(parsed.roomId);
-        entry.lastActivityAtMs = this.nowMs();
+        const readToken = this.extractRequiredReadToken(request);
+        if (readToken === 'missing') {
+          return jsonNoStoreResponse(
+            { error: 'Missing or malformed session token' },
+            401,
+          );
+        }
+        const entry = await this.openExistingOrProbeEntry(parsed.roomId);
+        if (entry === null) {
+          return jsonNoStoreResponse(
+            { error: 'Room has not been initialized yet; POST /join first' },
+            404,
+          );
+        }
         try {
+          if (entry.core.isInitialized()) {
+            const authErr = await this.verifyReadTokenIfRequired(
+              readToken,
+              entry,
+            );
+            if (authErr !== null) {
+              return authErr;
+            }
+          } else if (readToken !== null) {
+            return jsonNoStoreResponse(
+              { error: 'Room has not been initialized yet; POST /join first' },
+              404,
+            );
+          }
+          entry.lastActivityAtMs = this.nowMs();
           const summary = await entry.core.getRoomInspection();
           return jsonNoStoreResponse(summary);
         } finally {
@@ -763,14 +950,27 @@ export class NodeRoomServer<
       }
 
       if (parsed.action === 'bug-bundle' && request.method === 'GET') {
-        const entry = await this.getOrOpenEntry(parsed.roomId);
-        entry.lastActivityAtMs = this.nowMs();
-        try {
-          const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
-          return jsonNoStoreResponse(bugBundle);
-        } finally {
-          this.releaseIfUninitialized(parsed.roomId, entry);
+        const readToken = this.extractRequiredReadToken(request);
+        if (readToken === 'missing') {
+          return jsonNoStoreResponse(
+            { error: 'Missing or malformed session token' },
+            401,
+          );
         }
+        const entry = await this.getExistingEntry(parsed.roomId);
+        if (entry === null) {
+          return jsonNoStoreResponse(
+            { error: 'Room has not been initialized yet; POST /join first' },
+            404,
+          );
+        }
+        const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
+        if (authErr !== null) {
+          return authErr;
+        }
+        entry.lastActivityAtMs = this.nowMs();
+        const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
+        return jsonNoStoreResponse(bugBundle);
       }
 
       return jsonNoStoreResponse({ error: 'Not Found' }, 404);
@@ -975,6 +1175,85 @@ export class NodeRoomServer<
     return '127.0.0.1';
   }
 
+  private extractRequiredReadToken(request: Request): string | null | 'missing' {
+    if (this.options.requireAuthOnRead !== true) {
+      return null;
+    }
+    return extractBearerToken(request.headers.get('Authorization')) ?? 'missing';
+  }
+
+  private async verifyReadTokenIfRequired(
+    token: string | null,
+    entry: ManagedRoomEntry<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    >,
+  ): Promise<Response | null> {
+    if (token === null) {
+      return null;
+    }
+    const identity = await entry.core.authenticateSessionToken(token);
+    if (identity === null) {
+      return jsonNoStoreResponse({ error: 'Invalid room session token' }, 401);
+    }
+    return null;
+  }
+
+  private async openExistingOrProbeEntry(
+    roomId: string,
+  ): Promise<
+    ManagedRoomEntry<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    > | null
+  > {
+    if (this.closed) {
+      throw new Error('NodeRoomServer has been closed');
+    }
+    const existing = this.rooms.get(roomId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    if (this.options.roomExists !== undefined) {
+      const exists = await this.options.roomExists(roomId);
+      if (!exists) {
+        return null;
+      }
+    }
+    return this.openEntryInternal(roomId, false);
+  }
+
+  private async getExistingEntry(
+    roomId: string,
+  ): Promise<
+    ManagedRoomEntry<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    > | null
+  > {
+    const opened = await this.openExistingOrProbeEntry(roomId);
+    if (opened === null) {
+      return null;
+    }
+    if (!opened.core.isInitialized()) {
+      this.releaseIfUninitialized(roomId, opened);
+      return null;
+    }
+    return opened;
+  }
+
   private async getOrOpenEntry(
     roomId: string,
   ): Promise<
@@ -987,16 +1266,45 @@ export class NodeRoomServer<
       TCustomC2S
     >
   > {
-    if (this.closed) {
-      throw new Error('NodeRoomServer has been closed');
+    const opened = await this.openEntryInternal(roomId, true);
+    if (opened === null) {
+      throw new Error(
+        `openRoomSql returned null for room "${roomId}" with createIfMissing=true`,
+      );
     }
-    const existing = this.rooms.get(roomId);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const inflight = this.pendingOpens.get(roomId);
-    if (inflight !== undefined) {
-      return inflight;
+    return opened;
+  }
+
+  private async openEntryInternal(
+    roomId: string,
+    createIfMissing: boolean,
+  ): Promise<
+    ManagedRoomEntry<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    > | null
+  > {
+    while (true) {
+      if (this.closed) {
+        throw new Error('NodeRoomServer has been closed');
+      }
+      const existing = this.rooms.get(roomId);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const inflight = this.pendingOpens.get(roomId);
+      if (inflight !== undefined) {
+        const resolved = await inflight;
+        if (resolved !== null || !createIfMissing) {
+          return resolved;
+        }
+        continue;
+      }
+      break;
     }
 
     if (this.rooms.size + this.pendingOpens.size >= this.maxRooms) {
@@ -1009,7 +1317,12 @@ export class NodeRoomServer<
     }
 
     const openPromise = (async () => {
-      const openedSql = await this.options.openRoomSql(roomId);
+      const openedSql = await this.options.openRoomSql(roomId, {
+        createIfMissing,
+      });
+      if (openedSql === null) {
+        return null;
+      }
       const sqlPort = isManagedRoomSqlPort(openedSql)
         ? openedSql.port
         : openedSql;

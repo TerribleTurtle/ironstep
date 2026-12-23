@@ -111,6 +111,9 @@ export class DirectSimHost<
       ...(options.maxSnapshots !== undefined
         ? { maxSnapshots: options.maxSnapshots }
         : {}),
+      ...(options.maxTotalSnapshotBytes !== undefined
+        ? { maxTotalSnapshotBytes: options.maxTotalSnapshotBytes }
+        : {}),
       ...(options.maxStepsPerPump !== undefined
         ? { maxStepsPerPump: options.maxStepsPerPump }
         : {}),

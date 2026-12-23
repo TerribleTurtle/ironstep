@@ -81,10 +81,12 @@ export {
 export type { ParsedRoomApiRoute } from '../room/roomHttpCore.ts';
 
 export {
+  createDirectorySqliteRoomStorage,
   createSqliteRoomPort,
   openNodeSqliteRoomPort,
 } from './sqlitePort.ts';
 export type {
+  DirectorySqliteRoomStorage,
   ManagedRoomSqlPort,
   NodeSqliteOpenOptions,
   SyncSqliteBinding,
@@ -112,7 +114,11 @@ export type {
 
 export { NodeRoomServer } from './nodeRoomServer.ts';
 export type {
+  NodeRoomRateLimitAction,
+  NodeRoomRateLimitDecision,
+  NodeRoomRateLimitInput,
   NodeRoomServerOptions,
+  NodeRoomSqlOpenContext,
   NodeWsAttachResult,
   NodeWsUpgradeAuthResult,
   NodeWsUpgradeHeaders,

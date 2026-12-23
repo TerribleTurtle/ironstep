@@ -1,4 +1,6 @@
-import { coerceBinaryPayload } from '../protocol/index.ts';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { coerceBinaryPayload, isValidRoomId } from '../protocol/index.ts';
 import type { RoomSqlPort, RoomSqlRow } from '../room/sqlPort.ts';
 
 export type SyncSqliteBinding = string | number | Uint8Array | null;
@@ -34,6 +36,14 @@ export interface NodeSqliteOpenOptions {
   readonly walMode?: boolean;
   /** Configure `PRAGMA busy_timeout` in milliseconds (default `5000`). */
   readonly busyTimeoutMs?: number;
+}
+
+export interface DirectorySqliteRoomStorage {
+  readonly roomExists: (roomId: string) => boolean;
+  readonly openRoomSql: (
+    roomId: string,
+    context?: { readonly createIfMissing?: boolean },
+  ) => Promise<ManagedRoomSqlPort | null>;
 }
 
 function normalizeSqlBindings(
@@ -178,6 +188,49 @@ export async function openNodeSqliteRoomPort(
     port: createSqliteRoomPort(db),
     close: () => {
       db.close();
+    },
+  };
+}
+
+/**
+ * Create a safe directory-backed per-room SQLite storage pair (`roomExists` + `openRoomSql`)
+ * for `NodeRoomServer`. Validates `roomId` before joining paths and refuses to create
+ * `.sqlite` files when `createIfMissing === false`, preventing unauthenticated 404 probes
+ * from exhausting disk inodes or file descriptors.
+ */
+export function createDirectorySqliteRoomStorage(
+  dirPath: string,
+  options: NodeSqliteOpenOptions = {},
+): DirectorySqliteRoomStorage {
+  const resolveRoomDbPath = (roomId: string): string => {
+    if (!isValidRoomId(roomId)) {
+      throw new RangeError(
+        `Invalid roomId (expected 3..32 [A-Za-z0-9_-] chars): ${roomId}`,
+      );
+    }
+    // Hex-encode roomId with a fixed prefix so case-insensitive filesystems (macOS/Windows)
+    // never collide (`RoomA` vs `rooma`) and Windows reserved device names (`CON`, `NUL`, etc.) are impossible.
+    const safeName = `room-${Buffer.from(roomId, 'utf8').toString('hex')}.sqlite`;
+    return join(dirPath, safeName);
+  };
+
+  return {
+    roomExists(roomId: string): boolean {
+      if (!isValidRoomId(roomId)) {
+        return false;
+      }
+      return existsSync(resolveRoomDbPath(roomId));
+    },
+    async openRoomSql(
+      roomId: string,
+      context?: { readonly createIfMissing?: boolean },
+    ): Promise<ManagedRoomSqlPort | null> {
+      const dbPath = resolveRoomDbPath(roomId);
+      if (context?.createIfMissing === false && !existsSync(dbPath)) {
+        return null;
+      }
+      mkdirSync(dirPath, { recursive: true });
+      return openNodeSqliteRoomPort(dbPath, options);
     },
   };
 }

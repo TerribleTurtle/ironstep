@@ -1,5 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -44,6 +46,7 @@ import {
   NodeRoomServer,
   coerceNodeWsCloseReason,
   coerceNodeWsMessage,
+  createDirectorySqliteRoomStorage,
   createInMemoryPeerPair,
   openNodeSqliteRoomPort,
 } from './index.ts';
@@ -979,6 +982,391 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       await flushMicrotasks();
     } finally {
       await roomServer.close();
+    }
+  });
+
+  it('prevents unauthenticated SQLite file creation on 404 probes, supports handleApiFetch fallthrough, checkRateLimit, requireAuthOnRead, and runs LockstepClient over real TCP HTTP + WebSocket', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'ironstep-node-tcp-'));
+    const storage = createDirectorySqliteRoomStorage(tempDir);
+
+    let rateLimitBlocked = false;
+    let wsRateLimitCalls = 0;
+    let requireAuth = false;
+
+    const roomServer = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      ...storage,
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      checkRateLimit: (input) => {
+        if (input.action === 'ws') {
+          wsRateLimitCalls += 1;
+        }
+        if (rateLimitBlocked && input.action === 'status') {
+          return {
+            allowed: false,
+            status: 429,
+            message: 'Too many status probes',
+            retryAfterSeconds: 30,
+          };
+        }
+        return { allowed: true };
+      },
+    });
+
+    const authServer = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      ...storage,
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      requireAuthOnRead: true,
+    });
+
+    // Minimal zero-dep RFC 6455 binary WebSocket adapter over node:http upgrade socket
+    function adaptRfc6455Socket(
+      tcpSocket: Duplex,
+      initialHead: Buffer,
+    ): NodeWebSocketLike {
+      let readyState: number = NODE_WS_READY_STATE_OPEN;
+      const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+      let rxBuf = Buffer.from(initialHead);
+
+      const emit = (event: string, ...args: unknown[]): void => {
+        const set = listeners.get(event);
+        if (set === undefined) return;
+        for (const fn of set) fn(...args);
+      };
+
+      const sendFrame = (opcode: number, payload: Uint8Array): void => {
+        if (readyState !== NODE_WS_READY_STATE_OPEN || tcpSocket.destroyed) return;
+        const len = payload.byteLength;
+        let header: Buffer;
+        if (len < 126) {
+          header = Buffer.alloc(2);
+          header[0] = 0x80 | opcode;
+          header[1] = len;
+        } else if (len < 65536) {
+          header = Buffer.alloc(4);
+          header[0] = 0x80 | opcode;
+          header[1] = 126;
+          header.writeUInt16BE(len, 2);
+        } else {
+          header = Buffer.alloc(10);
+          header[0] = 0x80 | opcode;
+          header[1] = 127;
+          header.writeBigUInt64BE(BigInt(len), 2);
+        }
+        tcpSocket.write(Buffer.concat([header, Buffer.from(payload)]));
+      };
+
+      const parseFrames = (): void => {
+        while (rxBuf.length >= 2) {
+          const b0 = rxBuf[0] ?? 0;
+          const b1 = rxBuf[1] ?? 0;
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let payloadLen = b1 & 0x7f;
+          let offset = 2;
+          if (payloadLen === 126) {
+            if (rxBuf.length < 4) return;
+            payloadLen = rxBuf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (rxBuf.length < 10) return;
+            payloadLen = Number(rxBuf.readBigUInt64BE(2));
+            offset = 10;
+          }
+          const maskLen = masked ? 4 : 0;
+          if (rxBuf.length < offset + maskLen + payloadLen) return;
+          const maskKey = masked ? rxBuf.subarray(offset, offset + 4) : null;
+          const rawPayload = rxBuf.subarray(
+            offset + maskLen,
+            offset + maskLen + payloadLen,
+          );
+          rxBuf = rxBuf.subarray(offset + maskLen + payloadLen);
+
+          const unmasked = Buffer.allocUnsafe(payloadLen);
+          for (let i = 0; i < payloadLen; i++) {
+            unmasked[i] =
+              maskKey !== null
+                ? (rawPayload[i] ?? 0) ^ (maskKey[i & 3] ?? 0)
+                : (rawPayload[i] ?? 0);
+          }
+
+          if (opcode === 0x08) {
+            const closeCode = unmasked.length >= 2 ? unmasked.readUInt16BE(0) : 1000;
+            const closeReason =
+              unmasked.length > 2 ? unmasked.subarray(2).toString('utf8') : '';
+            if (readyState === NODE_WS_READY_STATE_OPEN) {
+              readyState = NODE_WS_READY_STATE_CLOSED;
+              tcpSocket.end();
+              emit('close', closeCode, closeReason);
+            }
+            return;
+          }
+          if (opcode === 0x09) {
+            sendFrame(0x0a, unmasked);
+            continue;
+          }
+          if (opcode === 0x01) {
+            emit('message', unmasked.toString('utf8'));
+          } else if (opcode === 0x02) {
+            emit('message', new Uint8Array(unmasked));
+          }
+        }
+      };
+
+      tcpSocket.on('data', (chunk: Buffer) => {
+        rxBuf = Buffer.concat([rxBuf, chunk]);
+        parseFrames();
+      });
+      tcpSocket.on('close', () => {
+        if (readyState !== NODE_WS_READY_STATE_CLOSED) {
+          readyState = NODE_WS_READY_STATE_CLOSED;
+          emit('close', 1006, '');
+        }
+      });
+      tcpSocket.on('error', (err: Error) => {
+        emit('error', err);
+      });
+
+      return {
+        get readyState() {
+          return readyState;
+        },
+        send(data: string | ArrayBuffer | ArrayBufferView) {
+          if (typeof data === 'string') {
+            sendFrame(0x01, new TextEncoder().encode(data));
+          } else if (data instanceof ArrayBuffer) {
+            sendFrame(0x02, new Uint8Array(data));
+          } else {
+            sendFrame(
+              0x02,
+              new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+            );
+          }
+        },
+        close(code?: number, reason?: string) {
+          if (readyState === NODE_WS_READY_STATE_CLOSED) return;
+          const codeBuf = Buffer.alloc(2);
+          codeBuf.writeUInt16BE(code ?? 1000, 0);
+          const reasonBuf = Buffer.from(reason ?? '', 'utf8');
+          sendFrame(0x08, Buffer.concat([codeBuf, reasonBuf]));
+          readyState = NODE_WS_READY_STATE_CLOSED;
+          tcpSocket.end();
+        },
+        on(event: string, listener: (...args: unknown[]) => void) {
+          let set = listeners.get(event);
+          if (set === undefined) {
+            set = new Set();
+            listeners.set(event, set);
+          }
+          set.add(listener);
+        },
+      };
+    }
+
+    const httpServer = createServer((req, res) => {
+      const target = requireAuth ? authServer : roomServer;
+      void target.handleNodeRequest(req, res);
+    });
+
+    httpServer.on('upgrade', (req, socket, head) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      const match = /^\/api\/rooms\/([^/]+)\/ws$/.exec(url.pathname);
+      if (match?.[1] === undefined) {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const roomId = match[1];
+      const wsKey = req.headers['sec-websocket-key'];
+      if (typeof wsKey !== 'string') {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const protocolHeader =
+        typeof req.headers['sec-websocket-protocol'] === 'string'
+          ? req.headers['sec-websocket-protocol']
+          : null;
+      const originHeader =
+        typeof req.headers['origin'] === 'string' ? req.headers['origin'] : null;
+
+      void (async () => {
+        const auth = await roomServer.authenticateWsUpgrade(roomId, {
+          protocolHeader,
+          originHeader,
+          expectedOrigin: url.origin,
+          remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
+        });
+        if (!auth.ok) {
+          socket.write(`HTTP/1.1 ${auth.status} Rejected\r\n\r\n`);
+          socket.destroy();
+          return;
+        }
+        const accept = createHash('sha1')
+          .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+          .digest('base64');
+        const headers = [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${accept}`,
+        ];
+        if (auth.selectedProtocol !== null) {
+          headers.push(`Sec-WebSocket-Protocol: ${auth.selectedProtocol}`);
+        }
+        socket.write(`${headers.join('\r\n')}\r\n\r\n`);
+        const wsAdapter = adaptRfc6455Socket(socket, head);
+        roomServer.attachAuthenticatedWebSocket(wsAdapter, auth);
+      })();
+    });
+
+    await new Promise<void>((resolveListen) => {
+      httpServer.listen(0, '127.0.0.1', () => resolveListen());
+    });
+    const address = httpServer.address();
+    const port =
+      typeof address === 'object' && address !== null ? address.port : 0;
+    const baseOrigin = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. handleApiFetch returns null for non-/api paths and 404 for unknown /api/* paths
+      expect(
+        await roomServer.handleApiFetch(new Request(`${baseOrigin}/index.html`)),
+      ).toBeNull();
+      const unknownApi = await roomServer.handleApiFetch(
+        new Request(`${baseOrigin}/api/unknown`),
+      );
+      expect(unknownApi?.status).toBe(404);
+
+      // 2. Unauthenticated 404 probes against nonexistent rooms create ZERO .sqlite files on disk!
+      for (const action of ['status', 'catchup', 'bug-bundle'] as const) {
+        const res = await fetch(`${baseOrigin}/api/rooms/ghost-probe-999/${action}`);
+        expect(res.status).toBe(404);
+      }
+      const wsGhostAuth = await roomServer.authenticateWsUpgrade('ghost-ws-888', {
+        authorizationHeader: `Bearer ${'a'.repeat(64)}`,
+        expectedOrigin: baseOrigin,
+      });
+      expect(wsGhostAuth.ok).toBe(false);
+      if (!wsGhostAuth.ok) {
+        expect(wsGhostAuth.status).toBe(404);
+      }
+      expect(readdirSync(tempDir)).toEqual([]);
+
+      // 3. checkRateLimit rejects with 429 + Retry-After before touching storage
+      rateLimitBlocked = true;
+      const limitedRes = await fetch(`${baseOrigin}/api/rooms/ghost-probe-999/status`);
+      expect(limitedRes.status).toBe(429);
+      expect(limitedRes.headers.get('Retry-After')).toBe('30');
+      rateLimitBlocked = false;
+
+      // 4. Real TCP HTTP + native Node 22 WebSocket driving LockstepClient end-to-end
+      const sim = new CounterSim();
+      let clientRef: LockstepClient<
+        CounterConfig,
+        CounterCmd,
+        BaseJoinRoomRequest & { readonly playerCount?: number },
+        'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+        0 | 1
+      > | null = null;
+      const host = new DirectSimHost(sim, {
+        tickHz: 20,
+        onFrame: (frame, tel) => {
+          clientRef?.notifySimFrame(
+            tel.sessionId,
+            frame.meta.tick,
+            frame.meta.branchId,
+            frame.meta.hashes,
+            frame.meta.hud === 1 ? 1 : LOCKSTEP_MATCH_ACTIVE,
+          );
+        },
+      });
+      let capturedJoinToken = '';
+      const client = new LockstepClient<
+        CounterConfig,
+        CounterCmd,
+        BaseJoinRoomRequest & { readonly playerCount?: number },
+        'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+        0 | 1
+      >(
+        host,
+        {
+          activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+          createDefaultConfig: () => ({ tickHz: 20, playerCount: 1 }),
+          protocol: COUNTER_PROTOCOL,
+          simVersion: '0.1.0-node-e2e',
+        },
+        {
+          baseOrigin,
+          tabProbeTimeoutMs: 10,
+          fetchFn: async (input, init) => {
+            const res = await fetch(input, init);
+            if (typeof input === 'string' && input.endsWith('/join')) {
+              const cloned: unknown = await res.clone().json();
+              if (
+                isPlainRecord(cloned) &&
+                typeof cloned['sessionToken'] === 'string'
+              ) {
+                capturedJoinToken = cloned['sessionToken'];
+              }
+            }
+            return res;
+          },
+        },
+      );
+      clientRef = client;
+
+      await client.connect('tcp-live-room', { playerCount: 1 });
+      const connectDeadline = Date.now() + 2500;
+      while (
+        client.getState().connectedMask === 0 &&
+        Date.now() < connectDeadline
+      ) {
+        await new Promise((r) => globalThis.setTimeout(r, 10));
+      }
+      expect(client.getState().connectedMask).toBe(1);
+      expect(capturedJoinToken.length).toBeGreaterThan(16);
+      expect(client.sendCommands([{ tick: 0, seq: 0, playerId: 1, kind: 1, delta: 7 }])).toBe(
+        true,
+      );
+
+      // Wait for real metronome ticks to arrive over live loopback TCP WebSocket
+      const deadline = Date.now() + 2500;
+      while ((sim.packRenderFrame().hud ?? 0) < 7 && Date.now() < deadline) {
+        await new Promise((r) => globalThis.setTimeout(r, 25));
+      }
+      expect(sim.packRenderFrame().hud).toBe(7);
+
+      // Only the real joined room has a hex-encoded SQLite file on disk (zero ghost files!)
+      const expectedHexFile = `room-${Buffer.from('tcp-live-room', 'utf8').toString('hex')}.sqlite`;
+      const diskFiles = readdirSync(tempDir);
+      expect(diskFiles.some((f) => f === expectedHexFile)).toBe(true);
+      expect(diskFiles.filter((f) => f.endsWith('.sqlite'))).toEqual([expectedHexFile]);
+      // Exactly 2 ws rate-limit checks: 1 for ghost-ws-888 + 1 for tcp-live-room (no double charge on attach!)
+      expect(wsRateLimitCalls).toBe(2);
+
+      // 5. requireAuthOnRead rejects missing Bearer with 401 before touching SQLite (no existence oracle)
+      client.dispose();
+      host.dispose();
+      await roomServer.close();
+
+      requireAuth = true;
+      const unauthMissingRoom = await fetch(
+        `${baseOrigin}/api/rooms/never-existed-777/status`,
+      );
+      expect(unauthMissingRoom.status).toBe(401);
+      const unauthStatus = await fetch(`${baseOrigin}/api/rooms/tcp-live-room/status`);
+      expect(unauthStatus.status).toBe(401);
+      const authStatus = await fetch(`${baseOrigin}/api/rooms/tcp-live-room/status`, {
+        headers: { Authorization: `Bearer ${capturedJoinToken}` },
+      });
+      expect(authStatus.status).toBe(200);
+    } finally {
+      httpServer.close();
+      await roomServer.close();
+      await authServer.close();
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

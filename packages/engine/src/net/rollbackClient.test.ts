@@ -922,4 +922,212 @@ describe('LockstepClient rollback sync mode (multi-client simulated latency/jitt
     client.dispose();
     host.dispose();
   });
+
+  it('aligns WS_C2S_COMMANDS target tick with autoInputDelay under 220 ms RTT so local inputs do not self-rollback', async () => {
+    const scheduler = new FakeClockScheduler();
+    const cfg: DuelConfig = { tickHz: 20, playerCount: 1 };
+    const cfgHex = bytesToHex(encodeDuelConfig(cfg));
+    const oneWayMs = 110; // 220 ms RTT -> autoInputDelay ramps to >= 1 tick at 20 Hz
+
+    let serverTick = 0;
+    let handlersRef: RoomSocketHandlers | null = null;
+    const sentCommandTicks: number[] = [];
+    const scheduledByTick = new Map<number, DuelCmd[]>();
+
+    const deliverToClient = (payload: Uint8Array): void => {
+      scheduler.setTimeout(() => {
+        handlersRef?.onMessage(payload);
+      }, oneWayMs);
+    };
+
+    const closeServerTick = (): void => {
+      serverTick += 1;
+      const queued = scheduledByTick.get(serverTick) ?? [];
+      scheduledByTick.delete(serverTick);
+      const cmds = queued.map((cmd, idx) => ({
+        ...cmd,
+        tick: serverTick,
+        seq: idx,
+      }));
+      const { frame } = DUEL_PROTOCOL.encodeServerTickFrame(0, serverTick, cmds, cfg);
+      deliverToClient(frame);
+    };
+
+    const sim = new DuelSim();
+    let clientRef: LockstepClient<
+      DuelConfig,
+      DuelCmd,
+      Record<string, never>,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      DuelMatchStatus
+    > | null = null;
+
+    const host = new DirectSimHost(sim, {
+      scheduler,
+      tickHz: 20,
+      onConfirmedTick: (ev) => {
+        clientRef?.notifyConfirmedTick(
+          ev.sessionId,
+          ev.tick,
+          ev.branchId,
+          ev.hashes,
+          MATCH_ACTIVE,
+        );
+      },
+      onFrame: (frame, tel) => {
+        clientRef?.notifySimFrame(
+          tel.sessionId,
+          frame.meta.tick,
+          frame.meta.branchId,
+          frame.meta.hashes,
+          frame.meta.hud ?? MATCH_ACTIVE,
+        );
+      },
+    });
+
+    const client = new LockstepClient<
+      DuelConfig,
+      DuelCmd,
+      Record<string, never>,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      DuelMatchStatus
+    >(
+      host,
+      {
+        activeMatchStatus: MATCH_ACTIVE,
+        createDefaultConfig: () => cfg,
+        protocol: DUEL_PROTOCOL,
+        simVersion: '0.1.0-duel',
+      },
+      {
+        syncMode: 'rollback',
+        rollback: { maxRollbackFrames: 16 },
+        autoInputDelay: true,
+        clockPingIntervalMs: 300,
+        now: () => scheduler.now(),
+        scheduleInterval: (cb, ms) => scheduler.scheduleInterval(cb, ms),
+        fetchFn: async (input: string) => {
+          if (input.includes('/join')) {
+            return new Response(
+              JSON.stringify({
+                roomId: 'auto-delay-room',
+                slot: 1,
+                playerUid: 'uid-1',
+                sessionToken: 'b'.repeat(64),
+                role: 'host',
+                simVersion: '0.1.0-duel',
+                seed: 9001,
+                configHex: cfgHex,
+                branchId: 0,
+                currentTick: 0,
+                paused: false,
+                matchStatus: MATCH_ACTIVE,
+                inLobby: false,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          const bundle = DUEL_PROTOCOL.encodeCatchupBundle({
+            simVersion: '0.1.0-duel',
+            seed: 9001,
+            config: cfg,
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: MATCH_ACTIVE,
+            snapshot: null,
+            tickCommands: [],
+            safeSpots: [],
+            players: [{ slot: 1, role: 'host', displayName: 'P1', connected: true }],
+            spectatorCount: 0,
+          });
+          return new Response(bundle.slice().buffer, { status: 200 });
+        },
+        openSocketFn: (_url, _protocols, handlers): RoomSocketConnection => {
+          handlersRef = handlers;
+          scheduler.setTimeout(() => {
+            handlers.onOpen();
+            handlers.onMessage(
+              DUEL_PROTOCOL.encodeServerWelcomeFrame({
+                slot: 1,
+                role: 'host',
+                paused: false,
+                matchStatus: MATCH_ACTIVE,
+                connectedMask: 0b01,
+                uploaderSlot: 1,
+                seed: 9001,
+                branchId: 0,
+                currentTick: 0,
+                config: cfg,
+              }),
+            );
+          }, 0);
+          return {
+            send: (data) => {
+              if (typeof data === 'string') return;
+              const copy = data.slice();
+              scheduler.setTimeout(() => {
+                const decoded = DUEL_PROTOCOL.decodeClientWsFrame(copy, cfg);
+                if (decoded.type === 'clockPing') {
+                  deliverToClient(
+                    encodeServerClockPongFrame({
+                      branchId: decoded.branchId,
+                      seq: decoded.seq,
+                      clientSendMs: decoded.clientSendMs,
+                      serverTick,
+                    }),
+                  );
+                } else if (decoded.type === 'commands') {
+                  sentCommandTicks.push(decoded.packet.tick);
+                  const nextTick = serverTick + 1;
+                  const targetTick =
+                    decoded.packet.tick > nextTick
+                      ? Math.min(decoded.packet.tick, nextTick + 8)
+                      : nextTick;
+                  const bucket = scheduledByTick.get(targetTick) ?? [];
+                  for (const cmd of decoded.packet.commands) {
+                    bucket.push({ ...cmd, playerId: 1 });
+                  }
+                  scheduledByTick.set(targetTick, bucket);
+                }
+              }, oneWayMs);
+            },
+            close: () => {
+              handlersRef = null;
+            },
+          };
+        },
+      },
+    );
+    clientRef = client;
+
+    const cancelServerLoop = scheduler.scheduleInterval(closeServerTick, 50);
+    await client.connect('auto-delay-room');
+
+    // Warm up clock dilation & autoInputDelay hysteresis (~4 s at 220 ms RTT)
+    scheduler.advanceBy(4000);
+    const delayAfterWarmup = client.getRollbackNetMetrics()?.inputDelayTicks ?? 0;
+    expect(delayAfterWarmup).toBeGreaterThanOrEqual(1);
+
+    const rollbacksBefore = host.getTelemetry()?.rollback?.rollbackCount ?? 0;
+
+    // Issue 8 local inputs spaced 250 ms apart while autoInputDelay >= 1
+    for (let i = 0; i < 8; i += 1) {
+      expect(
+        client.sendCommands([{ tick: 0, seq: 0, playerId: 1, kind: CMD_STEP, dx: 1 }]),
+      ).toBe(true);
+      scheduler.advanceBy(250);
+    }
+    scheduler.advanceBy(500);
+
+    const rollbacksAfter = host.getTelemetry()?.rollback?.rollbackCount ?? 0;
+    expect(sentCommandTicks).toHaveLength(8);
+    expect(sentCommandTicks.every((t) => t > 0)).toBe(true);
+    expect(sim.getPositions().p1).toBe(8);
+    expect(rollbacksAfter - rollbacksBefore).toBe(0);
+
+    cancelServerLoop();
+    client.dispose();
+    host.dispose();
+  });
 });

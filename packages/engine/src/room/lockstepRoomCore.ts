@@ -86,6 +86,7 @@ interface PeerHeartbeatReport<TMatchStatus extends number> {
 export const CLOCK_PING_COOLDOWN_MS = 250 as const;
 export const RTC_SIGNAL_RATE_LIMIT_MAX = 64 as const;
 export const RTC_SIGNAL_RATE_LIMIT_WINDOW_MS = 5000 as const;
+const MAX_FUTURE_SCHEDULE_TICKS = 8 as const;
 
 export interface LockstepRoomCoreOptions<
   TConfig extends BaseSimConfig,
@@ -162,6 +163,7 @@ export class LockstepRoomCore<
 
   private pendingCommands: TCmd[] = [];
   private nextPendingSeq = 0;
+  private readonly scheduledFutureCommands = new Map<number, TCmd[]>();
   private pendingRoomInit: Promise<void> | null = null;
 
   private readonly peerAttachments = new Map<TPeer, SocketAttachment>();
@@ -380,6 +382,7 @@ export class LockstepRoomCore<
           this.pendingCommands = [];
           this.nextPendingSeq = 0;
         }
+        this.scheduledFutureCommands.clear();
 
         this.activeDesync = this.store.readRoomDesync(
           branchId,
@@ -1020,6 +1023,8 @@ export class LockstepRoomCore<
           this.enqueueAuthoritativeCommandsSync(
             attachment.slot,
             decoded.packet.commands,
+            undefined,
+            decoded.packet.tick,
           );
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1472,6 +1477,9 @@ export class LockstepRoomCore<
       actorSlot,
       this.adapter.protocol.maxPlayers,
     );
+    if (nextPaused) {
+      this.drainFutureCommandsIntoPendingSync();
+    }
     this.syncMetronome(excludePeer);
     this.persistRoomMetaSync();
     this.broadcastBinary(
@@ -1537,6 +1545,7 @@ export class LockstepRoomCore<
     this.activeDesync = null;
     this.pendingCommands = [];
     this.nextPendingSeq = 0;
+    this.scheduledFutureCommands.clear();
     this.rewindVote.clear();
     this.tickHeartbeats.clear();
     this.adapter.onRoomReset?.(input.config);
@@ -1833,16 +1842,150 @@ export class LockstepRoomCore<
     this.broadcastBinary(this.encodePendingCommandsFrameSync(), excludePeer);
   }
 
+  private drainFutureCommandsIntoPendingSync(): void {
+    if (this.scheduledFutureCommands.size === 0) {
+      return;
+    }
+    const targetTick = (this.currentTick + 1) >>> 0;
+    const futureTicks = Array.from(this.scheduledFutureCommands.keys()).sort(
+      (a, b) => a - b,
+    );
+    const allDrained: TCmd[] = [...this.pendingCommands];
+    for (let i = 0; i < futureTicks.length; i++) {
+      const tick = futureTicks[i];
+      if (tick === undefined) continue;
+      const bucket = this.scheduledFutureCommands.get(tick);
+      if (bucket === undefined) continue;
+      for (let j = 0; j < bucket.length; j++) {
+        const cmd = bucket[j];
+        if (cmd !== undefined) {
+          allDrained.push(cmd);
+        }
+      }
+    }
+
+    // Fast path: encode all drained commands in a single O(N) check
+    if (allDrained.length <= MAX_COMMANDS_PER_TICK) {
+      const canonicalAll = allDrained.map((cmd, idx) => ({
+        ...cmd,
+        tick: targetTick,
+        seq: idx >>> 0,
+      }));
+      try {
+        encodeBoundedPendingCommandsBlob(
+          canonicalAll,
+          this.roomConfig,
+          (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
+        );
+        this.scheduledFutureCommands.clear();
+        this.pendingCommands = canonicalAll;
+        this.nextPendingSeq = canonicalAll.length >>> 0;
+        return;
+      } catch {
+        // Fall through to chronological prefix truncation below
+      }
+    }
+
+    // Slow path: retain the longest chronological prefix that fits within tick & byte caps
+    const merged: TCmd[] = [...this.pendingCommands];
+    outer: for (let i = 0; i < futureTicks.length; i++) {
+      const tick = futureTicks[i];
+      if (tick === undefined) continue;
+      const bucket = this.scheduledFutureCommands.get(tick);
+      if (bucket === undefined) continue;
+      for (let j = 0; j < bucket.length; j++) {
+        if (merged.length >= MAX_COMMANDS_PER_TICK) {
+          break outer;
+        }
+        const cmd = bucket[j];
+        if (cmd === undefined) continue;
+        const nextCandidate = [...merged, cmd].map((entry, idx) => ({
+          ...entry,
+          tick: targetTick,
+          seq: idx >>> 0,
+        }));
+        try {
+          encodeBoundedPendingCommandsBlob(
+            nextCandidate,
+            this.roomConfig,
+            (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
+          );
+          merged.push(cmd);
+        } catch {
+          // Stop at first overflow so later ticks cannot jump ahead of dropped commands
+          break outer;
+        }
+      }
+    }
+    this.scheduledFutureCommands.clear();
+    this.pendingCommands = merged.map((cmd, idx) => ({
+      ...cmd,
+      tick: targetTick,
+      seq: idx >>> 0,
+    }));
+    this.nextPendingSeq = this.pendingCommands.length >>> 0;
+  }
+
   private enqueueAuthoritativeCommandsSync(
     playerSlot: number,
     commands: readonly TCmd[],
     excludePeer?: TPeer,
+    requestedTick?: number,
   ): void {
     if (commands.length === 0) {
       return;
     }
-    const targetTick = (this.currentTick + 1) >>> 0;
+    const nextTick = (this.currentTick + 1) >>> 0;
     const isPausedQueue = !this.shouldRunMetronome(excludePeer);
+    const clampedRequestedTick =
+      !isPausedQueue && requestedTick !== undefined && requestedTick > nextTick
+        ? (Math.min(
+            requestedTick >>> 0,
+            (nextTick + MAX_FUTURE_SCHEDULE_TICKS) >>> 0,
+          ) >>> 0)
+        : nextTick;
+    const targetTick = clampedRequestedTick;
+
+    if (targetTick > nextTick) {
+      const existingFuture = this.scheduledFutureCommands.get(targetTick) ?? [];
+      const incomingFuture: TCmd[] = [];
+      let futureSeq = existingFuture.length >>> 0;
+      for (let i = 0; i < commands.length; i++) {
+        const cmd = commands[i];
+        if (cmd === undefined) continue;
+        const stamped = this.adapter.stampIngressCommand(
+          cmd,
+          targetTick,
+          futureSeq,
+          playerSlot,
+          this.roomConfig,
+        );
+        futureSeq = (futureSeq + 1) >>> 0;
+        incomingFuture.push(stamped);
+      }
+      if (incomingFuture.length === 0) {
+        return;
+      }
+      if (existingFuture.length + incomingFuture.length > MAX_COMMANDS_PER_TICK) {
+        throw new RangeError(
+          `Pending tick command count exceeds MAX_COMMANDS_PER_TICK (${MAX_COMMANDS_PER_TICK})`,
+        );
+      }
+      const canonicalFuture = [...existingFuture, ...incomingFuture].map(
+        (cmd, idx) => ({
+          ...cmd,
+          tick: targetTick,
+          seq: idx >>> 0,
+        }),
+      );
+      encodeBoundedPendingCommandsBlob(
+        canonicalFuture,
+        this.roomConfig,
+        (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
+      );
+      this.scheduledFutureCommands.set(targetTick, canonicalFuture);
+      return;
+    }
 
     const incomingStamped: TCmd[] = [];
     let candidateSeq = this.nextPendingSeq;
@@ -1957,9 +2100,17 @@ export class LockstepRoomCore<
       });
     }
 
-    this.pendingCommands = [];
-    this.nextPendingSeq = 0;
     this.currentTick = closedTick;
+    const nextQueuedTick = (closedTick + 1) >>> 0;
+    const promoted = this.scheduledFutureCommands.get(nextQueuedTick);
+    if (promoted !== undefined) {
+      this.scheduledFutureCommands.delete(nextQueuedTick);
+      this.pendingCommands = promoted;
+      this.nextPendingSeq = promoted.length >>> 0;
+    } else {
+      this.pendingCommands = [];
+      this.nextPendingSeq = 0;
+    }
     this.broadcastBinary(frame);
 
     if (this.isMatchInProgress() && !this.paused) {
@@ -2074,6 +2225,9 @@ export class LockstepRoomCore<
   }
 
   private persistRoomMetaSync(): void {
+    if (!this.shouldRunMetronome() && this.scheduledFutureCommands.size > 0) {
+      this.drainFutureCommandsIntoPendingSync();
+    }
     let pendingBlob: Uint8Array | null = null;
     if (this.pendingCommands.length > 0) {
       pendingBlob = encodeBoundedPendingCommandsBlob(
@@ -2500,6 +2654,7 @@ export class LockstepRoomCore<
     this.activeDesync = null;
     this.pendingCommands = [];
     this.nextPendingSeq = 0;
+    this.scheduledFutureCommands.clear();
     this.rewindVote.clear();
     this.tickHeartbeats.clear();
     this.peerLinkTracker.onRewind(

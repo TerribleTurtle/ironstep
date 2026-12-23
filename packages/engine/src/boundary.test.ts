@@ -1,4 +1,16 @@
-import { globSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  globSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ESLint } from 'eslint';
@@ -544,6 +556,28 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         peerMeta['@types/node']['optional'] === true,
     ).toBe(true);
 
+    expect(
+      isPlainRecord(rawPkg['publishConfig']) &&
+        rawPkg['publishConfig']['access'] === 'public',
+    ).toBe(true);
+    expect(
+      isPlainRecord(rawPkg['engines']) &&
+        typeof rawPkg['engines']['node'] === 'string' &&
+        rawPkg['engines']['node'].length > 0,
+    ).toBe(true);
+    expect(
+      Array.isArray(rawPkg['keywords']) && rawPkg['keywords'].length > 0,
+    ).toBe(true);
+    expect(typeof rawPkg['homepage']).toBe('string');
+    expect(
+      isPlainRecord(rawPkg['bugs']) && typeof rawPkg['bugs']['url'] === 'string',
+    ).toBe(true);
+    expect(
+      isPlainRecord(rawPkg['scripts']) &&
+        typeof rawPkg['scripts']['prepack'] === 'string' &&
+        typeof rawPkg['scripts']['postpack'] === 'string',
+    ).toBe(true);
+
     const exportsMap = rawPkg['exports'];
     expect(isPlainRecord(exportsMap)).toBe(true);
     if (!isPlainRecord(exportsMap)) return;
@@ -600,6 +634,18 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
           }
         }
 
+        const allDtsFiles = allDistFiles.filter((relPath) => relPath.endsWith('.d.ts'));
+        expect(allDtsFiles.length).toBeGreaterThan(0);
+        const relativeTsSpecifierRe =
+          /(?:from|import)\s*\(?\s*['"]\.\.?\/[^'"]+?\.ts['"]/;
+        for (const relPath of allDtsFiles) {
+          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+          expect(
+            relativeTsSpecifierRe.test(dtsSource),
+            `${relPath} must not contain relative .ts import/export specifiers`,
+          ).toBe(false);
+        }
+
         const headlessDtsFiles = allDistFiles.filter(
           (relPath) =>
             relPath.endsWith('.d.ts') &&
@@ -617,6 +663,169 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       }
     } catch {
       // dist/ is optional during unbuilt live-source TDD runs
+    }
+  });
+
+  it('proves compiled dist/ subpaths execute in Node and typecheck for external NodeNext and Bundler consumers without @terribleturtles/source', async () => {
+    const distDir = join(ENGINE_PKG_ROOT, 'dist');
+    if (!existsSync(distDir) || !statSync(distDir).isDirectory()) {
+      return;
+    }
+
+    // 1. Runtime ESM execution across all 6 Node-loadable compiled subpaths
+    const simMod: Record<string, unknown> = await import(
+      pathToFileURL(join(distDir, 'sim', 'index.js')).href
+    );
+    const spatialMod: Record<string, unknown> = await import(
+      pathToFileURL(join(distDir, 'spatial', 'index.js')).href
+    );
+    const protocolMod: Record<string, unknown> = await import(
+      pathToFileURL(join(distDir, 'protocol', 'index.js')).href
+    );
+    const runtimeMod: Record<string, unknown> = await import(
+      pathToFileURL(join(distDir, 'runtime', 'index.js')).href
+    );
+    const netMod: Record<string, unknown> = await import(
+      pathToFileURL(join(distDir, 'net', 'index.js')).href
+    );
+    const nodeMod: Record<string, unknown> = await import(
+      pathToFileURL(join(distDir, 'node', 'index.js')).href
+    );
+
+    const mulQ10Fn = simMod['mulQ10'];
+    expect(typeof mulQ10Fn).toBe('function');
+    if (typeof mulQ10Fn === 'function') {
+      expect(mulQ10Fn(1024, 2048)).toBe(2048);
+    }
+    expect(typeof spatialMod['SpatialGrid']).toBe('function');
+    expect(typeof protocolMod['createLockstepProtocolCodec']).toBe('function');
+    expect(typeof runtimeMod['DirectSimHost']).toBe('function');
+    expect(typeof netMod['LockstepClient']).toBe('function');
+    expect(typeof nodeMod['NodeRoomServer']).toBe('function');
+    expect(typeof nodeMod['openNodeSqliteRoomPort']).toBe('function');
+
+    // 2. External consumer TypeScript verification with stripped published manifest (no @terribleturtles/source)
+    const scratchDir = mkdtempSync(join(tmpdir(), 'ironstep-dist-consumer-'));
+    try {
+      const consumerPkgDir = join(
+        scratchDir,
+        'node_modules',
+        '@terribleturtles',
+        'ironstep',
+      );
+      mkdirSync(consumerPkgDir, { recursive: true });
+      cpSync(distDir, join(consumerPkgDir, 'dist'), { recursive: true });
+
+      const rawPkg = JSON.parse(
+        readFileSync(join(ENGINE_PKG_ROOT, 'package.json'), 'utf8'),
+      );
+      if (isPlainRecord(rawPkg) && isPlainRecord(rawPkg['exports'])) {
+        const strippedExports: Record<string, Record<string, unknown>> = {};
+        for (const [subpath, conds] of Object.entries(rawPkg['exports'])) {
+          if (!isPlainRecord(conds)) continue;
+          const cleaned: Record<string, unknown> = {};
+          for (const [cond, target] of Object.entries(conds)) {
+            if (cond === SOURCE_CONDITION) continue;
+            cleaned[cond] = target;
+            if (typeof target === 'string') {
+              expect(
+                existsSync(join(consumerPkgDir, target)),
+                `Published export ${subpath}.${cond} -> ${target} must exist in tarball`,
+              ).toBe(true);
+            }
+          }
+          strippedExports[subpath] = cleaned;
+        }
+        writeFileSync(
+          join(consumerPkgDir, 'package.json'),
+          JSON.stringify({ ...rawPkg, exports: strippedExports }, null, 2),
+          'utf8',
+        );
+      }
+
+      const consumerEntry = join(scratchDir, 'consumer.ts');
+      writeFileSync(
+        consumerEntry,
+        [
+          "import { mulQ10, Prng, Timeline } from '@terribleturtles/ironstep/sim';",
+          "import { SpatialGrid } from '@terribleturtles/ironstep/spatial';",
+          "import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';",
+          "import { DirectSimHost, RollbackDriver } from '@terribleturtles/ironstep/runtime';",
+          "import { LockstepClient, RollbackClockController } from '@terribleturtles/ironstep/net';",
+          "import { NodeRoomServer, createDirectorySqliteRoomStorage, openNodeSqliteRoomPort } from '@terribleturtles/ironstep/node';",
+          'export const smoke = [mulQ10, Prng, Timeline, SpatialGrid, createLockstepProtocolCodec, DirectSimHost, RollbackDriver, LockstepClient, RollbackClockController, NodeRoomServer, createDirectorySqliteRoomStorage, openNodeSqliteRoomPort];',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const cfConsumerEntry = join(scratchDir, 'cfConsumer.ts');
+      writeFileSync(
+        cfConsumerEntry,
+        [
+          "import { mulQ10 } from '@terribleturtles/ironstep/sim';",
+          "import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';",
+          "import { LockstepRoomDO, handleRoomEdgeRoute } from '@terribleturtles/ironstep/cloudflare';",
+          "import type { RoomEdgeRouteOptions } from '@terribleturtles/ironstep/cloudflare';",
+          'export type CfRouteCheck = RoomEdgeRouteOptions;',
+          'export const cfSmoke = [mulQ10, createLockstepProtocolCodec, LockstepRoomDO, handleRoomEdgeRoute];',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      for (const mode of [
+        {
+          label: 'NodeNext',
+          module: ts.ModuleKind.NodeNext,
+          moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        },
+        {
+          label: 'Bundler',
+          module: ts.ModuleKind.ESNext,
+          moduleResolution: ts.ModuleResolutionKind.Bundler,
+        },
+      ]) {
+        const program = ts.createProgram([consumerEntry], {
+          target: ts.ScriptTarget.ES2022,
+          module: mode.module,
+          moduleResolution: mode.moduleResolution,
+          strict: true,
+          noEmit: true,
+          skipLibCheck: false,
+          lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+          typeRoots: [join(REPO_ROOT, 'node_modules', '@types')],
+          types: ['node'],
+        });
+        const diags = ts
+          .getPreEmitDiagnostics(program)
+          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+        expect(
+          diags,
+          `External consumer (${mode.label}) failed against compiled dist/`,
+        ).toEqual([]);
+
+        const cfProgram = ts.createProgram([cfConsumerEntry], {
+          target: ts.ScriptTarget.ES2022,
+          module: mode.module,
+          moduleResolution: mode.moduleResolution,
+          strict: true,
+          noEmit: true,
+          skipLibCheck: false,
+          lib: ['lib.es2022.d.ts'],
+          typeRoots: [join(REPO_ROOT, 'node_modules')],
+          types: ['@cloudflare/workers-types'],
+        });
+        const cfDiags = ts
+          .getPreEmitDiagnostics(cfProgram)
+          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+        expect(
+          cfDiags,
+          `External Cloudflare consumer (${mode.label}) failed against compiled dist/`,
+        ).toEqual([]);
+      }
+    } finally {
+      rmSync(scratchDir, { recursive: true, force: true });
     }
   });
 

@@ -10,6 +10,8 @@ export interface TimelineSnapshot {
 
 export interface TimelineOptions {
   readonly maxSnapshots?: number;
+  /** Optional byte budget for non-floor ring snapshots (evicts oldest ring snapshots to stay within budget). */
+  readonly maxTotalSnapshotBytes?: number;
   readonly initialBranchId?: number;
 }
 
@@ -44,18 +46,30 @@ export function compareCommands(a: BaseSimCommand, b: BaseSimCommand): number {
  */
 export class Timeline<TCmd extends BaseSimCommand> {
   private readonly maxSnapshots: number;
+  private readonly maxTotalSnapshotBytes: number | undefined;
   private _branchId: number;
   private _minReplayableTick = 0;
   private commands: TCmd[] = [];
   private floorSnapshot: TimelineSnapshot | null = null;
   private ringSnapshots: TimelineSnapshot[] = [];
+  private ringTotalBytes = 0;
 
   public constructor(options: TimelineOptions = {}) {
     const maxSnapshots = options.maxSnapshots ?? 64;
     if (!Number.isInteger(maxSnapshots) || maxSnapshots < 1) {
       throw new RangeError(`Timeline maxSnapshots must be >= 1, got ${maxSnapshots}`);
     }
+    const maxTotalSnapshotBytes = options.maxTotalSnapshotBytes;
+    if (
+      maxTotalSnapshotBytes !== undefined &&
+      (!Number.isInteger(maxTotalSnapshotBytes) || maxTotalSnapshotBytes < 1)
+    ) {
+      throw new RangeError(
+        `Timeline maxTotalSnapshotBytes must be >= 1, got ${maxTotalSnapshotBytes}`,
+      );
+    }
     this.maxSnapshots = maxSnapshots;
+    this.maxTotalSnapshotBytes = maxTotalSnapshotBytes;
     this._branchId = (options.initialBranchId ?? 0) >>> 0;
   }
 
@@ -179,6 +193,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
     const floorTick = tick >>> 0;
     this.commands.length = 0;
     this.ringSnapshots.length = 0;
+    this.ringTotalBytes = 0;
     this._branchId = nextBranch;
     this._minReplayableTick = floorTick;
     this.floorSnapshot = {
@@ -218,15 +233,27 @@ export class Timeline<TCmd extends BaseSimCommand> {
       return;
     }
 
+    if (
+      this.maxTotalSnapshotBytes !== undefined &&
+      snap.bytes.byteLength > this.maxTotalSnapshotBytes
+    ) {
+      // Never wipe valid historical ring snapshots when a single snapshot exceeds the ring byte cap
+      return;
+    }
+
     const ring = this.ringSnapshots;
     // Update in place if same tick exists, otherwise insert in ascending tick order
     let idx = ring.length;
+    let replaced = false;
     for (let i = ring.length - 1; i >= 0; i--) {
       const existing = ring[i];
       if (existing === undefined) continue;
       if (existing.tick === normalizedTick) {
+        this.ringTotalBytes =
+          this.ringTotalBytes - existing.bytes.byteLength + snap.bytes.byteLength;
         ring[i] = snap;
-        return;
+        replaced = true;
+        break;
       }
       if (existing.tick < normalizedTick) {
         idx = i + 1;
@@ -234,10 +261,24 @@ export class Timeline<TCmd extends BaseSimCommand> {
       }
       idx = i;
     }
-    ring.splice(idx, 0, snap);
+    if (!replaced) {
+      ring.splice(idx, 0, snap);
+      this.ringTotalBytes += snap.bytes.byteLength;
+    }
 
-    while (ring.length > this.maxSnapshots) {
-      ring.shift();
+    while (
+      ring.length > this.maxSnapshots ||
+      (this.maxTotalSnapshotBytes !== undefined &&
+        ring.length > 0 &&
+        this.ringTotalBytes > this.maxTotalSnapshotBytes)
+    ) {
+      const evicted = ring.shift();
+      if (evicted !== undefined) {
+        this.ringTotalBytes = Math.max(
+          0,
+          this.ringTotalBytes - evicted.bytes.byteLength,
+        );
+      }
     }
   }
 
@@ -262,6 +303,11 @@ export class Timeline<TCmd extends BaseSimCommand> {
   /** Return the total number of stored snapshots (pinned floor + ring buffer) in O(1). */
   public getSnapshotCount(): number {
     return this.ringSnapshots.length + (this.floorSnapshot !== null ? 1 : 0);
+  }
+
+  /** Return total byte length of all stored snapshots (pinned floor + ring buffer) in O(1). */
+  public getTotalSnapshotBytes(): number {
+    return this.ringTotalBytes + (this.floorSnapshot?.bytes.byteLength ?? 0);
   }
 
   /** List all available snapshot ticks in strictly ascending order. */
@@ -314,6 +360,10 @@ export class Timeline<TCmd extends BaseSimCommand> {
       const last = this.ringSnapshots[this.ringSnapshots.length - 1];
       if (last !== undefined && last.tick > normalizedTarget) {
         this.ringSnapshots.pop();
+        this.ringTotalBytes = Math.max(
+          0,
+          this.ringTotalBytes - last.bytes.byteLength,
+        );
       } else {
         break;
       }
@@ -338,6 +388,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
   public clear(branchId = 0): void {
     this.commands.length = 0;
     this.ringSnapshots.length = 0;
+    this.ringTotalBytes = 0;
     this.floorSnapshot = null;
     this._minReplayableTick = 0;
     this._branchId = branchId >>> 0;

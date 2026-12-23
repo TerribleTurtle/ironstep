@@ -1,13 +1,35 @@
 {
   "name": "@terribleturtles/ironstep",
   "version": "0.1.0",
-  "description": "Deterministic fixed-point lockstep simulation, binary protocol, Web Worker render bridge, and Cloudflare Durable Object multiplayer engine.",
+  "description": "Deterministic fixed-point lockstep and rollback simulation engine with binary protocol, Web Worker render bridge, optional WebRTC P2P, Cloudflare Durable Objects, and self-hosted Node.js/Bun servers.",
   "license": "MIT",
   "type": "module",
+  "keywords": [
+    "deterministic",
+    "lockstep",
+    "rollback",
+    "netcode",
+    "multiplayer",
+    "game-engine",
+    "fixed-point",
+    "webrtc",
+    "cloudflare-workers",
+    "durable-objects"
+  ],
+  "homepage": "https://github.com/TerribleTurtle/ironstep#readme",
+  "bugs": {
+    "url": "https://github.com/TerribleTurtle/ironstep/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/TerribleTurtle/ironstep.git",
     "directory": "packages/engine"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   },
   "sideEffects": false,
   "files": [
@@ -56,9 +78,11 @@
     "build:cloudflare": "tsc -p tsconfig.cloudflare.json",
     "build:node": "tsc -p tsconfig.node.json",
     "build:client": "tsc -p tsconfig.client.json",
-    "build": "npm run clean && npm run build:cloudflare && npm run build:node && npm run build:client && npm run build:room",
+    "build": "npm run clean && npm run build:cloudflare && npm run build:node && npm run build:client && npm run build:room && node scripts/rewrite-dts-extensions.mjs",
     "typecheck": "tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.room.json --noEmit && tsc -p tsconfig.cloudflare.json --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "prepare": "npm run build",
+    "prepack": "node scripts/pack-manifest.mjs strip",
+    "postpack": "node scripts/pack-manifest.mjs restore",
     "prepublishOnly": "npm run build"
   },
   "peerDependencies": {
