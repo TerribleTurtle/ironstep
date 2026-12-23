@@ -1,43 +1,12 @@
 import js from '@eslint/js';
+import {
+  FORBIDDEN_BROWSER_GLOBALS as HEADLESS_FORBIDDEN_BROWSER_GLOBALS,
+  createDeterminismConfig,
+} from '@terribleturtles/eslint-config-determinism';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 const ENGINE_PKG = '@terribleturtles/ironstep';
-
-const SIM_FORBIDDEN_MATH_PROPS = [
-  'random',
-  'sin',
-  'cos',
-  'tan',
-  'asin',
-  'acos',
-  'atan',
-  'atan2',
-  'pow',
-  'exp',
-  'log',
-  'log2',
-  'log10',
-  'sqrt',
-].map((property) => ({
-  object: 'Math',
-  property,
-  message:
-    'Deterministic sim modules must use @terribleturtles/ironstep/sim fixed-point or seeded PRNG helpers instead of floating-point Math.',
-}));
-
-const HEADLESS_FORBIDDEN_BROWSER_GLOBALS = [
-  'window',
-  'document',
-  'localStorage',
-  'sessionStorage',
-  'fetch',
-  'WebSocket',
-  'XMLHttpRequest',
-  'BroadcastChannel',
-  'RTCPeerConnection',
-  'RTCDataChannel',
-];
 
 const SERVER_FORBIDDEN_RTC_GLOBALS = [
   'RTCPeerConnection',
@@ -277,6 +246,13 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
+    languageOptions: {
+      parserOptions: {
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+  },
+  {
     name: 'boundary/workspace-scripts',
     files: ['scripts/**/*.mjs', 'apps/*/scripts/**/*.mjs'],
     languageOptions: {
@@ -500,58 +476,16 @@ export default tseslint.config(
       ],
     },
   },
-  {
+  createDeterminismConfig({
     name: 'boundary/pure-sim-determinism',
     files: [
       'packages/engine/src/sim/**/*.ts',
       'packages/engine/src/spatial/**/*.ts',
       'apps/*/src/game/sim/**/*.ts',
+      'examples/*/src/sim/**/*.ts',
     ],
     ignores: ['**/*.test.ts'],
-    rules: {
-      'no-restricted-globals': [
-        'error',
-        ...HEADLESS_FORBIDDEN_BROWSER_GLOBALS.map((name) => ({
-          name,
-          message: `Deterministic sim modules must remain pure and headless (never reference browser global ${name}).`,
-        })),
-      ],
-      'no-restricted-properties': [
-        'error',
-        ...SIM_FORBIDDEN_MATH_PROPS,
-        ...HEADLESS_FORBIDDEN_GLOBAL_PROPS,
-        {
-          object: 'Date',
-          property: 'now',
-          message: 'Deterministic sim modules must use tick counters, never wall-clock Date.now().',
-        },
-        {
-          object: 'performance',
-          property: 'now',
-          message: 'Deterministic sim modules must not call performance.now().',
-        },
-        {
-          object: 'JSON',
-          property: 'stringify',
-          message:
-            'Deterministic sim state must use binary serialization, never JSON.stringify().',
-        },
-        {
-          object: 'JSON',
-          property: 'parse',
-          message:
-            'Deterministic sim state must use binary deserialization, never JSON.parse().',
-        },
-      ],
-      'no-restricted-syntax': [
-        'error',
-        {
-          selector: 'NewExpression[callee.name="Date"]',
-          message: 'Deterministic sim modules must not instantiate Date.',
-        },
-      ],
-    },
-  },
+  }),
   {
     name: 'boundary/server-headless',
     files: [

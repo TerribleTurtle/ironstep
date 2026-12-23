@@ -1,0 +1,545 @@
+import { createServer } from 'node:http';
+import { Duplex } from 'node:stream';
+import { describe, expect, it } from 'vitest';
+import {
+  LockstepClient,
+  createLockstepClientAdapter,
+  createLockstepHostBridge,
+} from '../net/index.ts';
+import {
+  LOCKSTEP_MATCH_ACTIVE,
+  createLockstepProtocolCodec,
+  parseBaseJoinRoomRequest,
+} from '../protocol/index.ts';
+import type { BaseJoinRoomRequest } from '../protocol/index.ts';
+import { DirectSimHost } from '../runtime/index.ts';
+import {
+  BinaryReader,
+  BinaryWriter,
+  FNV1A_OFFSET_BASIS,
+  createCommandStreamCodec,
+  createStateDigest,
+  fnv1aI32,
+  fnv1aU32,
+} from '../sim/index.ts';
+import type {
+  BaseSimCommand,
+  BaseSimConfig,
+  PackedFrameMeta,
+  SimModule,
+  StateDigest,
+} from '../sim/index.ts';
+import {
+  NODE_WS_READY_STATE_CLOSED,
+  NodeRoomServer,
+  attachNodeHttpUpgrade,
+  createRfc6455WebSocketAdapter,
+  openNodeSqliteRoomPort,
+} from './index.ts';
+import type { NodeWebSocketLike, RoomLockstepAdapter } from './index.ts';
+
+function buildClientFrame(options: {
+  readonly fin?: boolean;
+  readonly rsv?: number;
+  readonly opcode: number;
+  readonly masked?: boolean;
+  readonly payload: Uint8Array;
+}): Buffer {
+  const finBit = options.fin === false ? 0 : 0x80;
+  const rsvBits = (options.rsv ?? 0) & 0x70;
+  const masked = options.masked !== false;
+  const len = options.payload.byteLength;
+  const maskKey = masked ? Buffer.from([0x37, 0xfa, 0x21, 0x3d]) : Buffer.alloc(0);
+
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = finBit | rsvBits | (options.opcode & 0x0f);
+    header[1] = (masked ? 0x80 : 0) | len;
+  } else {
+    header = Buffer.alloc(4);
+    header[0] = finBit | rsvBits | (options.opcode & 0x0f);
+    header[1] = (masked ? 0x80 : 0) | 126;
+    header.writeUInt16BE(len, 2);
+  }
+
+  const body = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    body[i] = masked
+      ? (options.payload[i] ?? 0) ^ (maskKey[i & 3] ?? 0)
+      : (options.payload[i] ?? 0);
+  }
+  return Buffer.concat([header, maskKey, body]);
+}
+
+function createMockDuplex(): { readonly sock: Duplex; readonly written: Buffer[] } {
+  const written: Buffer[] = [];
+  const sock = new Duplex({
+    read() {
+      // Inbound frames pushed via sock.emit('data', ...)
+    },
+    write(chunk, _encoding, callback) {
+      if (Buffer.isBuffer(chunk)) {
+        written.push(Buffer.from(chunk));
+      } else if (chunk instanceof Uint8Array) {
+        written.push(Buffer.from(chunk));
+      }
+      callback();
+    },
+  });
+  return { sock, written };
+}
+
+describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
+  it('handles fragmented binary frames, interleaved Ping->Pong, and Close handshakes', async () => {
+    const { sock, written } = createMockDuplex();
+
+    const ws = createRfc6455WebSocketAdapter(sock);
+    const messages: { data: unknown; isBinary: unknown }[] = [];
+    const closes: { code: unknown; reason: unknown }[] = [];
+    ws.on?.('message', (data, isBinary) => {
+      messages.push({ data, isBinary });
+    });
+    ws.on?.('close', (code, reason) => {
+      closes.push({ code, reason });
+    });
+
+    // Fragment 1 (FIN=0, binary)
+    sock.emit(
+      'data',
+      buildClientFrame({
+        fin: false,
+        opcode: 0x02,
+        payload: new Uint8Array([1, 2, 3]),
+      }),
+    );
+    // Interleaved Ping (FIN=1, opcode=0x09)
+    sock.emit(
+      'data',
+      buildClientFrame({
+        fin: true,
+        opcode: 0x09,
+        payload: new Uint8Array([0xaa, 0xbb]),
+      }),
+    );
+    // Fragment 2 (FIN=1, continuation opcode=0x00)
+    sock.emit(
+      'data',
+      buildClientFrame({
+        fin: true,
+        opcode: 0x00,
+        payload: new Uint8Array([4, 5]),
+      }),
+    );
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.isBinary).toBe(true);
+    expect(messages[0]?.data).toEqual(new Uint8Array([1, 2, 3, 4, 5]));
+    // Server replied with Pong (0x8a, len=2, 0xaa, 0xbb)
+    expect(written.some((b) => b[0] === 0x8a && b[1] === 2 && b[2] === 0xaa && b[3] === 0xbb)).toBe(
+      true,
+    );
+
+    // Client Close (1000, 'bye')
+    const closePayload = Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.from('bye', 'utf8')]);
+    sock.emit('data', buildClientFrame({ opcode: 0x08, payload: closePayload }));
+    expect(ws.readyState).toBe(NODE_WS_READY_STATE_CLOSED);
+    expect(closes).toEqual([{ code: 1000, reason: 'bye' }]);
+  });
+
+  it('rejects unmasked frames with 1002 and oversized frames with 1009', () => {
+    const { sock: sock1 } = createMockDuplex();
+    const ws1 = createRfc6455WebSocketAdapter(sock1);
+    const closes1: number[] = [];
+    ws1.on?.('close', (code) => {
+      if (typeof code === 'number') closes1.push(code);
+    });
+    sock1.emit(
+      'data',
+      buildClientFrame({ opcode: 0x02, masked: false, payload: new Uint8Array([1]) }),
+    );
+    expect(closes1).toEqual([1002]);
+    expect(ws1.readyState).toBe(NODE_WS_READY_STATE_CLOSED);
+
+    const { sock: sock2 } = createMockDuplex();
+    const ws2 = createRfc6455WebSocketAdapter(sock2, undefined, {
+      maxPayloadBytes: 1024,
+    });
+    const closes2: number[] = [];
+    ws2.on?.('close', (code) => {
+      if (typeof code === 'number') closes2.push(code);
+    });
+    sock2.emit(
+      'data',
+      buildClientFrame({ opcode: 0x02, payload: new Uint8Array(1025) }),
+    );
+    expect(closes2).toEqual([1009]);
+    expect(ws2.readyState).toBe(NODE_WS_READY_STATE_CLOSED);
+  });
+
+  it('guards against zero-byte continuation floods, NaN maxPayloadBytes, invalid UTF-8 (1007), and invalid close codes (1002)', () => {
+    // 1. Zero-byte continuation flood (>1024 fragments) closes with 1009
+    const { sock: sockFlood } = createMockDuplex();
+    const wsFlood = createRfc6455WebSocketAdapter(sockFlood, undefined, {
+      maxPayloadBytes: Number.NaN,
+    });
+    const floodCloses: number[] = [];
+    wsFlood.on?.('close', (code) => {
+      if (typeof code === 'number') floodCloses.push(code);
+    });
+    sockFlood.emit('data', buildClientFrame({ fin: false, opcode: 0x02, payload: new Uint8Array(0) }));
+    for (let i = 0; i < 1030; i++) {
+      if (wsFlood.readyState === NODE_WS_READY_STATE_CLOSED) break;
+      sockFlood.emit('data', buildClientFrame({ fin: false, opcode: 0x00, payload: new Uint8Array(0) }));
+    }
+    expect(floodCloses).toEqual([1009]);
+
+    // 2. Invalid UTF-8 text frame closes with 1007
+    const { sock: sockUtf8 } = createMockDuplex();
+    const wsUtf8 = createRfc6455WebSocketAdapter(sockUtf8);
+    const utf8Closes: number[] = [];
+    wsUtf8.on?.('close', (code) => {
+      if (typeof code === 'number') utf8Closes.push(code);
+    });
+    sockUtf8.emit('data', buildClientFrame({ opcode: 0x01, payload: new Uint8Array([0xff, 0xfe]) }));
+    expect(utf8Closes).toEqual([1007]);
+
+    // 3. 1-byte close frame & reserved close code 1006 both fail with 1002
+    const { sock: sockClose1 } = createMockDuplex();
+    const wsClose1 = createRfc6455WebSocketAdapter(sockClose1);
+    const c1: number[] = [];
+    wsClose1.on?.('close', (code) => {
+      if (typeof code === 'number') c1.push(code);
+    });
+    sockClose1.emit('data', buildClientFrame({ opcode: 0x08, payload: new Uint8Array([0x03]) }));
+    expect(c1).toEqual([1002]);
+
+    const { sock: sockClose2 } = createMockDuplex();
+    const wsClose2 = createRfc6455WebSocketAdapter(sockClose2);
+    const c2: number[] = [];
+    wsClose2.on?.('close', (code) => {
+      if (typeof code === 'number') c2.push(code);
+    });
+    sockClose2.emit('data', buildClientFrame({ opcode: 0x08, payload: new Uint8Array([0x03, 0xee]) }));
+    expect(c2).toEqual([1002]);
+
+    // 4. Multi-byte UTF-8 close reason truncation preserves valid UTF-8 codepoints
+    const { sock: sockTrunc, written: truncWritten } = createMockDuplex();
+    const wsTrunc = createRfc6455WebSocketAdapter(sockTrunc);
+    wsTrunc.close(1000, 'é'.repeat(80));
+    const closeFrame = truncWritten[0];
+    expect(closeFrame).toBeDefined();
+    if (closeFrame !== undefined) {
+      const payloadLen = closeFrame[1] ?? 0;
+      expect(payloadLen).toBeLessThanOrEqual(125);
+      // Must decode cleanly with fatal UTF-8 decoder (no split multi-byte char)
+      expect(() =>
+        new TextDecoder('utf-8', { fatal: true }).decode(closeFrame.subarray(4, 2 + payloadLen)),
+      ).not.toThrow();
+    }
+  });
+
+  it('rejects protocol-relative //attacker.com CSWSH upgrade URLs with 400, bad WS versions with 426, and avoids zombie peers on async disconnect', async () => {
+    const httpServer = createServer();
+    let attachedCount = 0;
+    let resolveAuth: (() => void) | null = null;
+    const fakeRoomServer: Pick<
+      NodeRoomServer<BaseSimConfig, BaseSimCommand>,
+      'authenticateWsUpgrade' | 'attachAuthenticatedWebSocket'
+    > = {
+      authenticateWsUpgrade: async () => {
+        if (resolveAuth !== null) {
+          await new Promise<void>((resolve) => {
+            resolveAuth = resolve;
+          });
+        }
+        return {
+          ok: false as const,
+          status: 403 as const,
+          error: 'rejected',
+        };
+      },
+      attachAuthenticatedWebSocket: () => {
+        attachedCount += 1;
+        return {
+          accepted: false as const,
+          status: 403 as const,
+          error: 'rejected',
+        };
+      },
+    };
+    const detach = attachNodeHttpUpgrade(httpServer, fakeRoomServer);
+    try {
+      const runUpgrade = (reqOverrides: Record<string, unknown>): string => {
+        const { sock, written } = createMockDuplex();
+        const req = {
+          method: 'GET',
+          url: '/api/rooms/room-1/ws',
+          headers: {
+            host: 'victim.example',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': Buffer.alloc(16, 1).toString('base64'),
+            origin: 'http://attacker.example',
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+          ...reqOverrides,
+        };
+        httpServer.emit('upgrade', req, sock, Buffer.alloc(0));
+        return Buffer.concat(written).toString('utf8');
+      };
+
+      expect(
+        runUpgrade({ url: '//attacker.example/api/rooms/room-1/ws' }),
+      ).toContain('400 Bad Request');
+      expect(
+        runUpgrade({
+          headers: {
+            host: 'victim.example',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '8',
+            'sec-websocket-key': Buffer.alloc(16, 1).toString('base64'),
+          },
+        }),
+      ).toContain('426 Upgrade Required');
+
+      // Client disconnects & emits TCP reset error while async auth is pending: must not crash or attach
+      const { sock: raceSock } = createMockDuplex();
+      resolveAuth = () => {};
+      httpServer.emit(
+        'upgrade',
+        {
+          method: 'GET',
+          url: '/api/rooms/room-1/ws',
+          headers: {
+            host: 'victim.example',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': Buffer.alloc(16, 2).toString('base64'),
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+        },
+        raceSock,
+        Buffer.alloc(0),
+      );
+      expect(() => raceSock.emit('error', new Error('ECONNRESET'))).not.toThrow();
+      raceSock.destroy();
+      resolveAuth();
+      await new Promise((r) => globalThis.setTimeout(r, 15));
+      expect(attachedCount).toBe(0);
+    } finally {
+      detach();
+    }
+  });
+
+  it('wires node:http + NodeRoomServer + LockstepClient via attachNodeHttpUpgrade over real loopback TCP', async () => {
+    interface PingCfg extends BaseSimConfig {
+      readonly tickHz: 20;
+      readonly playerCount: number;
+    }
+    interface PingCmd extends BaseSimCommand {
+      readonly add: number;
+    }
+
+    const cmdCodec = createCommandStreamCodec<PingCfg, PingCmd>({
+      validateCommand(cmd) {
+        if (cmd.playerId < 1 || cmd.playerId > 2) {
+          throw new RangeError(`Invalid playerId ${cmd.playerId}`);
+        }
+      },
+      writeCommand(w, cmd, seqDelta) {
+        w.writeVarintU32(seqDelta);
+        w.writeByte(cmd.playerId);
+        w.writeByte(cmd.kind);
+        w.writeZigZagI32(cmd.add);
+      },
+      readCommand(r, tick, prevSeq, _prevPlayer, idx) {
+        const seqDelta = r.readVarintU32();
+        return {
+          tick,
+          seq: idx === 0 ? seqDelta : (prevSeq + seqDelta) >>> 0,
+          playerId: r.readByte(),
+          kind: r.readByte(),
+          add: r.readZigZagI32(),
+        };
+      },
+    });
+    const encodeCfg = (c: PingCfg): Uint8Array => {
+      const w = new BinaryWriter(2);
+      w.writeByte(c.tickHz);
+      w.writeByte(c.playerCount);
+      return w.toUint8Array();
+    };
+    const decodeCfg = (b: Uint8Array, off = 0): PingCfg => {
+      const r = new BinaryReader(b, off);
+      if (r.readByte() !== 20) throw new RangeError('Expected 20Hz');
+      return { tickHz: 20, playerCount: r.readByte() };
+    };
+    const protocol = createLockstepProtocolCodec<PingCfg, PingCmd>({
+      maxPlayers: 2,
+      isValidMatchStatus: (raw): raw is number => raw === 0 || raw === 1,
+      encodeConfig: encodeCfg,
+      decodeConfig: decodeCfg,
+      encodeCommandPacket: cmdCodec.encodeCommandPacket,
+      decodeCommandPacket: cmdCodec.decodeCommandPacket,
+      encodeTickCommands: cmdCodec.encodeTickCommands,
+      decodeTickCommands: cmdCodec.decodeTickCommands,
+    });
+
+    class MiniSim implements SimModule<PingCfg, PingCmd, null, number> {
+      public readonly simVersion = '0.1.0';
+      private seed = 1;
+      private cfg: PingCfg = { tickHz: 20, playerCount: 1 };
+      private tick = 0;
+      private branchId = 0;
+      private sum = 0;
+      public init(seed: number, config: PingCfg): void {
+        this.seed = seed >>> 0;
+        this.cfg = config;
+        this.tick = 0;
+        this.branchId = 0;
+        this.sum = 0;
+      }
+      public setBranchId(b: number): void {
+        this.branchId = b >>> 0;
+      }
+      public getTick(): number {
+        return this.tick;
+      }
+      public getRenderBufferByteLength(): number {
+        return 0;
+      }
+      public step(tick: number, commands: readonly PingCmd[]): void {
+        this.tick = tick >>> 0;
+        for (const cmd of commands) {
+          this.sum = (this.sum + cmd.add) | 0;
+        }
+      }
+      public hash(): StateDigest {
+        const h = fnv1aI32(fnv1aU32(FNV1A_OFFSET_BASIS, this.tick), this.sum);
+        return createStateDigest(h, 0, 0, 0, 0);
+      }
+      public serialize(): Uint8Array {
+        const w = new BinaryWriter(16);
+        w.writeU32LE(this.seed);
+        w.writeU32LE(this.tick);
+        w.writeByte(this.cfg.playerCount);
+        w.writeI32LE(this.sum);
+        return w.toUint8Array();
+      }
+      public deserialize(bytes: Uint8Array): void {
+        const r = new BinaryReader(bytes);
+        this.seed = r.readU32LE();
+        this.tick = r.readU32LE();
+        this.cfg = { tickHz: 20, playerCount: r.readByte() };
+        this.sum = r.readI32LE();
+      }
+      public packRenderFrame(): PackedFrameMeta<null, number> {
+        return {
+          tick: this.tick,
+          branchId: this.branchId,
+          activeUnits: 0,
+          worldVersion: 0,
+          worldDelta: null,
+          hud: this.sum,
+          hashes: this.hash(),
+        };
+      }
+    }
+
+    const adapter: RoomLockstepAdapter<
+      PingCfg,
+      PingCmd,
+      BaseJoinRoomRequest,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      number,
+      never,
+      NodeWebSocketLike
+    > = {
+      simVersion: '0.1.0',
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      defaultTickHz: 20,
+      protocol,
+      createDefaultConfig: () => ({ tickHz: 20, playerCount: 1 }),
+      createRoomConfig: (req) => ({ tickHz: 20, playerCount: req.playerCount ?? 1 }),
+      getPlayerCount: (cfg) => cfg.playerCount,
+      configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+      stampIngressCommand: (cmd, tick, seq, slot) => ({
+        tick,
+        seq,
+        playerId: slot,
+        kind: cmd.kind,
+        add: cmd.add,
+      }),
+      inspectSnapshotHeader: (blob) => {
+        const r = new BinaryReader(blob);
+        return {
+          seed: r.readU32LE(),
+          tick: r.readU32LE(),
+          config: { tickHz: 20, playerCount: r.readByte() },
+        };
+      },
+      encodeReplayCommandStream: cmdCodec.encodeReplayCommandStream,
+    };
+
+    const roomServer = new NodeRoomServer({
+      adapter,
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+    });
+    const httpServer = createServer((req, res) => {
+      void roomServer.handleNodeRequest(req, res);
+    });
+    const detachUpgrade = attachNodeHttpUpgrade(httpServer, roomServer);
+
+    await new Promise<void>((resolveListen) => {
+      httpServer.listen(0, '127.0.0.1', () => resolveListen());
+    });
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
+    const baseOrigin = `http://127.0.0.1:${port}`;
+
+    const sim = new MiniSim();
+    const bridge = createLockstepHostBridge<number>();
+    const host = new DirectSimHost(sim, {
+      tickHz: 20,
+      onFrame: bridge.onFrame,
+      onConfirmedTick: bridge.onConfirmedTick,
+    });
+    const client = new LockstepClient(
+      host,
+      createLockstepClientAdapter({
+        protocol,
+        createDefaultConfig: () => ({ tickHz: 20, playerCount: 1 }),
+      }),
+      { baseOrigin, tabProbeTimeoutMs: 10 },
+    );
+    bridge.attach(client);
+
+    try {
+      await client.connect('upgrade-helper-room', { playerCount: 1 });
+      const deadline1 = Date.now() + 2500;
+      while (client.getState().connectedMask === 0 && Date.now() < deadline1) {
+        await new Promise((r) => globalThis.setTimeout(r, 10));
+      }
+      expect(client.getState().connectedMask).toBe(1);
+      expect(client.sendCommands([{ tick: 0, seq: 0, playerId: 1, kind: 1, add: 13 }])).toBe(true);
+
+      const deadline2 = Date.now() + 2500;
+      while ((sim.packRenderFrame().hud ?? 0) < 13 && Date.now() < deadline2) {
+        await new Promise((r) => globalThis.setTimeout(r, 20));
+      }
+      expect(sim.packRenderFrame().hud).toBe(13);
+    } finally {
+      bridge.detach();
+      client.dispose();
+      host.dispose();
+      detachUpgrade();
+      httpServer.close();
+      await roomServer.close();
+    }
+  });
+});

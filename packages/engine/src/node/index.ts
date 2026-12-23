@@ -112,6 +112,16 @@ export type {
   NodeWebSocketMessageEventLike,
 } from './wsBridge.ts';
 
+export {
+  DEFAULT_RFC6455_MAX_PAYLOAD_BYTES,
+  attachNodeHttpUpgrade,
+  createRfc6455WebSocketAdapter,
+} from './rfc6455Upgrade.ts';
+export type {
+  NodeHttpUpgradeOptions,
+  Rfc6455AdapterOptions,
+} from './rfc6455Upgrade.ts';
+
 export { NodeRoomServer } from './nodeRoomServer.ts';
 export type {
   NodeRoomRateLimitAction,

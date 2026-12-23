@@ -2,36 +2,238 @@
 
 Genre-agnostic, renderer-agnostic deterministic lockstep and opt-in rollback simulation engine for TypeScript web apps (`20–60 Hz`), optional `2–4P` WebRTC P2P DataChannels with redundant input bundles and automatic WS fallback, Cloudflare Workers + SQLite Durable Objects, and self-hosted Node.js / Bun servers.
 
-## Subpath Exports (Zero Root Barrel)
+- **Zero runtime dependencies** (`0` entries in `dependencies`; optional `@cloudflare/workers-types` and `@types/node` peers)
+- **Seven explicit subpaths, zero root `.` barrel** so server runtimes never leak into browser bundles and DOM globals never leak into servers
+- **Runnable 2P starter:** [`examples/minimal-2p`](https://github.com/TerribleTurtle/ironstep/tree/main/examples/minimal-2p) (`runDeterminismCheck()`, `/node` HTTP+WS+SQLite server, `--rollback` / `--lockstep` toggle, and bit-exact binary replay verification)
+- **Standalone determinism linter:** [`@terribleturtles/eslint-config-determinism`](https://github.com/TerribleTurtle/ironstep/tree/main/packages/eslint-config-determinism) (0-dep ESLint flat-config preset)
 
-`@terribleturtles/ironstep` intentionally exposes **no root `.` barrel** so `cloudflare:workers` and `node:*` server modules never leak into browser bundles, and DOM/Web Worker globals never leak into headless servers.
+## Install
+
+```bash
+npm install @terribleturtles/ironstep
+npm install -D @terribleturtles/eslint-config-determinism
+```
+
+**Requirements:** Node `>= 22.13.0` (for built-in `node:sqlite` in `/node`; browser and Cloudflare targets work anywhere ES2022 + Web Crypto run) and TypeScript `>= 5.4`.
+
+---
+
+## 5-Minute Quick Start
+
+A complete runnable 2-player example lives in [`examples/minimal-2p`](https://github.com/TerribleTurtle/ironstep/tree/main/examples/minimal-2p). The four pieces below show the end-to-end flow:
+
+### 1. Write a Pure Fixed-Point `SimModule` (`/sim`)
+
+```ts
+import {
+  FNV1A_OFFSET_BASIS, Prng, Q10_SCALE, clampInt, createStateDigest,
+  deriveSeed, fnv1aI32Array, fnv1aU32,
+} from '@terribleturtles/ironstep/sim';
+import type { BaseSimCommand, BaseSimConfig, SimModule, StateDigest } from '@terribleturtles/ironstep/sim';
+
+export interface ArenaConfig extends BaseSimConfig { readonly tickHz: 30; readonly playerCount: number; }
+export interface ArenaCmd extends BaseSimCommand { readonly mask: number; }
+
+export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, undefined> {
+  public readonly simVersion = '0.1.0';
+  private tick = 0;
+  private readonly pos = new Int32Array(4); // [p1x, p1y, p2x, p2y] in Q10
+  private rng = new Prng(1);
+
+  public init(seed: number): void {
+    this.tick = 0;
+    this.pos.set([6 * Q10_SCALE, 16 * Q10_SCALE, 26 * Q10_SCALE, 16 * Q10_SCALE]);
+    this.rng = new Prng(deriveSeed(seed, 'arena'));
+  }
+  public setBranchId(): void {}
+  public getTick(): number { return this.tick; }
+  public getRenderBufferByteLength(): number { return 0; }
+  public step(tick: number, commands: readonly ArenaCmd[]): void {
+    this.tick = tick >>> 0;
+    for (const cmd of commands) {
+      const i = (cmd.playerId - 1) * 2;
+      const dx = ((cmd.mask & 8) !== 0 ? 1 : 0) - ((cmd.mask & 4) !== 0 ? 1 : 0);
+      this.pos[i] = clampInt((this.pos[i] ?? 0) + dx * 192, 0, 31 * Q10_SCALE);
+    }
+  }
+  public hash(): StateDigest {
+    return createStateDigest(fnv1aI32Array(this.pos, 4, fnv1aU32(FNV1A_OFFSET_BASIS, this.tick)), 0, 0, 0, 0);
+  }
+  public serialize(): Uint8Array { /* write fixed little-endian binary bytes */ return new Uint8Array(0); }
+  public deserialize(_bytes: Uint8Array): void { /* restore state deterministically */ }
+  public packRenderFrame() {
+    return { tick: this.tick, branchId: 0, activeUnits: 2, worldVersion: 0, worldDelta: null, hashes: this.hash() };
+  }
+}
+```
+
+### 2. Verify Determinism & Rollback Parity in 1 Call (`/runtime`)
+
+```ts
+import { runDeterminismCheck } from '@terribleturtles/ironstep/runtime';
+
+runDeterminismCheck({
+  createSim: () => new ArenaSim(),
+  seed: 0x1337c0de,
+  config: { tickHz: 30, playerCount: 2 },
+  totalTicks: 90,
+  commands: [{ tick: 5, seq: 0, playerId: 1, kind: 1, mask: 8 }],
+  snapshotTicks: [30, 60],
+  syncTest: { fixedFrames: 4 }, // proves rollback resimulation matches forward execution
+});
+```
+
+### 3. Host a Zero-Dependency Room Server (`/node` or `/cloudflare`)
+
+```ts
+import { createServer } from 'node:http';
+import { NodeRoomServer, attachNodeHttpUpgrade, openNodeSqliteRoomPort } from '@terribleturtles/ironstep/node';
+import { parseBaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
+
+const roomServer = new NodeRoomServer({
+  adapter,
+  openRoomSql: () => openNodeSqliteRoomPort(':memory:'), // or createDirectorySqliteRoomStorage('./data/rooms')
+  parseJoinRequest: parseBaseJoinRoomRequest,
+});
+const httpServer = createServer((req, res) => { void roomServer.handleNodeRequest(req, res); });
+attachNodeHttpUpgrade(httpServer, roomServer);
+httpServer.listen(8787, '127.0.0.1');
+```
+
+### 4. Connect Clients with Lockstep or Rollback (`/net` + `/runtime`)
+
+```ts
+import { LockstepClient, createLockstepClientAdapter, createLockstepHostBridge } from '@terribleturtles/ironstep/net';
+import { DirectSimHost } from '@terribleturtles/ironstep/runtime';
+
+const bridge = createLockstepHostBridge();
+const host = new DirectSimHost(new ArenaSim(), {
+  tickHz: 30,
+  onFrame: bridge.onFrame,
+  onConfirmedTick: bridge.onConfirmedTick,
+});
+const client = new LockstepClient(
+  host,
+  createLockstepClientAdapter({ protocol, replayCodec, createDefaultConfig: () => ({ tickHz: 30, playerCount: 2 }) }),
+  { baseOrigin: 'http://127.0.0.1:8787', syncMode: 'rollback', rollback: { maxRollbackFrames: 12 }, autoInputDelay: true },
+);
+bridge.attach(client);
+await client.connect('room-1', { playerCount: 2, displayName: 'Alice' });
+```
+
+---
+
+## Architecture Decision Matrix
+
+Never conflate the three independent layers of deterministic multiplayer: **(1) Deterministic Foundation** (always required), **(2) Sync Mode** (Lockstep vs. Rollback), and **(3) Delivery & Hosting** (WS Relay vs. WebRTC P2P, Cloudflare DO vs. Self-Hosted `/node`).
+
+### Sync Mode: Lockstep vs. Rollback
+
+| Dimension | Input-Delay Lockstep (`syncMode: 'lockstep'`) | Speculative Rollback (`syncMode: 'rollback'`) |
+| :--- | :--- | :--- |
+| **Best fit** | RTS, tactics, large-army sims (`20–30 Hz`), large snapshots (`> 32 KB`), `2–8+` players | Fast action, arena brawlers, co-op shooters, fighters (`30–60 Hz`), compact snapshots (`< 16 KB`) |
+| **Local input feel** | Waits one server RTT + jitter buffer before execution | Instant (`0`-frame local feel, or `1–3` adaptive frames on cross-ocean RTT via `autoInputDelay: true`) |
+| **CPU cost** | `1x` simulation CPU (no resimulation) | `1x` steady-state; bursts `2–8x` ticks on remote input misprediction |
+| **Snapshot requirement** | Periodic (`1–3 s`) for late-join & rewind | Every tick inside pre-allocated `RollbackSnapshotRing` (`serializeInto` / `deserializeInPlace` strongly recommended) |
+| **Presentation coupling** | Standard `PresentationDriver` interpolation | Gate audio/FX on `frameKind === 'live'` / `onLiveTick`, smooth visual snaps with `VisualErrorSmoother` |
+| **Spectators** | Zero rollback, follows authoritative stream | Automatically stays zero-rollback on authoritative stream |
+
+### Transport: WS Relay vs. Opt-In WebRTC P2P (`p2p: true`)
+
+| Dimension | WebSocket Relay (`p2p: false`, default) | Opt-In WebRTC P2P + WS Authority (`p2p: true`) |
+| :--- | :--- | :--- |
+| **Player count** | `1–8+` players + unlimited spectators | `2–4` active players (auto-clamps `5+` players and spectators to WS Relay) |
+| **Latency path** | Client -> Server -> Client | Direct peer-to-peer unordered DataChannels (`K`-tick redundant bundles) feed early hints while WS remains canonical commit/replay authority |
+| **Privacy / IP visibility** | Client IPs stay hidden behind server | Exposes peer public IPs during ICE negotiation — expose behind an explicit opt-in toggle for friends/lobbies, or configure TURN via `resolveIceServers()` |
+| **NAT traversal** | Works behind any HTTP/HTTPS firewall | Uses public STUN by default, supports ephemeral TURN via `resolveIceServers()`, and falls back per-link to WS Relay after `8 s` |
+| **Server billing impact** | Standard WS message count | Ephemeral high-rate cues (`sendCustomPeerFrame`) bypass the relay server (`0` server messages) |
+
+### Server Hosting: Cloudflare Durable Objects (`/cloudflare`) vs. Self-Hosted `/node`
+
+| Dimension | Cloudflare Workers + SQLite DO (`/cloudflare`) | Self-Hosted Node.js / Bun (`/node`) |
+| :--- | :--- | :--- |
+| **Ops & global edge** | Zero servers to patch; rooms spin up near players automatically | You manage VPS/containers, TLS, and regional placement |
+| **Idle & paused cost** | `0 GB-s` via WebSocket Hibernation (`0` `setAlarm()` calls) | Fixed VPS/container cost regardless of idle rooms |
+| **High-traffic economics** | Free Tier covers `31–115` matches/day (see table below); Paid `$5/mo` scales smoothly; built-in `QuotaDO` cap protection | `0` per-message fees; a single vCPU handles hundreds of concurrent rooms |
+| **Storage & limits** | Embedded DO SQLite (`8 MB` row, `32 MiB` WS frame, `128 MiB` isolate RAM) | Local SQLite via `createDirectorySqliteRoomStorage` (`node:sqlite`, `better-sqlite3`, or `bun:sqlite`) |
+| **Protocol parity** | Shares 100% of `LockstepRoomCore` logic with `/node` | Shares 100% of `LockstepRoomCore` logic with `/cloudflare` — switch hosts with zero client or sim rewrite |
+
+---
+
+## Determinism & Desync Guide
+
+Every peer runs the same `SimModule.step(tick, commands)` on the same seed, config, and canonically sorted commands. Any divergence in even one bit eventually cascades across frames.
+
+### The Golden Rules of Pure `sim/` Code
+
+1. **Use integer Q10 fixed-point math, never floating-point `Math.*`:** Transcendentals (`Math.sin`, `Math.cos`, `Math.atan2`, `Math.pow`, `Math.sqrt`, `Math.log`) differ by 1 ULP across OS `libm` implementations and CPU architectures. Use `mulQ10`, `divQ10`, `sinQ10`, `cosQ10`, `isqrt`, `distQ10`, and `scaleVecQ10` from `@terribleturtles/ironstep/sim` (`1,024` sub-units/tile in `Int32Array` SoA). Integer `Math.*` (`Math.imul`, `Math.min`, `Math.max`, `Math.abs`, `Math.trunc`, `Math.clz32`) is safe.
+2. **Use seeded `Prng` + `deriveSeed`, never `Math.random()` or `crypto.randomUUID()`:** Split independent subsystems into isolated PRNG substreams with `deriveSeed(masterSeed, domainTag)` so one subsystem consuming extra rolls never perturbs another. Serialize all 4 `u32` words of every `Prng` in snapshots.
+3. **Use `tick` counters, never `Date.now()`, `new Date()`, or `performance.now()`:** Time in the simulation is strictly `tick / tickHz`. Never schedule `setTimeout`, `setInterval`, `queueMicrotask`, or `requestAnimationFrame` inside `sim/`.
+4. **Sort canonically with explicit comparators:** Never call bare `arr.sort()` or `arr.toSorted()`. Always pass a deterministic tie-broken comparator (e.g. `compareCommands` sorts by `(tick, seq, playerId)`). Avoid `Intl`, `toLocale*`, and `localeCompare`.
+5. **Serialize binary little-endian, never `JSON`:** Use `BinaryWriter`/`BinaryReader` or direct `DataView` typed-array writes. Recompute derived caches (like `FlowField`) inside `deserialize()` / `deserializeInPlace()` so restored peers match continuous peers bit-for-bit.
+6. **Enforce purity automatically with ESLint + `runDeterminismCheck()`:**
+   - Wire `@terribleturtles/eslint-config-determinism` into `eslint.config.js` to block every forbidden API above at lint time.
+   - Run `runDeterminismCheck({ ..., snapshotTicks, syncTest: { fixedFrames: 4 } })` in CI to catch missing snapshot fields, dirty caches, or rollback state leaks automatically.
+   - When a live match reports `desyncAlert`, `LockstepClient` auto-freezes a `ClientDiagnosticBugBundle` before reconnect clears state; pass it to `replayBugBundle()` to identify exactly which peer (`slotA_drifted`, `slotB_drifted`, `both_drifted`, `client_drifted`) and which of the 5 `StateDigest` subsystems diverged.
+
+---
+
+## Verified Benchmarks & Cloudflare Free-Tier Economics (`BENCHMARKS.md`)
+
+All measurements below come verbatim from the reproducible headless Node benchmark suite ([`BENCHMARKS.md`](https://github.com/TerribleTurtle/ironstep/blob/main/packages/engine/BENCHMARKS.md), `npm run bench:step6c`, Node `v22.24.0` on `win32/x64`, zero GPU/browser dependencies).
+
+### Simulation Tick CPU & Snapshot Size (`64x64` Spatial Arena)
+
+Includes `FlowField` steering + `SpatialGrid.rebuild()` + per-entity `queryRadius()` across all active entities + `serializeInto` / hot `deserializeInPlace` + 5-slot `StateDigest` hashing:
+
+| Cadence | Budget | Entities | `step()` Mean | `step()` p95 | Budget Used | `serializeInto` | `hash()` | Raw Snapshot | Gzip Snapshot | 4G 10 Mbps (Raw / Gzip) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 Hz | 50.00 ms | 100 | 0.11 ms | 0.20 ms | 0.2% | 0.01 ms | 0.03 ms | 5.6 KB | 0.8 KB | 4.6 ms / 0.7 ms |
+| 20 Hz | 50.00 ms | 2,000 | 0.64 ms | 0.67 ms | 1.3% | 0.13 ms | 0.04 ms | 35.3 KB | 16.1 KB | 28.9 ms / 13.2 ms |
+| 20 Hz | 50.00 ms | 10,000 | 6.32 ms | 6.42 ms | 12.6% | 0.05 ms | 0.14 ms | 160.3 KB | 80.1 KB | 131.3 ms / 65.6 ms |
+| 30 Hz | 33.33 ms | 2,000 | 0.63 ms | 0.64 ms | 1.9% | 0.01 ms | 0.04 ms | 35.3 KB | 15.8 KB | 28.9 ms / 12.9 ms |
+| 30 Hz | 33.33 ms | 10,000 | 6.04 ms | 6.39 ms | 18.1% | 0.05 ms | 0.14 ms | 160.3 KB | 77.8 KB | 131.3 ms / 63.7 ms |
+| 60 Hz | 16.67 ms | 100 | 0.03 ms | 0.03 ms | 0.2% | 0.00 ms | 0.02 ms | 5.6 KB | 0.8 KB | 4.6 ms / 0.7 ms |
+| 60 Hz | 16.67 ms | 2,000 | 0.60 ms | 0.62 ms | 3.6% | 0.01 ms | 0.04 ms | 35.3 KB | 15.6 KB | 28.9 ms / 12.8 ms |
+| 60 Hz | 16.67 ms | 10,000 | 6.35 ms | 8.15 ms | 38.1% | 0.05 ms | 0.14 ms | 160.3 KB | 76.7 KB | 131.3 ms / 62.8 ms |
+
+### Wire Bandwidth & Cloudflare Free-Tier Match Capacity
+
+Measured over steady-state active play (`4 / 10 / 20 cmd/s/player` at `20 / 30 / 60 Hz`), using Cloudflare's `20:1` inbound WS message billing ratio (`0` `setAlarm()` calls; hibernates at `0 GB-s` when idle/paused):
+
+| Profile | Match Length | WS Up / Down (Player) | P2P Out / Player | Billed DO Reqs | Free-Tier Matches/Day | `QuotaDO` 80k / 40k Cap | Self-Hosted `/node` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| 20 Hz · 2P Lockstep (WS) | 15 min | 0.05 / 0.12 KB/s | 0.00 KB/s | 453 | 115 | 115 / 88 | 0 per-msg fees |
+| 20 Hz · 4P Lockstep (P2P+WS) | 15 min | 0.05 / 0.16 KB/s | 5.30 KB/s | 904 | 110 | 88 / 44 | 0 per-msg fees |
+| 30 Hz · 2P Rollback (WS) | 15 min | 0.15 / 0.28 KB/s | 0.00 KB/s | 1,369 | 73 | 58 / 29 | 0 per-msg fees |
+| 30 Hz · 4P Rollback (P2P+WS) | 15 min | 0.15 / 0.38 KB/s | 10.17 KB/s | 2,736 | 36 | 29 / 14 | 0 per-msg fees |
+| 60 Hz · 2P Rollback (WS) | 10 min | 0.25 / 0.53 KB/s | 0.00 KB/s | 1,575 | 63 | 50 / 25 | 0 per-msg fees |
+| 60 Hz · 4P Rollback (P2P+WS) | 10 min | 0.25 / 0.73 KB/s | 21.03 KB/s | 3,148 | 31 | 25 / 12 | 0 per-msg fees |
+
+- **Bug-bundle export RAM headroom:** `LockstepRoomCore.exportBugBundle()` uses `0.12 MB` estimated DO working set at `1,000` commands (`3.99 ms`) and `6.10 MB` at `50,000` commands (`76.48 ms`, ~60 min intense play), well inside the `128 MiB` DO isolate ceiling.
+- **Full tables** (including `64x64 -> 512x512` `FlowField` / `SpatialGrid` RAM & rebuild timings and chaos soak verification via `npm run test:chaos`): see [`BENCHMARKS.md`](https://github.com/TerribleTurtle/ironstep/blob/main/packages/engine/BENCHMARKS.md).
+
+---
+
+## Subpath Reference (Zero Root Barrel)
+
+`@terribleturtles/ironstep` intentionally exposes **no root `.` barrel** so server runtimes never leak into browser bundles and DOM/Worker globals never leak into headless servers.
 
 | Subpath | Runtime Target | Contents & Allowed Dependencies |
 | :--- | :--- | :--- |
-| `@terribleturtles/ironstep/sim` | Pure / Any JS | Q10 fixed-point math, `xoshiro128**` `Prng` + `deriveSeed`, generational `u32` `entityHandle`, `1 B` `InputDeltaTracker`, `RollbackSnapshotRing`, `InputPredictor`, `PeerLinkState` + `PeerLinkTransport`, `RollbackNetMetrics`, `SyncTestReproBundle`, 24-byte `StateDigest` FNV-1a hashing, `BaseSimConfig` (`tickHz: 20..60`), `SimModule` (with optional `query?`, `serializeInto?`, `deserializeInPlace?`), `Timeline`, and pure headless `ReplayCodec` (`0` dependencies) |
-| `@terribleturtles/ironstep/spatial` | Pure / Any JS | Optional deterministic octile Dijkstra `FlowField` and 0-GC counting-sort `SpatialGrid` (depends only on `/sim`) |
-| `@terribleturtles/ironstep/protocol` | Headless Client & Server | Binary WebSocket & Catchup v3 framing (`u16 configByteLength`), waiting-room & room-config frames, pure `Uint8Array` WebRTC signaling (`WS_C2S_RTC_SIGNAL` / `WS_S2C_RTC_SIGNAL`), DataChannel `K`-tick redundant input & verified tick-tail codecs (`createRtcFrameCodecs`, `RtcSlidingTickWindow`), `tickHz`-scaled intervals, parameterized subprotocol/ping/magic/digest labels, and custom opcode hooks (depends only on `/sim`; `0` browser globals, `0` DOM `RTC*` types) |
-| `@terribleturtles/ironstep/runtime` | Browser & Web Worker | Shared `SimHost` (`pushPeerInputHints`), `WorkerRuntime`, `WorkerHost` (session/dispose-safe async `query()` RPC & `frameKind` / `onLiveTick` presentation guards), same-thread zero-Worker `DirectSimHost`, `RollbackDriver` (zero-GC rollback, early remote peer hints & Fixed/Chaos Sync-Test), `VisualErrorSmoother`, `ProceduralSoundEngine` + `createBrowserAudioBackend`, automated desync repro & determinism kit (`replayBugBundle`, `runDeterminismCheck`, `createLocalReproBundle`), `PresentationDriver` + `lerpQ10ToFloat`, `startSimWorker`, 3-buffer Transferable `ArrayBuffer` render bridge with `0`-byte no-transfer support, plus headless-safe `virtualStick`, `touchGesture`, `viewportLifecycle`, and `HapticController` primitives (depends only on `/sim`) |
-| `@terribleturtles/ironstep/net` | Browser Client | `LockstepClient` (`LockstepLobbyState`, live pre-match config sync, ready/launch & return-to-lobby controls, opt-in `p2p` toggle & WS-anchored fallback, `hasFullP2pCoverage()`, `onPeerInputHint`, `sendCustomPeerFrame`/`onCustomPeerFrame`, auto-frozen `ClientDiagnosticBugBundle`), `RtcPeerMesh` (glare-free `2–4P` unordered WebRTC DataChannels, `K`-tick input & verified tick-tail gossip, STUN default + `resolveIceServers()`, per-link WS fallback), `RollbackClockController` (clock dilation + auto-delay), `browserSocket`, `TabTokenLease` (`BroadcastChannel`), and drift-corrected `TickJitterBuffer` (depends only on `/sim` and `/protocol`) |
-| `@terribleturtles/ironstep/cloudflare` | Cloudflare Workers | Hibernating SQLite `LockstepRoomDO` over host-agnostic `LockstepRoomCore` (`GameLockstepAdapter`, optional pre-tick-0 waiting room with `LobbyLaunchPolicy` & `validateLobbyConfig`, authenticated slot-unicast WebRTC signaling relay, `PeerLinkTracker` and `'continue' \| 'pause' \| 'custom'` room policies), daily free-tier `QuotaDO`, `roomEdgeRouter` (`/api/rooms/*` edge routing, CSRF/Origin/token guards, security headers, `/api/*` 404 seal), `roomSchema`, and `roomHelpers` (`cloudflare:workers` + `/sim` + `/protocol` + internal `room`; `0` ambient `Env`, `0` `setAlarm()`, `0` DOM `RTC*` types) |
-| `@terribleturtles/ironstep/node` | Node.js / Bun / Self-Hosted | Host-agnostic `LockstepRoomCore` + `RoomSqlPort` + `RoomHostPort` (`FrameDeliveryMode` transport seam, authenticated slot-unicast WebRTC signaling relay, bounded future target-tick scheduling), `NodeRoomServer` (multi-room lifecycle, `node:http`, `handleFetch`, static-fallthrough `handleApiFetch`, `checkRateLimit`, `requireAuthOnRead`, `attachAuthenticatedWebSocket`, CSRF/Origin/token guards, `/api/*` 404 seal, idle eviction), `createDirectorySqliteRoomStorage` (hex-encoded per-room SQLite paths preventing unauthenticated 404 file creation & case/device collisions), `createSqliteRoomPort` (`node:sqlite` / `better-sqlite3` / `bun:sqlite` with `SAVEPOINT`-safe `transactionSync`), lazy `openNodeSqliteRoomPort` (WAL + `busy_timeout`), structural `ws`/WHATWG socket bridge (`NodeWebSocketLike`), and `createInMemoryPeerPair` (`node:*` + `/sim` + `/protocol` + internal `room`; `0` runtime `dependencies`, optional `@types/node` peer, `0` DOM `RTC*` types) |
+| `@terribleturtles/ironstep/sim` | Pure / Any JS | Q10 fixed-point math, `xoshiro128**` `Prng` + `deriveSeed`, generational `u32` `entityHandle`, `1 B` `InputDeltaTracker`, `RollbackSnapshotRing`, `InputPredictor`, `PeerLinkState`, `RollbackNetMetrics`, `SyncTestReproBundle`, 24-byte `StateDigest` FNV-1a hashing, `BaseSimConfig` (`tickHz: 20..60`), `SimModule`, `Timeline` (with `maxTotalSnapshotBytes`), and headless `ReplayCodec` (`0` dependencies) |
+| `@terribleturtles/ironstep/spatial` | Pure / Any JS | Optional deterministic octile Dijkstra `FlowField` and 0-GC counting-sort `SpatialGrid` (`/sim` only) |
+| `@terribleturtles/ironstep/protocol` | Headless Client & Server | Binary WebSocket & Catchup v3 framing (`u16 configByteLength`), waiting-room & room-config frames, pure `Uint8Array` WebRTC signaling (`0x10`/`0x23`), DataChannel `K`-tick redundant input & verified tick-tail codecs (`0xd1..0xd5`), `tickHz`-scaled intervals, and custom opcode hooks (`/sim` only; `0` browser globals, `0` DOM `RTC*` types) |
+| `@terribleturtles/ironstep/runtime` | Browser & Web Worker | Shared `SimHost`, `WorkerRuntime`, `WorkerHost` (async `query()` RPC & `frameKind`/`onLiveTick`), same-thread `DirectSimHost`, `RollbackDriver` (zero-GC ring, early peer hints, Fixed/Chaos Sync-Test), `VisualErrorSmoother`, `ProceduralSoundEngine`, automated desync repro kit (`replayBugBundle`, `runDeterminismCheck`, `createLocalReproBundle`), `PresentationDriver` + `lerpQ10ToFloat`, 3-buffer Transferable render bridge, and mobile touch/viewport/haptics primitives (`/sim` only) |
+| `@terribleturtles/ironstep/net` | Browser Client | `LockstepClient` (lobby, live config sync, opt-in `2–4P` P2P + WS fallback, auto-frozen desync bundles), `RtcPeerMesh` (glare-free unordered DataChannels, STUN + `resolveIceServers()`), `RollbackClockController`, `createLockstepHostBridge`, `createLockstepClientAdapter`, `resolveP2pPreference`, `summarizeNetTransport`, `browserSocket`, `TabTokenLease`, and `TickJitterBuffer` (`/sim` + `/protocol`) |
+| `@terribleturtles/ironstep/cloudflare` | Cloudflare Workers | Hibernating SQLite `LockstepRoomDO` over `LockstepRoomCore` (`GameLockstepAdapter`, `LobbyLaunchPolicy`, authenticated slot-unicast WebRTC signaling relay, `PeerLinkTracker`), daily `QuotaDO`, `roomEdgeRouter` (CSRF/Origin/token guards, security headers, `/api/*` 404 seal), `roomSchema`, and `roomHelpers` (`cloudflare:workers` + `/sim` + `/protocol` + internal `room`; `0` ambient `Env`, `0` `setAlarm()`, `0` DOM `RTC*` types) |
+| `@terribleturtles/ironstep/node` | Node.js / Bun / Self-Hosted | `LockstepRoomCore`, `NodeRoomServer` (`handleFetch`, `handleApiFetch`, `handleNodeRequest`, `checkRateLimit`, `requireAuthOnRead`, `attachAuthenticatedWebSocket`), `attachNodeHttpUpgrade` + `createRfc6455WebSocketAdapter` (0-dep RFC 6455 WS upgrade), `createDirectorySqliteRoomStorage` (hex-encoded room files immune to unauthenticated 404 DoS & FS collisions), `createSqliteRoomPort` / `openNodeSqliteRoomPort`, structural `NodeWebSocketLike`, and `createInMemoryPeerPair` (`node:*` + `/sim` + `/protocol` + internal `room`; `0` runtime dependencies, `0` DOM `RTC*` types) |
 
-## Core Capabilities
+## Packaging & Verification Guarantees
 
-- **Pure Fixed-Point Simulation (`/sim`, `/spatial`):** Integer `Q10` (`1,024` sub-units/tile) math and trig LUTs, seeded `xoshiro128**` `Prng` with domain-isolated `deriveSeed`, generational `u32` entity handles (`packEntityHandle` / `isHandleAlive`), zero-GC `1`-byte `u8` `InputDeltaTracker`, pre-allocated POD `RollbackSnapshotRing` (`serializeInto?` / `deserializeInPlace?`), `InputPredictor` (`EmptyInputPredictor`, `RepeatLastCommandPredictor`), 5-slot `24`-byte `StateDigest` FNV-1a subsystem hashing, floor-pinned `Timeline` rewind/branching with optional `maxTotalSnapshotBytes` byte budgeting and O(1) `getTotalSnapshotBytes()`, pure headless `ReplayCodec` (`u16` length-prefixed config default + fixed-length legacy compatibility), and optional octile `FlowField` + 0-GC `SpatialGrid`.
-- **Configurable `20–60 Hz` Cadence, Rollback, Optional P2P, Audio, Repro Kit & Touch Runtime (`/runtime`, `/net`):** Drift-corrected unrounded `(anchorMs + (stepCount * 1000) / tickHz)` stepping with `tickHz`-scaled default snapshot intervals across `WorkerRuntime`, shared `SimHost` (`WorkerHost` and same-thread `DirectSimHost`, both driving `PresentationDriver` and `LockstepClient` with `frameKind`, `onLiveTick`, `pushPeerInputHints`, and async `query()` RPC), opt-in `RollbackDriver` with upfront ring pre-sizing, single-copy timeline snapshots, early remote peer hints & Fixed/Chaos Sync-Test (`SyncTestReproBundle`), `RollbackClockController` dilation/auto-delay aligned with bounded server target-tick scheduling, `VisualErrorSmoother`, zero-rollback spectators, opt-in `2–4P` WebRTC DataChannel mesh (`RtcPeerMesh`, off by default, mutual `'ready'` handshake, unordered `{ ordered: false, maxRetransmits: 0 }` channels, `K`-tick redundant input & `fnv1aBytes`-verified tick-tail gossip, zero-credential STUN default + `resolveIceServers()` TURN hook, P2P RTT probes, custom peer frames, and per-link WS fallback under WS-anchored commit authority), zero-asset `ProceduralSoundEngine` (`createBrowserAudioBackend`), automated desync verification (`replayBugBundle`, `runDeterminismCheck`, `createLocalReproBundle`, plus auto-frozen `ClientDiagnosticBugBundle` on `desyncAlert`), 3-buffer Transferable `ArrayBuffer` render bridge (`0`-byte no-transfer mode), and headless-safe virtual stick, multi-touch gesture, viewport lifecycle, and haptic primitives.
-- **Host-Agnostic Room Core, Cloudflare DO & Node Server (`/protocol`, `/cloudflare`, `/node`):** Headless Catchup v3, binary WebSocket & WebRTC signaling (`WS_C2S_RTC_SIGNAL`/`WS_S2C_RTC_SIGNAL`), and DataChannel bundle codecs (`createLockstepProtocolCodec`, `createRtcFrameCodecs`) shared identically across Cloudflare Durable Objects (`LockstepRoomDO` + `roomEdgeRouter` + `QuotaDO`) and self-hosted Node/Bun servers (`NodeRoomServer` + `createDirectorySqliteRoomStorage` / `createSqliteRoomPort` / lazy `openNodeSqliteRoomPort` + structural `NodeWebSocketLike`), backed by one runtime-free `LockstepRoomCore` (`RoomSqlPort`, `RoomHostPort`, `FrameDeliveryMode`, bounded future target-tick scheduling for rollback input-delay alignment with pause/hibernation draining, optional pre-tick-0 waiting room with `LobbyLaunchPolicy` and `validateLobbyConfig`, host-only return-to-lobby, authenticated slot-unicast WebRTC signaling relay with `64 / 5 s` rate limiting and `8,192`-byte caps across lobby and active/paused matches, server peer-link transition tracking with `'continue' | 'pause' | 'custom'` policies, constant-time Web Crypto SHA-256 session tokens, peer snapshot corroboration, majority-vote rewinds, disconnect checkpoints, `0` `setAlarm()` calls).
-
-## Build & Packaging
-
-- **Multi-target TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`; `tsconfig.room.json` (`ES2022` + `DOM`, `types: []`) compiles the internal runtime-free `room` core; `tsconfig.cloudflare.json` (`@cloudflare/workers-types`) compiles `/cloudflare`; and `tsconfig.node.json` (`@types/node`) compiles `/node`—all emitting `.js` and `.d.ts` with `.js` relative declaration specifiers (`scripts/rewrite-dts-extensions.mjs`), zero sourcemaps, and zero cross-runtime `.d.ts` leaks.
-- **Scoped workspace source condition & clean npm tarballs:** Monorepo apps enable `"@terribleturtles/source"` in `tsconfig.json` `customConditions`, Vite dev (`client` + `worker`) `resolve.conditions`, and Vitest SSR (`ssr.noExternal` / `server.deps.inline`) for instant HMR and live-source testing. `"prepare": "npm run build"` compiles `dist/` automatically on `npm install`, `prepack`/`postpack` (`scripts/pack-manifest.mjs`) strips `"@terribleturtles/source"` cleanly from packed npm tarballs so zero dangling `./src/*` paths ship, and `src/boundary.test.ts` verifies compiled `dist/` Node execution and external `NodeNext`/`Bundler` TypeScript consumers across all 7 subpaths.
-
-## Contract, Chaos Verification & Benchmarks
-
-- **Public API surface lock (`api-surface.txt`):** `src/boundary.test.ts` snapshots every exported symbol and signature across all 7 subpaths using the TypeScript Compiler API so accidental breaking changes fail `npm run verify`. Regenerate intentionally with `UPDATE_API_SURFACE=1 npx vitest run --config vitest.unit.config.ts packages/engine/src/boundary.test.ts` (excluded from published npm tarballs).
-- **Genre-agnostic terminology gate:** `src/boundary.test.ts` scans all production source files under `src/` and this README to block game-specific or genre-specific terms from leaking into the core engine.
-- **Headless chaos soak & Step 6c benchmarks ([BENCHMARKS.md](https://github.com/TerribleTurtle/ironstep/blob/main/packages/engine/BENCHMARKS.md)):** Run `npm run test:chaos` for the fast deterministic Node network-chaos, soak, fuzz, and `replayBugBundle()` fault-verdict suite (`0–250 ms` RTT, `0–60 ms` jitter, `0–15%` P2P loss, burst stalls, reconnects, late-join, rewind storms), or `npm run bench:step6c` to regenerate the test-verified tick/snapshot/spatial/bandwidth and Cloudflare Free-Tier economics tables.
+- **Multi-target compiled `dist/`:** Four isolated `tsconfig.*.json` builds emit `.js` + `.d.ts` (`.js` relative declaration specifiers, `0` sourcemaps, `0` cross-runtime `.d.ts` leaks). Published tarballs strip workspace source conditions cleanly via `prepack`/`postpack`.
+- **Public API surface lock:** Every exported symbol across all 7 subpaths is verified against `api-surface.txt` on every CI run.
+- **Chaos & external-consumer gates:** `npm run test:chaos` exercises `2–4` peers over virtual-clock RTT (`0–250 ms`), jitter (`0–60 ms`), `0–15%` P2P loss, burst stalls, reconnects, late-join, rewind storms, and `replayBugBundle()` fault verdicts; `boundary.test.ts` compiles and runs `examples/minimal-2p` against the stripped compiled `dist/` package in both `--rollback` and `--lockstep` modes.
 
 ## License
 

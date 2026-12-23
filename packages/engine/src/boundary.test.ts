@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
@@ -823,6 +824,60 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
           cfDiags,
           `External Cloudflare consumer (${mode.label}) failed against compiled dist/`,
         ).toEqual([]);
+      }
+
+      // 3. Compile & run examples/minimal-2p strictly against stripped compiled dist/ (0 monorepo shortcuts)
+      const exampleDest = join(scratchDir, 'minimal-2p');
+      cpSync(join(REPO_ROOT, 'examples', 'minimal-2p', 'src'), join(exampleDest, 'src'), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(exampleDest, 'package.json'),
+        JSON.stringify({ name: 'minimal-2p-isolated', type: 'module', private: true }),
+        'utf8',
+      );
+      const exampleProgram = ts.createProgram(
+        [
+          join(exampleDest, 'src', 'sim', 'arenaSim.ts'),
+          join(exampleDest, 'src', 'demo.ts'),
+        ],
+        {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.NodeNext,
+          moduleResolution: ts.ModuleResolutionKind.NodeNext,
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          exactOptionalPropertyTypes: true,
+          verbatimModuleSyntax: true,
+          skipLibCheck: false,
+          rootDir: join(exampleDest, 'src'),
+          outDir: join(exampleDest, 'dist'),
+          lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+          typeRoots: [join(REPO_ROOT, 'node_modules', '@types')],
+          types: ['node'],
+        },
+      );
+      const emitResult = exampleProgram.emit();
+      const exampleDiags = [
+        ...ts.getPreEmitDiagnostics(exampleProgram),
+        ...emitResult.diagnostics,
+      ].map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+      expect(
+        exampleDiags,
+        'examples/minimal-2p failed to compile against stripped compiled dist/',
+      ).toEqual([]);
+
+      const demoEntryJs = join(exampleDest, 'dist', 'demo.js');
+      for (const modeFlag of ['--rollback', '--lockstep'] as const) {
+        const output = execFileSync(process.execPath, [demoEntryJs, modeFlag], {
+          cwd: exampleDest,
+          encoding: 'utf8',
+          timeout: 15_000,
+        });
+        expect(output).toContain('[determinism] ok=true');
+        expect(output).toContain(
+          modeFlag === '--rollback' ? '[live:rollback]' : '[live:lockstep]',
+        );
       }
     } finally {
       rmSync(scratchDir, { recursive: true, force: true });
