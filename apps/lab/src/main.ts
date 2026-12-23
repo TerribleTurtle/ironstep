@@ -63,6 +63,7 @@ class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud
   public readonly inner: LabSim;
   public extraStepWorkMs = 0;
   public extraSnapshotBytes = 0;
+  public pendingDrift = false;
   public pendingDriftTick: number | null = null;
 
   public constructor(inner: LabSim) {
@@ -75,6 +76,10 @@ class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud
 
   public step(tick: number, commands: readonly LabCommand[]): void {
     this.inner.step(tick, commands);
+    if (this.pendingDrift && this.pendingDriftTick === null) {
+      this.pendingDriftTick = tick >>> 0;
+      this.pendingDrift = false;
+    }
     if (this.pendingDriftTick !== null && (tick >>> 0) === this.pendingDriftTick) {
       this.inner.injectLocalDrift();
     }
@@ -877,14 +882,14 @@ async function runInjectDesync(): Promise<ReplayBugBundleResult<LabConfig, LabDi
   const mySeq = sessionSeq;
   lastDesyncVerdict = null;
   elDetails.hidden = true;
-  // Schedule durable drift on a near-future tick inside BudgetLabSimProxy.step()
-  // so rollback resimulations cannot wipe it before confirmation.
-  const baseTick = rig.host.getConfirmedTick();
-  rig.proxy.pendingDriftTick = (baseTick + 2) >>> 0;
+  // Latch durable drift onto the very next executed step() tick so neither
+  // prediction lead (skipping confirmedTick + 2) nor rollback resimulation can bypass it.
+  rig.proxy.pendingDriftTick = null;
+  rig.proxy.pendingDrift = true;
   elVerdict.className = 'verdict mono';
-  elVerdict.textContent = `Drift scheduled at tick ${rig.proxy.pendingDriftTick} — waiting for heartbeat desync alert...`;
+  elVerdict.textContent = 'Drift armed for next sim tick — waiting for heartbeat desync alert...';
 
-  const deadline = performance.now() + 2500;
+  const deadline = performance.now() + 4000;
   while (lastDesyncVerdict === null && mySeq === sessionSeq && performance.now() < deadline) {
     await new Promise<void>((r) => window.setTimeout(r, 40));
   }
