@@ -3,6 +3,36 @@ export const DEFAULT_TICK_MS = 50 as const;
 export const MIN_TICK_HZ = 20 as const;
 export const MAX_TICK_HZ = 60 as const;
 
+export const DEFAULT_BUDGET_STEP_RATIO = 0.6 as const;
+export const DEFAULT_BUDGET_SNAPSHOT_BYTES = 262144 as const;
+export const DEFAULT_BUDGET_P2P_MAX_PLAYERS = 4 as const;
+
+export type DevBudgetWarningCode =
+  | 'step_budget_exceeded'
+  | 'snapshot_oversized'
+  | 'missing_serialize_into'
+  | 'p2p_full_mesh_limit';
+
+export interface DevBudgetWarning {
+  readonly code: DevBudgetWarningCode;
+  readonly severity: 'warn';
+  readonly message: string;
+  readonly measured: number;
+  readonly threshold: number;
+  readonly tick?: number;
+}
+
+export type DevBudgetAdvisorCallback = (warning: DevBudgetWarning) => void;
+
+export interface DevBudgetAdvisorConfig {
+  /** Fraction of single-tick period (`1000 / tickHz`) above which `step()` warns (defaults to `0.6`). */
+  readonly stepBudgetRatio?: number;
+  /** Snapshot byte size above which an oversized-snapshot warning fires (defaults to `262144` / 256 KiB). */
+  readonly maxSnapshotBytes?: number;
+  /** Minimum ticks between repeated `step_budget_exceeded` warnings (defaults to `tickHz`). */
+  readonly stepWarningCooldownTicks?: number;
+}
+
 /** Validate an integer simulation cadence in Hz (`20..60`). */
 export function validateTickHz(tickHz: number): number {
   if (!Number.isInteger(tickHz) || tickHz < MIN_TICK_HZ || tickHz > MAX_TICK_HZ) {

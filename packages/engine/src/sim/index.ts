@@ -1,4 +1,7 @@
 export {
+  DEFAULT_BUDGET_P2P_MAX_PLAYERS,
+  DEFAULT_BUDGET_SNAPSHOT_BYTES,
+  DEFAULT_BUDGET_STEP_RATIO,
   DEFAULT_TICK_HZ,
   DEFAULT_TICK_MS,
   FX_STRIDE_I32,
@@ -16,6 +19,10 @@ export type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
+  DevBudgetAdvisorCallback,
+  DevBudgetAdvisorConfig,
+  DevBudgetWarning,
+  DevBudgetWarningCode,
   PackedFrameMeta,
   PeerLinkState,
   PeerLinkStatus,

@@ -2,6 +2,8 @@ import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
+  DevBudgetAdvisorCallback,
+  DevBudgetAdvisorConfig,
   RenderFrame,
   RollbackConfig,
   SyncTestReproBundle,
@@ -64,6 +66,8 @@ export interface WorkerHostCallbacks<
   readonly onStatus?: (telemetry: WorkerTelemetry) => void;
   readonly onError?: (message: string) => void;
   readonly onSyncTestMismatch?: (bundle: SyncTestReproBundle<TCmd>) => void;
+  /** Opt-in dev budget advisor callback (zero-cost when omitted). */
+  readonly onBudgetWarning?: DevBudgetAdvisorCallback;
 }
 
 export interface WorkerHostOptions<
@@ -74,6 +78,8 @@ export interface WorkerHostOptions<
   readonly tickHz?: number;
   readonly now?: () => number;
   readonly maxConfirmedEvents?: number;
+  /** Optional thresholds for the opt-in dev budget advisor (active only when `onBudgetWarning` is set). */
+  readonly budgetAdvisor?: DevBudgetAdvisorConfig;
 }
 
 export interface InitSessionOptions {

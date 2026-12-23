@@ -130,6 +130,9 @@ jobs:
       - name: Run real-Chrome CDP scenarios for Null Swarm
         run: npm run test:browser -w apps/nullswarm
 
+      - name: Build and run fast smoke check for Network Lab (apps/lab)
+        run: npm run build:vite -w apps/lab && npm run test:smoke -w apps/lab
+
   verify:
     name: Verify, Browser CDP & Dry-Run Deploy
     needs:

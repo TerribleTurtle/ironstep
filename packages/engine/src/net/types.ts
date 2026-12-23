@@ -16,6 +16,7 @@ import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
+  DevBudgetAdvisorCallback,
   PeerLinkState,
   RollbackConfig,
   RollbackTelemetry,
@@ -365,6 +366,8 @@ export interface LockstepClientOptions<
         state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
       ) => void)
     | undefined;
+  /** Opt-in dev budget advisor callback (zero-cost when omitted; warns when full-mesh P2P exceeds 4 players). */
+  readonly onBudgetWarning?: DevBudgetAdvisorCallback | undefined;
 }
 
 /** Internal confirmed-hash record shared between `LockstepClient` and diagnostic export helpers. */

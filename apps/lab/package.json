@@ -1,0 +1,25 @@
+{
+  "name": "ironstep-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "server": "node server/index.ts",
+    "build:engine": "npm --prefix ../../packages/engine run build",
+    "build:vite": "vite build",
+    "build": "npm run build:engine && npm run build:vite",
+    "preview": "vite preview",
+    "typecheck:only": "tsc --noEmit && tsc -p server/tsconfig.json --noEmit",
+    "typecheck": "npm run build:engine && npm run typecheck:only",
+    "test:smoke": "node scripts/smoke-lab.mjs"
+  },
+  "dependencies": {
+    "@terribleturtles/ironstep": "^0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4"
+  }
+}

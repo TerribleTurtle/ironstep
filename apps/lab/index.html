@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="robots" content="noindex, nofollow, noarchive" />
+    <title>Ironstep — Network, Rollback &amp; Desync Lab</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <strong>IRONSTEP LAB</strong>
+        <span class="sub">Network · Rollback · Desync Inspector</span>
+      </div>
+      <div class="status-pills">
+        <span id="pill-mode" class="pill">SANDBOX 2P</span>
+        <span id="pill-transport" class="pill">RELAY</span>
+        <span id="pill-sync" class="pill accent">ROLLBACK</span>
+        <span id="pill-tick" class="pill mono">t=0</span>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="stage-col">
+        <div class="canvas-wrap">
+          <canvas id="arena-canvas" aria-label="Deterministic arena simulation"></canvas>
+          <div id="stage-overlay" class="stage-overlay mono">WASD / Arrows to steer P1 · Cyan=Predicted · Dashed=Confirmed · Amber=P2</div>
+        </div>
+
+        <section class="panel" aria-label="Live telemetry sparklines">
+          <div class="spark-grid">
+            <div class="spark-card">
+              <div class="spark-head"><span>RTT</span><strong id="val-rtt" class="mono">0 ms</strong></div>
+              <canvas id="spark-rtt" class="spark"></canvas>
+            </div>
+            <div class="spark-card">
+              <div class="spark-head"><span>Rollback Depth</span><strong id="val-rb" class="mono">0 f</strong></div>
+              <canvas id="spark-rb" class="spark"></canvas>
+            </div>
+            <div class="spark-card">
+              <div class="spark-head"><span>Pred Lead</span><strong id="val-lead" class="mono">0 f</strong></div>
+              <canvas id="spark-lead" class="spark"></canvas>
+            </div>
+            <div class="spark-card">
+              <div class="spark-head"><span>Sim Step (60% ref)</span><strong id="val-sim" class="mono">0.0 ms</strong></div>
+              <canvas id="spark-sim" class="spark"></canvas>
+            </div>
+          </div>
+          <dl class="kpi-row mono">
+            <div><dt>Confirmed</dt><dd id="kpi-confirmed">0</dd></div>
+            <div><dt>Delay</dt><dd id="kpi-delay">0 f</dd></div>
+            <div><dt>Rollbacks</dt><dd id="kpi-rollbacks">0</dd></div>
+            <div><dt>Mispreds</dt><dd id="kpi-mispreds">0</dd></div>
+            <div><dt>Dilation</dt><dd id="kpi-dilation">0.0%</dd></div>
+            <div><dt>Score</dt><dd id="kpi-score">0</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel" aria-label="In-page replayBugBundle inspector">
+          <div class="panel-head">
+            <h2>Desync &amp; <code>replayBugBundle()</code> Inspector</h2>
+            <div class="btn-row">
+              <button id="btn-desync" type="button" class="btn danger">Inject Desync</button>
+              <button id="btn-budget" type="button" class="btn">Simulate Budget Spike</button>
+              <button id="btn-reset" type="button" class="btn">Reset</button>
+            </div>
+          </div>
+          <div id="desync-verdict" class="verdict mono">Clean — no desync detected. Click "Inject Desync" to trigger heartbeat alert and run replayBugBundle().</div>
+          <details id="desync-details" class="details" hidden>
+            <summary>Bundle &amp; Digest Comparison JSON</summary>
+            <pre id="desync-json" class="code-box mono"></pre>
+          </details>
+        </section>
+      </section>
+
+      <aside class="controls-col">
+        <section class="panel" aria-label="Session and sync controls">
+          <h2>Session &amp; Sync</h2>
+          <div class="field-row">
+            <label for="sel-session">Topology</label>
+            <select id="sel-session">
+              <option value="sandbox">In-Page 2P Sandbox</option>
+              <option value="live">Live 2-Tab (/node server)</option>
+            </select>
+          </div>
+          <div id="live-room-row" class="field-row" hidden>
+            <label for="inp-room">Room ID</label>
+            <div class="inline-group">
+              <input id="inp-room" type="text" value="lab-room" maxlength="32" />
+              <button id="btn-connect" type="button" class="btn primary">Connect</button>
+              <a id="link-tab2" class="btn" href="?mode=live&room=lab-room" target="_blank" rel="noopener">Tab 2 ↗</a>
+            </div>
+          </div>
+          <div class="field-row">
+            <label for="sel-sync">Sync Mode</label>
+            <select id="sel-sync">
+              <option value="rollback">Rollback (Speculative)</option>
+              <option value="lockstep">Lockstep (Server-Paced)</option>
+            </select>
+          </div>
+          <div class="checks">
+            <label for="chk-autodelay">
+              <input id="chk-autodelay" type="checkbox" checked />
+              <span><code>autoInputDelay</code></span>
+            </label>
+            <label for="chk-p2p">
+              <input id="chk-p2p" type="checkbox" />
+              <span>Direct P2P (WebRTC)</span>
+            </label>
+            <label for="chk-autopilot">
+              <input id="chk-autopilot" type="checkbox" checked />
+              <span>P1 Autopilot</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="Network impairment sliders">
+          <h2>Network Impairment</h2>
+          <div class="slider-row">
+            <label for="rng-rtt">RTT <span id="lbl-rtt" class="mono">60 ms</span></label>
+            <input id="rng-rtt" type="range" min="0" max="300" step="5" value="60" />
+          </div>
+          <div class="slider-row">
+            <label for="rng-jitter">Jitter <span id="lbl-jitter" class="mono">15 ms</span></label>
+            <input id="rng-jitter" type="range" min="0" max="100" step="5" value="15" />
+          </div>
+          <div class="slider-row">
+            <label for="rng-loss">P2P Loss <span id="lbl-loss" class="mono">0%</span></label>
+            <input id="rng-loss" type="range" min="0" max="25" step="1" value="0" />
+          </div>
+        </section>
+
+        <section class="panel" aria-label="Dev Budget Advisor">
+          <div class="panel-head">
+            <h2>Dev Budget Advisor</h2>
+            <span id="advisor-count" class="pill mono">0 warns</span>
+          </div>
+          <ul id="advisor-list" class="advisor-list mono">
+            <li class="muted">Nominal — zero budget warnings.</li>
+          </ul>
+        </section>
+      </aside>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
