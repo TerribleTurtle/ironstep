@@ -178,6 +178,10 @@ export interface NodeRoomServerOptions<
   /** Optional idle eviction threshold in milliseconds for `evictIdleRooms()`. */
   readonly idleEvictMs?: number;
   readonly nowMs?: () => number;
+  /** Optional timer scheduler override forwarded to `LockstepRoomCore` for deterministic simulations. */
+  readonly setTimer?: (callback: () => void, delayMs: number) => unknown;
+  /** Optional timer cancellation companion to `setTimer`. */
+  readonly clearTimer?: (handle: unknown) => void;
 }
 
 interface ManagedRoomEntry<
@@ -1348,6 +1352,13 @@ export class NodeRoomServer<
         NodeWebSocketLike
       >;
       try {
+        const serverSetTimer = this.options.setTimer;
+        const serverClearTimer = this.options.clearTimer;
+        if ((serverSetTimer === undefined) !== (serverClearTimer === undefined)) {
+          throw new TypeError(
+            'NodeRoomServerOptions must provide both setTimer and clearTimer together',
+          );
+        }
         core = new LockstepRoomCore<
           TConfig,
           TCmd,
@@ -1360,6 +1371,9 @@ export class NodeRoomServer<
           adapter: this.options.adapter,
           sql: sqlPort,
           roomIdLabel: roomId,
+          ...(this.options.nowMs !== undefined
+            ? { nowMs: this.options.nowMs }
+            : {}),
           host: {
             getOpenPeers: () => {
               const open: NodeWebSocketLike[] = [];
@@ -1406,6 +1420,12 @@ export class NodeRoomServer<
                 // Ignore already-closed sockets
               }
             },
+            ...(serverSetTimer !== undefined && serverClearTimer !== undefined
+              ? {
+                  setTimer: serverSetTimer,
+                  clearTimer: serverClearTimer,
+                }
+              : {}),
           },
         });
         core.rehydrateFromStorageSync();

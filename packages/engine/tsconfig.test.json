@@ -10,6 +10,7 @@
     "types": ["vitest/globals", "node"]
   },
   "include": [
+    "benchmarks/**/*.ts",
     "src/sim/**/*.test.ts",
     "src/spatial/**/*.test.ts",
     "src/protocol/**/*.test.ts",

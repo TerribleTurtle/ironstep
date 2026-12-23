@@ -134,6 +134,9 @@ export class LockstepClient<
   private readonly clockPingIntervalMs: number;
   private readonly nowFn: () => number;
   private readonly scheduleIntervalFn: (cb: () => void, intervalMs: number) => () => void;
+  private readonly scheduleTimeoutFn:
+    | ((cb: () => void, delayMs: number) => () => void)
+    | undefined;
   private readonly rollbackClock: RollbackClockController;
   private readonly onPeerLinkStateChange:
     | ((peer: PeerLinkState, allPeers: readonly PeerLinkState[]) => void)
@@ -319,6 +322,7 @@ export class LockstepClient<
           globalThis.clearInterval(id);
         };
       });
+    this.scheduleTimeoutFn = options.scheduleTimeout;
     this.onPeerLinkStateChange = options.onPeerLinkStateChange;
     this.adapter = adapter;
     this.baseOrigin = options.baseOrigin ?? resolveDefaultOrigin();
@@ -404,16 +408,54 @@ export class LockstepClient<
           this.host.pushRemoteTick(this.branchId, entry.tick, entry.commands);
         },
         onDrainBatch: (batch) => {
+          const drainBranchId = this.branchId;
+          const hbInterval = this.getHeartbeatIntervalTicks();
+          const snapInterval = this.getSnapshotUploadIntervalTicks();
+          let sliceStart = 0;
           for (let i = 0; i < batch.length; i++) {
+            if (this.disposed || this.branchId !== drainBranchId) {
+              return;
+            }
             const entry = batch[i];
-            if (entry !== undefined) {
-              this.onDrainedTickCommands?.(entry.commands);
+            if (entry === undefined) continue;
+            this.onDrainedTickCommands?.(entry.commands);
+            const isCheckpointTick =
+              entry.tick > 0 &&
+              (entry.tick % hbInterval === 0 || entry.tick % snapInterval === 0);
+            if (isCheckpointTick && i < batch.length - 1) {
+              const segment = batch.slice(sliceStart, i + 1);
+              if (segment.length === 1 && segment[0] !== undefined) {
+                this.host.pushRemoteTick(
+                  drainBranchId,
+                  segment[0].tick,
+                  segment[0].commands,
+                );
+              } else if (segment.length > 0) {
+                this.host.pushRemoteCatchup(drainBranchId, segment);
+              }
+              sliceStart = i + 1;
             }
           }
-          this.host.pushRemoteCatchup(this.branchId, batch);
+          if (this.disposed || this.branchId !== drainBranchId) {
+            return;
+          }
+          if (sliceStart < batch.length) {
+            const tail = sliceStart === 0 ? batch : batch.slice(sliceStart);
+            if (tail.length === 1 && tail[0] !== undefined) {
+              this.host.pushRemoteTick(drainBranchId, tail[0].tick, tail[0].commands);
+            } else if (tail.length > 0) {
+              this.host.pushRemoteCatchup(drainBranchId, tail);
+            }
+          }
         },
       },
-      { tickHz: initialHz },
+      {
+        tickHz: initialHz,
+        ...(options.now !== undefined ? { now: options.now } : {}),
+        ...(options.scheduleTimeout !== undefined
+          ? { scheduleTimeout: options.scheduleTimeout }
+          : {}),
+      },
     );
   }
 
@@ -2317,8 +2359,11 @@ export class LockstepClient<
         ...(this.p2pOptions.createPeerConnection !== undefined
           ? { createPeerConnection: this.p2pOptions.createPeerConnection }
           : {}),
-        ...(this.p2pOptions.scheduleTimeout !== undefined
-          ? { scheduleTimeout: this.p2pOptions.scheduleTimeout }
+        ...((this.p2pOptions.scheduleTimeout ?? this.scheduleTimeoutFn) !== undefined
+          ? {
+              scheduleTimeout:
+                this.p2pOptions.scheduleTimeout ?? this.scheduleTimeoutFn,
+            }
           : {}),
         protocol: this.adapter.protocol,
         getConfig: () => this.config,

@@ -317,6 +317,8 @@ export interface LockstepClientOptions<
   readonly now?: (() => number) | undefined;
   /** Interval timer scheduler override for deterministic tests. */
   readonly scheduleInterval?: ((cb: () => void, intervalMs: number) => () => void) | undefined;
+  /** One-shot timeout scheduler override (used by `TickJitterBuffer` and P2P fallback) for deterministic tests. */
+  readonly scheduleTimeout?: ((cb: () => void, delayMs: number) => () => void) | undefined;
   /** Fires whenever a peer's link status (`nominal`/`degraded`/`stalled`/`disconnected`) changes. */
   readonly onPeerLinkStateChange?:
     | ((peer: PeerLinkState, allPeers: readonly PeerLinkState[]) => void)

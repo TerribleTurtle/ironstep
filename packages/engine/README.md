@@ -27,10 +27,11 @@ Genre-agnostic, renderer-agnostic deterministic lockstep and opt-in rollback sim
 - **Multi-target TypeScript emission (`dist/`):** `tsconfig.client.json` (`ES2022` + `DOM` + `WebWorker`) compiles `/sim`, `/spatial`, `/protocol`, `/runtime`, and `/net`; `tsconfig.room.json` (`ES2022` + `DOM`, `types: []`) compiles the internal runtime-free `room` core; `tsconfig.cloudflare.json` (`@cloudflare/workers-types`) compiles `/cloudflare`; and `tsconfig.node.json` (`@types/node`) compiles `/node`—all emitting `.js` and `.d.ts` with `.js` relative declaration specifiers (`scripts/rewrite-dts-extensions.mjs`), zero sourcemaps, and zero cross-runtime `.d.ts` leaks.
 - **Scoped workspace source condition & clean npm tarballs:** Monorepo apps enable `"@terribleturtles/source"` in `tsconfig.json` `customConditions`, Vite dev (`client` + `worker`) `resolve.conditions`, and Vitest SSR (`ssr.noExternal` / `server.deps.inline`) for instant HMR and live-source testing. `"prepare": "npm run build"` compiles `dist/` automatically on `npm install`, `prepack`/`postpack` (`scripts/pack-manifest.mjs`) strips `"@terribleturtles/source"` cleanly from packed npm tarballs so zero dangling `./src/*` paths ship, and `src/boundary.test.ts` verifies compiled `dist/` Node execution and external `NodeNext`/`Bundler` TypeScript consumers across all 7 subpaths.
 
-## Contract & Hygiene Guardrails
+## Contract, Chaos Verification & Benchmarks
 
 - **Public API surface lock (`api-surface.txt`):** `src/boundary.test.ts` snapshots every exported symbol and signature across all 7 subpaths using the TypeScript Compiler API so accidental breaking changes fail `npm run verify`. Regenerate intentionally with `UPDATE_API_SURFACE=1 npx vitest run --config vitest.unit.config.ts packages/engine/src/boundary.test.ts` (excluded from published npm tarballs).
 - **Genre-agnostic terminology gate:** `src/boundary.test.ts` scans all production source files under `src/` and this README to block game-specific or genre-specific terms from leaking into the core engine.
+- **Headless chaos soak & Step 6c benchmarks ([BENCHMARKS.md](https://github.com/TerribleTurtle/ironstep/blob/main/packages/engine/BENCHMARKS.md)):** Run `npm run test:chaos` for the fast deterministic Node network-chaos, soak, fuzz, and `replayBugBundle()` fault-verdict suite (`0–250 ms` RTT, `0–60 ms` jitter, `0–15%` P2P loss, burst stalls, reconnects, late-join, rewind storms), or `npm run bench:step6c` to regenerate the test-verified tick/snapshot/spatial/bandwidth and Cloudflare Free-Tier economics tables.
 
 ## License
 
