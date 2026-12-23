@@ -1183,4 +1183,53 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
     expect(host.getLastFrameKind()).toBe('catchup');
     expect(liveTicks[liveTicks.length - 1]).toBe(11);
   });
+
+  it('scales default snapshotIntervalTicks by tickHz (60 Hz -> 120 ticks) and enforces maxTotalSnapshotBytes', () => {
+    const sim = new DeterministicMockSim();
+    const probeSim = new DeterministicMockSim();
+    probeSim.init(7, { ...createConfig(8), tickHz: 60 });
+    const singleSnapBytes = probeSim.serialize().byteLength;
+
+    const scheduler = new FakeScheduler();
+    const runtime = new WorkerRuntime(
+      sim,
+      {
+        postMessage(message) {
+          if (message.type === 'frame') {
+            runtime.handleMessage({
+              type: 'recycle',
+              sessionId: message.sessionId,
+              buf: message.unitBuf,
+            });
+          }
+        },
+      },
+      { scheduler, maxTotalSnapshotBytes: singleSnapBytes + 4 },
+    );
+
+    // Initialize at 60 Hz without explicit snapshotIntervalTicks -> saves every 120 ticks (~2 s)
+    runtime.handleMessage({
+      type: 'init',
+      sessionId: 1,
+      seed: 7,
+      config: { ...createConfig(8), tickHz: 60 },
+      clockMode: 'local',
+      paused: false,
+    });
+
+    // Advance ~100 ticks (< 120): must still only have the pinned tick-0 floor snapshot
+    for (let i = 0; i < 100; i++) {
+      scheduler.advanceBy(17);
+    }
+    expect(runtime.getTelemetry().tick).toBeGreaterThanOrEqual(80);
+    expect(runtime.getTelemetry().tick).toBeLessThan(120);
+    expect(runtime.getTelemetry().snapshotCount).toBe(1);
+
+    // Advance past ticks 120 and 240: byte budget fits 1 ring snapshot + pinned floor = 2
+    for (let i = 0; i < 160; i++) {
+      scheduler.advanceBy(17);
+    }
+    expect(runtime.getTelemetry().tick).toBeGreaterThanOrEqual(240);
+    expect(runtime.getTelemetry().snapshotCount).toBe(2);
+  });
 });

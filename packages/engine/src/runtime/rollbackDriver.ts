@@ -67,6 +67,8 @@ export interface RollbackDriverOptions<TCmd extends BaseSimCommand> {
   readonly config?: RollbackConfig;
   readonly inputPredictor?: InputPredictor<TCmd>;
   readonly commandComparator?: CommandPayloadComparator<TCmd>;
+  /** Optional upfront per-slot byte capacity for `RollbackSnapshotRing` (avoids tick-0 reallocation). */
+  readonly initialSlotByteCapacity?: number;
   /** Optional session seed recorded into emitted `SyncTestReproBundle` payloads. */
   readonly seed?: number;
   /** Optional encoded config hex string recorded into emitted `SyncTestReproBundle` payloads. */
@@ -230,7 +232,16 @@ export class RollbackDriver<
       MAX_ROLLBACK_FRAMES_LIMIT,
     );
     this.ringCapacity = this.maxRollbackFrames + 4;
-    this.ring = new RollbackSnapshotRing({ capacity: this.ringCapacity });
+    const initialSlotBytes =
+      options.initialSlotByteCapacity !== undefined &&
+      Number.isInteger(options.initialSlotByteCapacity) &&
+      options.initialSlotByteCapacity > 0
+        ? options.initialSlotByteCapacity
+        : undefined;
+    this.ring = new RollbackSnapshotRing({
+      capacity: this.ringCapacity,
+      ...(initialSlotBytes !== undefined ? { initialSlotBytes } : {}),
+    });
     this.predictor = options.inputPredictor ?? new EmptyInputPredictor<TCmd>();
     this.comparator = options.commandComparator;
     this.localPlayerSlot = normalizeLocalSlot(cfg?.localPlayerSlot);
@@ -825,9 +836,9 @@ export class RollbackDriver<
     snapshotIntervalTicks: number,
   ): void {
     if (tick > 0 && tick % snapshotIntervalTicks === 0) {
-      const bytes = this.ring.copyBytes(tick);
-      if (bytes !== null) {
-        timeline.saveSnapshot(tick, bytes, hashes);
+      const view = this.ring.getView(tick);
+      if (view !== null) {
+        timeline.saveSnapshot(tick, view.bytes, hashes);
       }
     }
   }

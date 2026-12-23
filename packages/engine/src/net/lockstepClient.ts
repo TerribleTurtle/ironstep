@@ -1089,31 +1089,39 @@ export class LockstepClient<
       return false;
     }
 
+    const isRollbackLive =
+      this.resolveHostClockMode() === 'rollback' &&
+      !this.paused &&
+      this.rollbackHost !== null;
+    const targetTick = isRollbackLive
+      ? this.resolveOutboundRollbackTargetTick()
+      : 0;
+
     const normalized = commands.map((cmd, idx) => ({
       ...cmd,
-      tick: 0,
+      tick: targetTick,
       seq: idx >>> 0,
       playerId: this.slot,
     }));
     const bytes = this.adapter.protocol.encodeClientCommandsFrame(
       {
         branchId: this.branchId,
-        tick: 0,
+        tick: targetTick,
         commands: normalized,
       },
       this.config,
     );
     socket.send(bytes);
-    if (
-      this.resolveHostClockMode() === 'rollback' &&
-      !this.paused &&
-      this.rollbackHost !== null
-    ) {
+    if (isRollbackLive && this.rollbackHost !== null) {
       this.rollbackHost.enqueueBatch(normalized, this.branchId);
     }
     if (this.p2pMesh !== null && !this.paused) {
-      const hintTick = this.resolveOutboundP2pHintTick();
-      const hintCmds = normalized.map((cmd) => ({ ...cmd, tick: hintTick }));
+      const hintTick = isRollbackLive
+        ? targetTick
+        : this.resolveOutboundP2pHintTick();
+      const hintCmds = isRollbackLive
+        ? normalized
+        : normalized.map((cmd) => ({ ...cmd, tick: hintTick }));
       this.p2pMesh.recordAndBroadcastLocalInput(hintTick, hintCmds);
     }
     return true;
@@ -2359,13 +2367,17 @@ export class LockstepClient<
     }
   }
 
+  private resolveOutboundRollbackTargetTick(): number {
+    const tel = this.host.getTelemetry();
+    const predicted =
+      tel?.rollback?.predictedTick ?? tel?.tick ?? this.appliedTick;
+    const inputDelay = this.rollbackClock.getInputDelayTicks();
+    return (predicted + 1 + inputDelay) >>> 0;
+  }
+
   private resolveOutboundP2pHintTick(): number {
     if (this.resolveHostClockMode() === 'rollback') {
-      const tel = this.host.getTelemetry();
-      const predicted = tel?.rollback?.predictedTick ?? tel?.tick ?? this.appliedTick;
-      const inputDelay =
-        tel?.rollback?.inputDelayTicks ?? this.rollbackClock.getInputDelayTicks();
-      return (predicted + 1 + inputDelay) >>> 0;
+      return this.resolveOutboundRollbackTargetTick();
     }
     return (Math.max(this.serverTick, this.appliedTick) + 1) >>> 0;
   }

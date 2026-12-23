@@ -441,4 +441,82 @@ describe('host-agnostic LockstepRoomCore', () => {
       h.dispose();
     }
   });
+
+  it('schedules bounded future client command ticks, clamps excessive lead, and drains future commands on pause', async () => {
+    const h = createRoomHarness();
+    try {
+      const join1 = await h.core.createOrJoinRoom('room-future', { playerCount: 1 });
+      const peer1 = await h.connect(join1.sessionToken);
+
+      // Step to tick 2
+      await h.core.stepAuthoritativeTicks(2);
+      peer1.sentBinary.length = 0;
+
+      // Client requests tick 5 (currentTick=2 -> +3 ticks ahead, within bounded window [3..11])
+      h.core.handlePeerMessage(
+        peer1,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 5,
+          commands: [{ tick: 5, seq: 0, playerId: 1, kind: 1, value: 42 }],
+        }),
+      );
+      // Client requests tick 999 -> clamped to currentTick + 1 + 8 = 11
+      h.core.handlePeerMessage(
+        peer1,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 999,
+          commands: [{ tick: 999, seq: 0, playerId: 1, kind: 1, value: 77 }],
+        }),
+      );
+      // Lockstep client sends tick 0 -> immediately scheduled for currentTick + 1 = 3
+      h.core.handlePeerMessage(
+        peer1,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 0,
+          commands: [{ tick: 0, seq: 0, playerId: 1, kind: 1, value: 11 }],
+        }),
+      );
+
+      await h.core.stepAuthoritativeTicks(9); // closes ticks 3..11
+      const tickFrames = peer1.sentBinary
+        .map((f) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes))
+        .filter((f) => f.type === 'tick');
+
+      const byTick = new Map<number, number[]>();
+      for (const frame of tickFrames) {
+        if (frame.type === 'tick') {
+          byTick.set(
+            frame.tick,
+            frame.commands.map((c) => c.value),
+          );
+        }
+      }
+      expect(byTick.get(3)).toEqual([11]);
+      expect(byTick.get(4)).toEqual([]);
+      expect(byTick.get(5)).toEqual([42]);
+      expect(byTick.get(10)).toEqual([]);
+      expect(byTick.get(11)).toEqual([77]);
+
+      // Queue a future command for tick 14, then pause before tick 14 closes -> must drain into paused pendingCommands
+      h.core.handlePeerMessage(
+        peer1,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 14,
+          commands: [{ tick: 14, seq: 0, playerId: 1, kind: 1, value: 99 }],
+        }),
+      );
+      h.core.handlePeerMessage(peer1, encodeClientPauseFrame(0, true));
+      const catchup = TEST_PROTOCOL.decodeCatchupBundle(
+        await h.core.getCatchupBundleBytes(),
+      );
+      expect(catchup.paused).toBe(true);
+      expect((catchup.pendingCommands ?? []).map((c) => c.value)).toEqual([99]);
+    } finally {
+      h.dispose();
+    }
+  });
 });

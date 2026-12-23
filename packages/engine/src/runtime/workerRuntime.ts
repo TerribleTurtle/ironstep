@@ -65,6 +65,8 @@ export interface WorkerRuntimeOptions<
   readonly bufferPoolSize?: number;
   readonly snapshotIntervalTicks?: number;
   readonly maxSnapshots?: number;
+  /** Optional byte budget for non-floor `Timeline` ring snapshots. */
+  readonly maxTotalSnapshotBytes?: number;
   readonly maxStepsPerPump?: number;
   readonly tickHz?: number;
   readonly scheduler?: RuntimeScheduler;
@@ -124,7 +126,8 @@ export class WorkerRuntime<
   private readonly transport: WorkerTransport<TWorldDelta, THud, TCmd, TQueryRes>;
   private readonly scheduler: RuntimeScheduler;
   private readonly bufferPoolSize: number;
-  private readonly snapshotIntervalTicks: number;
+  private readonly explicitSnapshotIntervalTicks: number | undefined;
+  private snapshotIntervalTicks: number;
   private readonly maxStepsPerPump: number;
   private readonly defaultTickHz: number;
   private readonly timeline: Timeline<TCmd>;
@@ -189,11 +192,18 @@ export class WorkerRuntime<
     options: WorkerRuntimeOptions<TCmd, TConfig> = {},
   ) {
     const bufferPoolSize = options.bufferPoolSize ?? DEFAULT_BUFFER_POOL_SIZE;
+    const defaultTickHz = validateTickHz(options.tickHz ?? DEFAULT_TICK_HZ);
+    const explicitSnapshotIntervalTicks = options.snapshotIntervalTicks;
     const snapshotIntervalTicks =
-      options.snapshotIntervalTicks ?? DEFAULT_SNAPSHOT_INTERVAL_TICKS;
+      explicitSnapshotIntervalTicks ??
+      Math.max(
+        1,
+        Math.round(
+          DEFAULT_SNAPSHOT_INTERVAL_TICKS * (defaultTickHz / DEFAULT_TICK_HZ),
+        ),
+      );
     const maxSnapshots = options.maxSnapshots ?? DEFAULT_MAX_SNAPSHOTS;
     const maxStepsPerPump = options.maxStepsPerPump ?? DEFAULT_MAX_STEPS_PER_PUMP;
-    const defaultTickHz = validateTickHz(options.tickHz ?? DEFAULT_TICK_HZ);
     const maxConfirmedEventsPerFlush =
       options.maxConfirmedEventsPerFlush ?? DEFAULT_MAX_CONFIRMED_EVENTS_PER_FLUSH;
 
@@ -221,11 +231,17 @@ export class WorkerRuntime<
     this.transport = transport;
     this.scheduler = options.scheduler ?? createDefaultScheduler();
     this.bufferPoolSize = bufferPoolSize;
+    this.explicitSnapshotIntervalTicks = explicitSnapshotIntervalTicks;
     this.snapshotIntervalTicks = snapshotIntervalTicks;
     this.maxStepsPerPump = maxStepsPerPump;
     this.defaultTickHz = defaultTickHz;
     this.tickHz = defaultTickHz;
-    this.timeline = new Timeline<TCmd>({ maxSnapshots });
+    this.timeline = new Timeline<TCmd>({
+      maxSnapshots,
+      ...(options.maxTotalSnapshotBytes !== undefined
+        ? { maxTotalSnapshotBytes: options.maxTotalSnapshotBytes }
+        : {}),
+    });
     this.inputPredictor = options.inputPredictor;
     this.commandComparator = options.commandComparator;
     this.maxConfirmedEventsPerFlush = maxConfirmedEventsPerFlush;
@@ -441,6 +457,14 @@ export class WorkerRuntime<
         ...(this.commandComparator !== undefined
           ? { commandComparator: this.commandComparator }
           : {}),
+        ...(() => {
+          const maxSnapBytes = this.sim.getMaxSnapshotByteLength?.();
+          return maxSnapBytes !== undefined &&
+            Number.isInteger(maxSnapBytes) &&
+            maxSnapBytes > 0
+            ? { initialSlotByteCapacity: maxSnapBytes }
+            : {};
+        })(),
         seed: this.seed,
         configHex,
         ...(encodeStreamForSession !== undefined
@@ -472,6 +496,14 @@ export class WorkerRuntime<
     this.seed = seed >>> 0;
     const resolvedTickHz = validateTickHz(config.tickHz ?? this.defaultTickHz);
     this.tickHz = resolvedTickHz;
+    this.snapshotIntervalTicks =
+      this.explicitSnapshotIntervalTicks ??
+      Math.max(
+        1,
+        Math.round(
+          DEFAULT_SNAPSHOT_INTERVAL_TICKS * (resolvedTickHz / DEFAULT_TICK_HZ),
+        ),
+      );
     this.config = { ...config };
     this.clockMode = clockMode;
     this.paused = paused;
@@ -531,6 +563,14 @@ export class WorkerRuntime<
 
     const resolvedTickHz = validateTickHz(message.config.tickHz ?? this.defaultTickHz);
     this.tickHz = resolvedTickHz;
+    this.snapshotIntervalTicks =
+      this.explicitSnapshotIntervalTicks ??
+      Math.max(
+        1,
+        Math.round(
+          DEFAULT_SNAPSHOT_INTERVAL_TICKS * (resolvedTickHz / DEFAULT_TICK_HZ),
+        ),
+      );
     this.sim.setBranchId?.(nextBranchId);
     this.seed = message.seed >>> 0;
     this.config = { ...message.config };
