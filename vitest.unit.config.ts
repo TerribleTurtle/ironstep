@@ -4,6 +4,7 @@ import { defineConfig } from 'vitest/config';
 export const UNIT_TEST_INCLUDE_GLOBS = [
   'packages/engine/src/{sim,spatial,protocol,runtime,net,room,node}/**/*.test.ts',
   'packages/engine/src/*.test.ts',
+  'packages/eslint-config-determinism/**/*.test.ts',
   'apps/*/src/**/*.test.ts',
 ] as const;
 

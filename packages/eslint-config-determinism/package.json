@@ -1,0 +1,48 @@
+{
+  "name": "@terribleturtles/eslint-config-determinism",
+  "version": "0.1.0",
+  "description": "Zero-dependency ESLint flat-config determinism preset for lockstep and rollback simulation modules.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "eslint",
+    "eslint-config",
+    "flat-config",
+    "determinism",
+    "lockstep",
+    "rollback",
+    "simulation",
+    "game-engine"
+  ],
+  "homepage": "https://github.com/TerribleTurtle/ironstep/tree/main/packages/eslint-config-determinism#readme",
+  "bugs": {
+    "url": "https://github.com/TerribleTurtle/ironstep/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TerribleTurtle/ironstep.git",
+    "directory": "packages/eslint-config-determinism"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "sideEffects": false,
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "peerDependencies": {
+    "eslint": ">=9.0.0"
+  }
+}

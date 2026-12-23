@@ -74,6 +74,28 @@ export type {
 } from './rtcPeerMesh.ts';
 
 export {
+  createLockstepClientAdapter,
+  createLockstepHostBridge,
+  resolveP2pPreference,
+  summarizeNetTransport,
+} from './clientHelpers.ts';
+export type {
+  CreateDefaultStatusClientAdapterSpec,
+  CreateLockstepClientAdapterSpec,
+  LockstepBridgeConfirmedTick,
+  LockstepBridgeFrame,
+  LockstepBridgeFrameMeta,
+  LockstepBridgeTelemetry,
+  LockstepFrameTarget,
+  LockstepHostBridge,
+  LockstepHostBridgeOptions,
+  NetTransportMode,
+  NetTransportSummary,
+  P2pClampReason,
+  SummarizeNetTransportOptions,
+} from './clientHelpers.ts';
+
+export {
   DEFAULT_TAB_MESSAGE_PREFIX,
   DEFAULT_TAB_PROBE_TIMEOUT_MS,
   DEFAULT_TAB_SESSION_CHANNEL_NAME,
