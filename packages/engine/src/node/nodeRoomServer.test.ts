@@ -15,7 +15,6 @@ import {
   WS_ERR_UNAUTHORIZED,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
-  isPlainRecord,
   parseBaseJoinRoomRequest,
 } from '../protocol/index.ts';
 import type { BaseJoinRoomRequest } from '../protocol/index.ts';
@@ -55,6 +54,10 @@ import type { NodeWebSocketLike, RoomLockstepAdapter } from './index.ts';
 interface CounterConfig extends BaseSimConfig {
   readonly tickHz: 20;
   readonly playerCount: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 interface CounterCmd extends BaseSimCommand {
@@ -1246,6 +1249,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       }
       const wsGhostAuth = await roomServer.authenticateWsUpgrade('ghost-ws-888', {
         authorizationHeader: `Bearer ${'a'.repeat(64)}`,
+        originHeader: baseOrigin,
         expectedOrigin: baseOrigin,
       });
       expect(wsGhostAuth.ok).toBe(false);
@@ -1718,6 +1722,112 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
     } finally {
       await server.close();
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects missing WS Origin with 403, matches Sec-WebSocket-Protocol by exact token, and rejects bad Node HTTP routes/CSRF before reading request bodies', async () => {
+    const server = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+    });
+    const httpServer = createServer((req, res) => {
+      void server.handleNodeRequest(req, res);
+    });
+    await new Promise<void>((resolveListen) => {
+      httpServer.listen(0, '127.0.0.1', () => resolveListen());
+    });
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
+    const baseOrigin = `http://127.0.0.1:${port}`;
+
+    try {
+      const joinRes = await server.handleFetch(
+        new Request(`${baseOrigin}/api/rooms/parity-room/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: baseOrigin },
+          body: JSON.stringify({ playerCount: 2 }),
+        }),
+      );
+      expect(joinRes.status).toBe(200);
+      const joined = COUNTER_PROTOCOL.parseJoinRoomResponse(await joinRes.json());
+
+      // 1. Missing WS Origin must fail closed with 403 (matching Cloudflare roomEdgeRouter)
+      const missingOriginAuth = await server.authenticateWsUpgrade('parity-room', {
+        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joined.sessionToken).join(', '),
+        expectedOrigin: baseOrigin,
+      });
+      expect(missingOriginAuth).toEqual({
+        ok: false,
+        status: 403,
+        error: 'Cross-origin WebSocket upgrade rejected',
+      });
+
+      // 2. Substring Sec-WebSocket-Protocol (e.g. "super-counter.v1-beta") must NOT match "counter.v1"
+      const substringProtoAuth = await server.authenticateWsUpgrade('parity-room', {
+        protocolHeader: `super-${COUNTER_PROTOCOL.wsSubprotocol}-beta, token.${joined.sessionToken}`,
+        originHeader: baseOrigin,
+        expectedOrigin: baseOrigin,
+      });
+      expect(substringProtoAuth.ok).toBe(true);
+      if (substringProtoAuth.ok) {
+        expect(substringProtoAuth.selectedProtocol).toBeNull();
+      }
+
+      // 3. handleNodeRequest rejects bad route / CSRF / wrong Content-Type BEFORE awaiting request body end!
+      const { request: httpRequest } = await import('node:http');
+      const sendStalledPost = (
+        path: string,
+        headers: Record<string, string>,
+      ): Promise<number> =>
+        new Promise<number>((resolveStatus, rejectErr) => {
+          const req = httpRequest(
+            `${baseOrigin}${path}`,
+            {
+              method: 'POST',
+              headers: {
+                'Transfer-Encoding': 'chunked',
+                ...headers,
+              },
+            },
+            (res) => {
+              res.resume();
+              resolveStatus(res.statusCode ?? 0);
+              req.destroy();
+            },
+          );
+          req.on('error', () => {
+            // Expected after early server rejection + req.destroy()
+          });
+          req.write('{"partial":');
+          // Intentionally NEVER call req.end() — server MUST respond immediately without waiting for body EOF!
+          globalThis.setTimeout(() => {
+            req.destroy();
+            rejectErr(new Error(`Timed out waiting for pre-body rejection on ${path}`));
+          }, 1500);
+        });
+
+      expect(await sendStalledPost('/not-api', { 'Content-Type': 'application/json' })).toBe(404);
+      expect(
+        await sendStalledPost('/api/rooms/parity-room/join', {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example',
+        }),
+      ).toBe(403);
+      expect(
+        await sendStalledPost('/api/rooms/parity-room/join', {
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Site': 'cross-site',
+        }),
+      ).toBe(403);
+      expect(
+        await sendStalledPost('/api/rooms/parity-room/join', {
+          'Content-Type': 'text/plain',
+        }),
+      ).toBe(415);
+    } finally {
+      httpServer.close();
+      await server.close();
     }
   });
 });

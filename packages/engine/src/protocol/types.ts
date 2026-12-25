@@ -126,9 +126,11 @@ const ROOM_ID_RE = /^[A-Za-z0-9_-]{3,32}$/;
 const EVEN_HEX_RE = /^(?:[0-9a-f]{2})*$/;
 const DISCONNECT_SAFE_SPOT_RE = /^disconnect:slot-(\d+)$/;
 
-/** Shared UTF-8 codecs for sibling protocol modules (not re-exported on public barrel). */
-export const UTF8_ENCODER = new TextEncoder();
-export const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+/** Shared UTF-8 codecs for sibling protocol modules (not re-exported on public barrel; typed structurally for pure ES2022 `.d.ts` consumers). */
+export const UTF8_ENCODER: { encode(input?: string): Uint8Array } =
+  new TextEncoder();
+export const UTF8_DECODER: { decode(input?: Uint8Array): string } =
+  new TextDecoder('utf-8', { fatal: true });
 
 /**
  * Encode `text` as UTF-8 and truncate to at most `maxBytes` on a clean codepoint

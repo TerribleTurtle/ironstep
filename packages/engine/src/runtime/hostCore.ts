@@ -25,6 +25,7 @@ import type {
   WorkerFrameKind,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
 } from './workerProtocol.ts';
 import {
   MAX_CLOCK_DILATION_RATE,
@@ -53,7 +54,7 @@ export interface HostMessageSender<
 > {
   postMessage(
     message: HostToWorkerMessage<TConfig, TCmd, TQueryReq>,
-    transfer?: Transferable[],
+    transfer?: WorkerTransferableLike[],
   ): void;
   dispose(): void;
 }
@@ -239,6 +240,7 @@ export class SimHostCore<
 
     if (
       options.transferSnapshot === true &&
+      snap.buffer instanceof ArrayBuffer &&
       snap.byteOffset === 0 &&
       snap.byteLength === snap.buffer.byteLength
     ) {

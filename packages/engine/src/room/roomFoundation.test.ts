@@ -2,11 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_DIGEST_SLOT_LABELS,
-  encodeServerErrorFrame,
-  encodeServerLobbyStateFrame,
-  encodeServerPeerRosterFrame,
-  encodeServerPlayerDirectoryFrame,
+  createLockstepProtocolCodec,
 } from '../protocol/index.ts';
+import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import {
   RoomLobbyController,
   RoomSqlStore,
@@ -20,6 +18,22 @@ import {
   timingSafeEqualBytes,
 } from './index.ts';
 import type { RoomSqlPort, RoomSqlRow } from './sqlPort.ts';
+
+const FOUNDATION_PROTOCOL = createLockstepProtocolCodec<BaseSimConfig, BaseSimCommand>({
+  isValidMatchStatus: (raw): raw is number => raw === 0,
+  encodeConfig: () => new Uint8Array([20, 2]),
+  decodeConfig: () => ({ tickHz: 20 }),
+  encodeCommandPacket: () => new Uint8Array(0),
+  decodeCommandPacket: () => ({ branchId: 0, tick: 0, commands: [] }),
+  encodeTickCommands: () => new Uint8Array([0]),
+  decodeTickCommands: () => [],
+});
+const {
+  encodeServerErrorFrame,
+  encodeServerLobbyStateFrame,
+  encodeServerPeerRosterFrame,
+  encodeServerPlayerDirectoryFrame,
+} = FOUNDATION_PROTOCOL;
 
 function createTestSqlitePort(): { port: RoomSqlPort; close: () => void } {
   const db = new DatabaseSync(':memory:');

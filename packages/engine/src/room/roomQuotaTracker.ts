@@ -1,3 +1,4 @@
+import type { RoomQuotaPort } from './hostPort.ts';
 import {
   createRoomCapacityLimitedError,
   createRoomRateLimitedError,
@@ -32,7 +33,7 @@ export interface RoomQuotaTrackerDeps {
  * Buffers per-room WebSocket message and direct RPC request counters and flushes
  * them in batches to an optional quota binding, while gating new-room creation.
  */
-export class RoomQuotaTracker {
+export class RoomQuotaTracker implements RoomQuotaPort {
   private readonly deps: RoomQuotaTrackerDeps;
   private readonly wsFlushThreshold: number;
   private readonly directFlushThreshold: number;

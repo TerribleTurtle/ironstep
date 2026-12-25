@@ -27,7 +27,7 @@ import {
   createRoomNotInitializedError,
   createRoomRateLimitedError,
   hashClientIp,
-} from './roomHelpers.ts';
+} from './index.ts';
 
 const ORIGIN = 'https://game.example.test';
 const VALID_HEX_TOKEN = 'a'.repeat(64);
@@ -405,5 +405,90 @@ describe('roomEdgeRouter.ts reusable Cloudflare edge room routing & guards', () 
     const uninitRes = await dispatch(new Request(`${ORIGIN}/api/rooms/alpha1/catchup`));
     expect(uninitRes?.status).toBe(404);
     expect(await uninitRes?.json()).toEqual({ error: 'Not created' });
+  });
+
+  it('rejects non-integer or negative maxBytes/maxJoinJsonBytes and enforces requireAuthOnRead without waking DOs on missing tokens', async () => {
+    for (const badMax of [Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      await expect(
+        readBoundedBytes(new Request(`${ORIGIN}/x`, { method: 'POST', body: '{}' }), badMax),
+      ).rejects.toThrow(RangeError);
+    }
+
+    const harness = createStubHarness();
+    let stubLookups = 0;
+    const validToken = VALID_HEX_TOKEN;
+    const authedStub: RoomEdgeStubLike = {
+      ...harness.stub,
+      async authenticateSessionToken(token: string) {
+        if (token === validToken) {
+          return { slot: 1, playerUid: 'u1', role: 'host' as const };
+        }
+        return null;
+      },
+    };
+
+    const dispatchAuthed = (req: Request, maxJoinJsonBytes?: number) =>
+      handleRoomEdgeRoute(req, new URL(req.url), {
+        getRoomStub: () => {
+          stubLookups += 1;
+          return authedStub;
+        },
+        parseJoinRequest: () => ({}),
+        requireAuthOnRead: true,
+        ...(maxJoinJsonBytes !== undefined ? { maxJoinJsonBytes } : {}),
+      });
+
+    await expect(
+      dispatchAuthed(
+        new Request(`${ORIGIN}/api/rooms/alpha1/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+        Number.NaN,
+      ),
+    ).rejects.toThrow(RangeError);
+
+    // Missing or malformed Bearer token on /catchup, /status, /bug-bundle returns 401 with ZERO getRoomStub wakeups
+    for (const action of ['catchup', 'status', 'bug-bundle'] as const) {
+      const missing = await dispatchAuthed(
+        new Request(`${ORIGIN}/api/rooms/alpha1/${action}`),
+      );
+      expect(missing?.status).toBe(401);
+      const malformed = await dispatchAuthed(
+        new Request(`${ORIGIN}/api/rooms/alpha1/${action}`, {
+          headers: { Authorization: 'Bearer not-a-hex-token' },
+        }),
+      );
+      expect(malformed?.status).toBe(401);
+    }
+    expect(stubLookups).toBe(0);
+
+    // Wrong 64-hex token returns 401
+    const wrongHex = 'b'.repeat(64);
+    for (const action of ['catchup', 'status', 'bug-bundle'] as const) {
+      const wrongRes = await dispatchAuthed(
+        new Request(`${ORIGIN}/api/rooms/alpha1/${action}`, {
+          headers: { Authorization: `Bearer ${wrongHex}` },
+        }),
+      );
+      expect(wrongRes?.status).toBe(401);
+    }
+    expect(harness.calls.catchupArgs).toHaveLength(0);
+    expect(harness.calls.statusCalls).toBe(0);
+    expect(harness.calls.bugBundleRoomIds).toHaveLength(0);
+
+    // Valid Bearer token succeeds across all 3 read routes
+    for (const action of ['catchup', 'status', 'bug-bundle'] as const) {
+      const okRes = await dispatchAuthed(
+        new Request(`${ORIGIN}/api/rooms/alpha1/${action}`, {
+          headers: { Authorization: `Bearer ${VALID_HEX_TOKEN}` },
+        }),
+      );
+      expect(okRes?.status).toBe(200);
+    }
+    expect(harness.calls.catchupArgs).toHaveLength(1);
+    expect(harness.calls.statusCalls).toBe(1);
+    expect(harness.calls.bugBundleRoomIds).toEqual(['alpha1']);
   });
 });

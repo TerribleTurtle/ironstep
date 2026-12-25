@@ -5,8 +5,6 @@ import {
   WS_S2C_CLOCK_PONG,
   bytesToHex,
   createLockstepProtocolCodec,
-  encodeClientClockPingFrame,
-  encodeServerClockPongFrame,
 } from '../protocol/index.ts';
 import { DirectSimHost } from '../runtime/directSimHost.ts';
 import type { RuntimeScheduler, RuntimeTimerHandle } from '../runtime/workerRuntime.ts';
@@ -272,7 +270,7 @@ class DuelSim implements SimModule<DuelConfig, DuelCmd, { readonly v: number }, 
 
 describe('CLOCK_PING / CLOCK_PONG wire codec & RollbackClockController', () => {
   it('encodes and decodes additive CLOCK_PING (0x0f) and CLOCK_PONG (0x22) frames strictly', () => {
-    const pingBytes = encodeClientClockPingFrame({
+    const pingBytes = DUEL_PROTOCOL.encodeClientClockPingFrame({
       branchId: 3,
       seq: 42,
       clientSendMs: 123456,
@@ -289,7 +287,7 @@ describe('CLOCK_PING / CLOCK_PONG wire codec & RollbackClockController', () => {
       RangeError,
     );
 
-    const pongBytes = encodeServerClockPongFrame({
+    const pongBytes = DUEL_PROTOCOL.encodeServerClockPongFrame({
       branchId: 3,
       seq: 42,
       clientSendMs: 123456,
@@ -1070,7 +1068,7 @@ describe('LockstepClient rollback sync mode (multi-client simulated latency/jitt
                 const decoded = DUEL_PROTOCOL.decodeClientWsFrame(copy, cfg);
                 if (decoded.type === 'clockPing') {
                   deliverToClient(
-                    encodeServerClockPongFrame({
+                    DUEL_PROTOCOL.encodeServerClockPongFrame({
                       branchId: decoded.branchId,
                       seq: decoded.seq,
                       clientSendMs: decoded.clientSendMs,

@@ -38,9 +38,9 @@ import {
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
-  GameLockstepAdapter,
-  LockstepCustomFrameContext,
+  RoomCustomFrameContext,
   RoomInspectionSummary as EngineRoomInspectionSummary,
+  RoomLockstepAdapter,
   SocketAttachment,
   UploadSnapshotRpcResult,
 } from '@terribleturtles/ironstep/cloudflare';
@@ -133,19 +133,20 @@ export function mergePylonPausedCommands(
  * Per-DO-instance Pylon Fall adapter factory so ephemeral cursor throttle maps
  * never share mutable state across distinct `RoomDO` instances in one V8 isolate.
  */
-export function createPylonLockstepAdapter(): GameLockstepAdapter<
+export function createPylonLockstepAdapter(): RoomLockstepAdapter<
   SwarmSimConfig,
   SwarmCommand,
   JoinRoomRequest,
   SwarmDigestSlotLabel,
   MatchStatus,
-  PylonCustomClientWsFrame
+  PylonCustomClientWsFrame,
+  WebSocket
 > {
   const lastCursorRelayAtMs = new Map<number, number>();
   const activeCursorSlots = new Set<number>();
 
   function relayPeerCursorEphemeral(
-    ctx: LockstepCustomFrameContext<SwarmSimConfig, MatchStatus>,
+    ctx: RoomCustomFrameContext<SwarmSimConfig, MatchStatus, WebSocket>,
     payload: {
       readonly tool: PeerCursorTool;
       readonly buildingId: number;
@@ -186,7 +187,7 @@ export function createPylonLockstepAdapter(): GameLockstepAdapter<
         tileX: isLeave ? -1 : payload.tileX,
         tileY: isLeave ? -1 : payload.tileY,
       }),
-      ctx.ws,
+      ctx.peer,
     );
   }
 
@@ -313,7 +314,7 @@ export function createPylonLockstepAdapter(): GameLockstepAdapter<
           tileX: -1,
           tileY: -1,
         }),
-        ctx.ws,
+        ctx.peer,
       );
     },
     onRoomReset: () => {

@@ -4,12 +4,6 @@ import {
   LOCKSTEP_MATCH_ACTIVE,
   WS_ERR_INVALID_SNAPSHOT,
   createLockstepProtocolCodec,
-  encodeClientClockPingFrame,
-  encodeClientHeartbeatFrame,
-  encodeClientLobbyReadyFrame,
-  encodeClientPauseFrame,
-  encodeClientRewindVoteFrame,
-  encodeClientSnapshotUploadFrame,
   sha256Bytes,
 } from '../protocol/index.ts';
 import { BinaryReader, BinaryWriter, createCommandStreamCodec } from '../sim/replayCodec.ts';
@@ -18,6 +12,7 @@ import {
   CLOCK_PING_COOLDOWN_MS,
   LockstepRoomCore,
 } from './lockstepRoomCore.ts';
+import { RoomQuotaTracker } from './roomQuotaTracker.ts';
 import type {
   FrameDeliveryMode,
   RoomHostPort,
@@ -106,6 +101,15 @@ const TEST_PROTOCOL = createLockstepProtocolCodec<
     return { type: 'ephemeralEcho', seq: bytes[1] ?? 0 };
   },
 });
+
+const {
+  encodeClientClockPingFrame,
+  encodeClientHeartbeatFrame,
+  encodeClientLobbyReadyFrame,
+  encodeClientPauseFrame,
+  encodeClientRewindVoteFrame,
+  encodeClientSnapshotUploadFrame,
+} = TEST_PROTOCOL;
 
 interface SentFrame {
   readonly bytes: Uint8Array;
@@ -803,11 +807,9 @@ describe('host-agnostic LockstepRoomCore', () => {
       }),
       encodeReplayCommandStream: TEST_CMD_CODEC.encodeReplayCommandStream,
     };
-    const core = new LockstepRoomCore({
-      adapter,
-      sql,
-      host,
-      roomIdLabel: 'canon-order-room',
+    const quotaTracker = new RoomQuotaTracker({
+      getRoomIdLabel: () => 'canon-order-room',
+      waitUntil: () => {},
       getQuotaBinding: () => ({
         getByName: () => ({
           tryConsumeNewRoom: async () => ({
@@ -825,6 +827,13 @@ describe('host-agnostic LockstepRoomCore', () => {
           },
         }),
       }),
+    });
+    const core = new LockstepRoomCore({
+      adapter,
+      sql,
+      host,
+      roomIdLabel: 'canon-order-room',
+      quota: quotaTracker,
     });
 
     try {
@@ -912,6 +921,86 @@ describe('host-agnostic LockstepRoomCore', () => {
     } finally {
       core.dispose();
       close();
+    }
+  });
+
+  it('preserves clockPing cooldown and rtcSignal sliding-window rate limits per playerUid across WebSocket reconnects', async () => {
+    let nowMs = 50_000;
+    const h = createRoomHarness();
+    h.setNow(nowMs);
+    try {
+      const j1 = await h.core.createOrJoinRoom('rate-reconnect-room', {
+        playerCount: 2,
+        waitingRoom: false,
+      });
+      const j2 = await h.core.createOrJoinRoom('rate-reconnect-room', {});
+
+      const p1a = await h.connect(j1.sessionToken);
+      const p2 = await h.connect(j2.sessionToken);
+      h.core.handlePeerMessage(p1a, TEST_PROTOCOL.encodeClientPauseFrame(0, false));
+      p1a.sentBinary.length = 0;
+      p2.sentBinary.length = 0;
+
+      // 1. clockPing on p1a succeeds, then immediate reconnect p1b within CLOCK_PING_COOLDOWN_MS is still throttled
+      h.core.handlePeerMessage(
+        p1a,
+        TEST_PROTOCOL.encodeClientClockPingFrame({ branchId: 0, seq: 1, clientSendMs: nowMs }),
+      );
+      expect(
+        p1a.sentBinary.some(
+          (f: SentFrame) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes).type === 'clockPong',
+        ),
+      ).toBe(true);
+
+      nowMs += 50; // < 250ms CLOCK_PING_COOLDOWN_MS
+      h.setNow(nowMs);
+      const p1b = await h.connect(j1.sessionToken);
+      p1b.sentBinary.length = 0;
+      h.core.handlePeerMessage(
+        p1b,
+        TEST_PROTOCOL.encodeClientClockPingFrame({ branchId: 0, seq: 2, clientSendMs: nowMs }),
+      );
+      expect(
+        p1b.sentBinary.some(
+          (f: SentFrame) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes).type === 'clockPong',
+        ),
+      ).toBe(false);
+
+      // 2. Exhaust 64 rtcSignal messages across p1b, reconnect as p1c within 5s window -> 65th signal is still dropped
+      p2.sentBinary.length = 0;
+      const sigPayload = new Uint8Array([1, 2, 3]);
+      for (let i = 0; i < 64; i++) {
+        h.core.handlePeerMessage(
+          p1b,
+          TEST_PROTOCOL.encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 2,
+            signalKind: 'ice',
+            payload: sigPayload,
+          }),
+        );
+      }
+      expect(p2.sentBinary).toHaveLength(64);
+
+      nowMs += 100;
+      h.setNow(nowMs);
+      const p1c = await h.connect(j1.sessionToken);
+      h.core.handlePeerMessage(
+        p1c,
+        TEST_PROTOCOL.encodeClientRtcSignalFrame({
+          branchId: 0,
+          toSlot: 2,
+          signalKind: 'ice',
+          payload: sigPayload,
+        }),
+      );
+      expect(
+        p2.sentBinary.filter(
+          (f: SentFrame) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes).type === 'rtcSignal',
+        ),
+      ).toHaveLength(64);
+    } finally {
+      h.dispose();
     }
   });
 });

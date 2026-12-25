@@ -3,12 +3,15 @@ import {
   MAX_SUPPORTED_PLAYERS,
   NET_TUNING,
   bytesToHex,
-  isPlainRecord,
 } from '../protocol/index.ts';
 import type { RoomRole } from '../protocol/index.ts';
 import type { BaseSimCommand, StateDigest } from '../sim/types.ts';
 
 const UTF8_ENCODER = new TextEncoder();
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 export const DEFAULT_IP_HASH_SALT_PREFIX = 'lockstep-ip:' as const;
 
@@ -381,6 +384,30 @@ export function extractBearerToken(authHeader: string | null): string | null {
   }
   const token = trimmed.slice(7).trim().toLowerCase();
   return HEX_TOKEN_RE.test(token) ? token : null;
+}
+
+/**
+ * Exact comma-separated RFC 6455 `Sec-WebSocket-Protocol` token match so substring
+ * subprotocols (e.g. `super-game.v1-beta`) never falsely select `game.v1`.
+ */
+export function hasWsSubprotocol(
+  protocolHeader: string | null | undefined,
+  expectedSubprotocol: string,
+): boolean {
+  if (
+    protocolHeader === null ||
+    protocolHeader === undefined ||
+    expectedSubprotocol.length === 0
+  ) {
+    return false;
+  }
+  const parts = protocolHeader.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i]?.trim() === expectedSubprotocol) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isSendableCloseCode(code: number): boolean {

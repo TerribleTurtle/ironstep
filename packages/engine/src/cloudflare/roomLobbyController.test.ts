@@ -2,13 +2,26 @@ import { describe, expect, it } from 'vitest';
 import {
   WS_ERR_INVALID_LOBBY,
   WS_ERR_UNAUTHORIZED,
+  createLockstepProtocolCodec,
+} from '../protocol/index.ts';
+import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
+import type { LobbyLaunchPolicy } from '../room/lobbyPolicy.ts';
+import { RoomLobbyController } from '../room/roomLobbyController.ts';
+
+const LOBBY_TEST_PROTOCOL = createLockstepProtocolCodec<TestLobbyConfig, BaseSimCommand>({
+  isValidMatchStatus: (raw): raw is number => raw === 0,
+  encodeConfig: (cfg) => new Uint8Array([cfg.tickHz, cfg.playerCount]),
+  decodeConfig: (bytes) => ({ tickHz: 20, playerCount: bytes[1] ?? 2 }),
+  encodeCommandPacket: () => new Uint8Array(0),
+  decodeCommandPacket: () => ({ branchId: 0, tick: 0, commands: [] }),
+  encodeTickCommands: () => new Uint8Array([0]),
+  decodeTickCommands: () => [],
+});
+const {
   encodeServerErrorFrame,
   encodeServerLobbyStateFrame,
   encodeServerPeerRosterFrame,
-} from '../protocol/index.ts';
-import type { BaseSimConfig } from '../sim/types.ts';
-import type { LobbyLaunchPolicy } from './lobbyPolicy.ts';
-import { RoomLobbyController } from './roomLobbyController.ts';
+} = LOBBY_TEST_PROTOCOL;
 
 interface TestLobbyConfig extends BaseSimConfig {
   readonly tickHz: 20;
@@ -29,7 +42,7 @@ function makeLobbyHarness(policy?: LobbyLaunchPolicy<TestLobbyConfig>) {
   const returnsToLobby: number[] = [];
   const committedConfigs: Array<{ seed: number; playerCount: number }> = [];
 
-  const controller = new RoomLobbyController<TestLobbyConfig>({
+  const controller = new RoomLobbyController<TestLobbyConfig, WebSocket>({
     isInitialized: () => true,
     getBranchId: () => 0,
     getCurrentTick: () => 0,

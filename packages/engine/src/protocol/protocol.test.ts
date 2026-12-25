@@ -5,6 +5,7 @@ import {
   createCommandStreamCodec,
 } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
+import * as protocolBarrel from './index.ts';
 import {
   CATCHUP_BUNDLE_VERSION,
   DEFAULT_DIGEST_SLOT_LABELS,
@@ -19,6 +20,7 @@ import {
   WS_C2S_RTC_SIGNAL,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
+  createRtcFrameCodecs,
   extractWsSessionToken,
   isValidRoomId,
   parseBaseJoinRoomRequest,
@@ -692,5 +694,43 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
     });
     const decodedCatchup = ARENA_PROTOCOL.decodeCatchupBundle(catchupBytes);
     expect(decodedCatchup.safeSpots[0]?.reason).toBe('b'.repeat(127));
+  });
+
+  it('validates maxPlayers and catchupMagic strictly and omits standalone encode*Frame / isPlainRecord exports', () => {
+    const baseSpec = {
+      isValidMatchStatus: (s: number): s is 0 | 1 => s === 0 || s === 1,
+      encodeConfig: encodeVarArenaConfig,
+      decodeConfig: decodeVarArenaConfig,
+      encodeCommandPacket: CMD_CODEC.encodeCommandPacket,
+      decodeCommandPacket: CMD_CODEC.decodeCommandPacket,
+      encodeTickCommands: CMD_CODEC.encodeTickCommands,
+      decodeTickCommands: CMD_CODEC.decodeTickCommands,
+    };
+
+    for (const badMaxPlayers of [0, -1, 9, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        createLockstepProtocolCodec({ ...baseSpec, maxPlayers: badMaxPlayers }),
+      ).toThrow(RangeError);
+      expect(() =>
+        createRtcFrameCodecs({
+          maxPlayers: badMaxPlayers,
+          encodeTickCommands: CMD_CODEC.encodeTickCommands,
+          decodeTickCommands: CMD_CODEC.decodeTickCommands,
+        }),
+      ).toThrow(RangeError);
+    }
+
+    for (const badMagic of [0, -1, 0x1_0000_0000, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        createLockstepProtocolCodec({ ...baseSpec, catchupMagic: badMagic }),
+      ).toThrow(RangeError);
+    }
+
+    const barrelKeys = Object.keys(protocolBarrel);
+    expect(barrelKeys).not.toContain('isPlainRecord');
+    const leakedFrameEncoders = barrelKeys.filter(
+      (k) => k.startsWith('encode') && k.endsWith('Frame'),
+    );
+    expect(leakedFrameEncoders).toEqual([]);
   });
 });

@@ -22,8 +22,8 @@ export const DEFAULT_DAILY_BILLED_REQUEST_CAP = 80_000;
 export const DEFAULT_DAILY_ROOMS_PER_IP_CAP = 20;
 
 export interface QuotaEnv {
-  readonly DAILY_BILLED_REQUEST_CAP?: number | undefined;
-  readonly DAILY_ROOMS_PER_IP_CAP?: number | undefined;
+  readonly DAILY_BILLED_REQUEST_CAP?: number | string | undefined;
+  readonly DAILY_ROOMS_PER_IP_CAP?: number | string | undefined;
 }
 
 export interface QuotaSummary {
@@ -47,24 +47,54 @@ type IpDailyCreatesRow = {
   rooms_created: number;
 };
 
-function resolvePositiveCap(
-  configured: number | undefined,
+function resolveNonNegativeCap(
+  configured: number | string | undefined,
   fallback: number,
+  envName: string,
 ): number {
-  if (
-    typeof configured === 'number' &&
-    Number.isFinite(configured) &&
-    configured >= 1
-  ) {
-    return Math.trunc(configured);
+  if (configured === undefined) {
+    return fallback;
   }
-  return fallback;
+  if (typeof configured === 'number') {
+    if (Number.isSafeInteger(configured) && configured >= 0) {
+      return configured;
+    }
+    throw new RangeError(
+      `Invalid ${envName}: ${String(configured)} (expected non-negative integer)`,
+    );
+  }
+  if (typeof configured === 'string') {
+    const trimmed = configured.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) {
+        return parsed;
+      }
+    }
+    throw new RangeError(
+      `Invalid ${envName}: "${configured}" (expected non-negative integer string)`,
+    );
+  }
+  throw new RangeError(
+    `Invalid ${envName}: ${String(configured)} (expected non-negative integer)`,
+  );
+}
+
+function assertNonEmptyIpHash(ipHash: string): string {
+  if (typeof ipHash !== 'string') {
+    throw new RangeError('QuotaDO ipHash must be a non-empty string');
+  }
+  const trimmed = ipHash.trim();
+  if (trimmed.length === 0) {
+    throw new RangeError('QuotaDO ipHash must be a non-empty string');
+  }
+  return trimmed;
 }
 
 /**
  * Hibernating SQLite Durable Object (`zero` ambient `Env`, `0` timers, `0` `setAlarm()`) tracking:
- * 1. Global daily billed-request circuit breaker (protects Cloudflare quota).
- * 2. Per-IP-hash daily new-room creation cap.
+ * 1. Global daily billed-request circuit breaker (protects Cloudflare quota; `0` = hard closed).
+ * 2. Per-IP-hash daily new-room creation cap (`0` = hard closed).
  */
 export class QuotaDO<
   TEnv extends QuotaEnv = QuotaEnv,
@@ -73,6 +103,9 @@ export class QuotaDO<
 
   public constructor(ctx: DurableObjectState, env: TEnv) {
     super(ctx, env);
+    // Validate configured caps eagerly so invalid env vars fail closed immediately.
+    this.getDailyBilledCap();
+    this.getIpDailyCap();
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS quota_daily (
@@ -92,16 +125,18 @@ export class QuotaDO<
   }
 
   private getDailyBilledCap(): number {
-    return resolvePositiveCap(
+    return resolveNonNegativeCap(
       this.env.DAILY_BILLED_REQUEST_CAP,
       DEFAULT_DAILY_BILLED_REQUEST_CAP,
+      'DAILY_BILLED_REQUEST_CAP',
     );
   }
 
   private getIpDailyCap(): number {
-    return resolvePositiveCap(
+    return resolveNonNegativeCap(
       this.env.DAILY_ROOMS_PER_IP_CAP,
       DEFAULT_DAILY_ROOMS_PER_IP_CAP,
+      'DAILY_ROOMS_PER_IP_CAP',
     );
   }
 
@@ -140,6 +175,7 @@ export class QuotaDO<
     ipHash: string,
     nowMs: number = Date.now(),
   ): Promise<NewRoomGateResult> {
+    const cleanIpHash = assertNonEmptyIpHash(ipHash);
     const utcDay = formatUtcDay(nowMs);
     const retryAfterSec = secondsUntilNextUtcDay(nowMs);
     const dailyBilledCap = this.getDailyBilledCap();
@@ -150,8 +186,7 @@ export class QuotaDO<
       daily.direct_requests,
       daily.ws_messages,
     );
-    const ipRoomsCreated =
-      ipHash.length > 0 ? this.readIpDailyCreatesSync(utcDay, ipHash) : 0;
+    const ipRoomsCreated = this.readIpDailyCreatesSync(utcDay, cleanIpHash);
 
     if (billedRequests >= dailyBilledCap) {
       return {
@@ -166,7 +201,7 @@ export class QuotaDO<
       };
     }
 
-    if (ipHash.length > 0 && ipRoomsCreated >= ipDailyCap) {
+    if (ipRoomsCreated >= ipDailyCap) {
       return {
         allowed: false,
         reason: 'ip_daily_limit',
@@ -195,6 +230,7 @@ export class QuotaDO<
     ipHash: string,
     nowMs: number = Date.now(),
   ): Promise<NewRoomGateResult> {
+    const cleanIpHash = assertNonEmptyIpHash(ipHash);
     const utcDay = formatUtcDay(nowMs);
     const retryAfterSec = secondsUntilNextUtcDay(nowMs);
     const dailyBilledCap = this.getDailyBilledCap();
@@ -207,8 +243,7 @@ export class QuotaDO<
         daily.direct_requests,
         daily.ws_messages,
       );
-      const ipRoomsCreated =
-        ipHash.length > 0 ? this.readIpDailyCreatesSync(utcDay, ipHash) : 0;
+      const ipRoomsCreated = this.readIpDailyCreatesSync(utcDay, cleanIpHash);
 
       if (billedRequests >= dailyBilledCap) {
         return {
@@ -223,7 +258,7 @@ export class QuotaDO<
         };
       }
 
-      if (ipHash.length > 0 && ipRoomsCreated >= ipDailyCap) {
+      if (ipRoomsCreated >= ipDailyCap) {
         return {
           allowed: false,
           reason: 'ip_daily_limit',
@@ -245,16 +280,14 @@ export class QuotaDO<
            rooms_created = rooms_created + 1`,
         utcDay,
       );
-      if (ipHash.length > 0) {
-        sql.exec(
-          `INSERT INTO ip_daily_creates (utc_day, ip_hash, rooms_created)
-           VALUES (?, ?, 1)
-           ON CONFLICT(utc_day, ip_hash) DO UPDATE SET
-             rooms_created = rooms_created + 1`,
-          utcDay,
-          ipHash,
-        );
-      }
+      sql.exec(
+        `INSERT INTO ip_daily_creates (utc_day, ip_hash, rooms_created)
+         VALUES (?, ?, 1)
+         ON CONFLICT(utc_day, ip_hash) DO UPDATE SET
+           rooms_created = rooms_created + 1`,
+        utcDay,
+        cleanIpHash,
+      );
 
       return {
         allowed: true,
@@ -266,7 +299,7 @@ export class QuotaDO<
           daily.ws_messages,
         ),
         dailyBilledCap,
-        ipRoomsCreated: ipHash.length > 0 ? ipRoomsCreated + 1 : 0,
+        ipRoomsCreated: ipRoomsCreated + 1,
         ipDailyCap,
       };
     });
@@ -276,6 +309,7 @@ export class QuotaDO<
     ipHash: string,
     nowMs: number = Date.now(),
   ): Promise<void> {
+    const cleanIpHash = assertNonEmptyIpHash(ipHash);
     const utcDay = formatUtcDay(nowMs);
     this.ctx.storage.transactionSync(() => {
       this.pruneExpiredDaysSync(utcDay);
@@ -288,16 +322,14 @@ export class QuotaDO<
            rooms_created = rooms_created + 1`,
         utcDay,
       );
-      if (ipHash.length > 0) {
-        sql.exec(
-          `INSERT INTO ip_daily_creates (utc_day, ip_hash, rooms_created)
-           VALUES (?, ?, 1)
-           ON CONFLICT(utc_day, ip_hash) DO UPDATE SET
-             rooms_created = rooms_created + 1`,
-          utcDay,
-          ipHash,
-        );
-      }
+      sql.exec(
+        `INSERT INTO ip_daily_creates (utc_day, ip_hash, rooms_created)
+         VALUES (?, ?, 1)
+         ON CONFLICT(utc_day, ip_hash) DO UPDATE SET
+           rooms_created = rooms_created + 1`,
+        utcDay,
+        cleanIpHash,
+      );
     });
   }
 

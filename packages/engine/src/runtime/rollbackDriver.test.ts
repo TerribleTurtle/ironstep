@@ -238,8 +238,18 @@ function createWorkerHarness(
   readonly runtime: WorkerRuntime<RbConfig, RbCmd, RbWorldDelta>;
 } {
   let runtimeRef: WorkerRuntime<RbConfig, RbCmd, RbWorldDelta> | null = null;
+  let onMsg:
+    | ((event: {
+        readonly data: WorkerToHostMessage<RbWorldDelta, undefined, RbCmd>;
+      }) => void)
+    | null = null;
   const workerLike: WorkerLike<RbConfig, RbCmd, RbWorldDelta> = {
-    onmessage: null,
+    get onmessage() {
+      return onMsg;
+    },
+    set onmessage(fn) {
+      onMsg = fn;
+    },
     onerror: null,
     postMessage(msg: HostToWorkerMessage<RbConfig, RbCmd>) {
       runtimeRef?.handleMessage(msg);
@@ -252,9 +262,7 @@ function createWorkerHarness(
     sim,
     {
       postMessage(msg: WorkerToHostMessage<RbWorldDelta, undefined, RbCmd>) {
-        workerLike.onmessage?.(
-          new MessageEvent('message', { data: msg }),
-        );
+        onMsg?.({ data: msg });
       },
     },
     {

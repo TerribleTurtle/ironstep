@@ -277,12 +277,14 @@ function createCmd(tick: number, kind: number, delta: number, seq = 0): TestComm
 class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWorldDelta> {
   public terminated = false;
   public recycledBuffers: ArrayBuffer[] = [];
-  public hostToWorkerTransfers: Transferable[][] = [];
-  public workerToHostTransfers: Transferable[][] = [];
+  public hostToWorkerTransfers: ArrayBuffer[][] = [];
+  public workerToHostTransfers: ArrayBuffer[][] = [];
   public onmessage:
-    | ((event: MessageEvent<WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>>) => void)
+    | ((event: {
+        readonly data: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>;
+      }) => void)
     | null = null;
-  public onerror: ((event: ErrorEvent) => void) | null = null;
+  public onerror: ((event: { readonly message?: string }) => void) | null = null;
   private readonly runtime: WorkerRuntime<TestConfig, TestCommand, TestWorldDelta>;
 
   public constructor(
@@ -297,12 +299,7 @@ class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWo
         if (transfer !== undefined && transfer.length > 0) {
           this.workerToHostTransfers.push(transfer.slice());
         }
-        const event = new MessageEvent<
-          WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>
-        >('message', {
-          data: message,
-        });
-        this.onmessage?.(event);
+        this.onmessage?.({ data: message });
       },
     };
     this.runtime = new WorkerRuntime(sim, transport, {
@@ -314,7 +311,7 @@ class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWo
 
   public postMessage(
     message: HostToWorkerMessage<TestConfig, TestCommand>,
-    transfer?: Transferable[],
+    transfer?: ArrayBuffer[],
   ): void {
     if (this.terminated) return;
     if (transfer !== undefined && transfer.length > 0) {
@@ -1238,8 +1235,18 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
     const scheduler = new FakeScheduler();
     const confirmedEvents: number[] = [];
     let runtimeRef: WorkerRuntime<TestConfig, TestCommand, TestWorldDelta> | null = null;
+    let onMsg:
+      | ((event: {
+          readonly data: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>;
+        }) => void)
+      | null = null;
     const worker: WorkerLike<TestConfig, TestCommand, TestWorldDelta> = {
-      onmessage: null,
+      get onmessage() {
+        return onMsg;
+      },
+      set onmessage(fn) {
+        onMsg = fn;
+      },
       onerror: null,
       postMessage(msg) {
         runtimeRef?.handleMessage(msg);
@@ -1250,7 +1257,7 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
       sim,
       {
         postMessage(message) {
-          worker.onmessage?.(new MessageEvent('message', { data: message }));
+          onMsg?.({ data: message });
         },
       },
       { scheduler },

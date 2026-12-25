@@ -28,8 +28,10 @@ import type {
   PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
+  WorkerMessageEventLike,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
   WorkerTransport,
 } from './workerProtocol.ts';
 
@@ -39,9 +41,12 @@ export type {
   HostToWorkerMessage,
   PeerInputHintEntry,
   RemoteTickEntry,
+  WorkerErrorEventLike,
   WorkerFrameKind,
+  WorkerMessageEventLike,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
   WorkerTransport,
 } from './workerProtocol.ts';
 
@@ -1295,7 +1300,7 @@ export class WorkerRuntime<
                   }
                 : {}),
             },
-            [owned.buffer],
+            owned.buffer instanceof ArrayBuffer ? [owned.buffer] : undefined,
           );
         };
 
@@ -1364,7 +1369,9 @@ export class WorkerRuntime<
           snapshot: confirmed.snapshot,
           ...(includeCommands ? { commands: this.timeline.getAllCommands() } : {}),
         },
-        [confirmed.snapshot.buffer],
+        confirmed.snapshot.buffer instanceof ArrayBuffer
+          ? [confirmed.snapshot.buffer]
+          : undefined,
       );
       return;
     }
@@ -1394,7 +1401,9 @@ export class WorkerRuntime<
                 }
               : {}),
           },
-          [snapshotCopy.buffer],
+          snapshotCopy.buffer instanceof ArrayBuffer
+            ? [snapshotCopy.buffer]
+            : undefined,
         );
         return;
       }
@@ -1421,7 +1430,7 @@ export class WorkerRuntime<
         snapshot: ownedBytes,
         ...(includeCommands ? { commands: this.timeline.getAllCommands() } : {}),
       },
-      [ownedBytes.buffer],
+      ownedBytes.buffer instanceof ArrayBuffer ? [ownedBytes.buffer] : undefined,
     );
   }
 
@@ -1857,7 +1866,7 @@ export class WorkerRuntime<
 
   private emitFrame(frameKind: WorkerFrameKind): boolean {
     let unitBuf: ArrayBuffer;
-    let transfer: Transferable[] | undefined;
+    let transfer: WorkerTransferableLike[] | undefined;
 
     if (this.unitBufferBytes === 0) {
       // No-transfer mode: 0-byte frames skip the recycle pool so WorkerHost cannot deadlock it.
@@ -1993,15 +2002,26 @@ export interface DedicatedWorkerScopeLike<
 > {
   postMessage(
     message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
-    transfer?: Transferable[],
+  ): void;
+  postMessage(
+    message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
+    transfer: WorkerTransferableLike[],
   ): void;
   addEventListener(
     type: 'message',
-    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>) => void,
+    listener: (
+      event: WorkerMessageEventLike<
+        HostToWorkerMessage<TConfig, TCmd, TQueryReq>
+      >,
+    ) => void,
   ): void;
   removeEventListener(
     type: 'message',
-    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>) => void,
+    listener: (
+      event: WorkerMessageEventLike<
+        HostToWorkerMessage<TConfig, TCmd, TQueryReq>
+      >,
+    ) => void,
   ): void;
 }
 
@@ -2041,7 +2061,9 @@ export function startSimWorker<
   const runtime = new WorkerRuntime(sim, resolvedScope, options);
 
   const onMessage = (
-    event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>,
+    event: WorkerMessageEventLike<
+      HostToWorkerMessage<TConfig, TCmd, TQueryReq>
+    >,
   ): void => {
     runtime.handleMessage(event.data);
   };
@@ -2071,17 +2093,34 @@ function resolveDedicatedWorkerScope<
   ) {
     const workerGlobal = globalThis;
     return {
-      postMessage(message, transfer) {
+      postMessage(
+        message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
+        transfer?: WorkerTransferableLike[],
+      ) {
         if (transfer !== undefined) {
           workerGlobal.postMessage(message, transfer);
         } else {
           workerGlobal.postMessage(message);
         }
       },
-      addEventListener(type, listener) {
+      addEventListener(
+        type: 'message',
+        listener: (
+          event: WorkerMessageEventLike<
+            HostToWorkerMessage<TConfig, TCmd, TQueryReq>
+          >,
+        ) => void,
+      ) {
         workerGlobal.addEventListener(type, listener);
       },
-      removeEventListener(type, listener) {
+      removeEventListener(
+        type: 'message',
+        listener: (
+          event: WorkerMessageEventLike<
+            HostToWorkerMessage<TConfig, TCmd, TQueryReq>
+          >,
+        ) => void,
+      ) {
         workerGlobal.removeEventListener(type, listener);
       },
     };

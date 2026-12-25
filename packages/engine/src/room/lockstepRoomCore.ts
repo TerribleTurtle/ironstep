@@ -45,6 +45,7 @@ import type {
   RoomHostPort,
   RoomInspectionSummary,
   RoomLockstepAdapter,
+  RoomQuotaPort,
   UploadSnapshotRpcResult,
 } from './hostPort.ts';
 import {
@@ -73,8 +74,6 @@ import {
 import type { SocketAttachment } from './roomHelpers.ts';
 import { RoomLobbyController } from './roomLobbyController.ts';
 import { RoomMetronome } from './roomMetronome.ts';
-import { RoomQuotaTracker } from './roomQuotaTracker.ts';
-import type { QuotaNamespaceBinding } from './roomQuotaTracker.ts';
 import { RoomRewindVoteState } from './roomRewindVote.ts';
 import type { RewindVoteOutcome } from './roomRewindVote.ts';
 import { RoomSqlStore } from './roomStore.ts';
@@ -126,7 +125,7 @@ export interface LockstepRoomCoreOptions<
   readonly host: RoomHostPort<TPeer>;
   readonly roomIdLabel?: string;
   readonly nowMs?: () => number;
-  readonly getQuotaBinding?: () => QuotaNamespaceBinding | undefined;
+  readonly quota?: RoomQuotaPort;
 }
 
 /**
@@ -160,7 +159,7 @@ export class LockstepRoomCore<
   private readonly host: RoomHostPort<TPeer>;
   private readonly nowMsOverride: (() => number) | undefined;
   private readonly store: RoomSqlStore;
-  private readonly quotaTracker: RoomQuotaTracker;
+  private readonly quota: RoomQuotaPort | undefined;
   private readonly metronome: RoomMetronome;
   private readonly lobby: RoomLobbyController<TConfig, TPeer>;
   private readonly rewindVote: RoomRewindVoteState;
@@ -187,8 +186,8 @@ export class LockstepRoomCore<
 
   private readonly peerAttachments = new Map<TPeer, SocketAttachment>();
   private readonly supersededPeers = new WeakSet<TPeer>();
-  private readonly lastClockPingByPeer = new WeakMap<TPeer, number>();
-  private readonly rtcSignalTimestampsByPeer = new Map<TPeer, number[]>();
+  private readonly lastClockPingByUid = new Map<string, number>();
+  private readonly rtcSignalTimestampsByUid = new Map<string, number[]>();
   private readonly heartbeatBucketsBySlot = new Map<number, RateTokenBucketState>();
   private snapshotUploadBucket: RateTokenBucketState | null = null;
   private readonly tickHeartbeats = new Map<
@@ -246,17 +245,7 @@ export class LockstepRoomCore<
 
     this.store = new RoomSqlStore(sql);
     this.peerLinkTracker = new ServerPeerLinkTracker(adapter.peerLinkThresholds);
-    this.quotaTracker = new RoomQuotaTracker({
-      getQuotaBinding: options.getQuotaBinding ?? (() => undefined),
-      getRoomIdLabel: () => this.roomIdLabel,
-      waitUntil: (promise) => {
-        if (this.host.waitUntil !== undefined) {
-          this.host.waitUntil(promise);
-        } else {
-          void promise;
-        }
-      },
-    });
+    this.quota = options.quota;
     this.metronome = new RoomMetronome({
       resolveTickHz: () => this.resolveRoomTickHz(),
       shouldRun: () => this.shouldRunMetronome(),
@@ -266,7 +255,7 @@ export class LockstepRoomCore<
         if (persistMeta && this.initialized) {
           this.persistRoomMetaSync();
         }
-        this.quotaTracker.flush();
+        this.quota?.flush();
       },
       // Only couple custom nowMs into RoomMetronome when virtual timers are also injected,
       // keeping real-timer metronomes on monotonic performance.now().
@@ -420,9 +409,10 @@ export class LockstepRoomCore<
         // Ignore if SQLite handle was already closed externally
       }
     }
-    this.quotaTracker.flush();
+    this.quota?.flush();
     this.peerAttachments.clear();
-    this.rtcSignalTimestampsByPeer.clear();
+    this.lastClockPingByUid.clear();
+    this.rtcSignalTimestampsByUid.clear();
   }
 
   public rehydrateFromStorageSync(): void {
@@ -556,7 +546,7 @@ export class LockstepRoomCore<
         this.initialized &&
         (existing.role === 'spectator') === wantsSpectator
       ) {
-        this.quotaTracker.recordDirectRequest();
+        this.quota?.recordDirectRequest();
         if (
           existing.slot >= 1 &&
           existing.role !== 'spectator' &&
@@ -599,7 +589,7 @@ export class LockstepRoomCore<
       const initialPaused = startInLobby;
 
       const initPromise = (async () => {
-        await this.quotaTracker.assertAndConsumeNewRoom(options.creatorIpHash);
+        await this.quota?.assertAndConsumeNewRoom(options.creatorIpHash);
         if (this.initialized) {
           return;
         }
@@ -645,7 +635,7 @@ export class LockstepRoomCore<
     }
 
     if (!createdNewRoom) {
-      this.quotaTracker.recordDirectRequest();
+      this.quota?.recordDirectRequest();
     }
 
     const sessionToken = generateSessionTokenHex();
@@ -693,7 +683,7 @@ export class LockstepRoomCore<
   public async getCatchupBundleBytes(
     options: CatchupQueryOptions = {},
   ): Promise<Uint8Array> {
-    this.quotaTracker.recordDirectRequest();
+    this.quota?.recordDirectRequest();
     this.assertInitialized();
     const bundle = this.readCatchupBundleSync(options);
     return this.adapter.protocol.encodeCatchupBundle(bundle);
@@ -702,7 +692,7 @@ export class LockstepRoomCore<
   public async getRoomInspection(): Promise<
     RoomInspectionSummary<TSlotLabel, TMatchStatus>
   > {
-    this.quotaTracker.recordDirectRequest();
+    this.quota?.recordDirectRequest();
     if (!this.initialized) {
       return {
         initialized: false,
@@ -772,7 +762,7 @@ export class LockstepRoomCore<
   public async exportBugBundle(
     roomId = this.roomIdLabel,
   ): Promise<RoomBugBundle<TSlotLabel>> {
-    this.quotaTracker.recordDirectRequest();
+    this.quota?.recordDirectRequest();
     this.assertInitialized();
     const rows = this.store.readTickCommandsUpTo(this.currentTick);
 
@@ -874,7 +864,6 @@ export class LockstepRoomCore<
       const prevAtt = this.readPeerAttachment(prevPeer);
       if (prevAtt !== null && prevAtt.playerUid === playerUid) {
         this.supersededPeers.add(prevPeer);
-        this.rtcSignalTimestampsByPeer.delete(prevPeer);
         this.clearPeerAttachment(prevPeer);
         this.host.closePeer(prevPeer, 1000, CLOSE_REASON_SUPERSEDED);
       }
@@ -993,7 +982,7 @@ export class LockstepRoomCore<
     if (this.disposed || !this.initialized) {
       return;
     }
-    this.quotaTracker.recordWsMessage();
+    this.quota?.recordWsMessage();
     if (typeof message === 'string') {
       if (message === this.adapter.protocol.keepalivePing) {
         this.host.sendText(peer, this.adapter.protocol.keepalivePong);
@@ -1416,11 +1405,18 @@ export class LockstepRoomCore<
         }
         this.recordPeerLinkActivitySync(attachment.slot);
         const now = this.nowMs();
-        const lastPingMs = this.lastClockPingByPeer.get(peer);
+        const lastPingMs = this.lastClockPingByUid.get(attachment.playerUid);
         if (lastPingMs !== undefined && now - lastPingMs < CLOCK_PING_COOLDOWN_MS) {
           return;
         }
-        this.lastClockPingByPeer.set(peer, now);
+        if (this.lastClockPingByUid.size >= 128) {
+          for (const [uid, ts] of this.lastClockPingByUid) {
+            if (now - ts >= CLOCK_PING_COOLDOWN_MS) {
+              this.lastClockPingByUid.delete(uid);
+            }
+          }
+        }
+        this.lastClockPingByUid.set(attachment.playerUid, now);
         this.sendBinarySafe(
           peer,
           this.adapter.protocol.encodeServerClockPongFrame({
@@ -1467,7 +1463,7 @@ export class LockstepRoomCore<
           );
           return;
         }
-        if (!this.consumeRtcSignalQuota(peer, this.nowMs())) {
+        if (!this.consumeRtcSignalQuota(attachment.playerUid, this.nowMs())) {
           return;
         }
         const targetPeer = this.findOpenPeerBySlot(decoded.toSlot);
@@ -1496,8 +1492,6 @@ export class LockstepRoomCore<
     if (this.disposed) {
       return;
     }
-    this.lastClockPingByPeer.delete(peer);
-    this.rtcSignalTimestampsByPeer.delete(peer);
     const attachment = this.readPeerAttachment(peer);
     const wasSuperseded = this.supersededPeers.has(peer);
     this.supersededPeers.delete(peer);
@@ -1869,13 +1863,21 @@ export class LockstepRoomCore<
     return null;
   }
 
-  private consumeRtcSignalQuota(peer: TPeer, nowMs: number): boolean {
-    let timestamps = this.rtcSignalTimestampsByPeer.get(peer);
-    if (timestamps === undefined) {
-      timestamps = [];
-      this.rtcSignalTimestampsByPeer.set(peer, timestamps);
-    }
+  private consumeRtcSignalQuota(playerUid: string, nowMs: number): boolean {
     const cutoff = nowMs - RTC_SIGNAL_RATE_LIMIT_WINDOW_MS;
+    let timestamps = this.rtcSignalTimestampsByUid.get(playerUid);
+    if (timestamps === undefined) {
+      if (this.rtcSignalTimestampsByUid.size >= 32) {
+        for (const [uid, list] of this.rtcSignalTimestampsByUid) {
+          const newest = list[list.length - 1];
+          if (newest === undefined || newest <= cutoff) {
+            this.rtcSignalTimestampsByUid.delete(uid);
+          }
+        }
+      }
+      timestamps = [];
+      this.rtcSignalTimestampsByUid.set(playerUid, timestamps);
+    }
     let dropCount = 0;
     while (
       dropCount < timestamps.length &&

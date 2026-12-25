@@ -1,4 +1,4 @@
-import { isPlainRecord } from '../protocol/index.ts';
+import { isPlainRecord } from './browserSocket.ts';
 
 export interface TabBroadcastChannel {
   postMessage(message: unknown): void;

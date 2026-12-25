@@ -25,9 +25,6 @@ import {
   RTC_P2P_TICK_BUNDLE,
   RtcSlidingTickWindow,
   createRtcFrameCodecs,
-  encodeRtcCustomFrame,
-  encodeRtcPingFrame,
-  encodeRtcPongFrame,
   validateRtcRedundancyK,
 } from './rtcFrames.ts';
 import type {
@@ -115,7 +112,6 @@ import {
   getDigestHashForSlotLabel,
   hasSlotInMask,
   hexToBytes,
-  isPlainRecord,
   isU8MatchStatus,
   isValidRoomId,
   parseDisconnectSafeSpotSlot,
@@ -269,33 +265,7 @@ export {
   countMaskBits,
   createRtcFrameCodecs,
   decodeRewindReasonCode,
-  encodeClientClockPingFrame,
-  encodeClientDismissSafeSpotFrame,
-  encodeClientHeartbeatFrame,
-  encodeClientLobbyReadyFrame,
-  encodeClientLobbyStartFrame,
-  encodeClientPauseFrame,
-  encodeClientReturnToLobbyFrame,
-  encodeClientRewindCancelFrame,
-  encodeClientRewindVoteFrame,
-  encodeClientRtcSignalFrame,
-  encodeClientSnapshotUploadFrame,
   encodeRewindReasonCode,
-  encodeRtcCustomFrame,
-  encodeRtcPingFrame,
-  encodeRtcPongFrame,
-  encodeServerClockPongFrame,
-  encodeServerErrorFrame,
-  encodeServerHashCheckFrame,
-  encodeServerLobbyStateFrame,
-  encodeServerPauseStateFrame,
-  encodeServerPeerRosterFrame,
-  encodeServerPlayerDirectoryFrame,
-  encodeServerRemoteBranchFrame,
-  encodeServerRewindProposalFrame,
-  encodeServerRtcSignalFrame,
-  encodeServerSafeSpotDismissedFrame,
-  encodeServerSafeSpotFrame,
   extractWsSessionToken,
   findFirstDivergingSlot,
   formatDefaultPlayerName,
@@ -303,7 +273,6 @@ export {
   getDigestHashForSlotLabel,
   hasSlotInMask,
   hexToBytes,
-  isPlainRecord,
   isU8MatchStatus,
   isValidRoomId,
   parseBaseJoinRoomRequest,
@@ -589,14 +558,31 @@ export function createLockstepProtocolCodec<
   unknown,
   unknown
 > {
-  const maxPlayers = Math.max(
-    1,
-    Math.min(MAX_SUPPORTED_PLAYERS, Math.trunc(spec.maxPlayers ?? MAX_SUPPORTED_PLAYERS)),
-  );
+  const rawMaxPlayers = spec.maxPlayers ?? MAX_SUPPORTED_PLAYERS;
+  if (
+    !Number.isInteger(rawMaxPlayers) ||
+    rawMaxPlayers < 1 ||
+    rawMaxPlayers > MAX_SUPPORTED_PLAYERS
+  ) {
+    throw new RangeError(
+      `Invalid maxPlayers: ${String(spec.maxPlayers)} (expected integer in 1..${MAX_SUPPORTED_PLAYERS})`,
+    );
+  }
+  const maxPlayers = rawMaxPlayers;
   const wsSubprotocol = spec.wsSubprotocol ?? DEFAULT_WS_SUBPROTOCOL;
   const keepalivePing = spec.keepalivePing ?? DEFAULT_WS_KEEPALIVE_PING;
   const keepalivePong = spec.keepalivePong ?? DEFAULT_WS_KEEPALIVE_PONG;
-  const catchupMagic = (spec.catchupMagic ?? LOCKSTEP_CATCHUP_MAGIC) >>> 0;
+  const rawCatchupMagic = spec.catchupMagic ?? LOCKSTEP_CATCHUP_MAGIC;
+  if (
+    !Number.isInteger(rawCatchupMagic) ||
+    rawCatchupMagic < 1 ||
+    rawCatchupMagic > 0xffffffff
+  ) {
+    throw new RangeError(
+      `Invalid catchupMagic: ${String(spec.catchupMagic)} (expected integer in 1..0xffffffff)`,
+    );
+  }
+  const catchupMagic = rawCatchupMagic >>> 0;
   const digestSlotLabels = resolveDigestLabels<string>(
     spec.digestSlotLabels,
     DEFAULT_DIGEST_SLOT_LABELS,

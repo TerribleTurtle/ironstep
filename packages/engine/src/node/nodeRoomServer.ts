@@ -15,6 +15,7 @@ import {
   DEFAULT_IP_HASH_SALT_PREFIX,
   createRoomNotInitializedError,
   extractBearerToken,
+  hasWsSubprotocol,
   hashClientIp,
   isSendableCloseCode,
   normalizeClientIpForRateLimit,
@@ -267,6 +268,11 @@ async function readBoundedRequestBytes(
   request: Request,
   maxBytes: number,
 ): Promise<Uint8Array | 'too_large'> {
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError(
+      `readBoundedRequestBytes maxBytes must be an integer >= 0, got ${String(maxBytes)}`,
+    );
+  }
   const contentLenHeader = request.headers.get('content-length');
   if (contentLenHeader !== null && /^\d+$/.test(contentLenHeader)) {
     const declared = Number.parseInt(contentLenHeader, 10);
@@ -650,12 +656,12 @@ export class NodeRoomServer<
     }
 
     const expectedSubproto = this.options.adapter.protocol.wsSubprotocol;
-    const selectedProtocol =
-      headers.protocolHeader !== null &&
-      headers.protocolHeader !== undefined &&
-      headers.protocolHeader.includes(expectedSubproto)
-        ? expectedSubproto
-        : null;
+    const selectedProtocol = hasWsSubprotocol(
+      headers.protocolHeader,
+      expectedSubproto,
+    )
+      ? expectedSubproto
+      : null;
 
     return {
       ok: true,
@@ -842,6 +848,22 @@ export class NodeRoomServer<
     remoteIp?: string,
   ): Promise<Response | null> {
     const url = new URL(request.url);
+    return this.handleApiFetchInternal(
+      request.method.toUpperCase(),
+      url,
+      request.headers,
+      () => readBoundedRequestBytes(request, this.maxJoinJsonBytes),
+      remoteIp,
+    );
+  }
+
+  private async handleApiFetchInternal(
+    method: string,
+    url: URL,
+    headers: Headers,
+    readJoinBodyBytes: () => Promise<Uint8Array | 'too_large'>,
+    remoteIp?: string,
+  ): Promise<Response | null> {
     if (!url.pathname.startsWith('/api/rooms/')) {
       if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
         return jsonNoStoreResponse({ error: 'Not Found' }, 404);
@@ -861,7 +883,7 @@ export class NodeRoomServer<
     }
 
     if (parsed.action === 'ws') {
-      if (request.method !== 'GET') {
+      if (method !== 'GET') {
         return jsonNoStoreResponse({ error: 'Method Not Allowed' }, 405);
       }
       return jsonNoStoreResponse(
@@ -870,7 +892,7 @@ export class NodeRoomServer<
       );
     }
 
-    const clientIpKey = this.resolveClientIp(request.headers, remoteIp);
+    const clientIpKey = this.resolveClientIp(headers, remoteIp);
 
     if (this.options.checkRateLimit !== undefined) {
       const rateLimitAction: NodeRoomRateLimitAction | null =
@@ -885,7 +907,7 @@ export class NodeRoomServer<
           action: rateLimitAction,
           roomId: parsed.roomId,
           clientIp: clientIpKey,
-          method: request.method,
+          method,
         });
         if (!decision.allowed) {
           const retryAfter =
@@ -902,31 +924,28 @@ export class NodeRoomServer<
     }
 
     try {
-      if (parsed.action === 'join' && request.method === 'POST') {
-        const origin = request.headers.get('Origin');
+      if (parsed.action === 'join' && method === 'POST') {
+        const origin = headers.get('Origin');
         if (!this.isOriginAllowed(origin, url.origin, false)) {
           return jsonNoStoreResponse(
             { error: 'Cross-origin join request rejected' },
             403,
           );
         }
-        if (!isAllowedSecFetchSite(request.headers.get('Sec-Fetch-Site'))) {
+        if (!isAllowedSecFetchSite(headers.get('Sec-Fetch-Site'))) {
           return jsonNoStoreResponse(
             { error: 'Cross-site join request rejected' },
             403,
           );
         }
-        if (!isJsonContentType(request.headers.get('Content-Type'))) {
+        if (!isJsonContentType(headers.get('Content-Type'))) {
           return jsonNoStoreResponse(
             { error: 'Expected Content-Type: application/json' },
             415,
           );
         }
 
-        const joinBytes = await readBoundedRequestBytes(
-          request,
-          this.maxJoinJsonBytes,
-        );
+        const joinBytes = await readJoinBodyBytes();
         if (joinBytes === 'too_large') {
           return jsonNoStoreResponse(
             { error: 'Join request payload too large' },
@@ -992,8 +1011,8 @@ export class NodeRoomServer<
         }
       }
 
-      if (parsed.action === 'catchup' && request.method === 'GET') {
-        const readToken = this.extractRequiredReadToken(request);
+      if (parsed.action === 'catchup' && method === 'GET') {
+        const readToken = this.extractRequiredReadToken(headers);
         if (readToken === 'missing') {
           return jsonNoStoreResponse(
             { error: 'Missing or malformed session token' },
@@ -1030,8 +1049,8 @@ export class NodeRoomServer<
         );
       }
 
-      if (parsed.action === 'status' && request.method === 'GET') {
-        const readToken = this.extractRequiredReadToken(request);
+      if (parsed.action === 'status' && method === 'GET') {
+        const readToken = this.extractRequiredReadToken(headers);
         if (readToken === 'missing') {
           return jsonNoStoreResponse(
             { error: 'Missing or malformed session token' },
@@ -1068,8 +1087,8 @@ export class NodeRoomServer<
         }
       }
 
-      if (parsed.action === 'bug-bundle' && request.method === 'GET') {
-        const readToken = this.extractRequiredReadToken(request);
+      if (parsed.action === 'bug-bundle' && method === 'GET') {
+        const readToken = this.extractRequiredReadToken(headers);
         if (readToken === 'missing') {
           return jsonNoStoreResponse(
             { error: 'Missing or malformed session token' },
@@ -1132,46 +1151,45 @@ export class NodeRoomServer<
             this.options.trustProxyHeaders === true,
           );
           const rawUrl = req.url ?? '/';
-          const fullUrl = `${scheme}://${safeHost}${rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`}`;
-
-          const headers = new Headers();
-          for (const [key, value] of Object.entries(req.headers)) {
-            const single = readHeaderSingle(value);
-            if (single !== null) {
-              headers.set(key, single);
+          const fullUrl = new URL(
+            rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`,
+            `${scheme}://${safeHost}`,
+          );
+          if (fullUrl.origin !== new URL(`${scheme}://${safeHost}`).origin) {
+            forceCloseConnection = true;
+            response = jsonNoStoreResponse({ error: 'Malformed HTTP request' }, 400);
+          } else {
+            const headers = new Headers();
+            for (const [key, value] of Object.entries(req.headers)) {
+              const single = readHeaderSingle(value);
+              if (single !== null) {
+                headers.set(key, single);
+              }
             }
-          }
 
-          if (method === 'GET' || method === 'HEAD') {
-            const fetchReq = new Request(fullUrl, { method, headers });
-            response = await this.handleFetch(
-              fetchReq,
+            let bodyConsumed = method === 'GET' || method === 'HEAD';
+            const routed = await this.handleApiFetchInternal(
+              method,
+              fullUrl,
+              headers,
+              async () => {
+                bodyConsumed = true;
+                const bodyBytes = await readNodeIncomingBody(
+                  req,
+                  this.maxJoinJsonBytes,
+                );
+                if (bodyBytes === 'too_large') {
+                  forceCloseConnection = true;
+                }
+                return bodyBytes;
+              },
               req.socket.remoteAddress ?? undefined,
             );
-          } else {
-            const bodyBytes = await readNodeIncomingBody(
-              req,
-              this.maxJoinJsonBytes,
-            );
-            if (bodyBytes === 'too_large') {
+            if (!bodyConsumed) {
               forceCloseConnection = true;
-              response = jsonNoStoreResponse(
-                { error: 'Join request payload too large' },
-                413,
-              );
-            } else {
-              const bodyCopy = new Uint8Array(bodyBytes.byteLength);
-              bodyCopy.set(bodyBytes);
-              const fetchReq = new Request(fullUrl, {
-                method,
-                headers,
-                body: bodyCopy,
-              });
-              response = await this.handleFetch(
-                fetchReq,
-                req.socket.remoteAddress ?? undefined,
-              );
+              req.resume();
             }
+            response = routed ?? jsonNoStoreResponse({ error: 'Not Found' }, 404);
           }
         }
       }
@@ -1269,17 +1287,14 @@ export class NodeRoomServer<
   private isOriginAllowed(
     originHeader: string | null,
     expectedOrigin: string | null,
-    requireOriginWhenAllowListed: boolean,
+    requireOrigin: boolean,
   ): boolean {
+    if (originHeader === null) {
+      return !requireOrigin;
+    }
     const allowList = this.options.allowedOrigins;
     if (allowList !== undefined && allowList.length > 0) {
-      if (originHeader === null) {
-        return !requireOriginWhenAllowListed;
-      }
       return allowList.includes(originHeader);
-    }
-    if (originHeader === null) {
-      return true;
     }
     if (expectedOrigin === null) {
       return false;
@@ -1324,11 +1339,11 @@ export class NodeRoomServer<
     return '127.0.0.1';
   }
 
-  private extractRequiredReadToken(request: Request): string | null | 'missing' {
+  private extractRequiredReadToken(headers: Headers): string | null | 'missing' {
     if (this.options.requireAuthOnRead !== true) {
       return null;
     }
-    return extractBearerToken(request.headers.get('Authorization')) ?? 'missing';
+    return extractBearerToken(headers.get('Authorization')) ?? 'missing';
   }
 
   private async verifyReadTokenIfRequired(

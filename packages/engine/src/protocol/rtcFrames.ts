@@ -342,6 +342,15 @@ function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
 export function createRtcFrameCodecs<TConfig, TCmd extends BaseSimCommand>(
   deps: RtcFramesCodecDeps<TConfig, TCmd>,
 ): RtcFrameCodecs<TConfig, TCmd> {
+  if (
+    !Number.isInteger(deps.maxPlayers) ||
+    deps.maxPlayers < 1 ||
+    deps.maxPlayers > MAX_SUPPORTED_PLAYERS
+  ) {
+    throw new RangeError(
+      `Invalid maxPlayers: ${String(deps.maxPlayers)} (expected integer in 1..${MAX_SUPPORTED_PLAYERS})`,
+    );
+  }
   return {
     encodeRtcInputBundleFrame(
       payload: RtcInputBundlePayload<TCmd>,

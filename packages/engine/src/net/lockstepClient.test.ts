@@ -288,8 +288,18 @@ function createInMemoryHost(
   readonly host: WorkerHost<ArenaConfig, ArenaCommand, null, ArenaHud>;
   dispose(): void;
 } {
+  let onMsg:
+    | ((event: {
+        readonly data: WorkerToHostMessage<null, ArenaHud, ArenaCommand>;
+      }) => void)
+    | null = null;
   const fakeWorker: WorkerLike<ArenaConfig, ArenaCommand, null, ArenaHud> = {
-    onmessage: null,
+    get onmessage() {
+      return onMsg;
+    },
+    set onmessage(fn) {
+      onMsg = fn;
+    },
     onerror: null,
     postMessage(msg: HostToWorkerMessage<ArenaConfig, ArenaCommand>) {
       runtime.handleMessage(msg);
@@ -300,7 +310,7 @@ function createInMemoryHost(
   };
   const runtime = new WorkerRuntime(new ArenaSim(), {
     postMessage(msg: WorkerToHostMessage<null, ArenaHud, ArenaCommand>) {
-      fakeWorker.onmessage?.(new MessageEvent('message', { data: msg }));
+      onMsg?.({ data: msg });
     },
   });
   const host = new WorkerHost(fakeWorker, {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RoomRewindVoteState } from './roomRewindVote.ts';
+import { RoomRewindVoteState } from '../room/roomRewindVote.ts';
 
 describe('RoomRewindVoteState', () => {
   it('commits immediately on solo vote and requires strict majority for multi-player rooms', () => {

@@ -13,6 +13,19 @@ import type {
 
 export type WorkerFrameKind = 'live' | 'seek' | 'catchup';
 
+/** Structural transferable buffer contract (satisfied by `ArrayBuffer` across ES2022, Node, Workers, and DOM). */
+export type WorkerTransferableLike = ArrayBuffer;
+
+/** Minimal message-event envelope satisfied by DOM/Worker `MessageEvent<TData>` and headless test stubs. */
+export interface WorkerMessageEventLike<TData = unknown> {
+  readonly data: TData;
+}
+
+/** Minimal error-event envelope satisfied by DOM/Worker `ErrorEvent` and headless test stubs. */
+export interface WorkerErrorEventLike {
+  readonly message?: string;
+}
+
 export interface ConfirmedTickEvent {
   readonly sessionId: number;
   readonly branchId: number;
@@ -247,6 +260,6 @@ export interface WorkerTransport<
 > {
   postMessage(
     message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
-    transfer?: Transferable[],
+    transfer?: WorkerTransferableLike[],
   ): void;
 }

@@ -14,6 +14,7 @@ export type {
   RoomInspectionSummary,
   RoomLockstepAdapter,
   RoomPeerDisconnectContext,
+  RoomQuotaPort,
   UploadSnapshotRpcResult,
 } from '../room/hostPort.ts';
 

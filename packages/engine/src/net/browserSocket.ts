@@ -1,8 +1,11 @@
 import {
   CLOSE_REASON_SUPERSEDED,
   coerceBinaryPayload,
-  isPlainRecord,
 } from '../protocol/index.ts';
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 export interface RoomSocketHandlers {
   readonly onOpen: () => void;
@@ -42,13 +45,51 @@ export function formatDisconnectReason(
   return `Disconnected from room${label} (code ${code}).`;
 }
 
+function deriveHttpOriginFromWsUrl(wsUrl: string): string | null {
+  try {
+    const parsed = new URL(wsUrl);
+    if (parsed.protocol === 'ws:') {
+      return `http://${parsed.host}`;
+    }
+    if (parsed.protocol === 'wss:') {
+      return `https://${parsed.host}`;
+    }
+    return parsed.origin !== 'null' ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function instantiateWebSocket(
+  wsUrl: string,
+  protocols: readonly string[],
+): WebSocket {
+  if (!('window' in globalThis) && !('document' in globalThis)) {
+    const derivedOrigin = deriveHttpOriginFromWsUrl(wsUrl);
+    if (derivedOrigin !== null) {
+      try {
+        return Reflect.construct(WebSocket, [
+          wsUrl,
+          {
+            protocols: [...protocols],
+            headers: { Origin: derivedOrigin },
+          },
+        ]);
+      } catch {
+        // Fall back to standard WHATWG protocol-array signature
+      }
+    }
+  }
+  return new WebSocket(wsUrl, [...protocols]);
+}
+
 export function defaultOpenBrowserSocket(
   wsUrl: string,
   protocols: readonly string[],
   handlers: RoomSocketHandlers,
 ): Promise<RoomSocketConnection> {
   return new Promise<RoomSocketConnection>((resolve, reject) => {
-    const ws = new WebSocket(wsUrl, [...protocols]);
+    const ws = instantiateWebSocket(wsUrl, protocols);
     ws.binaryType = 'arraybuffer';
     let opened = false;
     let settled = false;

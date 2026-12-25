@@ -16,12 +16,15 @@ import type {
   HostToWorkerMessage,
   PeerInputHintEntry,
   RemoteTickEntry,
+  WorkerErrorEventLike,
   WorkerFrameKind,
+  WorkerMessageEventLike,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
 } from './workerProtocol.ts';
 
-/** Minimal Worker interface satisfied by native Web Worker and test harnesses. */
+/** Minimal Worker interface satisfied by native Web Worker and headless test harnesses. */
 export interface WorkerLike<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
@@ -30,18 +33,26 @@ export interface WorkerLike<
   TQueryReq = never,
   TQueryRes = never,
 > {
+  postMessage(message: HostToWorkerMessage<TConfig, TCmd, TQueryReq>): void;
   postMessage(
     message: HostToWorkerMessage<TConfig, TCmd, TQueryReq>,
-    transfer?: Transferable[],
+    transfer: WorkerTransferableLike[],
   ): void;
   onmessage:
-    | ((
-        event: MessageEvent<
-          WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>
-        >,
-      ) => void)
+    | {
+        bivarianceHack(
+          this: unknown,
+          event: WorkerMessageEventLike<
+            WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>
+          >,
+        ): unknown;
+      }['bivarianceHack']
     | null;
-  onerror: ((event: ErrorEvent) => void) | null;
+  onerror:
+    | {
+        bivarianceHack(this: unknown, event: WorkerErrorEventLike): unknown;
+      }['bivarianceHack']
+    | null;
   terminate(): void;
 }
 
