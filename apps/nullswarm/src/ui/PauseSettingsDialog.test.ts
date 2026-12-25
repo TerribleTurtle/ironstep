@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { summarizeNullSwarmNetTransport } from '../game/net/roomClient.ts';
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
 import type { NullSwarmRoomState } from '../game/net/roomClient.ts';
 import {
   MATCH_STATUS_ACTIVE,
@@ -88,12 +88,15 @@ describe('PauseSettingsDialog formatPauseRoomInfo', () => {
       { slot: 1, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 10, jitterMs: 1, lastConfirmedTick: 10, ticksBehind: 0 },
       { slot: 2, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 15, jitterMs: 2, lastConfirmedTick: 10, ticksBehind: 0 },
     ];
-    expect(summarizeNullSwarmNetTransport(makeRoomState(), peerLinks, false).label).toBe('RELAY');
     expect(
-      summarizeNullSwarmNetTransport(
+      summarizeNetTransport(makeRoomState(), peerLinks, { p2pEnabled: false })
+        .label,
+    ).toBe('RELAY');
+    expect(
+      summarizeNetTransport(
         makeRoomState({ role: 'spectator', slot: 0 }),
         peerLinks,
-        true,
+        { p2pEnabled: true },
       ).label,
     ).toBe('RELAY');
   });

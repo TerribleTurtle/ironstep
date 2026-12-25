@@ -6,7 +6,6 @@ import {
   runDeterminismCheck,
 } from '@terribleturtles/ironstep/runtime';
 import { Timeline, digestsEqual } from '@terribleturtles/ironstep/sim';
-import { computeNullSwarmAutoDelayTicks } from '../net/roomClient.ts';
 import {
   decodeCommandPacket,
   decodeReplayCommandStream,
@@ -325,13 +324,6 @@ describe('Null Swarm Wave 2: Zero-GC Rollback, Cold-Chunk Cache, Sync-Test & Lag
       commands,
     });
     expect(verifyNswmReplay(nswm, cfg).verified).toBe(true);
-  });
-
-  it('tunes cross-ocean auto-delay frames across LAN and 180-250ms RTT profiles', () => {
-    expect(computeNullSwarmAutoDelayTicks(40, 5)).toBe(0);
-    expect(computeNullSwarmAutoDelayTicks(180, 20)).toBe(1);
-    expect(computeNullSwarmAutoDelayTicks(220, 30)).toBe(2);
-    expect(computeNullSwarmAutoDelayTicks(250, 80)).toBe(3);
   });
 
   it('passes one-call runDeterminismCheck() (replay-twice, serializeInto/deserializeInPlace & Chaos Sync-Test) and replayBugBundle() on NullSwarmSim', () => {

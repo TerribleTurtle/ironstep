@@ -5,7 +5,10 @@ import {
 } from 'cloudflare:test';
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
-import { hashClientIp } from '@terribleturtles/ironstep/cloudflare';
+import {
+  WS_MESSAGES_PER_BILLED_REQUEST,
+  hashClientIp,
+} from '@terribleturtles/ironstep/cloudflare';
 import { hexToBytes } from '@terribleturtles/ironstep/protocol';
 
 function hasRoomMetaTable(sql: SqlStorage): boolean {
@@ -44,7 +47,6 @@ import {
   createLagShieldCmd,
 } from '../src/game/sim/config.ts';
 import { createNullSwarmSim } from '../src/game/sim/nullSwarmSim.ts';
-import { WS_MESSAGES_PER_BILLED_REQUEST } from './quotaDO.ts';
 import { NULLSWARM_IP_HASH_SALT_PREFIX } from './roomDO.ts';
 
 const BASE_ORIGIN = 'http://relay.nullswarm.test';

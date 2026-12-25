@@ -1,4 +1,4 @@
-import { summarizeNullSwarmNetTransport } from '../game/net/roomClient.ts';
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
 import type {
   NullSwarmRoomState,
   PeerLinkState,
@@ -852,11 +852,9 @@ export class NullSwarmHud {
     this.topbarEl.setAttribute('data-match-state', paused ? 'paused' : 'live');
     this.netBadgeEl.hidden = !isCoop;
     if (isCoop) {
-      const transport = summarizeNullSwarmNetTransport(
-        roomState,
-        peerLinks,
-        this.p2pEnabled,
-      );
+      const transport = summarizeNetTransport(roomState, peerLinks, {
+        p2pEnabled: this.p2pEnabled,
+      });
       this.netBadgeEl.setAttribute('data-transport', transport.mode);
       this.netBadgeEl.textContent = transport.label;
       this.netBadgeEl.title = transport.title;

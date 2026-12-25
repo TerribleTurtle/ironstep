@@ -15,13 +15,14 @@ import {
   createRoomCapacityLimitedError,
   createRoomRateLimitedError,
   formatUtcDay,
+  hashClientIp,
   normalizeClientIpForRateLimit,
   parseRoomRpcError,
   secondsUntilNextUtcDay,
 } from '@terribleturtles/ironstep/cloudflare';
 import { parseJoinRoomResponse } from '../src/game/net/protocol.ts';
 import { QuotaDO } from './quotaDO.ts';
-import { hashClientIp } from './roomHelpers.ts';
+import { PYLON_IP_HASH_SALT_PREFIX } from './roomHelpers.ts';
 
 const BASE_ORIGIN = 'http://relay.pylonfall.test';
 
@@ -145,7 +146,7 @@ describe('Cloudflare edge rate limits & QuotaDO circuit breaker', () => {
     const ipDailyCap = env.DAILY_ROOMS_PER_IP_CAP ?? DEFAULT_DAILY_ROOMS_PER_IP_CAP;
     const cappedIp = '203.0.113.20';
     const otherIp = '203.0.113.21';
-    const cappedIpHash = await hashClientIp(cappedIp);
+    const cappedIpHash = await hashClientIp(cappedIp, PYLON_IP_HASH_SALT_PREFIX);
     const quotaStub = env.QUOTA_DO.getByName('global');
 
     // Seed ipDailyCap - 1 prior room creations for cappedIp today
@@ -275,7 +276,7 @@ describe('Cloudflare edge rate limits & QuotaDO circuit breaker', () => {
     const tomorrowDay = formatUtcDay(tomorrowMs);
     expect(secondsUntilNextUtcDay(tomorrowMs)).toBeGreaterThanOrEqual(1);
 
-    const freshIpHash = await hashClientIp(newPlayerIp);
+    const freshIpHash = await hashClientIp(newPlayerIp, PYLON_IP_HASH_SALT_PREFIX);
     const tomorrowGate = await quotaStub.checkNewRoomAllowed(
       freshIpHash,
       tomorrowMs,
@@ -307,13 +308,18 @@ describe('Cloudflare edge rate limits & QuotaDO circuit breaker', () => {
     expect(normalizeClientIpForRateLimit('::ffff:203.0.113.5')).toBe(
       '203.0.113.5',
     );
-    expect(await hashClientIp('2001:db8:85a3:1::1')).toBe(
-      await hashClientIp('2001:db8:85a3:1::9999'),
+    expect(
+      await hashClientIp('2001:db8:85a3:1::1', PYLON_IP_HASH_SALT_PREFIX),
+    ).toBe(
+      await hashClientIp('2001:db8:85a3:1::9999', PYLON_IP_HASH_SALT_PREFIX),
     );
 
     const ipDailyCap = env.DAILY_ROOMS_PER_IP_CAP ?? DEFAULT_DAILY_ROOMS_PER_IP_CAP;
     const quotaStub = env.QUOTA_DO.getByName('global');
-    const burstIpHash = await hashClientIp('2001:db8:85a3:42::1');
+    const burstIpHash = await hashClientIp(
+      '2001:db8:85a3:42::1',
+      PYLON_IP_HASH_SALT_PREFIX,
+    );
 
     // Leave strictly 2 slots remaining in today's per-IP cap
     for (let i = 0; i < ipDailyCap - 2; i++) {

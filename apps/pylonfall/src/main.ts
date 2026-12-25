@@ -10,11 +10,14 @@ import {
   computeReservedBlueprintCredits,
 } from './game/net/blueprintPlanner.ts';
 import type { PendingBlueprint } from './game/net/overlayTypes.ts';
+import {
+  createLockstepHostBridge,
+  resolveP2pPreference,
+} from '@terribleturtles/ironstep/net';
 import { isValidRoomId } from '@terribleturtles/ironstep/protocol';
 import {
   PYLONFALL_P2P_STORAGE_KEY,
   RoomClient,
-  resolvePylonP2pPreference,
 } from './game/net/roomClient.ts';
 import type { PeerLinkState, TabBroadcastChannel } from './game/net/roomClient.ts';
 import { PixiSwarmRenderer } from './game/render/pixiRenderer.ts';
@@ -45,6 +48,7 @@ import {
 } from './game/sim/config.ts';
 import type {
   MapLayoutId,
+  MatchStatus,
   PlaceableBuildingId,
   PresetId,
   SwarmCommand,
@@ -309,7 +313,7 @@ async function mountApp(
   let hudRef: DevHud | null = null;
   let roomClientRef: RoomClient | null = null;
   let shakeEnabled = readPersistedShakeEnabled();
-  let p2pEnabled = resolvePylonP2pPreference(
+  let p2pEnabled = resolveP2pPreference(
     window.location.search,
     readPersistedP2pRaw(),
   );
@@ -342,6 +346,11 @@ async function mountApp(
     type: 'module',
   });
 
+  const hostBridge = createLockstepHostBridge<MatchStatus, SwarmHudTelemetry>({
+    defaultMatchStatus: MATCH_STATUS_ACTIVE,
+    resolveMatchStatus: (hudData) => hudData?.matchStatus ?? latestHud.matchStatus,
+  });
+
   const host = new WorkerHost<
     SwarmSimConfig,
     SwarmCommand,
@@ -358,13 +367,7 @@ async function mountApp(
       }
       const hudData = frame.meta.hud;
       const currentStatus = hudData?.matchStatus ?? latestHud.matchStatus;
-      roomClientRef?.notifySimFrame(
-        telemetry.sessionId,
-        frame.meta.tick,
-        frame.meta.branchId,
-        frame.meta.hashes,
-        currentStatus,
-      );
+      hostBridge.onFrame(frame, telemetry);
 
       if (hudData !== undefined) {
         const prevStatus = latestHud.matchStatus;
@@ -386,6 +389,9 @@ async function mountApp(
       if (frameKind !== 'live') {
         soundEngine.syncWatermark(frame.meta.tick, currentStatus);
       }
+    },
+    onConfirmedTick(event, telemetry) {
+      hostBridge.onConfirmedTick(event, telemetry);
     },
     onLiveTick(frame) {
       const hudData = frame.meta.hud;
@@ -682,6 +688,7 @@ async function mountApp(
     },
   });
   roomClientRef = roomClient;
+  hostBridge.attach(roomClient);
 
   const computeNextSeed = (): number => generateRandomSeed(currentSeed);
 
@@ -1335,6 +1342,7 @@ async function mountApp(
     window.removeEventListener('keydown', onFirstUserGesture, { capture: true });
     delete window.__pfAudioProbe;
     presentationDriver.dispose();
+    hostBridge.detach();
     roomClient.dispose();
     soundEngine.dispose();
     hud.dispose();
