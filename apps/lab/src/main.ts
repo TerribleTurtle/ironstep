@@ -21,13 +21,14 @@ import {
   replayBugBundle,
 } from '@terribleturtles/ironstep/runtime';
 import type { ReplayBugBundleResult } from '@terribleturtles/ironstep/runtime';
-import { RepeatLastCommandPredictor } from '@terribleturtles/ironstep/sim';
+import { Q10_SCALE, RepeatLastCommandPredictor } from '@terribleturtles/ironstep/sim';
 import type {
   DevBudgetWarning,
   PackedFrameMeta,
   SimModule,
   StateDigest,
 } from '@terribleturtles/ironstep/sim';
+import { FifoDelayQueue } from './game/net/fifoDelayQueue.ts';
 import { LAB_DIGEST_SLOTS, LAB_PROTOCOL } from './game/net/protocol.ts';
 import type { LabDigestSlot } from './game/net/protocol.ts';
 import { VirtualLabRelay } from './game/net/virtualRelay.ts';
@@ -48,6 +49,7 @@ import {
 } from './game/sim/labSim.ts';
 import type { LabCommand, LabConfig, LabHud } from './game/sim/labSim.ts';
 import { ArenaRenderer } from './ui/arenaRenderer.ts';
+import type { PointerTargetView } from './ui/arenaRenderer.ts';
 import { SparklineChart } from './ui/sparkline.ts';
 import { initToggletips } from './ui/toggletips.ts';
 
@@ -199,6 +201,24 @@ function byId<T extends HTMLElement>(id: string, ctor: new () => T): T {
   return el;
 }
 
+function generateFreshRoomId(): string {
+  const suffix = Math.floor(Math.random() * 0x10000)
+    .toString(36)
+    .padStart(4, '0');
+  return `lab-${suffix}`;
+}
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable
+  );
+}
+
 const elCanvas = byId('arena-canvas', HTMLCanvasElement);
 const elPillMode = byId('pill-mode', HTMLSpanElement);
 const elPillTransport = byId('pill-transport', HTMLSpanElement);
@@ -225,6 +245,7 @@ const elAdvisorList = byId('advisor-list', HTMLUListElement);
 const elSelSession = byId('sel-session', HTMLSelectElement);
 const elLiveRow = byId('live-room-row', HTMLDivElement);
 const elInpRoom = byId('inp-room', HTMLInputElement);
+const elBtnNewRoom = byId('btn-new-room', HTMLButtonElement);
 const elLinkTab2 = byId('link-tab2', HTMLAnchorElement);
 const elSelSync = byId('sel-sync', HTMLSelectElement);
 const elChkAutoDelay = byId('chk-autodelay', HTMLInputElement);
@@ -271,6 +292,8 @@ let autoInputDelay = query.get('autoDelay') !== '0';
 let p2pEnabled = query.get('p2p') === '1' || query.get('p2p') === 'true';
 let autopilot = query.get('autopilot') !== '0';
 let splitView = topology === 'sandbox';
+const hasExplicitQueryRoom = query.has('room') && (query.get('room')?.trim() ?? '') !== '';
+let userCustomizedRoom = hasExplicitQueryRoom;
 const hasCustomQueryPreset =
   query.has('mode') ||
   query.has('sync') ||
@@ -280,6 +303,7 @@ const hasCustomQueryPreset =
   query.has('autoDelay') ||
   query.has('p2p');
 let activePreset: DemoPresetId = hasCustomQueryPreset ? 'custom' : 'wifi';
+
 const iceModeParam = query.get('iceMode');
 const iceTestMode: IceTestMode =
   iceModeParam === 'turn' || iceModeParam === 'reject' || iceModeParam === 'blackhole'
@@ -315,7 +339,9 @@ elSelSync.value = syncMode;
 elChkAutoDelay.checked = autoInputDelay;
 elChkP2p.checked = p2pEnabled;
 elChkAutopilot.checked = autopilot;
-elInpRoom.value = query.get('room') ?? 'lab-room';
+elInpRoom.value = hasExplicitQueryRoom
+  ? (query.get('room') ?? 'lab-room')
+  : generateFreshRoomId();
 elRngRtt.value = String(profile.rttMs);
 elRngJitter.value = String(profile.jitterMs);
 elRngLoss.value = String(profile.lossPct);
@@ -326,11 +352,15 @@ let botPeer: LabPeerRig | null = null;
 let lastConfirmedHud: LabHud | null = null;
 const p1HudByTick = new Map<number, LabHud>();
 let lastDesyncVerdict: ReplayBugBundleResult<LabConfig, LabDigestSlot> | null = null;
+let lastConnectError: string | null = null;
 const budgetWarnings: DevBudgetWarning[] = [];
 const resolvedIceUrls: string[] = [];
 const pressedKeys = new Set<string>();
+let pointerTarget: PointerTargetView | null = null;
+let pointerDown = false;
 let botIntervalId: number | null = null;
 let sessionSeq = 0;
+let presetSeq = 0;
 let lastSeenRollbackCount = 0;
 let budgetFlashUntilMs = 0;
 
@@ -364,6 +394,17 @@ function syncViewButtons(): void {
 }
 
 function updateStoryFromCurrentSettings(): void {
+  if (lastConnectError !== null) {
+    const isFull = lastConnectError.includes('409') || lastConnectError.toLowerCase().includes('full');
+    setStoryBanner(
+      'danger',
+      isFull ? 'That room is already full!' : 'Connection failed:',
+      isFull
+        ? 'Click "New" next to Room ID to generate a fresh empty room, or switch back to In-Page 2P Sandbox.'
+        : lastConnectError,
+    );
+    return;
+  }
   if (lastDesyncVerdict?.hasDrift === true) {
     setStoryBanner(
       'danger',
@@ -380,22 +421,6 @@ function updateStoryFromCurrentSettings(): void {
     );
     return;
   }
-  if (syncMode === 'lockstep' && profile.rttMs >= 140) {
-    setStoryBanner(
-      'warn',
-      'Ocean Lag · Lockstep:',
-      `At ${profile.rttMs} ms ping, Lockstep waits for the server before moving. Press WASD/Arrows to feel the delay—then switch to Rollback to compare!`,
-    );
-    return;
-  }
-  if (syncMode === 'rollback' && profile.rttMs >= 140) {
-    setStoryBanner(
-      'info',
-      'Ocean Lag · Rollback:',
-      `At ${profile.rttMs} ms ping, P1 still responds instantly! Watch the dashed SERVER ring trail behind P1 and the pink REWIND flashes whenever Peer 2 turns.`,
-    );
-    return;
-  }
   if (topology === 'live') {
     setStoryBanner(
       'info',
@@ -404,10 +429,26 @@ function updateStoryFromCurrentSettings(): void {
     );
     return;
   }
+  if (syncMode === 'lockstep' && profile.rttMs >= 140) {
+    setStoryBanner(
+      'warn',
+      activePreset === 'ocean-lockstep' ? 'Ocean Lag · Lockstep:' : 'Custom Lag · Lockstep:',
+      `At ${profile.rttMs} ms ping, Lockstep waits for the server before moving. Click anywhere on the arena to feel the delay—then switch to Rollback to compare!`,
+    );
+    return;
+  }
+  if (syncMode === 'rollback' && profile.rttMs >= 140) {
+    setStoryBanner(
+      'info',
+      activePreset === 'ocean-rollback' ? 'Ocean Lag · Rollback:' : 'Custom Lag · Rollback:',
+      `At ${profile.rttMs} ms ping, P1 still responds instantly! Click anywhere on Pane 1 to steer and watch the dashed SERVER ring and flying packets catch up.`,
+    );
+    return;
+  }
   setStoryBanner(
     'info',
-    'Smooth Wi-Fi:',
-    'Both screens run the exact same game math—only tiny button presses travel across the fake network. Press WASD or Arrow keys anytime to steer P1.',
+    activePreset === 'wifi' ? 'Smooth Wi-Fi:' : 'Custom Network:',
+    'Both screens run the exact same game math—watch the tiny cyan/amber input packets fly across the center wire. Click the arena or press WASD anytime to steer P1.',
   );
 }
 
@@ -425,6 +466,16 @@ function updateLabels(): void {
   updateStoryFromCurrentSettings();
 }
 
+function formatBudgetWarningPlain(w: DevBudgetWarning): string {
+  if (w.code === 'step_budget_exceeded') {
+    return `Slow frame math: ${w.message} [${w.code}]`;
+  }
+  if (w.code === 'snapshot_oversized') {
+    return `Oversized save state: ${w.message} [${w.code}]`;
+  }
+  return `[${w.code}] ${w.message}`;
+}
+
 function pushBudgetWarning(warning: DevBudgetWarning): void {
   budgetWarnings.unshift(warning);
   if (budgetWarnings.length > 20) budgetWarnings.pop();
@@ -436,7 +487,7 @@ function pushBudgetWarning(warning: DevBudgetWarning): void {
     const w = budgetWarnings[i];
     if (w === undefined) continue;
     const li = document.createElement('li');
-    li.textContent = `[${w.code}] ${w.message}`;
+    li.textContent = formatBudgetWarningPlain(w);
     elAdvisorList.appendChild(li);
   }
   updateStoryFromCurrentSettings();
@@ -454,13 +505,25 @@ function clearBudgetWarnings(): void {
   elAdvisorList.appendChild(li);
 }
 
+function formatPlainDesyncVerdict(
+  result: ReplayBugBundleResult<LabConfig, LabDigestSlot>,
+): string {
+  if (!result.hasDrift) {
+    return `All clear — canonical replay matched both players cleanly. [${result.verdict}]`;
+  }
+  const sub = result.driftedSubsystem ?? 'state';
+  const slots = result.driftedSlots.map((s) => `Player ${s}`).join(' & ');
+  const who = slots !== '' ? slots : 'A player';
+  return `Caught! ${who} drifted out of sync in "${sub}" at tick ${result.replayedTick}. (${result.summary}) [${result.verdict}]`;
+}
+
 function renderDesyncResult(
   result: ReplayBugBundleResult<LabConfig, LabDigestSlot>,
   rawBundle: ClientDiagnosticBugBundle<LabDigestSlot>,
 ): void {
   lastDesyncVerdict = result;
   elVerdict.className = result.hasDrift ? 'verdict drift mono' : 'verdict clean mono';
-  elVerdict.textContent = `[${result.verdict}] ${result.summary}`;
+  elVerdict.textContent = formatPlainDesyncVerdict(result);
   elDetails.hidden = false;
   elJson.textContent = JSON.stringify(
     {
@@ -507,54 +570,32 @@ function inspectFrozenBundle(
 function createThrottledBrowserSocket(): OpenRoomSocketFn {
   return async (url, protocols, handlers) => {
     let closed = false;
-    let lastUpDeliverAt = 0;
-    let lastDownDeliverAt = 0;
-    const timers = new Set<number>();
+    const upQueue = new FifoDelayQueue();
+    const downQueue = new FifoDelayQueue();
 
-    const clearTimers = (): void => {
-      for (const id of timers) {
-        window.clearTimeout(id);
-      }
-      timers.clear();
-    };
-
-    const scheduleFifo = (direction: 'up' | 'down', fn: () => void): void => {
-      if (closed) return;
+    const sampleOneWay = (): number => {
       const baseOneWay = Math.max(0, profile.rttMs / 2);
       const jitter = Math.max(0, profile.jitterMs);
-      const sampled = Math.max(
+      return Math.max(
         0,
         Math.round(baseOneWay + (jitter > 0 ? (Math.random() * 2 - 1) * jitter : 0)),
       );
-      const now = performance.now();
-      const prev = direction === 'up' ? lastUpDeliverAt : lastDownDeliverAt;
-      const deliverAt = now + sampled >= prev ? now + sampled : prev;
-      if (direction === 'up') {
-        lastUpDeliverAt = deliverAt;
-      } else {
-        lastDownDeliverAt = deliverAt;
-      }
-      const delay = Math.max(0, Math.ceil(deliverAt - now));
-      if (delay <= 0) {
-        fn();
-        return;
-      }
-      const id = window.setTimeout(() => {
-        timers.delete(id);
-        if (!closed) fn();
-      }, delay);
-      timers.add(id);
     };
 
     const inner = await defaultOpenBrowserSocket(url, protocols, {
       onOpen: () => handlers.onOpen(),
       onClose: (code, reason) => {
         closed = true;
-        clearTimers();
+        upQueue.dispose();
+        downQueue.dispose();
         handlers.onClose(code, reason);
       },
       onError: (msg) => handlers.onError(msg),
-      onMessage: (data) => scheduleFifo('down', () => handlers.onMessage(data)),
+      onMessage: (data) => {
+        downQueue.enqueue(sampleOneWay(), () => {
+          if (!closed) handlers.onMessage(data);
+        });
+      },
     });
     return {
       send: (payload) => {
@@ -565,13 +606,14 @@ function createThrottledBrowserSocket(): OpenRoomSocketFn {
         }
         const copy = new Uint8Array(payload.byteLength);
         copy.set(payload);
-        scheduleFifo('up', () => {
+        upQueue.enqueue(sampleOneWay(), () => {
           if (!closed) inner.send(copy);
         });
       },
       close: (code, reason) => {
         closed = true;
-        clearTimers();
+        upQueue.dispose();
+        downQueue.dispose();
         inner.close(code, reason);
       },
     };
@@ -719,7 +761,6 @@ function createPeerRig(
         if (matched !== undefined) {
           lastConfirmedHud = matched;
         } else {
-          // Pick closest cached HUD <= confirmedTick if exact tick was skipped by a burst
           let bestTick = -1;
           let bestHud: LabHud | null = null;
           for (const [t, hud] of p1HudByTick) {
@@ -771,7 +812,7 @@ function createPeerRig(
       enableTickGossip: true,
       createPeerConnection:
         relay !== null
-          ? relay.createPeerConnectionFactory()
+          ? relay.createPeerConnectionFactory(isPrimary ? 1 : 2)
           : createLiveRtcPeerConnectionFactory(),
       ...(resolveIce !== undefined ? { resolveIceServers: resolveIce } : {}),
       ...(customConnectTimeoutMs !== undefined
@@ -807,15 +848,18 @@ function teardownSession(): void {
   lastConfirmedHud = null;
   p1HudByTick.clear();
   lastSeenRollbackCount = 0;
+  pointerTarget = null;
+  pointerDown = false;
 }
 
-async function startSession(): Promise<void> {
+async function startSession(): Promise<boolean> {
   const mySeq = ++sessionSeq;
   teardownSession();
   clearBudgetWarnings();
   arenaRenderer.clear();
   resolvedIceUrls.length = 0;
   lastDesyncVerdict = null;
+  lastConnectError = null;
   elVerdict.className = 'verdict mono';
   elVerdict.textContent =
     'Clean — no desync detected. Click "Inject Desync" to trigger heartbeat alert and run replayBugBundle().';
@@ -829,14 +873,20 @@ async function startSession(): Promise<void> {
   const roomId = elInpRoom.value.trim() || 'lab-room';
   try {
     if (topology === 'sandbox') {
-      const relay = new VirtualLabRelay(roomId, 1337, profile, DEFAULT_LAB_CONFIG);
+      const relay = new VirtualLabRelay(
+        roomId,
+        1337,
+        profile,
+        DEFAULT_LAB_CONFIG,
+        (ev) => arenaRenderer.pushPacket(ev, performance.now()),
+      );
       virtualRelay = relay;
       const p1 = createPeerRig(true, relay);
       const p2 = createPeerRig(false, relay);
       primaryPeer = p1;
       botPeer = p2;
       await p1.client.connect(roomId, { seed: 1337, playerCount: 2, displayName: 'Peer-1' });
-      if (mySeq !== sessionSeq) return;
+      if (mySeq !== sessionSeq) return false;
       await p2.client.connect(roomId, { displayName: 'Peer-2-Bot' });
     } else {
       const p1 = createPeerRig(true, null);
@@ -844,33 +894,41 @@ async function startSession(): Promise<void> {
       await p1.client.connect(roomId, { seed: 1337, playerCount: 2, displayName: 'Lab-Tab' });
     }
   } catch (err: unknown) {
-    if (mySeq !== sessionSeq) return;
+    if (mySeq !== sessionSeq) return false;
     const msg = err instanceof Error ? err.message : String(err);
+    lastConnectError = msg;
     elVerdict.className = 'verdict drift mono';
     elVerdict.textContent = `Session connect failed: ${msg}`;
-    return;
+    updateStoryFromCurrentSettings();
+    return false;
   }
-  if (mySeq !== sessionSeq) return;
+  if (mySeq !== sessionSeq) return false;
+  updateStoryFromCurrentSettings();
 
   let phaseCounter = 0;
   botIntervalId = window.setInterval(() => {
     phaseCounter += 1;
     if (primaryPeer !== null && primaryPeer.client.getState().phase === 'connected') {
       const slot = primaryPeer.client.getState().slot || 1;
-      const mask = autopilot ? computeBotMask(phaseCounter, slot) : readKeyboardMask();
+      const p1Hud = primaryPeer.host.getFrontFrame()?.meta.hud;
+      const mask = autopilot
+        ? computeSmartBotMask(p1Hud, slot, phaseCounter)
+        : readManualMask(p1Hud, slot);
       if (mask !== primaryPeer.lastMask) {
         primaryPeer.lastMask = mask;
         primaryPeer.client.sendCommands([createLabInputCmd(slot, mask)]);
       }
     }
     if (botPeer !== null && botPeer.client.getState().phase === 'connected') {
-      const mask2 = computeBotMask(phaseCounter + 17, 2);
+      const p2Hud = botPeer.host.getFrontFrame()?.meta.hud;
+      const mask2 = computeSmartBotMask(p2Hud, 2, phaseCounter + 17);
       if (mask2 !== botPeer.lastMask) {
         botPeer.lastMask = mask2;
         botPeer.client.sendCommands([createLabInputCmd(2, mask2)]);
       }
     }
-  }, 140);
+  }, 110);
+  return true;
 }
 
 function readKeyboardMask(): number {
@@ -882,10 +940,71 @@ function readKeyboardMask(): number {
   return mask;
 }
 
-function computeBotMask(step: number, slot: number): number {
-  const dirs = [INPUT_RIGHT, INPUT_DOWN, INPUT_LEFT, INPUT_UP];
-  const idx = (Math.floor(step / 6) + slot) % dirs.length;
-  return dirs[idx] ?? INPUT_RIGHT;
+function readManualMask(hud: LabHud | undefined, slot: number): number {
+  const keyMask = readKeyboardMask();
+  if (keyMask !== 0) {
+    return keyMask;
+  }
+  if (pointerTarget === null || !pointerTarget.active || hud === undefined) {
+    return 0;
+  }
+  const me = hud.players[slot - 1];
+  if (me === undefined) return 0;
+  const dx = pointerTarget.xTile - me.xQ10 / Q10_SCALE;
+  const dy = pointerTarget.yTile - me.yQ10 / Q10_SCALE;
+  if (Math.hypot(dx, dy) < 0.75) {
+    if (!pointerDown) {
+      pointerTarget = { ...pointerTarget, active: false };
+    }
+    return 0;
+  }
+  let mask = 0;
+  if (dx > 0.45) mask |= INPUT_RIGHT;
+  else if (dx < -0.45) mask |= INPUT_LEFT;
+  if (dy > 0.45) mask |= INPUT_DOWN;
+  else if (dy < -0.45) mask |= INPUT_UP;
+  return mask;
+}
+
+/** Smart orb-chasing steering (pure UI bot outside LabSim so simulation determinism is untouched). */
+function computeSmartBotMask(
+  hud: LabHud | undefined,
+  slot: number,
+  step: number,
+): number {
+  const me = hud?.players[slot - 1];
+  if (hud === undefined || me === undefined || hud.orbs.length === 0) {
+    const dirs = [INPUT_RIGHT, INPUT_DOWN, INPUT_LEFT, INPUT_UP];
+    return dirs[(Math.floor(step / 6) + slot) % dirs.length] ?? INPUT_RIGHT;
+  }
+
+  // Pick nearest orb (with a slight slot bias so P1 and P2 naturally cross paths & race)
+  let bestOrb = hud.orbs[0];
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < hud.orbs.length; i += 1) {
+    const orb = hud.orbs[i];
+    if (orb === undefined) continue;
+    const dx = orb.xQ10 - me.xQ10;
+    const dy = orb.yQ10 - me.yQ10;
+    const dist = Math.hypot(dx, dy);
+    const bias = (i + slot) % hud.orbs.length === 0 ? 0.85 : 1.0;
+    const score = dist * bias;
+    if (score < bestScore) {
+      bestScore = score;
+      bestOrb = orb;
+    }
+  }
+  if (bestOrb === undefined) return INPUT_RIGHT;
+
+  const dx = bestOrb.xQ10 - me.xQ10;
+  const dy = bestOrb.yQ10 - me.yQ10;
+  const deadzone = Q10_SCALE * 0.45;
+  let mask = 0;
+  if (dx > deadzone) mask |= INPUT_RIGHT;
+  else if (dx < -deadzone) mask |= INPUT_LEFT;
+  if (dy > deadzone) mask |= INPUT_DOWN;
+  else if (dy < -deadzone) mask |= INPUT_UP;
+  return mask === 0 ? INPUT_RIGHT : mask;
 }
 
 function renderArenaAndTelemetry(): void {
@@ -953,6 +1072,7 @@ function renderArenaAndTelemetry(): void {
     p1Hud,
     p1ConfirmedHud: lastConfirmedHud,
     p2Hud,
+    pointerTarget,
     predictionLead: lead,
     rttMs,
     hasDrift: lastDesyncVerdict?.hasDrift === true,
@@ -1015,14 +1135,28 @@ function applySlidersToDom(): void {
   elSelSession.value = topology;
   elSelSync.value = syncMode;
   elChkAutoDelay.checked = autoInputDelay;
+  elChkAutopilot.checked = autopilot;
+}
+
+function needsSessionResetForDemo(): boolean {
+  return (
+    primaryPeer === null ||
+    primaryPeer.client.getState().phase !== 'connected' ||
+    lastConnectError !== null ||
+    lastDesyncVerdict?.hasDrift === true ||
+    primaryPeer.proxy.pendingDrift ||
+    primaryPeer.proxy.pendingDriftTick !== null
+  );
 }
 
 async function applyDemoPreset(preset: Exclude<DemoPresetId, 'custom'>): Promise<void> {
+  const myPresetSeq = ++presetSeq;
   activePreset = preset;
   if (preset === 'wifi') {
     topology = 'sandbox';
     syncMode = 'rollback';
     autoInputDelay = true;
+    autopilot = true;
     profile.rttMs = 25;
     profile.jitterMs = 5;
     profile.lossPct = 0;
@@ -1053,23 +1187,28 @@ async function applyDemoPreset(preset: Exclude<DemoPresetId, 'custom'>): Promise
     return;
   }
   if (preset === 'desync') {
-    if (topology !== 'sandbox' || primaryPeer === null) {
+    if (topology !== 'sandbox' || needsSessionResetForDemo()) {
       topology = 'sandbox';
       syncMode = 'rollback';
       profile.rttMs = 40;
       profile.jitterMs = 10;
       profile.lossPct = 0;
       applySlidersToDom();
-      await startSession();
-      if (activePreset !== 'desync') return;
+      const ok = await startSession();
+      if (!ok || myPresetSeq !== presetSeq) return;
     }
     syncPresetButtons();
     await runInjectDesync();
     return;
   }
   if (preset === 'overload') {
-    if (primaryPeer === null) {
-      await startSession();
+    if (needsSessionResetForDemo()) {
+      if (topology !== 'sandbox') {
+        topology = 'sandbox';
+        applySlidersToDom();
+      }
+      const ok = await startSession();
+      if (!ok || myPresetSeq !== presetSeq) return;
     }
     syncPresetButtons();
     triggerBudgetSpike();
@@ -1123,11 +1262,16 @@ elSelSession.addEventListener(
   () => {
     activePreset = 'custom';
     topology = elSelSession.value === 'live' ? 'live' : 'sandbox';
-    if (topology === 'live' && profile.rttMs === 25) {
-      profile.rttMs = 0;
-      profile.jitterMs = 0;
-      elRngRtt.value = '0';
-      elRngJitter.value = '0';
+    if (topology === 'live') {
+      if (!userCustomizedRoom) {
+        elInpRoom.value = generateFreshRoomId();
+      }
+      if (profile.rttMs === 25) {
+        profile.rttMs = 0;
+        profile.jitterMs = 0;
+        elRngRtt.value = '0';
+        elRngJitter.value = '0';
+      }
     }
     void startSession();
   },
@@ -1168,6 +1312,9 @@ elChkAutopilot.addEventListener(
   'change',
   () => {
     autopilot = elChkAutopilot.checked;
+    if (autopilot) {
+      pointerTarget = null;
+    }
   },
   { signal },
 );
@@ -1202,7 +1349,26 @@ elRngLoss.addEventListener(
   { signal },
 );
 
-elInpRoom.addEventListener('input', updateLabels, { signal });
+elInpRoom.addEventListener(
+  'input',
+  () => {
+    userCustomizedRoom = true;
+    updateLabels();
+  },
+  { signal },
+);
+elBtnNewRoom.addEventListener(
+  'click',
+  () => {
+    userCustomizedRoom = true;
+    elInpRoom.value = generateFreshRoomId();
+    updateLabels();
+    if (topology === 'live') {
+      void startSession();
+    }
+  },
+  { signal },
+);
 elBtnConnect.addEventListener(
   'click',
   () => {
@@ -1222,9 +1388,7 @@ elBtnDesync.addEventListener(
 elBtnBudget.addEventListener(
   'click',
   () => {
-    activePreset = 'overload';
-    syncPresetButtons();
-    triggerBudgetSpike();
+    void applyDemoPreset('overload');
   },
   { signal },
 );
@@ -1239,12 +1403,66 @@ elBtnReset.addEventListener(
   { signal },
 );
 
+// Interactive Click / Drag Steering on Arena Canvas
+const steerToPointer = (ev: PointerEvent, isNewClick: boolean): void => {
+  const tile = arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY);
+  if (tile === null) return;
+  if (autopilot) {
+    autopilot = false;
+    elChkAutopilot.checked = false;
+  }
+  pointerTarget = {
+    xTile: tile.xTile,
+    yTile: tile.yTile,
+    active: true,
+    clickedAtMs: isNewClick ? performance.now() : (pointerTarget?.clickedAtMs ?? performance.now()),
+  };
+};
+
+elCanvas.addEventListener(
+  'pointerdown',
+  (ev) => {
+    if (ev.button !== 0) return;
+    if (arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY) === null) {
+      return;
+    }
+    pointerDown = true;
+    try {
+      elCanvas.setPointerCapture(ev.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer ID
+    }
+    steerToPointer(ev, true);
+  },
+  { signal },
+);
+
+elCanvas.addEventListener(
+  'pointermove',
+  (ev) => {
+    if (!pointerDown) return;
+    steerToPointer(ev, false);
+  },
+  { signal },
+);
+
+const onPointerEnd = (): void => {
+  pointerDown = false;
+};
+elCanvas.addEventListener('pointerup', onPointerEnd, { signal });
+elCanvas.addEventListener('pointercancel', onPointerEnd, { signal });
+elCanvas.addEventListener('lostpointercapture', onPointerEnd, { signal });
+
 const onKeyDown = (ev: KeyboardEvent): void => {
+  if (isEditableEventTarget(ev.target)) {
+    return;
+  }
   if (
     ev.code === 'KeyW' || ev.code === 'KeyA' || ev.code === 'KeyS' || ev.code === 'KeyD' ||
     ev.code === 'ArrowUp' || ev.code === 'ArrowDown' || ev.code === 'ArrowLeft' || ev.code === 'ArrowRight'
   ) {
     pressedKeys.add(ev.code);
+    pointerTarget = null;
     if (autopilot) {
       autopilot = false;
       elChkAutopilot.checked = false;

@@ -26,6 +26,7 @@ import {
   encodeLabConfig,
 } from '../sim/labSim.ts';
 import type { LabCommand, LabConfig } from '../sim/labSim.ts';
+import { FifoDelayQueue } from './fifoDelayQueue.ts';
 import { LAB_PROTOCOL } from './protocol.ts';
 import type { LabDigestSlot } from './protocol.ts';
 
@@ -35,15 +36,23 @@ export interface VirtualNetProfile {
   lossPct: number;
 }
 
+export interface VirtualPacketEvent {
+  readonly fromSlot: 1 | 2;
+  readonly toSlot: 1 | 2;
+  readonly transport: 'ws' | 'p2p';
+  readonly dropped: boolean;
+  readonly durationMs: number;
+}
+
 const HEARTBEAT_RETENTION_TICKS = 120 as const;
 
 interface PeerSlotConn {
   readonly slot: number;
   readonly token: string;
+  readonly upQueue: FifoDelayQueue;
+  readonly downQueue: FifoDelayQueue;
   handlers: RoomSocketHandlers | null;
   open: boolean;
-  lastUpDeliverAt: number;
-  lastDownDeliverAt: number;
 }
 
 class VirtualDataChannel implements RtcDataChannelLike {
@@ -56,10 +65,12 @@ class VirtualDataChannel implements RtcDataChannelLike {
   public onmessage: ((event: { readonly data: unknown }) => void) | null = null;
   public peer: VirtualDataChannel | null = null;
   private readonly relay: VirtualLabRelay;
+  private readonly ownerSlot: 1 | 2;
 
-  public constructor(label: string, relay: VirtualLabRelay) {
+  public constructor(label: string, relay: VirtualLabRelay, ownerSlot: 1 | 2) {
     this.label = label;
     this.relay = relay;
+    this.ownerSlot = ownerSlot;
   }
 
   public markOpen(): void {
@@ -72,17 +83,32 @@ class VirtualDataChannel implements RtcDataChannelLike {
     if (this.readyState !== 'open' || this.peer === null || this.peer.readyState !== 'open') {
       return;
     }
+    const toSlot: 1 | 2 = this.ownerSlot === 1 ? 2 : 1;
     if (this.relay.shouldDropPacket()) {
+      this.relay.emitPacketEvent({
+        fromSlot: this.ownerSlot,
+        toSlot,
+        transport: 'p2p',
+        dropped: true,
+        durationMs: Math.max(90, this.relay.profile.rttMs * 0.45),
+      });
       return;
     }
     const copy = new Uint8Array(data.byteLength);
     copy.set(data);
     const target = this.peer;
     // Unordered P2P DataChannel: ~60% of relay RTT with independent jitter and loss
-    this.relay.scheduleUnordered(0.6, () => {
+    const delayMs = this.relay.scheduleUnordered(0.6, () => {
       if (target.readyState === 'open') {
         target.onmessage?.({ data: copy.buffer });
       }
+    });
+    this.relay.emitPacketEvent({
+      fromSlot: this.ownerSlot,
+      toSlot,
+      transport: 'p2p',
+      dropped: false,
+      durationMs: Math.max(70, delayMs),
     });
   }
 
@@ -99,6 +125,7 @@ class VirtualDataChannel implements RtcDataChannelLike {
 
 class VirtualPeerConnection implements RtcPeerConnectionLike {
   public readonly id: number;
+  public readonly ownerSlot: 1 | 2;
   public connectionState = 'new';
   public iceConnectionState = 'new';
   public onicecandidate: ((event: { readonly candidate: { readonly candidate: string } | null }) => void) | null = null;
@@ -108,13 +135,14 @@ class VirtualPeerConnection implements RtcPeerConnectionLike {
   private dc: VirtualDataChannel | null = null;
   private readonly relay: VirtualLabRelay;
 
-  public constructor(id: number, relay: VirtualLabRelay) {
+  public constructor(id: number, ownerSlot: 1 | 2, relay: VirtualLabRelay) {
     this.id = id;
+    this.ownerSlot = ownerSlot;
     this.relay = relay;
   }
 
   public createDataChannel(label: string): RtcDataChannelLike {
-    const dc = new VirtualDataChannel(label, this.relay);
+    const dc = new VirtualDataChannel(label, this.relay, this.ownerSlot);
     this.dc = dc;
     return dc;
   }
@@ -136,7 +164,11 @@ class VirtualPeerConnection implements RtcPeerConnectionLike {
       const peerId = Number(desc.sdp.split(':')[1]);
       const remote = this.relay.getVirtualPc(peerId);
       if (remote !== undefined) {
-        const remoteDc = new VirtualDataChannel(this.dc.label, this.relay);
+        const remoteDc = new VirtualDataChannel(
+          this.dc.label,
+          this.relay,
+          remote.ownerSlot,
+        );
         remote.dc = remoteDc;
         this.dc.peer = remoteDc;
         remoteDc.peer = this.dc;
@@ -163,8 +195,8 @@ class VirtualPeerConnection implements RtcPeerConnectionLike {
 }
 
 /**
- * Lightweight browser-side binary relay & virtual P2P fabric for the in-page 2P Lab Sandbox.
- * Enforces monotonic FIFO delivery on WebSocket links (preserving TCP ordering under high jitter),
+ * Lightweight browser/Node binary relay & virtual P2P fabric for the in-page 2P Lab Sandbox.
+ * Uses `FifoDelayQueue` to guarantee strict TCP/WebSocket ordering under heavy jitter,
  * unordered lossy delivery on virtual P2P DataChannels, heartbeat desync detection, and `/bug-bundle`.
  */
 export class VirtualLabRelay {
@@ -172,6 +204,7 @@ export class VirtualLabRelay {
   private readonly seed: number;
   private readonly config: LabConfig;
   private readonly roomId: string;
+  private readonly onPacketEvent: ((ev: VirtualPacketEvent) => void) | undefined;
   private readonly peers = new Map<number, PeerSlotConn>();
   private readonly tokenToSlot = new Map<string, number>();
   private readonly futureByTick = new Map<number, LabCommand[]>();
@@ -179,14 +212,14 @@ export class VirtualLabRelay {
   private readonly allCommands: LabCommand[] = [];
   private readonly heartbeatsByTick = new Map<number, Map<number, StateDigest>>();
   private readonly pcs = new Map<number, VirtualPeerConnection>();
-  private readonly timers = new Set<number>();
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
 
   private nextPcId = 1;
   private nextSeq = 1;
   private currentTick = 0;
   private branchId = 0;
   private desync: RoomDesyncRecord<LabDigestSlot> | null = null;
-  private tickTimer: number | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
   public constructor(
@@ -194,21 +227,27 @@ export class VirtualLabRelay {
     seed: number,
     profile: VirtualNetProfile,
     config: LabConfig = DEFAULT_LAB_CONFIG,
+    onPacketEvent?: (ev: VirtualPacketEvent) => void,
   ) {
     this.roomId = roomId;
     this.seed = seed >>> 0;
     this.profile = profile;
     this.config = config;
+    this.onPacketEvent = onPacketEvent;
+  }
+
+  public emitPacketEvent(ev: VirtualPacketEvent): void {
+    this.onPacketEvent?.(ev);
   }
 
   public getVirtualPc(id: number): VirtualPeerConnection | undefined {
     return this.pcs.get(id);
   }
 
-  public createPeerConnectionFactory(): CreateRtcPeerConnectionFn {
+  public createPeerConnectionFactory(ownerSlot: 1 | 2): CreateRtcPeerConnectionFn {
     return () => {
       const id = this.nextPcId++;
-      const pc = new VirtualPeerConnection(id, this);
+      const pc = new VirtualPeerConnection(id, ownerSlot, this);
       this.pcs.set(id, pc);
       return pc;
     };
@@ -226,51 +265,36 @@ export class VirtualLabRelay {
     return Math.max(0, Math.round(baseOneWay + offset));
   }
 
-  public scheduleUnordered(scale: number, fn: () => void): void {
-    if (this.disposed) return;
+  public scheduleUnordered(scale: number, fn: () => void): number {
+    if (this.disposed) return 0;
     const delayMs = this.sampleOneWayMs(scale);
     if (delayMs === 0) {
       queueMicrotask(() => {
         if (!this.disposed) fn();
       });
-      return;
+      return 0;
     }
-    const id = window.setTimeout(() => {
+    const id = globalThis.setTimeout(() => {
       this.timers.delete(id);
       if (!this.disposed) fn();
     }, delayMs);
     this.timers.add(id);
+    return delayMs;
   }
 
-  /** Monotonic FIFO delivery preserving TCP/WebSocket ordering even under high jitter. */
+  /** Strict FIFO delivery preserving TCP/WebSocket ordering under heavy jitter. */
   private scheduleFifoWs(
     peer: PeerSlotConn,
     direction: 'up' | 'down',
     delayed: boolean,
     fn: () => void,
-  ): void {
-    if (this.disposed) return;
-    const now = performance.now();
-    const rawTarget = delayed ? now + this.sampleOneWayMs(1) : now;
-    const prev = direction === 'up' ? peer.lastUpDeliverAt : peer.lastDownDeliverAt;
-    const deliverAt = rawTarget >= prev ? rawTarget : prev;
-    if (direction === 'up') {
-      peer.lastUpDeliverAt = deliverAt;
-    } else {
-      peer.lastDownDeliverAt = deliverAt;
-    }
-    const delayMs = Math.max(0, Math.ceil(deliverAt - now));
-    if (delayMs === 0 && !delayed) {
-      queueMicrotask(() => {
-        if (!this.disposed) fn();
-      });
-      return;
-    }
-    const id = window.setTimeout(() => {
-      this.timers.delete(id);
+  ): number {
+    if (this.disposed) return 0;
+    const queue = direction === 'up' ? peer.upQueue : peer.downQueue;
+    const delayMs = delayed ? this.sampleOneWayMs(1) : 0;
+    return queue.enqueue(delayMs, () => {
       if (!this.disposed) fn();
-    }, delayMs);
-    this.timers.add(id);
+    });
   }
 
   public readonly fetchFn: RoomFetchFn = async (input: string) => {
@@ -281,10 +305,10 @@ export class VirtualLabRelay {
       const entry: PeerSlotConn = {
         slot,
         token,
+        upQueue: new FifoDelayQueue(),
+        downQueue: new FifoDelayQueue(),
         handlers: null,
         open: false,
-        lastUpDeliverAt: 0,
-        lastDownDeliverAt: 0,
       };
       this.peers.set(slot, entry);
       this.tokenToSlot.set(token, slot);
@@ -351,8 +375,8 @@ export class VirtualLabRelay {
     if (peer !== undefined) {
       peer.handlers = handlers;
       peer.open = true;
-      peer.lastUpDeliverAt = 0;
-      peer.lastDownDeliverAt = 0;
+      peer.upQueue.clear();
+      peer.downQueue.clear();
     }
 
     const mask = this.getConnectedMask();
@@ -393,14 +417,26 @@ export class VirtualLabRelay {
         }
         const copy = new Uint8Array(payload.byteLength);
         copy.set(payload);
-        this.scheduleFifoWs(peer, 'up', true, () => {
+        const effDelay = this.scheduleFifoWs(peer, 'up', true, () => {
           if (peer.open) this.handleClientFrame(slot, copy);
         });
+        // Emit visual packet dot for real player command frames (opcode 0x01)
+        if (copy[0] === 0x01 && (slot === 1 || slot === 2)) {
+          this.emitPacketEvent({
+            fromSlot: slot,
+            toSlot: slot === 1 ? 2 : 1,
+            transport: 'ws',
+            dropped: false,
+            durationMs: Math.max(90, effDelay * 2),
+          });
+        }
       },
       close: () => {
         if (peer !== undefined) {
           peer.open = false;
           peer.handlers = null;
+          peer.upQueue.clear();
+          peer.downQueue.clear();
         }
       },
     };
@@ -409,16 +445,18 @@ export class VirtualLabRelay {
   public dispose(): void {
     this.disposed = true;
     if (this.tickTimer !== null) {
-      window.clearInterval(this.tickTimer);
+      globalThis.clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
     for (const id of this.timers) {
-      window.clearTimeout(id);
+      globalThis.clearTimeout(id);
     }
     this.timers.clear();
     for (const peer of this.peers.values()) {
       peer.open = false;
       peer.handlers = null;
+      peer.upQueue.dispose();
+      peer.downQueue.dispose();
     }
     for (const pc of this.pcs.values()) {
       pc.close();
@@ -437,7 +475,7 @@ export class VirtualLabRelay {
   private ensureMetronome(): void {
     if (this.tickTimer !== null || this.disposed) return;
     const periodMs = Math.round(1000 / LAB_TICK_HZ);
-    this.tickTimer = window.setInterval(() => {
+    this.tickTimer = globalThis.setInterval(() => {
       if (this.disposed) return;
       const nextTick = this.currentTick + 1;
       this.currentTick = nextTick;

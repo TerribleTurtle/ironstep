@@ -76,7 +76,7 @@
         <div class="canvas-wrap">
           <canvas id="arena-canvas" aria-label="Deterministic arena simulation"></canvas>
           <div id="stage-overlay" class="stage-overlay mono">
-            WASD / Arrows steer P1 · Cyan = P1 · Amber = P2 · Dashed ring = Server truth · Pink pulse = Rollback rewind
+            Click / Drag or WASD steers P1 · Cyan/Amber dots = Live packets · Dashed ring = Server truth · Pink = Rewind
           </div>
         </div>
 
@@ -221,6 +221,7 @@
             <label for="inp-room">Room ID</label>
             <div class="inline-group">
               <input id="inp-room" type="text" value="lab-room" maxlength="32" />
+              <button id="btn-new-room" type="button" class="btn" title="Generate a fresh empty room code">New</button>
               <button id="btn-connect" type="button" class="btn primary">Connect</button>
               <a id="link-tab2" class="btn" href="?mode=live&room=lab-room" target="_blank" rel="noopener">Tab 2 ↗</a>
             </div>

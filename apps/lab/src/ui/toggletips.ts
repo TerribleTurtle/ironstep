@@ -3,7 +3,8 @@
  * - Native `popover="hint"` + `interestfor` + `popovertarget="id"` (`popovertargetaction="show"`).
  * - Upfront ARIA wiring (`role="tooltip"`, `aria-expanded` synced via capturing `toggle` listener).
  * - Capturing `beforetoggle` fallback from `popover="hint"` to `popover="auto"` where `hint` is unsupported.
- * - Zero-dependency hover/focus progressive fallback when native `interestfor` is unavailable.
+ * - Zero-dependency hover/focus progressive fallback with `{ source: trigger }` anchoring when native `interestfor` is unavailable.
+ * - Guaranteed WCAG 1.4.13 Escape dismissal even while the pointer remains hovered over a `?` trigger.
  */
 
 function getAccessibleName(el: HTMLElement): string {
@@ -40,9 +41,8 @@ function supportsNativeInterest(): boolean {
   return 'interestForElement' in HTMLButtonElement.prototype;
 }
 
-export interface ToggletipController {
-  readonly scan: (root?: ParentNode) => void;
-  readonly dispose: () => void;
+function hasNewState(ev: Event): ev is Event & { readonly newState: string } {
+  return 'newState' in ev && typeof ev.newState === 'string';
 }
 
 interface ShowPopoverWithSource {
@@ -58,12 +58,35 @@ function showPopoverAnchored(target: HTMLElement, source: HTMLElement): void {
   }
 }
 
+export interface ToggletipController {
+  readonly scan: (root?: ParentNode) => void;
+  readonly dispose: () => void;
+}
+
 export function initToggletips(root: ParentNode = document): ToggletipController {
   const ownedTriggers = new Set<HTMLElement>();
+  const boundTriggers = new Set<HTMLElement>();
+  const suppressedTriggers = new WeakSet<HTMLElement>();
   const fallbackCleanups: Array<() => void> = [];
   const hasPopoverApi = 'popover' in HTMLElement.prototype;
   const hasHintPopover = supportsHintPopover();
   const hasNativeInterest = supportsNativeInterest();
+
+  const hideAllOpenTips = (): void => {
+    if (!hasPopoverApi) return;
+    const openTips = document.querySelectorAll<HTMLElement>('.tip-pop[popover]');
+    for (let i = 0; i < openTips.length; i += 1) {
+      const tip = openTips[i];
+      if (tip === undefined) continue;
+      try {
+        if (tip.matches(':popover-open')) {
+          tip.hidePopover();
+        }
+      } catch {
+        // Ignore if already hidden
+      }
+    }
+  };
 
   const wireFallbackHover = (trigger: HTMLElement, target: HTMLElement): void => {
     let closeTimer: number | null = null;
@@ -74,6 +97,7 @@ export function initToggletips(root: ParentNode = document): ToggletipController
       }
     };
     const show = (): void => {
+      if (suppressedTriggers.has(trigger)) return;
       cancelClose();
       if (!hasPopoverApi) return;
       try {
@@ -84,7 +108,8 @@ export function initToggletips(root: ParentNode = document): ToggletipController
         // Ignore if already open or detached
       }
     };
-    const scheduleHide = (): void => {
+    const onLeave = (): void => {
+      suppressedTriggers.delete(trigger);
       cancelClose();
       closeTimer = window.setTimeout(() => {
         closeTimer = null;
@@ -100,21 +125,21 @@ export function initToggletips(root: ParentNode = document): ToggletipController
     };
 
     trigger.addEventListener('mouseenter', show);
-    trigger.addEventListener('mouseleave', scheduleHide);
+    trigger.addEventListener('mouseleave', onLeave);
     trigger.addEventListener('focusin', show);
-    trigger.addEventListener('focusout', scheduleHide);
+    trigger.addEventListener('focusout', onLeave);
     target.addEventListener('mouseenter', cancelClose);
-    target.addEventListener('mouseleave', scheduleHide);
+    target.addEventListener('mouseleave', onLeave);
 
     fallbackCleanups.push(() => {
       cancelClose();
       delete trigger.dataset['tipBound'];
       trigger.removeEventListener('mouseenter', show);
-      trigger.removeEventListener('mouseleave', scheduleHide);
+      trigger.removeEventListener('mouseleave', onLeave);
       trigger.removeEventListener('focusin', show);
-      trigger.removeEventListener('focusout', scheduleHide);
+      trigger.removeEventListener('focusout', onLeave);
       target.removeEventListener('mouseenter', cancelClose);
-      target.removeEventListener('mouseleave', scheduleHide);
+      target.removeEventListener('mouseleave', onLeave);
     });
   };
 
@@ -156,6 +181,7 @@ export function initToggletips(root: ParentNode = document): ToggletipController
 
       if (!hasNativeInterest && trigger.dataset['tipBound'] !== '1') {
         trigger.dataset['tipBound'] = '1';
+        boundTriggers.add(trigger);
         wireFallbackHover(trigger, target);
       }
     }
@@ -176,10 +202,6 @@ export function initToggletips(root: ParentNode = document): ToggletipController
     }
   };
 
-function hasNewState(ev: Event): ev is Event & { readonly newState: string } {
-  return 'newState' in ev && typeof ev.newState === 'string';
-}
-
   const onBeforeToggle = (ev: Event): void => {
     if (hasHintPopover || !hasPopoverApi) return;
     const target = ev.target;
@@ -193,7 +215,24 @@ function hasNewState(ev: Event): ev is Event & { readonly newState: string } {
     }
   };
 
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== 'Escape') return;
+    // Suppress immediate re-opening if pointer is still parked on a `?` trigger without moving keyboard focus (WCAG 1.4.13)
+    for (const trigger of boundTriggers) {
+      if (trigger.matches(':hover') || document.activeElement === trigger) {
+        suppressedTriggers.add(trigger);
+      }
+    }
+    for (const trigger of ownedTriggers) {
+      if (trigger.matches(':hover') || document.activeElement === trigger) {
+        suppressedTriggers.add(trigger);
+      }
+    }
+    hideAllOpenTips();
+  };
+
   document.addEventListener('toggle', onToggle, true);
+  document.addEventListener('keydown', onKeyDown, true);
   if (!hasHintPopover && hasPopoverApi) {
     document.addEventListener('beforetoggle', onBeforeToggle, true);
   }
@@ -203,11 +242,13 @@ function hasNewState(ev: Event): ev is Event & { readonly newState: string } {
     scan,
     dispose(): void {
       document.removeEventListener('toggle', onToggle, true);
+      document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('beforetoggle', onBeforeToggle, true);
       for (const trigger of ownedTriggers) {
         trigger.removeAttribute('aria-expanded');
       }
       ownedTriggers.clear();
+      boundTriggers.clear();
       for (let i = 0; i < fallbackCleanups.length; i += 1) {
         fallbackCleanups[i]?.();
       }
