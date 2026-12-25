@@ -187,9 +187,14 @@ export class LabSim implements SimModule<LabConfig, LabCommand, null, LabHud> {
     this.orbs[idx * 2 + 1] = (3 + this.rng.nextInt(LAB_ARENA_H - 6)) * Q10_SCALE;
   }
 
-  /** Lab-only fault injector: mutates slot 1 position outside the command stream to trigger real desyncs. */
-  public injectLocalDrift(): void {
-    this.players[0] = clampInt((this.players[0] ?? 0) + 4 * Q10_SCALE, Q10_SCALE, MAX_X_Q10 - Q10_SCALE);
+  /** Lab-only fault injector: mutates the target slot position outside the command stream to trigger real desyncs. */
+  public injectLocalDrift(slot = 1): void {
+    const idx = clampInt(slot, 1, this.cfg.playerCount) - 1;
+    const base = idx * 4;
+    const curX = this.players[base] ?? 0;
+    const maxDriftX = MAX_X_Q10 - Q10_SCALE;
+    const delta = curX + 4 * Q10_SCALE <= maxDriftX ? 4 * Q10_SCALE : -4 * Q10_SCALE;
+    this.players[base] = clampInt(curX + delta, Q10_SCALE, maxDriftX);
   }
 
   public setBranchId(branchId: number): void {
@@ -266,6 +271,9 @@ export class LabSim implements SimModule<LabConfig, LabCommand, null, LabHud> {
   }
 
   public serializeInto(dest: Uint8Array): number {
+    if (dest.byteLength < LAB_SNAPSHOT_BYTES) {
+      throw new RangeError(`Lab snapshot buffer too small: ${dest.byteLength} B`);
+    }
     const view = new DataView(dest.buffer, dest.byteOffset, dest.byteLength);
     view.setUint32(0, this.seed, true);
     view.setUint32(4, this.tick, true);
@@ -302,6 +310,9 @@ export class LabSim implements SimModule<LabConfig, LabCommand, null, LabHud> {
   }
 
   public deserializeInPlace(bytes: Uint8Array): void {
+    if (bytes.byteLength < LAB_SNAPSHOT_BYTES) {
+      throw new RangeError(`Lab snapshot too small: ${bytes.byteLength} B`);
+    }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     this.seed = view.getUint32(0, true);
     this.tick = view.getUint32(4, true);

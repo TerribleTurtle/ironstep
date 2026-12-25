@@ -1100,4 +1100,275 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     expect(driver.getTelemetry().rollbackCount).toBe(0);
     expect(driver.getTelemetry().mispredictionCount).toBe(0);
   });
+
+  it('rolls back and overrides conflicting, empty, and out-of-order 0xd1 hints when canonical WS disagrees', () => {
+    const sim = new RollbackFixtureSim();
+    const cfg: RbConfig = { maxUnits: 8, tickHz: 20 };
+    sim.init(303, cfg);
+    const timeline = new Timeline<RbCmd>();
+    timeline.saveSnapshot(0, sim.serialize(), sim.hash());
+
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 8, inputDelayTicks: 0, localPlayerSlot: 1 },
+      inputPredictor: new RepeatLastCommandPredictor<RbCmd>(),
+    });
+    driver.reset(0, sim, sim.hash());
+
+    // Out-of-order 0xd1 hints: tick 3 arrives first, then tick 1, then explicit empty tick 2
+    expect(
+      driver.applyPeerInputHints(
+        2,
+        [{ tick: 3, commands: [{ tick: 3, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 9, dy: 0 }] }],
+        sim,
+        () => 1,
+      ),
+    ).toEqual({ acceptedCount: 1, didRollback: false, rollbackDepth: 0 });
+    expect(
+      driver.applyPeerInputHints(
+        2,
+        [
+          { tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 7, dy: 0 }] },
+          { tick: 2, commands: [] },
+        ],
+        sim,
+        () => 2,
+      ),
+    ).toEqual({ acceptedCount: 2, didRollback: false, rollbackDepth: 0 });
+
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 10)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 20)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 30)).toBe(true);
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 16 }); // 7 + 0 + 9
+
+    // Canonical WS arrives DISAGREEING on every tick (tick 1: -4, tick 2: +6 overriding empty hint, tick 3: +2)
+    const confirmed: number[] = [];
+    const authRes = driver.applyAuthoritativeTicks(
+      0,
+      [
+        { tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: -4, dy: 0 }] },
+        { tick: 2, commands: [{ tick: 2, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 6, dy: 0 }] },
+        { tick: 3, commands: [{ tick: 3, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 2, dy: 0 }] },
+      ],
+      sim,
+      timeline,
+      40,
+      () => 40,
+      (t) => confirmed.push(t),
+      () => {
+        throw new Error('Unexpected timeline fallback');
+      },
+    );
+
+    expect(authRes).toEqual({
+      confirmedCount: 3,
+      didRollback: true,
+      rollbackDepth: 3,
+      latestConfirmedTick: 3,
+    });
+    expect(confirmed).toEqual([1, 2, 3]);
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 4 }); // -4 + 6 + 2
+    expect(driver.getTelemetry().rollbackCount).toBe(1);
+    expect(driver.getTelemetry().mispredictionCount).toBe(1);
+  });
+
+  it('clamps speculative lead at maxRollbackFrames, increments windowClampCount, and resumes after WS confirmation', () => {
+    const sim = new RollbackFixtureSim();
+    const cfg: RbConfig = { maxUnits: 8, tickHz: 20 };
+    sim.init(404, cfg);
+    const timeline = new Timeline<RbCmd>();
+    timeline.saveSnapshot(0, sim.serialize(), sim.hash());
+
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 4, inputDelayTicks: 0, localPlayerSlot: 1 },
+    });
+    driver.reset(0, sim, sim.hash());
+
+    for (let i = 0; i < 4; i += 1) {
+      expect(driver.stepSpeculativeTick(sim, timeline, () => i * 10)).toBe(true);
+    }
+    expect(driver.getPredictedTick()).toBe(4);
+    expect(driver.getTelemetry().windowClampCount).toBe(0);
+
+    // Exceeding maxRollbackFrames MUST clamp without advancing predictedTick
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 50)).toBe(false);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 60)).toBe(false);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 70)).toBe(false);
+    expect(driver.getPredictedTick()).toBe(4);
+    expect(driver.getTelemetry().windowClampCount).toBe(3);
+
+    // Confirm ticks 1..2 -> window re-opens for exactly 2 more speculative ticks
+    driver.applyAuthoritativeTicks(
+      0,
+      [
+        { tick: 1, commands: [] },
+        { tick: 2, commands: [] },
+      ],
+      sim,
+      timeline,
+      40,
+      () => 80,
+      () => {},
+      () => {
+        throw new Error('Unexpected timeline fallback');
+      },
+    );
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 90)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 100)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 110)).toBe(false);
+    expect(driver.getPredictedTick()).toBe(6);
+    expect(driver.getTelemetry().windowClampCount).toBe(4);
+  });
+
+  it('exercises restoreFromTimelineFallback when rollback base is absent from ring and evicts old confirmed ticks from ring', () => {
+    const sim = new RollbackFixtureSim();
+    const cfg: RbConfig = { maxUnits: 8, tickHz: 20 };
+    sim.init(505, cfg);
+    const timeline = new Timeline<RbCmd>();
+    timeline.saveSnapshot(0, sim.serialize(), sim.hash());
+
+    // Construct driver without tick-0 ring snapshot to exercise the timeline fallback recovery path
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 4, inputDelayTicks: 0, localPlayerSlot: 1 },
+      inputPredictor: new RepeatLastCommandPredictor<RbCmd>(),
+    });
+
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 10)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 20)).toBe(true);
+    expect(driver.exportConfirmedStateAtTick(0)).toBeNull();
+
+    const fallbackTargets: number[] = [];
+    const res = driver.applyAuthoritativeTicks(
+      0,
+      [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 8, dy: 0 }] }],
+      sim,
+      timeline,
+      40,
+      () => 30,
+      () => {},
+      (targetTick) => {
+        fallbackTargets.push(targetTick);
+        const snap = timeline.findNearestSnapshot(targetTick);
+        expect(snap).not.toBeNull();
+        if (snap !== null) {
+          sim.deserialize(snap.bytes);
+        }
+      },
+    );
+
+    expect(fallbackTargets).toEqual([0]);
+    expect(res.didRollback).toBe(true);
+    expect(res.latestConfirmedTick).toBe(1);
+    // Tick 1 confirmed (+8) + predicted tick 2 (+8 via RepeatLastCommandPredictor) => 16
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 16 });
+    // Fallback repopulated tick 0 in the ring
+    expect(driver.exportConfirmedStateAtTick(0)).not.toBeNull();
+
+    // Advance confirmed ticks past ringCapacity (maxRollbackFrames + 4 = 8) -> old ticks evict cleanly
+    const emptyCmds: readonly RbCmd[] = [];
+    const catchupEntries = Array.from({ length: 12 }, (_, idx) => ({
+      tick: idx + 2,
+      commands: emptyCmds,
+    }));
+    driver.applyAuthoritativeTicks(
+      0,
+      catchupEntries,
+      sim,
+      timeline,
+      40,
+      () => 40,
+      () => {},
+      () => {
+        throw new Error('Unexpected timeline fallback');
+      },
+    );
+    expect(driver.getConfirmedTick()).toBe(13);
+    expect(driver.exportConfirmedStateAtTick(1)).toBeNull();
+    expect(driver.exportConfirmedStateAtTick(13)).not.toBeNull();
+  });
+
+  it('fast-forwards cleanly when authoritativeTick > predictedTick both on exact match and after misprediction rollback', () => {
+    const sim = new RollbackFixtureSim();
+    const cfg: RbConfig = { maxUnits: 8, tickHz: 20 };
+    sim.init(606, cfg);
+    const timeline = new Timeline<RbCmd>();
+    timeline.saveSnapshot(0, sim.serialize(), sim.hash());
+
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 8, inputDelayTicks: 0, localPlayerSlot: 1 },
+      inputPredictor: new RepeatLastCommandPredictor<RbCmd>(),
+    });
+    driver.reset(0, sim, sim.hash());
+
+    // Case A: Exact match on ticks 1..2, then fast-forward linearly through ticks 3..8
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 10)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 20)).toBe(true);
+    const confirmedA: number[] = [];
+    const resA = driver.applyAuthoritativeTicks(
+      0,
+      [
+        { tick: 1, commands: [] },
+        { tick: 2, commands: [] },
+        { tick: 3, commands: [{ tick: 3, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 5, dy: 0 }] },
+        { tick: 4, commands: [] },
+        { tick: 5, commands: [{ tick: 5, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 3, dy: 0 }] },
+        { tick: 6, commands: [] },
+        { tick: 7, commands: [] },
+        { tick: 8, commands: [{ tick: 8, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 4, dy: 0 }] },
+      ],
+      sim,
+      timeline,
+      40,
+      () => 30,
+      (t) => confirmedA.push(t),
+      () => {
+        throw new Error('Unexpected timeline fallback');
+      },
+    );
+    expect(resA).toEqual({
+      confirmedCount: 8,
+      didRollback: false,
+      rollbackDepth: 0,
+      latestConfirmedTick: 8,
+    });
+    expect(confirmedA).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(driver.getConfirmedTick()).toBe(8);
+    expect(driver.getPredictedTick()).toBe(8);
+    expect(sim.getPositions()).toEqual({ p1x: 3, p2x: 9 });
+
+    // Case B: Speculate ticks 9..10 (predicting p2 repeats +4/tick), then WS delivers ticks 9..14 with p2 silent on tick 9
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 40)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 50)).toBe(true);
+    expect(sim.getPositions()).toEqual({ p1x: 3, p2x: 17 });
+
+    const confirmedB: number[] = [];
+    const resB = driver.applyAuthoritativeTicks(
+      0,
+      [
+        { tick: 9, commands: [] },
+        { tick: 10, commands: [] },
+        { tick: 11, commands: [{ tick: 11, seq: 0, playerId: 2, kind: CMD_MOVE, dx: -2, dy: 0 }] },
+        { tick: 12, commands: [] },
+        { tick: 13, commands: [] },
+        { tick: 14, commands: [{ tick: 14, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 7, dy: 0 }] },
+      ],
+      sim,
+      timeline,
+      40,
+      () => 60,
+      (t) => confirmedB.push(t),
+      () => {
+        throw new Error('Unexpected timeline fallback');
+      },
+    );
+    expect(resB).toEqual({
+      confirmedCount: 6,
+      didRollback: true,
+      rollbackDepth: 2,
+      latestConfirmedTick: 14,
+    });
+    expect(confirmedB).toEqual([9, 10, 11, 12, 13, 14]);
+    expect(driver.getConfirmedTick()).toBe(14);
+    expect(driver.getPredictedTick()).toBe(14);
+    expect(sim.getPositions()).toEqual({ p1x: 10, p2x: 7 }); // p1: 3+7, p2: 9-2
+  });
 });

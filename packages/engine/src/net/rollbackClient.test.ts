@@ -643,11 +643,21 @@ describe('LockstepClient rollback sync mode (multi-client simulated latency/jitt
     scheduler.advanceBy(1500);
     expect(p1.peer.clockPingsReceived).toBe(p1PingsAtPause);
 
-    // RollbackNetMetrics populated on players and null on spectator
+    // RollbackNetMetrics populated on players (with real rollbacks & mispredictions) and null on spectator
     const p1Metrics = p1.client.getRollbackNetMetrics();
+    const p2Metrics = p2.client.getRollbackNetMetrics();
     expect(p1Metrics).not.toBeNull();
+    expect(p2Metrics).not.toBeNull();
     expect(p1Metrics!.rttMs).toBeGreaterThan(0);
     expect(p1Metrics!.confirmedTick).toBe(20);
+    expect(p1Metrics!.rollbackCount).toBeGreaterThan(0);
+    expect(p1Metrics!.mispredictionCount).toBeGreaterThan(0);
+    expect(p1Metrics!.maxRollbackDepth).toBeGreaterThan(0);
+    expect(p2Metrics!.rttMs).toBeGreaterThan(0);
+    expect(p2Metrics!.confirmedTick).toBe(20);
+    expect(p2Metrics!.rollbackCount).toBeGreaterThan(0);
+    expect(p2Metrics!.mispredictionCount).toBeGreaterThan(0);
+    expect(p2Metrics!.maxRollbackDepth).toBeGreaterThan(0);
     expect(spec.client.getRollbackNetMetrics()).toBeNull();
 
     // Confirmed-hash ring answers WS_S2C_HASH_CHECK for an earlier confirmed tick (e.g. tick 15)!

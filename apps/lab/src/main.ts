@@ -11,8 +11,10 @@ import {
 import type {
   ClientDiagnosticBugBundle,
   CreateRtcPeerConnectionFn,
+  LockstepHostBridge,
   LockstepSyncMode,
   OpenRoomSocketFn,
+  RtcDataChannelLike,
   RtcIceServerConfig,
   RtcPeerConnectionLike,
 } from '@terribleturtles/ironstep/net';
@@ -65,6 +67,7 @@ class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud
   public extraSnapshotBytes = 0;
   public pendingDrift = false;
   public pendingDriftTick: number | null = null;
+  public driftSlot = 1;
 
   public constructor(inner: LabSim) {
     this.inner = inner;
@@ -81,7 +84,7 @@ class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud
       this.pendingDrift = false;
     }
     if (this.pendingDriftTick !== null && (tick >>> 0) === this.pendingDriftTick) {
-      this.inner.injectLocalDrift();
+      this.inner.injectLocalDrift(this.driftSlot);
     }
     if (this.extraStepWorkMs > 0) {
       const target = performance.now() + this.extraStepWorkMs;
@@ -152,6 +155,7 @@ interface LabPeerRig {
   readonly sim: LabSim;
   readonly proxy: BudgetLabSimProxy;
   readonly host: DirectSimHost<LabConfig, LabCommand, null, LabHud>;
+  readonly bridge: LockstepHostBridge<number, LabHud>;
   readonly client: LockstepClient<
     LabConfig,
     LabCommand,
@@ -310,6 +314,8 @@ let primaryPeer: LabPeerRig | null = null;
 let botPeer: LabPeerRig | null = null;
 let lastConfirmedHud: LabHud | null = null;
 let lastDesyncVerdict: ReplayBugBundleResult<LabConfig, LabDigestSlot> | null = null;
+let lastObservedRollbackCount = 0;
+let pendingMaxRollbackDepth = 0;
 const budgetWarnings: DevBudgetWarning[] = [];
 const resolvedIceUrls: string[] = [];
 const pressedKeys = new Set<string>();
@@ -507,14 +513,39 @@ function createLiveRtcPeerConnectionFactory(): CreateRtcPeerConnectionFn {
         close: () => base.close(),
       };
     }
-    if (!tamperGossipOnce) return base;
-    // Wrap createDataChannel so the offerer can inject 1 forged 0xd2 tick-gossip frame for real 2-tab verification
-    const origCreateDc = base.createDataChannel.bind(base);
-    base.createDataChannel = (label, init) => {
-      const dc = origCreateDc(label, init);
+
+    const channelCleanups: (() => void)[] = [];
+    const wrapDataChannel = (dc: RtcDataChannelLike): RtcDataChannelLike => {
       const origSend = dc.send.bind(dc);
+      const origClose = dc.close.bind(dc);
+      const timers = new Set<number>();
+      let closed = false;
+
+      const clearTimers = (): void => {
+        for (const id of timers) {
+          window.clearTimeout(id);
+        }
+        timers.clear();
+      };
+      channelCleanups.push(() => {
+        closed = true;
+        clearTimers();
+      });
+
+      const sampleP2pDelayMs = (): number => {
+        const baseOneWay = Math.max(0, (profile.rttMs * 0.6) / 2);
+        const jitter = Math.max(0, profile.jitterMs * 0.6);
+        const offset = jitter > 0 ? (Math.random() * 2 - 1) * jitter : 0;
+        return Math.max(0, Math.round(baseOneWay + offset));
+      };
+
+      const shouldDropP2p = (): boolean =>
+        profile.lossPct > 0 && Math.random() * 100 < profile.lossPct;
+
       dc.send = (data: Uint8Array) => {
-        if (!tampered && data[0] === 0xd2) {
+        if (closed) return;
+        let outbound = data;
+        if (tamperGossipOnce && !tampered && data[0] === 0xd2) {
           try {
             const decoded = LAB_PROTOCOL.decodeRtcPeerFrame(data, DEFAULT_LAB_CONFIG);
             if (decoded.type === 'tickBundle' && decoded.entries.length > 0) {
@@ -527,27 +558,81 @@ function createLiveRtcPeerConnectionFactory(): CreateRtcPeerConnectionFn {
                     }
                   : { tick: entry.tick, commands: entry.commands },
               );
-              origSend(
-                LAB_PROTOCOL.encodeRtcTickBundleFrame(
-                  {
-                    branchId: decoded.branchId,
-                    senderSlot: decoded.senderSlot,
-                    entries: forged,
-                  },
-                  DEFAULT_LAB_CONFIG,
-                ),
+              outbound = LAB_PROTOCOL.encodeRtcTickBundleFrame(
+                {
+                  branchId: decoded.branchId,
+                  senderSlot: decoded.senderSlot,
+                  entries: forged,
+                },
+                DEFAULT_LAB_CONFIG,
               );
-              return;
             }
           } catch {
             // Fall through to unmodified frame
           }
         }
-        origSend(data);
+        if (shouldDropP2p()) {
+          return;
+        }
+        const delayMs = sampleP2pDelayMs();
+        if (delayMs <= 0) {
+          origSend(outbound);
+          return;
+        }
+        const copy = new Uint8Array(outbound.byteLength);
+        copy.set(outbound);
+        const id = window.setTimeout(() => {
+          timers.delete(id);
+          if (!closed && dc.readyState === 'open') {
+            origSend(copy);
+          }
+        }, delayMs);
+        timers.add(id);
       };
+
+      dc.close = () => {
+        closed = true;
+        clearTimers();
+        origClose();
+      };
+
       return dc;
     };
-    return base;
+
+    let userOnDataChannel: ((event: { readonly channel: RtcDataChannelLike }) => void) | null = null;
+    return {
+      get connectionState() { return base.connectionState ?? 'new'; },
+      get iceConnectionState() { return base.iceConnectionState ?? 'new'; },
+      get onicecandidate() { return base.onicecandidate; },
+      set onicecandidate(fn) { base.onicecandidate = fn; },
+      get ondatachannel() { return userOnDataChannel; },
+      set ondatachannel(fn) {
+        userOnDataChannel = fn;
+        base.ondatachannel =
+          fn === null
+            ? null
+            : (evt) => {
+                fn({ channel: wrapDataChannel(evt.channel) });
+              };
+      },
+      get onconnectionstatechange() { return base.onconnectionstatechange; },
+      set onconnectionstatechange(fn) { base.onconnectionstatechange = fn; },
+      get oniceconnectionstatechange() { return base.oniceconnectionstatechange; },
+      set oniceconnectionstatechange(fn) { base.oniceconnectionstatechange = fn; },
+      createDataChannel: (label, init) => wrapDataChannel(base.createDataChannel(label, init)),
+      createOffer: () => base.createOffer(),
+      createAnswer: () => base.createAnswer(),
+      setLocalDescription: (desc) => base.setLocalDescription(desc),
+      setRemoteDescription: (desc) => base.setRemoteDescription(desc),
+      addIceCandidate: (cand) => base.addIceCandidate(cand),
+      close: () => {
+        for (const cleanup of channelCleanups) {
+          cleanup();
+        }
+        channelCleanups.length = 0;
+        base.close();
+      },
+    };
   };
 }
 
@@ -579,6 +664,15 @@ function createPeerRig(
   const bridge = createLockstepHostBridge<LabHud>();
   const errors: string[] = [];
 
+  const recordRollbackDepth = (rollbackCount: number, lastDepth: number): void => {
+    if (rollbackCount > lastObservedRollbackCount) {
+      lastObservedRollbackCount = rollbackCount;
+      if (lastDepth > pendingMaxRollbackDepth) {
+        pendingMaxRollbackDepth = lastDepth;
+      }
+    }
+  };
+
   const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(proxy, {
     tickHz: LAB_TICK_HZ,
     inputPredictor: new RepeatLastCommandPredictor<LabCommand>(),
@@ -594,16 +688,26 @@ function createPeerRig(
       : {}),
     onFrame: (frame, tel) => {
       bridge.onFrame(frame, tel);
-      if (isPrimary && frame.meta.hud !== undefined && tel.clockMode !== 'rollback') {
-        lastConfirmedHud = frame.meta.hud;
+      if (isPrimary) {
+        if (tel.rollback !== undefined) {
+          recordRollbackDepth(tel.rollback.rollbackCount, tel.rollback.lastRollbackDepth);
+        }
+        if (
+          frame.meta.hud !== undefined &&
+          (tel.clockMode !== 'rollback' || frame.meta.tick <= (tel.confirmedTick ?? 0))
+        ) {
+          lastConfirmedHud = frame.meta.hud;
+        }
       }
     },
     onConfirmedTick: (ev, tel) => {
       bridge.onConfirmedTick(ev, tel);
-      if (isPrimary && tel.clockMode === 'rollback') {
-        const frame = host.getFrontFrame();
-        if (frame?.meta.hud !== undefined && ev.tick >= frame.meta.tick - 1) {
-          lastConfirmedHud = frame.meta.hud;
+      if (isPrimary) {
+        if (tel.rollback !== undefined) {
+          recordRollbackDepth(tel.rollback.rollbackCount, tel.rollback.lastRollbackDepth);
+        }
+        if (ev.hud !== undefined) {
+          lastConfirmedHud = ev.hud;
         }
       }
     },
@@ -656,7 +760,7 @@ function createPeerRig(
     },
   });
   bridge.attach(client);
-  return { sim, proxy, host, client, errors, lastMask: 0 };
+  return { sim, proxy, host, bridge, client, errors, lastMask: 0 };
 }
 
 function teardownSession(): void {
@@ -664,6 +768,8 @@ function teardownSession(): void {
     window.clearInterval(botIntervalId);
     botIntervalId = null;
   }
+  primaryPeer?.bridge.detach();
+  botPeer?.bridge.detach();
   primaryPeer?.client.dispose();
   primaryPeer?.host.dispose();
   botPeer?.client.dispose();
@@ -673,6 +779,8 @@ function teardownSession(): void {
   botPeer = null;
   virtualRelay = null;
   lastConfirmedHud = null;
+  lastObservedRollbackCount = 0;
+  pendingMaxRollbackDepth = 0;
 }
 
 async function startSession(): Promise<void> {
@@ -802,14 +910,41 @@ function renderArenaAndTelemetry(): void {
         ctx.fill();
       }
 
-      // Confirmed ghost ring for P1 when rollback prediction is ahead
+      const colors = ['#38bdf8', '#f59e0b', '#c084fc', '#fb7185'];
+      const ghostColors = [
+        'rgba(56, 189, 248, 0.55)',
+        'rgba(245, 158, 11, 0.55)',
+        'rgba(192, 132, 252, 0.55)',
+        'rgba(251, 113, 133, 0.55)',
+      ];
+      const localSlot = primaryPeer?.client.getState().slot ?? 1;
+      const localIndex =
+        localSlot >= 1 && localSlot <= hud.players.length ? localSlot - 1 : 0;
+      const remoteIndex =
+        hud.players.length > 1 ? (localIndex === 0 ? 1 : 0) : -1;
+
+      // Confirmed ghost rings for local & remote peers when rollback prediction is ahead
       if (lastConfirmedHud !== null && syncMode === 'rollback') {
-        const cp = lastConfirmedHud.players[0];
-        if (cp !== undefined) {
+        const ghostIndices =
+          remoteIndex >= 0 ? [localIndex, remoteIndex] : [localIndex];
+        for (let g = 0; g < ghostIndices.length; g += 1) {
+          const pIdx = ghostIndices[g];
+          if (pIdx === undefined) continue;
+          const cp = lastConfirmedHud.players[pIdx];
+          const pp = hud.players[pIdx];
+          if (cp === undefined) continue;
+          if (
+            pIdx !== localIndex &&
+            pp !== undefined &&
+            cp.xQ10 === pp.xQ10 &&
+            cp.yQ10 === pp.yQ10
+          ) {
+            continue;
+          }
           const cx = (cp.xQ10 / Q10_SCALE) * cellW;
           const cy = (cp.yQ10 / Q10_SCALE) * cellH;
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-          ctx.lineWidth = 2;
+          ctx.strokeStyle = ghostColors[pIdx] ?? 'rgba(56, 189, 248, 0.55)';
+          ctx.lineWidth = pIdx === localIndex ? 2 : 1.5;
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
           ctx.arc(cx, cy, 13, 0, Math.PI * 2);
@@ -818,7 +953,6 @@ function renderArenaAndTelemetry(): void {
         }
       }
 
-      const colors = ['#38bdf8', '#f59e0b', '#c084fc', '#fb7185'];
       for (let i = 0; i < hud.players.length; i += 1) {
         const p = hud.players[i];
         if (p === undefined) continue;
@@ -851,7 +985,16 @@ function renderArenaAndTelemetry(): void {
     elPillTick.textContent = `t=${tel?.tick ?? state.appliedTick}`;
 
     const rttMs = metrics?.rttMs ?? (topology === 'sandbox' ? profile.rttMs : 0);
-    const rbDepth = metrics?.lastRollbackDepth ?? 0;
+    const curRbCount = metrics?.rollbackCount ?? 0;
+    if (curRbCount > lastObservedRollbackCount) {
+      lastObservedRollbackCount = curRbCount;
+      const depth = metrics?.lastRollbackDepth ?? 0;
+      if (depth > pendingMaxRollbackDepth) {
+        pendingMaxRollbackDepth = depth;
+      }
+    }
+    const rbDepth = pendingMaxRollbackDepth;
+    pendingMaxRollbackDepth = 0;
     const lead = metrics?.predictionFrames ?? 0;
     const simMs = tel?.simEmaMs ?? 0;
 
@@ -884,6 +1027,7 @@ async function runInjectDesync(): Promise<ReplayBugBundleResult<LabConfig, LabDi
   elDetails.hidden = true;
   // Latch durable drift onto the very next executed step() tick so neither
   // prediction lead (skipping confirmedTick + 2) nor rollback resimulation can bypass it.
+  rig.proxy.driftSlot = rig.client.getState().slot || 1;
   rig.proxy.pendingDriftTick = null;
   rig.proxy.pendingDrift = true;
   elVerdict.className = 'verdict mono';
