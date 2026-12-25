@@ -5,6 +5,7 @@ import { ESLint } from 'eslint';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import determinism, {
+  DEFAULT_DETERMINISM_FILES,
   FORBIDDEN_ASYNC_TIMER_GLOBALS,
   FORBIDDEN_BROWSER_GLOBALS,
   FORBIDDEN_MATH_PROPERTIES,
@@ -49,6 +50,10 @@ describe('@terribleturtles/eslint-config-determinism', () => {
     expect(nondetNames).toContain('WeakRef');
     expect(nondetNames).toContain('FinalizationRegistry');
     expect(nondetNames).toContain('Temporal');
+    expect(nondetNames).toContain('Float32Array');
+    expect(nondetNames).toContain('Float64Array');
+    expect(nondetNames).toContain('Promise');
+    expect(DEFAULT_DETERMINISM_FILES).toContain('**/spatial/**/*.{js,mjs,cjs,ts,mts,cts}');
     expect(Object.isFrozen(determinism)).toBe(true);
     expect(Object.isFrozen(determinism.files)).toBe(true);
     expect(Object.isFrozen(determinism.ignores)).toBe(true);
@@ -99,6 +104,20 @@ describe('@terribleturtles/eslint-config-determinism', () => {
       { label: 'FinalizationRegistry', code: 'export const x = new FinalizationRegistry(() => {});\n' },
       { label: 'Temporal.Now', code: 'export const x = Temporal.Now.instant();\n' },
       { label: 'globalThis.Temporal', code: 'export const x = globalThis.Temporal;\n' },
+      { label: 'Float32Array', code: 'export const x = new Float32Array(4);\n' },
+      { label: 'Float64Array', code: 'export const x = new Float64Array(4);\n' },
+      { label: 'globalThis.Float32Array', code: 'export const x = globalThis.Float32Array;\n' },
+      { label: 'globalThis.Float64Array', code: 'export const x = globalThis.Float64Array;\n' },
+      { label: 'async function', code: 'export async function step() { return 1; }\n' },
+      { label: 'async arrow', code: 'export const step = async () => 1;\n' },
+      { label: 'async function expression', code: 'export const step = async function() { return 1; };\n' },
+      { label: 'new Promise()', code: 'export const x = new Promise((r) => r(1));\n' },
+      { label: 'Promise.resolve()', code: 'export const x = Promise.resolve(1);\n' },
+      { label: 'globalThis.Promise', code: 'export const x = globalThis.Promise;\n' },
+      { label: 'for..in loop', code: 'export function f(o) { const k = []; for (const p in o) k.push(p); return k; }\n' },
+      { label: "computed Math['random']()", code: "export const x = Math['random']();\n" },
+      { label: 'computed template Math[`sin`]()', code: 'export const x = Math[`sin`](1);\n' },
+      { label: 'computed dynamic Math[key]()', code: "const k = 'random'; export const x = Math[k]();\n" },
     ];
 
     for (const sample of badSamples) {
@@ -111,6 +130,14 @@ describe('@terribleturtles/eslint-config-determinism', () => {
         `expected determinism error for ${sample.label} (${sample.code.trim()})`,
       ).toBeGreaterThan(0);
     }
+
+    // Default recommended preset must also cover **/spatial/** files
+    const defaultEslint = createIsolatedEslint(determinism);
+    const [spatialResult] = await defaultEslint.lintText(
+      'export const x = Math.random();\n',
+      { filePath: join(PKG_ROOT, 'src', 'spatial', 'grid.js') },
+    );
+    expect(spatialResult?.errorCount ?? 0).toBeGreaterThan(0);
   });
 
   it('allows integer Math.*, explicit .sort(compareFn), typed arrays, and pure fixed-point math', async () => {

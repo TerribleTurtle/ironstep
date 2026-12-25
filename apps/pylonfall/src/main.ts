@@ -279,6 +279,49 @@ interface AppRuntimeHandle {
   dispose(): void;
 }
 
+export type InitialCoopJoinResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: string };
+
+export interface BootstrapInitialSessionOptions {
+  readonly initialRoomParam: string | null;
+  readonly initialSpectator: boolean;
+  readonly setCoopRoomDraft: (roomId: string) => void;
+  readonly joinCoopRoom: (
+    roomId: string,
+    spectator: boolean,
+  ) => Promise<InitialCoopJoinResult>;
+  readonly startSoloSession: () => void;
+  readonly showError: (message: string) => void;
+  readonly isDisposed: () => boolean;
+  readonly isRoomActiveOrConnecting: () => boolean;
+}
+
+/**
+ * Boot into a `?room=<id>` deep-link when valid, or start a paused local solo session.
+ * If the initial deep-link join fails, fall back cleanly to an interactive solo session
+ * while preserving the failure message on the HUD.
+ */
+export async function bootstrapInitialSession(
+  options: BootstrapInitialSessionOptions,
+): Promise<void> {
+  const rawRoom = options.initialRoomParam?.trim() ?? '';
+  if (rawRoom !== '' && isValidRoomId(rawRoom)) {
+    options.setCoopRoomDraft(rawRoom);
+    const result = await options.joinCoopRoom(rawRoom, options.initialSpectator);
+    if (
+      !result.ok &&
+      !options.isDisposed() &&
+      !options.isRoomActiveOrConnecting()
+    ) {
+      options.startSoloSession();
+      options.showError(result.error);
+    }
+    return;
+  }
+  options.startSoloSession();
+}
+
 async function mountApp(
   root: HTMLElement,
   isCancelled?: () => boolean,
@@ -765,7 +808,9 @@ async function mountApp(
     hudRef?.showError(err instanceof Error ? err.message : String(err));
   };
 
-  const joinCoopRoom = async (intent: CoopJoinIntent): Promise<void> => {
+  const joinCoopRoom = async (
+    intent: CoopJoinIntent,
+  ): Promise<InitialCoopJoinResult> => {
     soloReadyPending = false;
     pausedByLegend = false;
     clearSoloPendingBlueprints();
@@ -785,8 +830,11 @@ async function mountApp(
       if (roomClient.getState().role === 'spectator') {
         renderer.setTool('inspect');
       }
+      return { ok: true };
     } catch (err: unknown) {
-      showCaughtError(err);
+      const error = err instanceof Error ? err.message : String(err);
+      hudRef?.showError(error);
+      return { ok: false, error };
     }
   };
 
@@ -1379,20 +1427,25 @@ async function mountApp(
   if (initialSpectator) {
     hud.setCoopSpectatorDraft(true);
   }
-  if (initialRoomParam !== null && isValidRoomId(initialRoomParam.trim())) {
-    const trimmedRoom = initialRoomParam.trim();
-    hud.setCoopRoomDraft(trimmedRoom);
-    void joinCoopRoom(hud.buildCoopJoinIntent(trimmedRoom, initialSpectator));
-  } else {
-    startSession(currentPresetId, currentSeed, true);
-  }
+  void bootstrapInitialSession({
+    initialRoomParam,
+    initialSpectator,
+    setCoopRoomDraft: (roomId) => hud.setCoopRoomDraft(roomId),
+    joinCoopRoom: (roomId, spectator) =>
+      joinCoopRoom(hud.buildCoopJoinIntent(roomId, spectator)),
+    startSoloSession: () => startSession(currentPresetId, currentSeed, true),
+    showError: (message) => hud.showError(message),
+    isDisposed: () => disposed,
+    isRoomActiveOrConnecting: () => roomClient.isActiveOrConnecting(),
+  });
 
   presentationDriver.start();
 
   return { dispose: disposeApp };
 }
 
-const appRoot = document.getElementById('app');
+const appRoot =
+  typeof document !== 'undefined' ? document.getElementById('app') : null;
 let activeHandle: AppRuntimeHandle | null = null;
 let mountCancelled = false;
 

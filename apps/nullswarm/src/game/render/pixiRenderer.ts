@@ -88,7 +88,20 @@ import type { NullSwarmThemePack } from './theme.ts';
 const PARTICLE_WORLD_ORIGIN = -200_000 as const;
 const PARTICLE_WORLD_SPAN = 400_000 as const;
 const DMG_FONT_NAME = 'NullSwarmDmgFont' as const;
+const UNIT_BYTE_STRIDE = UNIT_STRIDE_I32 * Int32Array.BYTES_PER_ELEMENT;
 let dmgFontInstalled = false;
+
+/** Clamp `activeUnits` to the number of complete `UNIT_STRIDE_I32` records inside `unitBuf`. */
+export function computeSafeRenderUnitCount(
+  activeUnits: number,
+  unitBufByteLength: number,
+): number {
+  if (!Number.isFinite(activeUnits) || activeUnits <= 0 || unitBufByteLength < UNIT_BYTE_STRIDE) {
+    return 0;
+  }
+  const maxUnitsInBuf = Math.floor(unitBufByteLength / UNIT_BYTE_STRIDE);
+  return Math.min(Math.trunc(activeUnits), maxUnitsInBuf);
+}
 
 function readPrefersReducedMotion(): boolean {
   if (
@@ -694,8 +707,15 @@ export class PixiNullSwarmRenderer
 
     const clampedAlpha = alpha < 0 ? 0 : alpha > 1 ? 1 : alpha;
     const scaleToPx = TILE_PX / Q10_SCALE;
-    const words = new Int32Array(frame.unitBuf);
-    const activeCount = frame.meta.activeUnits;
+    const activeCount = computeSafeRenderUnitCount(
+      frame.meta.activeUnits,
+      frame.unitBuf.byteLength,
+    );
+    const words = new Int32Array(
+      frame.unitBuf,
+      0,
+      activeCount * UNIT_STRIDE_I32,
+    );
     const hud = frame.meta.hud;
 
     this.enemyCounts.fill(0);
@@ -1177,16 +1197,20 @@ export class PixiNullSwarmRenderer
     }
   }
 
-  private destroyApp(): void {
-    if (this.appDestroyed) return;
-    this.appDestroyed = true;
-    this.viewportLifecycle?.dispose();
-    this.viewportLifecycle = null;
+  private detachReducedMotionListener(): void {
     if (this.reducedMotionQuery !== null && this.reducedMotionListener !== null) {
       this.reducedMotionQuery.removeEventListener('change', this.reducedMotionListener);
       this.reducedMotionQuery = null;
       this.reducedMotionListener = null;
     }
+  }
+
+  private destroyApp(): void {
+    if (this.appDestroyed) return;
+    this.appDestroyed = true;
+    this.viewportLifecycle?.dispose();
+    this.viewportLifecycle = null;
+    this.detachReducedMotionListener();
     this.floorTexture?.destroy(true);
     this.floorTexture = null;
     for (const tex of this.atlasTextures) {
@@ -1196,6 +1220,10 @@ export class PixiNullSwarmRenderer
     this.atlasSource?.destroy();
     this.atlasSource = null;
     this.dmgTextPool = [];
+    if (dmgFontInstalled) {
+      BitmapFont.uninstall(DMG_FONT_NAME);
+      dmgFontInstalled = false;
+    }
     this.app.destroy(
       { removeView: true, releaseGlobalResources: true },
       { children: true, texture: true, textureSource: true },
@@ -1206,11 +1234,16 @@ export class PixiNullSwarmRenderer
     if (this.disposed) return;
     this.disposed = true;
     this.ready = false;
-    void this.initPromise.then(() => {
-      if (!this.appDestroyed && this.app.renderer !== null && this.app.renderer !== undefined) {
-        this.destroyApp();
-      }
-    });
+    this.detachReducedMotionListener();
+    void this.initPromise
+      .then(() => {
+        if (!this.appDestroyed && this.app.renderer !== null && this.app.renderer !== undefined) {
+          this.destroyApp();
+        }
+      })
+      .catch(() => {
+        // Initialization already failed; listeners were detached above.
+      });
   }
 }
 

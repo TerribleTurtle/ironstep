@@ -10,6 +10,21 @@ Genre-agnostic, renderer-agnostic deterministic lockstep and opt-in rollback sim
 
 ## Install
 
+> **Pre-publish status:** `@terribleturtles/ironstep` and `@terribleturtles/eslint-config-determinism` are **not yet published to the public npm registry**. Until the initial `0.x` npm release, consume them from a local checkout or packed tarball:
+
+```bash
+# Local monorepo checkout (build dist/ and pack an installable tarball)
+npm run build -w packages/engine
+npm pack -w packages/engine
+npm pack -w packages/eslint-config-determinism
+
+# Install the packed tarballs in an external project
+npm install ./terribleturtles-ironstep-0.1.0.tgz
+npm install -D ./terribleturtles-eslint-config-determinism-0.1.0.tgz
+```
+
+Once published to npm (upcoming):
+
 ```bash
 npm install @terribleturtles/ironstep
 npm install -D @terribleturtles/eslint-config-determinism
@@ -21,34 +36,86 @@ npm install -D @terribleturtles/eslint-config-determinism
 
 ## 5-Minute Quick Start
 
-A complete runnable 2-player example lives in [`examples/minimal-2p`](https://github.com/TerribleTurtle/ironstep/tree/main/examples/minimal-2p). The four pieces below show the end-to-end flow:
+A complete runnable 2-player project lives in [`examples/minimal-2p`](https://github.com/TerribleTurtle/ironstep/tree/main/examples/minimal-2p). The four self-contained snippets below show the full end-to-end flow:
 
-### 1. Write a Pure Fixed-Point `SimModule` (`/sim`)
+### 1. Write a Pure Fixed-Point `SimModule` + Codecs (`/sim` + `/protocol`)
 
 ```ts
+// sim/arenaSim.ts (pure /sim only — zero browser, Node, or /protocol imports)
 import {
-  FNV1A_OFFSET_BASIS, Prng, Q10_SCALE, clampInt, createStateDigest,
-  deriveSeed, fnv1aI32Array, fnv1aU32,
+  FNV1A_OFFSET_BASIS, Prng, Q10_SCALE, clampInt, createCommandStreamCodec,
+  createReplayCodec, createStateDigest, deriveSeed, fnv1aI32Array, fnv1aU32,
 } from '@terribleturtles/ironstep/sim';
 import type { BaseSimCommand, BaseSimConfig, SimModule, StateDigest } from '@terribleturtles/ironstep/sim';
 
 export interface ArenaConfig extends BaseSimConfig { readonly tickHz: 30; readonly playerCount: number; }
 export interface ArenaCmd extends BaseSimCommand { readonly mask: number; }
+export const DEFAULT_ARENA_CONFIG: ArenaConfig = { tickHz: 30, playerCount: 2 };
+const SNAPSHOT_BYTES = 42; // seed(4) + tick(4) + cfg(2) + pos(4*4) + rng(4*4)
+
+export function encodeArenaConfig(cfg: ArenaConfig): Uint8Array {
+  return new Uint8Array([cfg.tickHz, cfg.playerCount]);
+}
+export function decodeArenaConfig(bytes: Uint8Array, offset = 0): ArenaConfig {
+  const tickHz = bytes[offset];
+  const playerCount = bytes[offset + 1];
+  if (tickHz !== 30 || playerCount === undefined || playerCount < 1 || playerCount > 2) {
+    throw new RangeError('Invalid arena config');
+  }
+  return { tickHz: 30, playerCount };
+}
+
+export const ARENA_CMD_CODEC = createCommandStreamCodec<ArenaConfig, ArenaCmd>({
+  validateCommand(cmd, cfg) {
+    const maxP = cfg?.playerCount ?? 2;
+    if (!Number.isInteger(cmd.playerId) || cmd.playerId < 1 || cmd.playerId > maxP || cmd.kind !== 1) {
+      throw new RangeError('Invalid command');
+    }
+  },
+  writeCommand(w, cmd, seqDelta) {
+    w.writeVarintU32(seqDelta); w.writeByte(cmd.playerId); w.writeByte(cmd.kind); w.writeByte(cmd.mask & 0x0f);
+  },
+  readCommand(r, tick, prevSeq, _prevPlayer, idx) {
+    const d = r.readVarintU32();
+    return { tick, seq: idx === 0 ? d : (prevSeq + d) >>> 0, playerId: r.readByte(), kind: r.readByte(), mask: r.readByte() };
+  },
+});
+
+export const ARENA_REPLAY_CODEC = createReplayCodec<ArenaConfig, ArenaCmd>({
+  encodeConfig: encodeArenaConfig,
+  decodeConfig: decodeArenaConfig,
+  fixedConfigByteLength: 2,
+  configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+  encodeCommandStream: ARENA_CMD_CODEC.encodeReplayCommandStream,
+  decodeCommandStream: ARENA_CMD_CODEC.decodeReplayCommandStream,
+});
+
+export function inspectArenaSnapshotHeader(blob: Uint8Array) {
+  if (blob.byteLength !== SNAPSHOT_BYTES) throw new RangeError('Invalid snapshot length');
+  const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  return { seed: view.getUint32(0, true), tick: view.getUint32(4, true), config: decodeArenaConfig(blob, 8) };
+}
 
 export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, undefined> {
   public readonly simVersion = '0.1.0';
+  private seed = 1;
+  private cfg: ArenaConfig = DEFAULT_ARENA_CONFIG;
   private tick = 0;
   private readonly pos = new Int32Array(4); // [p1x, p1y, p2x, p2y] in Q10
   private rng = new Prng(1);
 
-  public init(seed: number): void {
+  public init(seed: number, config: ArenaConfig): void {
+    this.seed = seed >>> 0;
+    this.cfg = { tickHz: 30, playerCount: config.playerCount };
     this.tick = 0;
     this.pos.set([6 * Q10_SCALE, 16 * Q10_SCALE, 26 * Q10_SCALE, 16 * Q10_SCALE]);
-    this.rng = new Prng(deriveSeed(seed, 'arena'));
+    this.rng = new Prng(deriveSeed(this.seed, 'arena'));
   }
   public setBranchId(): void {}
   public getTick(): number { return this.tick; }
   public getRenderBufferByteLength(): number { return 0; }
+  public getMaxSnapshotByteLength(): number { return SNAPSHOT_BYTES; }
+
   public step(tick: number, commands: readonly ArenaCmd[]): void {
     this.tick = tick >>> 0;
     for (const cmd of commands) {
@@ -58,25 +125,73 @@ export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, undefine
     }
   }
   public hash(): StateDigest {
-    return createStateDigest(fnv1aI32Array(this.pos, 4, fnv1aU32(FNV1A_OFFSET_BASIS, this.tick)), 0, 0, 0, 0);
+    const h0 = fnv1aI32Array(this.pos, 4, fnv1aU32(FNV1A_OFFSET_BASIS, this.tick));
+    return createStateDigest(h0, 0, this.rng.hash(), 0, 0);
   }
-  public serialize(): Uint8Array { /* write fixed little-endian binary bytes */ return new Uint8Array(0); }
-  public deserialize(_bytes: Uint8Array): void { /* restore state deterministically */ }
+  public serializeInto(target: Uint8Array): number {
+    const view = new DataView(target.buffer, target.byteOffset, target.byteLength);
+    view.setUint32(0, this.seed, true);
+    view.setUint32(4, this.tick, true);
+    target[8] = this.cfg.tickHz;
+    target[9] = this.cfg.playerCount;
+    for (let i = 0; i < 4; i++) view.setInt32(10 + i * 4, this.pos[i] ?? 0, true);
+    const rngState = this.rng.getState();
+    for (let i = 0; i < 4; i++) view.setUint32(26 + i * 4, rngState[i] ?? 0, true);
+    return SNAPSHOT_BYTES;
+  }
+  public serialize(): Uint8Array {
+    const out = new Uint8Array(SNAPSHOT_BYTES);
+    this.serializeInto(out);
+    return out;
+  }
+  public deserializeInPlace(bytes: Uint8Array): void {
+    const hdr = inspectArenaSnapshotHeader(bytes);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.seed = hdr.seed;
+    this.tick = hdr.tick;
+    this.cfg = hdr.config;
+    for (let i = 0; i < 4; i++) this.pos[i] = view.getInt32(10 + i * 4, true);
+    this.rng.setState(
+      view.getUint32(26, true), view.getUint32(30, true),
+      view.getUint32(34, true), view.getUint32(38, true),
+    );
+  }
+  public deserialize(bytes: Uint8Array): void { this.deserializeInPlace(bytes); }
   public packRenderFrame() {
-    return { tick: this.tick, branchId: 0, activeUnits: 2, worldVersion: 0, worldDelta: null, hashes: this.hash() };
+    return { tick: this.tick, branchId: 0, activeUnits: this.cfg.playerCount, worldVersion: 0, worldDelta: null, hashes: this.hash() };
   }
 }
+```
+
+```ts
+// protocol.ts (shared by client and server)
+import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';
+import { ARENA_CMD_CODEC, decodeArenaConfig, encodeArenaConfig } from './sim/arenaSim.js';
+import type { ArenaCmd, ArenaConfig } from './sim/arenaSim.js';
+
+export const ARENA_PROTOCOL = createLockstepProtocolCodec<ArenaConfig, ArenaCmd>({
+  maxPlayers: 2,
+  wsSubprotocol: 'arena.v1',
+  isValidMatchStatus: (raw): raw is number => raw === 0 || raw === 1,
+  encodeConfig: encodeArenaConfig,
+  decodeConfig: (bytes) => decodeArenaConfig(bytes, 0),
+  encodeCommandPacket: ARENA_CMD_CODEC.encodeCommandPacket,
+  decodeCommandPacket: ARENA_CMD_CODEC.decodeCommandPacket,
+  encodeTickCommands: ARENA_CMD_CODEC.encodeTickCommands,
+  decodeTickCommands: ARENA_CMD_CODEC.decodeTickCommands,
+});
 ```
 
 ### 2. Verify Determinism & Rollback Parity in 1 Call (`/runtime`)
 
 ```ts
 import { runDeterminismCheck } from '@terribleturtles/ironstep/runtime';
+import { ArenaSim, DEFAULT_ARENA_CONFIG } from './sim/arenaSim.js';
 
 runDeterminismCheck({
   createSim: () => new ArenaSim(),
   seed: 0x1337c0de,
-  config: { tickHz: 30, playerCount: 2 },
+  config: DEFAULT_ARENA_CONFIG,
   totalTicks: 90,
   commands: [{ tick: 5, seq: 0, playerId: 1, kind: 1, mask: 8 }],
   snapshotTicks: [30, 60],
@@ -89,11 +204,28 @@ runDeterminismCheck({
 ```ts
 import { createServer } from 'node:http';
 import { NodeRoomServer, attachNodeHttpUpgrade, openNodeSqliteRoomPort } from '@terribleturtles/ironstep/node';
-import { parseBaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
+import { LOCKSTEP_MATCH_ACTIVE, parseBaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
+import { ARENA_PROTOCOL } from './protocol.js';
+import {
+  ARENA_CMD_CODEC, DEFAULT_ARENA_CONFIG, inspectArenaSnapshotHeader,
+} from './sim/arenaSim.js';
+import type { ArenaCmd, ArenaConfig } from './sim/arenaSim.js';
 
-const roomServer = new NodeRoomServer({
-  adapter,
-  openRoomSql: () => openNodeSqliteRoomPort(':memory:'), // or createDirectorySqliteRoomStorage('./data/rooms')
+const roomServer = new NodeRoomServer<ArenaConfig, ArenaCmd>({
+  adapter: {
+    simVersion: '0.1.0',
+    activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+    defaultTickHz: 30,
+    protocol: ARENA_PROTOCOL,
+    createDefaultConfig: () => DEFAULT_ARENA_CONFIG,
+    createRoomConfig: (req) => ({ tickHz: 30, playerCount: req.playerCount ?? 2 }),
+    getPlayerCount: (cfg) => cfg.playerCount,
+    configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+    stampIngressCommand: (cmd, tick, seq, slot) => ({ tick, seq, playerId: slot, kind: cmd.kind, mask: cmd.mask }),
+    inspectSnapshotHeader: inspectArenaSnapshotHeader,
+    encodeReplayCommandStream: ARENA_CMD_CODEC.encodeReplayCommandStream,
+  },
+  openRoomSql: () => openNodeSqliteRoomPort(':memory:'), // or ...createDirectorySqliteRoomStorage('./data/rooms')
   parseJoinRequest: parseBaseJoinRoomRequest,
 });
 const httpServer = createServer((req, res) => { void roomServer.handleNodeRequest(req, res); });
@@ -106,6 +238,8 @@ httpServer.listen(8787, '127.0.0.1');
 ```ts
 import { LockstepClient, createLockstepClientAdapter, createLockstepHostBridge } from '@terribleturtles/ironstep/net';
 import { DirectSimHost } from '@terribleturtles/ironstep/runtime';
+import { ARENA_PROTOCOL } from './protocol.js';
+import { ARENA_REPLAY_CODEC, ArenaSim, DEFAULT_ARENA_CONFIG } from './sim/arenaSim.js';
 
 const bridge = createLockstepHostBridge();
 const host = new DirectSimHost(new ArenaSim(), {
@@ -115,12 +249,128 @@ const host = new DirectSimHost(new ArenaSim(), {
 });
 const client = new LockstepClient(
   host,
-  createLockstepClientAdapter({ protocol, replayCodec, createDefaultConfig: () => ({ tickHz: 30, playerCount: 2 }) }),
+  createLockstepClientAdapter({
+    protocol: ARENA_PROTOCOL,
+    replayCodec: ARENA_REPLAY_CODEC,
+    simVersion: '0.1.0',
+    createDefaultConfig: () => DEFAULT_ARENA_CONFIG,
+  }),
   { baseOrigin: 'http://127.0.0.1:8787', syncMode: 'rollback', rollback: { maxRollbackFrames: 12 }, autoInputDelay: true },
 );
 bridge.attach(client);
 await client.connect('room-1', { playerCount: 2, displayName: 'Alice' });
 ```
+
+---
+
+## Integration & Production Guides
+
+### Browser Web Worker & Rendering (`startSimWorker`, `WorkerHost`, `PresentationDriver`)
+
+In real browser games, run `SimModule` inside a dedicated Web Worker so simulation ticks and rollback resimulation never block UI input or `requestAnimationFrame`:
+
+```ts
+// src/game/worker.ts
+import { startSimWorker } from '@terribleturtles/ironstep/runtime';
+import { ArenaSim } from './sim/arenaSim.js';
+
+startSimWorker(new ArenaSim());
+```
+
+```ts
+// src/main.ts
+import { PresentationDriver, WorkerHost } from '@terribleturtles/ironstep/runtime';
+
+const worker = new Worker(new URL('./game/worker.ts', import.meta.url), { type: 'module' });
+const host = new WorkerHost(worker, {
+  tickHz: 30,
+  onFrame: (frame, tel) => bridge.onFrame(frame, tel),
+  onConfirmedTick: (ev, tel) => bridge.onConfirmedTick(ev, tel),
+  onLiveTick: (frame) => {
+    // Trigger speculative audio/FX only on live forward steps (never during catchup/rewind/resim)
+  },
+  onError: (msg) => {
+    if (!client.notifySimError(msg)) showErrorBanner(msg);
+  },
+});
+
+const driver = new PresentationDriver({
+  source: host,
+  onRender: (frame, alpha) => renderer.render(frame, alpha),
+  onRenderError: (err) => showErrorBanner(String(err)),
+});
+driver.start();
+```
+
+In rollback mode, smooth remote-entity visual corrections with `VisualErrorSmoother` (from `/runtime`) and gate irreversible UX (scorecards, supply-crate modals, heavy haptics) on confirmed ticks (`onConfirmedTick`).
+
+### Choosing an `InputPredictor` (Rollback Mode)
+
+Pass `inputPredictor` to `DirectSimHost` or `startSimWorker` (`WorkerRuntimeOptions`) to match how your game encodes player input:
+
+- **Default (`EmptyInputPredictor`):** Assumes remote peers emit zero new commands on unconfirmed ticks. Best for discrete commands (RTS build orders, clicks) **and** sticky change-only input streams like `InputDeltaTracker` (where the sim remembers each player's held bitmask until the next delta byte arrives).
+- **`RepeatLastCommandPredictor`:** Best for per-tick continuous-input games that send an input frame every tick. Pass `stripEdges` to clear one-shot button edges (dash/jump/fire) before repeating held axes, and set `maxRepeatTicks` to stop repeating if a remote peer stalls.
+
+### Cloudflare Workers & SQLite Durable Objects (`/cloudflare`)
+
+Reuse the exact same `RoomLockstepAdapter` on Cloudflare Workers without changing your sim or client:
+
+```ts
+import {
+  LockstepRoomDO, QuotaDO as EngineQuotaDO, handleRoomEdgeRoute,
+  sealUnmatchedApiRoute, withEdgeSecurityHeaders,
+} from '@terribleturtles/ironstep/cloudflare';
+import { parseBaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
+
+export class QuotaDO extends EngineQuotaDO<Env> {}
+export class RoomDO extends LockstepRoomDO<Env, ArenaConfig, ArenaCmd> {
+  public constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env, createArenaRoomAdapter());
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const roomRes = await handleRoomEdgeRoute(request, url, {
+      getRoomStub: (roomId) => env.ROOM_DO.getByName(roomId),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      ipHashSaltPrefix: 'my-game-ip:',
+      joinRateLimiter: env.JOIN_RATE_LIMITER,
+      roomApiRateLimiter: env.ROOM_API_RATE_LIMITER,
+      requireAuthOnRead: false, // set true to require Bearer token on /status, /catchup, /bug-bundle
+    });
+    return withEdgeSecurityHeaders(roomRes ?? sealUnmatchedApiRoute(url.pathname) ?? new Response('Not Found', { status: 404 }));
+  },
+};
+```
+
+`LockstepRoomDO` uses WebSocket Hibernation with zero `setAlarm()` calls (hibernating at `0 GB-s` when idle or paused) and reports usage to `QuotaDO` in batches (`200` WS messages per flush) so daily billing caps fail closed before overages.
+
+### WebRTC TURN Traversal (`resolveIceServers()`)
+
+When `p2p` is opted in (`p2p: { enabled: true, ... }`), `RtcPeerMesh` uses public STUN servers by default and falls back automatically to the authoritative WebSocket relay after `8 s` if ICE fails. For strict symmetric NATs or corporate firewalls, supply an async `resolveIceServers()` callback that fetches short-lived TURN credentials from your backend (for example, Cloudflare Calls TURN):
+
+```ts
+p2p: {
+  enabled: true,
+  resolveIceServers: async () => {
+    const res = await fetch('/api/turn-credentials', { method: 'POST' });
+    return (await res.json()).iceServers;
+  },
+}
+```
+
+If `resolveIceServers()` rejects or times out, Ironstep degrades gracefully to STUN / WebSocket Relay without interrupting the match.
+
+### Self-Hosted `/node` Production Ops Checklist
+
+When deploying `NodeRoomServer` + `attachNodeHttpUpgrade` outside localhost:
+
+1. **Disk-backed room storage:** Spread `createDirectorySqliteRoomStorage('./data/rooms')` (`openRoomSql` + `roomExists`) instead of `:memory:` so unauthenticated 404 probes never create SQLite files on disk and filenames stay hex-encoded and collision-safe.
+2. **TLS reverse proxy & origin checks:** Terminate TLS in front of Node (Caddy/nginx/Fly/Cloudflare), pass explicit `allowedOrigins: ['https://game.example.com']` on `NodeRoomServer`, pass `expectedOrigin: 'https://game.example.com'` (or `trustProxyHeaders: true` + exact `trustedProxyHops`) on `attachNodeHttpUpgrade`, and enable `trustProxyHeaders: true` + `trustedProxyHops` on `NodeRoomServer` so client IP rate limiting hashes the real client IP rather than the proxy IP.
+3. **Abuse & resource bounds:** Configure `checkRateLimit`, `maxRooms` (default `256`), `maxConnectedSpectators`, and `requireAuthOnRead: true` for private rooms; periodically call `roomServer.evictIdleRooms()` with `idleEvictMs` to reclaim closed/inactive room handles.
+4. **Graceful shutdown:** On `SIGTERM`/`SIGINT`, call `detachUpgrade()`, `httpServer.close()`, and `await roomServer.close()` so active SQLite WAL handles flush and close cleanly.
 
 ---
 
@@ -167,10 +417,10 @@ Every peer runs the same `SimModule.step(tick, commands)` on the same seed, conf
 
 ### The Golden Rules of Pure `sim/` Code
 
-1. **Use integer Q10 fixed-point math, never floating-point `Math.*`:** Transcendentals (`Math.sin`, `Math.cos`, `Math.atan2`, `Math.pow`, `Math.sqrt`, `Math.log`) differ by 1 ULP across OS `libm` implementations and CPU architectures. Use `mulQ10`, `divQ10`, `sinQ10`, `cosQ10`, `isqrt`, `distQ10`, and `scaleVecQ10` from `@terribleturtles/ironstep/sim` (`1,024` sub-units/tile in `Int32Array` SoA). Integer `Math.*` (`Math.imul`, `Math.min`, `Math.max`, `Math.abs`, `Math.trunc`, `Math.clz32`) is safe.
-2. **Use seeded `Prng` + `deriveSeed`, never `Math.random()` or `crypto.randomUUID()`:** Split independent subsystems into isolated PRNG substreams with `deriveSeed(masterSeed, domainTag)` so one subsystem consuming extra rolls never perturbs another. Serialize all 4 `u32` words of every `Prng` in snapshots.
-3. **Use `tick` counters, never `Date.now()`, `new Date()`, or `performance.now()`:** Time in the simulation is strictly `tick / tickHz`. Never schedule `setTimeout`, `setInterval`, `queueMicrotask`, or `requestAnimationFrame` inside `sim/`.
-4. **Sort canonically with explicit comparators:** Never call bare `arr.sort()` or `arr.toSorted()`. Always pass a deterministic tie-broken comparator (e.g. `compareCommands` sorts by `(tick, seq, playerId)`). Avoid `Intl`, `toLocale*`, and `localeCompare`.
+1. **Use integer Q10 fixed-point math, never floating-point `Math.*`:** Transcendentals (`Math.sin`, `Math.cos`, `Math.atan2`, `Math.pow`, `Math.sqrt`, `Math.log`) differ by 1 ULP across OS `libm` implementations and CPU architectures. Use `mulQ10`, `divQ10`, `sinQ10`, `cosQ10`, `isqrt`, `distQ10`, and `scaleVecQ10` from `@terribleturtles/ironstep/sim` (`1,024` sub-units/tile in `Int32Array` SoA). Integer `Math.*` (`Math.imul`, `Math.min`, `Math.max`, `Math.abs`, `Math.trunc`, `Math.clz32`) is safe. Avoid `Float32Array` / `Float64Array` in simulation state.
+2. **Use seeded `Prng` + `deriveSeed`, never `Math.random()` or `crypto.randomUUID()`:** Split independent subsystems into isolated PRNG substreams with `deriveSeed(masterSeed, domainTag)` so one subsystem consuming extra rolls never perturbs another. Serialize all 4 `u32` words of every `Prng` in snapshots and include `rng.hash()` in `StateDigest`.
+3. **Use `tick` counters, never `Date.now()`, `new Date()`, or `performance.now()`:** Time in the simulation is strictly `tick / tickHz`. Keep simulation modules strictly synchronous (`0` `async`, `Promise`, `setTimeout`, `setInterval`, `queueMicrotask`, or `requestAnimationFrame`).
+4. **Sort canonically with explicit comparators and avoid `for..in`:** Never call bare `arr.sort()` or `arr.toSorted()`. Always pass a deterministic tie-broken comparator (e.g. `compareCommands` sorts by `(tick, seq, playerId)`). Avoid `for..in`, `Intl`, `toLocale*`, and `localeCompare`.
 5. **Serialize binary little-endian, never `JSON`:** Use `BinaryWriter`/`BinaryReader` or direct `DataView` typed-array writes. Recompute derived caches (like `FlowField`) inside `deserialize()` / `deserializeInPlace()` so restored peers match continuous peers bit-for-bit.
 6. **Enforce purity automatically with ESLint + `runDeterminismCheck()`:**
    - Wire `@terribleturtles/eslint-config-determinism` into `eslint.config.js` to block every forbidden API above at lint time.
@@ -182,7 +432,7 @@ Every peer runs the same `SimModule.step(tick, commands)` on the same seed, conf
 
 ## Verified Benchmarks & Cloudflare Free-Tier Economics (`BENCHMARKS.md`)
 
-All measurements below come verbatim from the reproducible headless Node benchmark suite ([`BENCHMARKS.md`](https://github.com/TerribleTurtle/ironstep/blob/main/packages/engine/BENCHMARKS.md), `npm run bench:step6c`, Node `v22.24.0` on `win32/x64`, zero GPU/browser dependencies).
+All measurements below come verbatim from the reproducible headless Node benchmark suite ([`BENCHMARKS.md`](https://github.com/TerribleTurtle/ironstep/blob/main/packages/engine/BENCHMARKS.md), `npm run bench:step6c`, Node `v22.24.0` on `win32/x64`, zero GPU/browser dependencies). See `BENCHMARKS.md` for desktop-vs-mobile, rollback `(D + 1)x` CPU burst, and uncompressed wire snapshot caveats.
 
 ### Simulation Tick CPU & Snapshot Size (`64x64` Spatial Arena)
 
@@ -226,10 +476,10 @@ Measured over steady-state active play (`4 / 10 / 20 cmd/s/player` at `20 / 30 /
 | `@terribleturtles/ironstep/sim` | Pure / Any JS | Q10 fixed-point math, `xoshiro128**` `Prng` + `deriveSeed`, generational `u32` `entityHandle`, `1 B` `InputDeltaTracker`, `RollbackSnapshotRing`, `InputPredictor`, `PeerLinkState`, `RollbackNetMetrics`, `SyncTestReproBundle`, `DevBudgetWarning` types/defaults, 24-byte `StateDigest` FNV-1a hashing, `BaseSimConfig` (`tickHz: 20..60`), `SimModule`, `Timeline` (with `maxTotalSnapshotBytes`), and headless `ReplayCodec` (`0` dependencies) |
 | `@terribleturtles/ironstep/spatial` | Pure / Any JS | Optional deterministic octile Dijkstra `FlowField` and 0-GC counting-sort `SpatialGrid` (`/sim` only) |
 | `@terribleturtles/ironstep/protocol` | Headless Client & Server | Binary WebSocket & Catchup v3 framing (`u16 configByteLength`), waiting-room & room-config frames, pure `Uint8Array` WebRTC signaling (`0x10`/`0x23`), DataChannel `K`-tick redundant input & canonical-blob tick-tail codecs (`0xd1..0xd5`), `sha256` snapshot-body hashing, `tickHz`-scaled intervals, and custom opcode hooks (`/sim` only; `0` browser globals, `0` DOM `RTC*` types) |
-| `@terribleturtles/ironstep/runtime` | Browser & Web Worker | Shared `SimHost`, `WorkerRuntime`, `WorkerHost` (async `query()` RPC, `frameKind`/`onLiveTick`, confirmed `ev.hud`, opt-in Dev Budget Advisor `onBudgetWarning`), same-thread `DirectSimHost`, `RollbackDriver` (zero-GC ring, early peer hints with per-tick revision caps, Fixed/Chaos Sync-Test), `VisualErrorSmoother`, `ProceduralSoundEngine`, automated desync repro kit (`replayBugBundle`, `runDeterminismCheck`, `createLocalReproBundle`), `PresentationDriver` + `lerpQ10ToFloat`, 3-buffer Transferable render bridge, and mobile touch/viewport/haptics primitives (`/sim` only; structural `*Like` types with `0` required DOM globals) |
+| `@terribleturtles/ironstep/runtime` | Browser & Web Worker | Shared `SimHost`, `WorkerRuntime`, `startSimWorker`, `WorkerHost` (async `query()` RPC, `frameKind`/`onLiveTick`, confirmed `ev.hud`, opt-in Dev Budget Advisor `onBudgetWarning`), same-thread `DirectSimHost`, `RollbackDriver` (zero-GC ring, early peer hints with per-tick revision caps, Fixed/Chaos Sync-Test), `VisualErrorSmoother`, `ProceduralSoundEngine`, automated desync repro kit (`replayBugBundle`, `runDeterminismCheck`, `createLocalReproBundle`), `PresentationDriver` + `lerpQ10ToFloat`, 3-buffer Transferable render bridge, and mobile touch/viewport/haptics primitives (`/sim` only; structural `*Like` types with `0` required DOM globals) |
 | `@terribleturtles/ironstep/net` | Browser Client | `LockstepClient` (lobby, live config sync, opt-in `2–4P` P2P + WS commit authority & rate-limited early hints, auto-frozen desync bundles, opt-in P2P budget warning), `RtcPeerMesh` (glare-free unordered DataChannels, STUN + `resolveIceServers()`), `PeerLinkState` / `PeerLinkStatus` / `PeerLinkTransport`, `RollbackClockController`, `createLockstepHostBridge`, `createLockstepClientAdapter`, `resolveP2pPreference`, `summarizeNetTransport`, `browserSocket`, `TabTokenLease`, and `TickJitterBuffer` (`/sim` + `/protocol`) |
 | `@terribleturtles/ironstep/cloudflare` | Cloudflare Workers | Hibernating SQLite `LockstepRoomDO` over `LockstepRoomCore` (`RoomLockstepAdapter`, `LobbyLaunchPolicy`, `sha256` snapshot-body consensus, authenticated slot-unicast WebRTC signaling relay, `PeerLinkTracker`), fail-closed daily `QuotaDO`, `roomEdgeRouter` (CSRF/Origin/token/`requireAuthOnRead` guards, security headers, `/api/*` 404 seal), and public auth/error `roomHelpers` (`cloudflare:workers` + `/sim` + `/protocol` + internal `room`; `0` ambient `Env`, `0` `setAlarm()`, `0` DOM `RTC*` types) |
-| `@terribleturtles/ironstep/node` | Node.js / Bun / Self-Hosted | `LockstepRoomCore`, `NodeRoomServer` (`handleFetch`, `handleApiFetch`, `handleNodeRequest`, `checkRateLimit`, `requireAuthOnRead`, `trustedProxyHops`, `maxConnectedSpectators`, `attachAuthenticatedWebSocket`), `attachNodeHttpUpgrade` + `createRfc6455WebSocketAdapter` (0-dep RFC 6455 WS upgrade with unified strict `Host` whitelist, backpressure & Ping rate limits), `createDirectorySqliteRoomStorage` (hex-encoded room files immune to unauthenticated 404 DoS & FS collisions), `createSqliteRoomPort` / `openNodeSqliteRoomPort`, structural `NodeWebSocketLike`, and `createInMemoryPeerPair` (`node:*` + `/sim` + `/protocol` + internal `room`; `0` runtime dependencies, `0` DOM `RTC*` types) |
+| `@terribleturtles/ironstep/node` | Node.js / Bun / Self-Hosted | `LockstepRoomCore`, `NodeRoomServer` (`handleFetch`, `handleApiFetch`, `handleNodeRequest`, `checkRateLimit`, `requireAuthOnRead`, `trustedProxyHops`, `maxConnectedSpectators`, `attachAuthenticatedWebSocket`), `attachNodeHttpUpgrade` + `createRfc6455WebSocketAdapter` (0-dep RFC 6455 WS upgrade with unified strict `Host` validation, backpressure & Ping rate limits), `createDirectorySqliteRoomStorage` (hex-encoded room files immune to unauthenticated 404 DoS & FS collisions), `createSqliteRoomPort` / `openNodeSqliteRoomPort`, structural `NodeWebSocketLike`, and `createInMemoryPeerPair` (`node:*` + `/sim` + `/protocol` + internal `room`; `0` runtime dependencies, `0` DOM `RTC*` types) |
 
 ## Packaging & Verification Guarantees
 

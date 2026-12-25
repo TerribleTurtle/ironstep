@@ -32,12 +32,8 @@ import {
   FX_KIND_DASH,
   FX_KIND_REBOOT_EMP,
   FX_KIND_RUNNER_HIT,
-  INPUT_DOWN,
   INPUT_EDGE_MASK,
-  INPUT_LEFT,
   INPUT_MOVE_MASK,
-  INPUT_RIGHT,
-  INPUT_UP,
   MATCH_STATUS_ACTIVE,
   SIM_TICK_HZ,
   STAGE_LAYOUT_CORRIDOR_H,
@@ -60,6 +56,9 @@ import {
 } from './game/sim/replay.ts';
 import { NullSwarmHud } from './ui/Hud.ts';
 import {
+  classifyNullSwarmHotkey,
+  flushNullSwarmInputDelta,
+  mapKeyToMoveBit,
   normalizeLastSeenCrateTick,
   parseStageQueryParam,
   shouldTriggerCrateReveal,
@@ -227,25 +226,6 @@ function downloadDiagnosticJson(filename: string, jsonText: string): void {
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function mapKeyToMoveBit(code: string): number {
-  switch (code) {
-    case 'KeyW':
-    case 'ArrowUp':
-      return INPUT_UP;
-    case 'KeyS':
-    case 'ArrowDown':
-      return INPUT_DOWN;
-    case 'KeyA':
-    case 'ArrowLeft':
-      return INPUT_LEFT;
-    case 'KeyD':
-    case 'ArrowRight':
-      return INPUT_RIGHT;
-    default:
-      return 0;
-  }
 }
 
 export function mountApp(mountEl: HTMLElement): () => void {
@@ -724,6 +704,12 @@ export function mountApp(mountEl: HTMLElement): () => void {
   });
 
   const renderer = new PixiNullSwarmRenderer(hud.stageEl);
+  void renderer.whenReady().catch((err: unknown) => {
+    if (disposed) return;
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('Renderer initialization error:', err);
+    hud.setStatusMessage(`Renderer error: ${message}`);
+  });
   hud.setAudioMutePressed(sound.isMuted());
   hud.setShakePressed(renderer.isShakeEnabled());
   hud.setMouseSteerPressed(mouseSteerEnabled);
@@ -925,6 +911,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
       refreshHud();
     },
     onError: (msg) => {
+      if (roomClient?.notifySimError(msg) === true) {
+        return;
+      }
       hud.setStatusMessage(`Sim error: ${msg}`);
     },
   });
@@ -1014,20 +1003,19 @@ export function mountApp(mountEl: HTMLElement): () => void {
   hostBridge.attach(roomClient);
 
   function flushInputDelta(): void {
-    const byte = inputTracker.flush();
-    if (byte === null) return;
-    if (isCoopActive()) {
-      if (isInCoopLobby()) {
-        return;
-      }
-      if (roomClient !== null && roomClient.isConnected()) {
-        roomClient.sendInputByte(byte);
-      }
-      return;
-    }
-    const telemetry = host.getTelemetry();
-    const nextTick = ((telemetry?.tick ?? 0) + 1) >>> 0;
-    host.enqueue(createInputDeltaCmd(nextTick, localSeq++, 1, byte));
+    flushNullSwarmInputDelta(inputTracker, {
+      isCoopActive: isCoopActive(),
+      isInCoopLobby: isInCoopLobby(),
+      isCoopConnected: roomClient !== null && roomClient.isConnected(),
+      sendCoopInputByte: (byte) => {
+        roomClient?.sendInputByte(byte);
+      },
+      enqueueSoloInputByte: (byte) => {
+        const telemetry = host.getTelemetry();
+        const nextTick = ((telemetry?.tick ?? 0) + 1) >>> 0;
+        host.enqueue(createInputDeltaCmd(nextTick, localSeq++, 1, byte));
+      },
+    });
   }
 
   function startSoloSession(
@@ -1122,88 +1110,66 @@ export function mountApp(mountEl: HTMLElement): () => void {
   const onKeyDown = (evt: KeyboardEvent): void => {
     sound.unlock();
 
-    if (evt.code === 'Escape') {
-      if (hud.isAnyModalOpen()) {
-        // Let native <dialog> handle Escape dismissal
+    const action = classifyNullSwarmHotkey({
+      code: evt.code,
+      repeat: evt.repeat,
+      isEditableTarget: isEditableElement(evt.target),
+      isAnyModalOpen: hud.isAnyModalOpen(),
+      isBlockingModalOpen:
+        hud.scorecardDialog.isOpen() ||
+        hud.isStagePickerOpen() ||
+        hud.isPauseMenuOpen() ||
+        hud.isCrateRevealOpen(),
+      isSoloDraftOpen: hud.isSoloDraftOpen(),
+      paused,
+    });
+
+    switch (action.kind) {
+      case 'none':
         return;
-      }
-      evt.preventDefault();
-      evt.stopImmediatePropagation();
-      hud.openPauseMenu(false);
-      return;
-    }
-
-    if (isEditableElement(evt.target)) {
-      return;
-    }
-
-    if (!evt.repeat && evt.code === 'KeyM') {
-      evt.preventDefault();
-      const nextMuted = sound.toggleMute();
-      hud.setAudioMutePressed(nextMuted);
-      return;
-    }
-
-    if (
-      hud.scorecardDialog.isOpen() ||
-      hud.isStagePickerOpen() ||
-      hud.isPauseMenuOpen() ||
-      hud.isCrateRevealOpen()
-    ) {
-      return;
-    }
-
-    if (
-      !evt.repeat &&
-      (evt.code === 'Digit1' || evt.code === 'Digit2' || evt.code === 'Digit3')
-    ) {
-      evt.preventDefault();
-      const choice: 1 | 2 | 3 =
-        evt.code === 'Digit1' ? 1 : evt.code === 'Digit2' ? 2 : 3;
-      submitDraftPick(choice);
-      return;
-    }
-
-    if (hud.isSoloDraftOpen()) {
-      return;
-    }
-
-    const moveBit = mapKeyToMoveBit(evt.code);
-    if (moveBit !== 0) {
-      evt.preventDefault();
-      keyMoveMask |= moveBit;
-      syncHeldMoveMask();
-      return;
-    }
-
-    if (evt.repeat) return;
-
-    if (evt.code === 'ShiftLeft' || evt.code === 'ShiftRight') {
-      evt.preventDefault();
-      inputTracker.triggerEdge(ACTION_DASH);
-      flushInputDelta();
-      return;
-    }
-
-    if (evt.code === 'KeyR') {
-      evt.preventDefault();
-      inputTracker.triggerEdge(ACTION_SYSTEM_REBOOT);
-      flushInputDelta();
-      return;
-    }
-
-    if (evt.code === 'Space') {
-      evt.preventDefault();
-      if (isInCoopLobby()) {
-        return;
-      }
-      if (isCoopActive()) {
-        if (roomClient !== null && roomClient.isConnected()) {
-          roomClient.sendPause(!paused);
-        }
-      } else {
+      case 'open_pause_menu':
+        evt.preventDefault();
+        evt.stopImmediatePropagation();
         hud.openPauseMenu(false);
+        return;
+      case 'toggle_mute': {
+        evt.preventDefault();
+        const nextMuted = sound.toggleMute();
+        hud.setAudioMutePressed(nextMuted);
+        return;
       }
+      case 'draft_pick':
+        evt.preventDefault();
+        submitDraftPick(action.choice);
+        return;
+      case 'move':
+        evt.preventDefault();
+        keyMoveMask |= action.moveBit;
+        syncHeldMoveMask();
+        return;
+      case 'dash':
+        evt.preventDefault();
+        inputTracker.triggerEdge(ACTION_DASH);
+        flushInputDelta();
+        return;
+      case 'reboot':
+        evt.preventDefault();
+        inputTracker.triggerEdge(ACTION_SYSTEM_REBOOT);
+        flushInputDelta();
+        return;
+      case 'toggle_pause':
+        evt.preventDefault();
+        if (isInCoopLobby()) {
+          return;
+        }
+        if (isCoopActive()) {
+          if (roomClient !== null && roomClient.isConnected()) {
+            roomClient.sendPause(!paused);
+          }
+        } else {
+          hud.openPauseMenu(false);
+        }
+        return;
     }
   };
 
@@ -1244,6 +1210,11 @@ export function mountApp(mountEl: HTMLElement): () => void {
     source: host,
     onRender: (frame, alpha) => {
       renderer.render(frame, alpha);
+    },
+    onRenderError: (err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Render loop error:', err);
+      hud.setStatusMessage(`Renderer error: ${message}`);
     },
   });
   presentationDriver.start();

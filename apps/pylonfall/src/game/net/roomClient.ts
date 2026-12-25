@@ -408,6 +408,11 @@ export class RoomClient {
         ? createPlaceBuildingCmd(0, 0, slot, tileX, tileY, buildingId)
         : createRemoveBuildingCmd(0, 0, slot, tileX, tileY);
 
+    const sent = this.client.sendCommands([cmd]);
+    if (!sent) {
+      return false;
+    }
+
     this.overlays.recordLocalTileAction(
       tool,
       tileX,
@@ -418,7 +423,7 @@ export class RoomClient {
       this.client.getAppliedTick(),
     );
 
-    return this.client.sendCommands([cmd]);
+    return true;
   }
 
   public sendCommands(commands: readonly SwarmCommand[]): boolean {

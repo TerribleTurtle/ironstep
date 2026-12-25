@@ -3341,4 +3341,105 @@ describe('RoomClient Wave 3B Lockstep+P2P (custom CURSOR, early ghosts, spectato
     overlays.clearPeerPendingBlueprints(3);
     expect(overlays.getPendingBlueprints().map((bp) => bp.playerId)).toEqual([1, 2]);
   });
+
+  it('does not record a local pending blueprint ghost when sendCommands returns false (e.g. in waiting-room lobby)', async () => {
+    const config = createCompetitiveConfig(STANDARD_CONFIG, 2);
+    const seed = CLIENT_TEST_FIXTURES.seed;
+    const catchupBytes = encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed,
+      config,
+      branchId: 0,
+      currentTick: 0,
+      paused: true,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [],
+    });
+
+    const sockets = new Map<number, RoomSocketHandlers>();
+    let clientRef: RoomClient | null = null;
+    const w = createInMemoryWorkerHost({
+      onFrame(tick, branchId, sessionId, rootHash) {
+        clientRef?.notifySimFrame(
+          sessionId,
+          tick,
+          branchId,
+          {
+            root: rootHash,
+            slots: [rootHash, rootHash, rootHash, rootHash, rootHash],
+          },
+          MATCH_STATUS_ACTIVE,
+        );
+      },
+    });
+
+    const client = new RoomClient(w.host, {
+      baseOrigin: 'http://pylonfall.test',
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          return Response.json({
+            roomId: 'pf-lobby-no-ghost',
+            slot: 1,
+            role: 'host',
+            playerUid: 'uid-1',
+            sessionToken: CLIENT_TEST_FIXTURES.sessionToken,
+            simVersion: SIM_VERSION,
+            seed,
+            configHex: bytesToHex(writeSwarmConfigLE(config)),
+            branchId: 0,
+            currentTick: 0,
+            paused: true,
+            matchStatus: MATCH_STATUS_ACTIVE,
+            inLobby: true,
+          });
+        }
+        return new Response(new Uint8Array(catchupBytes), { status: 200 });
+      },
+      openSocketFn: async (_wsUrl, _protocols, handlers) => {
+        sockets.set(1, handlers);
+        queueMicrotask(() => {
+          handlers.onOpen();
+          handlers.onMessage(
+            encodeServerWelcomeFrame({
+              slot: 1,
+              role: 'host',
+              paused: true,
+              matchStatus: MATCH_STATUS_ACTIVE,
+              connectedMask: 0b01,
+              uploaderSlot: 1,
+              seed,
+              branchId: 0,
+              currentTick: 0,
+              config,
+            }),
+          );
+          handlers.onMessage(
+            encodeServerLobbyStateFrame({
+              branchId: 0,
+              inLobby: true,
+              readyMask: 0,
+              countdownMs: 0,
+            }),
+          );
+        });
+        return {
+          send() {},
+          close() {
+            sockets.delete(1);
+          },
+        };
+      },
+    });
+    clientRef = client;
+
+    await client.connect('pf-lobby-no-ghost', { waitingRoom: true, playerCount: 2 });
+    expect(client.getState().lobby.inLobby).toBe(true);
+    expect(client.sendTileAction('place', 36, 40, BUILDING_PYLON)).toBe(false);
+    expect(client.getPendingBlueprints()).toEqual([]);
+
+    client.dispose();
+    w.host.dispose();
+  });
 });

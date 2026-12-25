@@ -49,6 +49,128 @@ import type { LabCommand, LabConfig, LabHud } from './game/sim/labSim.ts';
 import type { PointerTargetView } from './ui/arenaRenderer.ts';
 
 export type TopologyMode = 'sandbox' | 'live';
+export type DemoPresetId =
+  | 'wifi'
+  | 'ocean-rollback'
+  | 'ocean-lockstep'
+  | 'desync'
+  | 'overload'
+  | 'custom';
+
+export interface LabControlSettings {
+  readonly topology: TopologyMode;
+  readonly syncMode: LockstepSyncMode;
+  readonly autoInputDelay: boolean;
+  readonly p2pEnabled: boolean;
+  readonly autopilot: boolean;
+  readonly profile: VirtualNetProfile;
+}
+
+/**
+ * Compute updated Lab control settings for a one-click demo preset.
+ * Always resets `p2pEnabled` to `false` when resetting into a sandbox preset so
+ * prior Live/P2P toggles never leak across demo presets.
+ */
+export function applyDemoPresetSettings(
+  current: LabControlSettings,
+  preset: Exclude<DemoPresetId, 'custom'>,
+  needsResetForDemo = false,
+): LabControlSettings {
+  if (preset === 'wifi') {
+    return {
+      topology: 'sandbox',
+      syncMode: 'rollback',
+      autoInputDelay: true,
+      p2pEnabled: false,
+      autopilot: true,
+      profile: { rttMs: 25, jitterMs: 5, lossPct: 0 },
+    };
+  }
+  if (preset === 'ocean-rollback') {
+    return {
+      ...current,
+      topology: 'sandbox',
+      syncMode: 'rollback',
+      autoInputDelay: false,
+      p2pEnabled: false,
+      profile: { rttMs: 220, jitterMs: 35, lossPct: 0 },
+    };
+  }
+  if (preset === 'ocean-lockstep') {
+    return {
+      ...current,
+      topology: 'sandbox',
+      syncMode: 'lockstep',
+      autoInputDelay: false,
+      p2pEnabled: false,
+      profile: { rttMs: 220, jitterMs: 35, lossPct: 0 },
+    };
+  }
+  if (preset === 'desync') {
+    if (current.topology !== 'sandbox' || needsResetForDemo) {
+      return {
+        ...current,
+        topology: 'sandbox',
+        syncMode: 'rollback',
+        p2pEnabled: false,
+        profile: { rttMs: 40, jitterMs: 10, lossPct: 0 },
+      };
+    }
+    return current;
+  }
+  if (needsResetForDemo && current.topology !== 'sandbox') {
+    return {
+      ...current,
+      topology: 'sandbox',
+      p2pEnabled: false,
+    };
+  }
+  return current;
+}
+
+/**
+ * Compute updated Lab settings when switching between Sandbox and Live mode.
+ * Clears all synthetic RTT/jitter/loss impairment cleanly when entering Live mode.
+ */
+export function applyTopologyChangeSettings(
+  current: LabControlSettings,
+  nextTopology: TopologyMode,
+): LabControlSettings {
+  if (nextTopology === 'live') {
+    return {
+      ...current,
+      topology: 'live',
+      profile: { rttMs: 0, jitterMs: 0, lossPct: 0 },
+    };
+  }
+  return {
+    ...current,
+    topology: 'sandbox',
+  };
+}
+
+/** Build the query string for the Live "Tab 2" link, forwarding active impairment and ICE mode. */
+export function buildTab2LinkHref(options: {
+  readonly roomId: string;
+  readonly syncMode: LockstepSyncMode;
+  readonly p2pEnabled: boolean;
+  readonly autoInputDelay: boolean;
+  readonly profile: VirtualNetProfile;
+  readonly iceTestMode: IceTestMode;
+}): string {
+  const params = new URLSearchParams({
+    mode: 'live',
+    room: options.roomId.trim() || 'lab-room',
+    sync: options.syncMode,
+    p2p: options.p2pEnabled ? '1' : '0',
+    autoDelay: options.autoInputDelay ? '1' : '0',
+    rtt: String(options.profile.rttMs),
+    jitter: String(options.profile.jitterMs),
+    loss: String(options.profile.lossPct),
+    iceMode: options.iceTestMode,
+  });
+  return `?${params.toString()}`;
+}
 
 export interface LabPeerRig {
   readonly sim: LabSim;
@@ -617,6 +739,7 @@ export class LabSessionController {
     });
 
     const resolveIce = relay === null ? buildIceResolver(cfg.iceTestMode) : undefined;
+    let activeSessionConfig: LabConfig = DEFAULT_LAB_CONFIG;
     const client = new LockstepClient<
       LabConfig,
       LabCommand,
@@ -633,6 +756,9 @@ export class LabSessionController {
       autoInputDelay: cfg.autoInputDelay,
       heartbeatIntervalTicks: 15,
       tabProbeTimeoutMs: 20,
+      onSessionConfig: (_seed, sessionConfig) => {
+        activeSessionConfig = sessionConfig;
+      },
       ...(isPrimary ? { onBudgetWarning: (w) => this.handleBudgetWarning(w) } : {}),
       p2p: {
         enabled: cfg.p2pEnabled,
@@ -644,6 +770,7 @@ export class LabSessionController {
                 profile: cfg.profile,
                 iceTestMode: cfg.iceTestMode,
                 tamperGossipOnce: cfg.tamperGossipOnce,
+                getSessionConfig: () => activeSessionConfig,
                 onResolvedIceUrl: (url) => {
                   if (!this.resolvedIceUrls.includes(url)) {
                     this.resolvedIceUrls.push(url);

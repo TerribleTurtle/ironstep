@@ -212,7 +212,7 @@ export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, ArenaHud
   public hash(): StateDigest {
     const h0 = fnv1aI32Array(this.state, 7, fnv1aU32(FNV1A_OFFSET_BASIS, this.tick));
     const h1 = fnv1aU32(fnv1aU32(FNV1A_OFFSET_BASIS, this.held[0] ?? 0), this.held[1] ?? 0);
-    return createStateDigest(h0, h1, this.rng.getState()[0] ?? 0, 0, 0);
+    return createStateDigest(h0, h1, this.rng.hash(), 0, 0);
   }
 
   public serializeInto(target: Uint8Array): number {
