@@ -159,6 +159,13 @@ body {
   color: var(--muted);
 }
 
+.toggle-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .view-toggle {
   display: inline-flex;
   padding: 2px;
@@ -263,8 +270,8 @@ body {
   border-radius: 12px;
   background: #080d14;
   overflow: hidden;
-  aspect-ratio: 16 / 9.8;
-  min-height: 440px;
+  aspect-ratio: 16 / 8.2;
+  min-height: 360px;
 }
 
 #arena-canvas {
@@ -353,6 +360,16 @@ body {
 
 .leg-packets i:first-child { background: var(--accent); }
 .leg-packets i:last-child { background: var(--amber); }
+
+.leg-tick-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.35);
+  flex-shrink: 0;
+}
 
 .leg-rewind {
   display: inline-flex;
@@ -581,6 +598,13 @@ body:has([interestfor]:is(:interest-source, .interest-source)) [interestfor] {
   display: flex;
   justify-content: space-between;
   color: var(--text);
+}
+
+.slider-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--amber);
+  line-height: 1.4;
 }
 
 .inline-group,

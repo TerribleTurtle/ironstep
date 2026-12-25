@@ -10,6 +10,7 @@ interface TrailSample {
 }
 
 interface VisualBurst {
+  readonly kind: 'score' | 'rewind' | 'desync';
   readonly pane: 'p1' | 'p2';
   readonly x: number;
   readonly y: number;
@@ -25,10 +26,24 @@ interface VisualBurst {
 interface FlyingPacket {
   readonly fromSlot: 1 | 2;
   readonly transport: 'ws' | 'p2p';
+  readonly kind: 'input' | 'tick' | 'heartbeat' | 'p2p';
   readonly dropped: boolean;
   readonly laneOffset: number;
   readonly startMs: number;
   readonly durationMs: number;
+}
+
+interface ByteSample {
+  readonly atMs: number;
+  readonly bytes: number;
+}
+
+interface PaneLayout {
+  readonly playX: number;
+  readonly playY: number;
+  readonly playW: number;
+  readonly playH: number;
+  readonly cellSize: number;
 }
 
 export interface PointerTargetView {
@@ -42,6 +57,7 @@ export interface ArenaRenderInput {
   readonly nowMs: number;
   readonly syncMode: LockstepSyncMode;
   readonly splitView: boolean;
+  readonly xrayEnabled: boolean;
   readonly p1Hud: LabHud | undefined;
   readonly p1ConfirmedHud: LabHud | null;
   readonly p2Hud: LabHud | undefined;
@@ -55,9 +71,23 @@ export interface ArenaRenderInput {
 
 const PLAYER_COLORS = ['#38bdf8', '#f59e0b', '#c084fc', '#fb7185'] as const;
 const MAX_TRAIL_LEN = 18;
-const SPLIT_GAP_PX = 26;
+const SPLIT_GAP_PX = 28;
 const PANE_HEADER_H = 48;
+const PANE_PAD_PX = 12;
 const REWIND_BADGE_COOLDOWN_MS = 680;
+const MIN_VISIBLE_REWIND_FRAMES = 3;
+
+function computePaneLayout(x0: number, y0: number, w: number, h: number): PaneLayout {
+  const availW = Math.max(64, w - PANE_PAD_PX * 2);
+  const availH = Math.max(64, h - PANE_HEADER_H - PANE_PAD_PX * 2);
+  // Strictly uniform square tile size so horizontal, vertical, and diagonal movement look identical
+  const cellSize = Math.min(availW / LAB_ARENA_W, availH / LAB_ARENA_H);
+  const playW = cellSize * LAB_ARENA_W;
+  const playH = cellSize * LAB_ARENA_H;
+  const playX = x0 + (w - playW) / 2;
+  const playY = y0 + PANE_HEADER_H + (h - PANE_HEADER_H - playH) / 2;
+  return { playX, playY, playW, playH, cellSize };
+}
 
 export class ArenaRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -68,7 +98,9 @@ export class ArenaRenderer {
   private readonly prevOrbsP2: Array<{ x: number; y: number }> = [];
   private readonly bursts: VisualBurst[] = [];
   private readonly packets: FlyingPacket[] = [];
+  private readonly byteSamples: ByteSample[] = [];
   private packetLaneCounter = 0;
+  private tickVisualCounter = 0;
   private lastScoreP1 = 0;
   private lastScoreP2 = 0;
   private lastRewindBadgeMs = -1000;
@@ -86,44 +118,92 @@ export class ArenaRenderer {
     this.prevOrbsP2.length = 0;
     this.bursts.length = 0;
     this.packets.length = 0;
+    this.byteSamples.length = 0;
     this.lastScoreP1 = 0;
     this.lastScoreP2 = 0;
     this.lastRewindBadgeMs = -1000;
   }
 
-  /** Convert a canvas-local CSS pixel point into a Peer 1 arena tile coordinate (returns null if outside Pane 1 playfield). */
+  /** Convert a canvas-local CSS pixel point into a Peer 1 arena tile coordinate using exact square-tile layout. */
   public clientPointToP1Tile(
     clientX: number,
     clientY: number,
+    requireInsidePlayfield = false,
   ): { readonly xTile: number; readonly yTile: number } | null {
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= PANE_HEADER_H) return null;
     const localX = clientX - rect.left;
     const localY = clientY - rect.top;
     const paneW = this.lastRenderedSplit ? (rect.width - SPLIT_GAP_PX) / 2 : rect.width;
-    const playH = Math.max(120, rect.height - PANE_HEADER_H);
     if (localX < 0 || localX > paneW || localY < PANE_HEADER_H || localY > rect.height) {
       return null;
     }
-    const xTile = Math.max(1, Math.min(LAB_ARENA_W - 1, (localX / paneW) * LAB_ARENA_W));
+    const layout = computePaneLayout(0, 0, paneW, rect.height);
+    if (
+      requireInsidePlayfield &&
+      (localX < layout.playX ||
+        localX > layout.playX + layout.playW ||
+        localY < layout.playY ||
+        localY > layout.playY + layout.playH)
+    ) {
+      return null;
+    }
+    const xTile = Math.max(
+      1,
+      Math.min(LAB_ARENA_W - 1, (localX - layout.playX) / layout.cellSize),
+    );
     const yTile = Math.max(
       1,
-      Math.min(LAB_ARENA_H - 1, ((localY - PANE_HEADER_H) / playH) * LAB_ARENA_H),
+      Math.min(LAB_ARENA_H - 1, (localY - layout.playY) / layout.cellSize),
     );
     return { xTile, yTile };
   }
 
   public pushPacket(ev: VirtualPacketEvent, nowMs: number): void {
-    const laneStep = (this.packetLaneCounter++ % 3) - 1;
-    this.packets.push({
-      fromSlot: ev.fromSlot,
-      transport: ev.transport,
-      dropped: ev.dropped,
-      laneOffset: laneStep * 20,
-      startMs: nowMs,
-      durationMs: Math.max(180, Math.min(950, ev.durationMs * 1.55)),
-    });
-    if (this.packets.length > 32) {
+    this.byteSamples.push({ atMs: nowMs, bytes: ev.bytes });
+    if (this.byteSamples.length > 240) {
+      this.byteSamples.shift();
+    }
+
+    // Background 30 Hz server ticks pulse gently every 5th tick so input-change bursts stay visually clear
+    if (ev.kind === 'tick') {
+      this.tickVisualCounter += 1;
+      if (this.tickVisualCounter % 5 !== 0) {
+        return;
+      }
+      this.packets.push({
+        fromSlot: ev.fromSlot,
+        transport: ev.transport,
+        kind: 'tick',
+        dropped: false,
+        laneOffset: 24,
+        startMs: nowMs,
+        durationMs: Math.max(220, Math.min(750, ev.durationMs * 1.4)),
+      });
+    } else if (ev.kind === 'heartbeat') {
+      this.packets.push({
+        fromSlot: ev.fromSlot,
+        transport: ev.transport,
+        kind: 'heartbeat',
+        dropped: false,
+        laneOffset: 24,
+        startMs: nowMs,
+        durationMs: Math.max(220, Math.min(800, ev.durationMs * 1.4)),
+      });
+    } else {
+      const laneStep = (this.packetLaneCounter++ % 2) === 0 ? -18 : 0;
+      this.packets.push({
+        fromSlot: ev.fromSlot,
+        transport: ev.transport,
+        kind: ev.kind,
+        dropped: ev.dropped,
+        laneOffset: laneStep,
+        startMs: nowMs,
+        durationMs: Math.max(180, Math.min(950, ev.durationMs * 1.55)),
+      });
+    }
+
+    if (this.packets.length > 36) {
       this.packets.shift();
     }
   }
@@ -134,12 +214,16 @@ export class ArenaRenderer {
     depthFrames: number,
     nowMs: number,
   ): void {
-    // Throttle popup badges so consecutive rollbacks never stack into unreadable double-text
+    // Ignore tiny 1-2 frame micro-corrections so smooth Wi-Fi stays calm and honest
+    if (depthFrames < MIN_VISIBLE_REWIND_FRAMES) {
+      return;
+    }
     const showLabel = nowMs - this.lastRewindBadgeMs >= REWIND_BADGE_COOLDOWN_MS;
     if (showLabel) {
       this.lastRewindBadgeMs = nowMs;
     }
     this.bursts.push({
+      kind: 'rewind',
       pane: 'p1',
       x: xQ10 / Q10_SCALE,
       y: yQ10 / Q10_SCALE,
@@ -147,15 +231,16 @@ export class ArenaRenderer {
       pillBg: 'rgba(136, 19, 55, 0.94)',
       pillFg: '#ffe4e6',
       label: showLabel ? `REWIND ${depthFrames}f` : '',
-      maxRadius: 38,
+      maxRadius: 34,
       startMs: nowMs,
-      durationMs: showLabel ? 980 : 520,
+      durationMs: showLabel ? 920 : 480,
     });
     if (this.bursts.length > 18) this.bursts.shift();
   }
 
   public triggerDesyncBurst(xQ10: number, yQ10: number, nowMs: number): void {
     this.bursts.push({
+      kind: 'desync',
       pane: 'p1',
       x: xQ10 / Q10_SCALE,
       y: yQ10 / Q10_SCALE,
@@ -163,7 +248,7 @@ export class ArenaRenderer {
       pillBg: 'rgba(127, 29, 29, 0.96)',
       pillFg: '#fee2e2',
       label: 'SYNC DRIFT!',
-      maxRadius: 54,
+      maxRadius: 48,
       startMs: nowMs,
       durationMs: 1300,
     });
@@ -186,6 +271,7 @@ export class ArenaRenderer {
 
     this.pruneBursts(input.nowMs);
     this.prunePackets(input.nowMs);
+    this.pruneByteSamples(input.nowMs);
     this.trackStateChanges('p1', input.p1Hud, this.trailsP1, this.prevOrbsP1, input.nowMs);
     if (input.p2Hud !== undefined) {
       this.trackStateChanges('p2', input.p2Hud, this.trailsP2, this.prevOrbsP2, input.nowMs);
@@ -210,18 +296,20 @@ export class ArenaRenderer {
         w: paneW,
         h,
         title: 'PEER 1 · YOUR SCREEN',
-        subtitle:
-          input.syncMode === 'rollback'
+        subtitle: input.xrayEnabled
+          ? input.syncMode === 'rollback'
             ? `Instant response (+${input.predictionLead}f ahead of server)`
-            : 'Waits for server confirmation',
+            : 'Waits for server confirmation'
+          : 'Player View (what a real player sees)',
         accent: '#38bdf8',
         hud: input.p1Hud,
-        confirmedHud: input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
+        confirmedHud:
+          input.xrayEnabled && input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
         pointerTarget: input.pointerTarget,
         trails: this.trailsP1,
         nowMs: input.nowMs,
         hasDrift: input.hasDrift,
-        isSingleView: false,
+        xrayEnabled: input.xrayEnabled,
       });
 
       this.drawArenaPane(ctx, {
@@ -231,7 +319,9 @@ export class ArenaRenderer {
         w: paneW,
         h,
         title: 'PEER 2 · FRIEND ACROSS NET',
-        subtitle: `Simulated ${Math.round(input.rttMs)} ms round-trip lag`,
+        subtitle: input.xrayEnabled
+          ? `Simulated ${Math.round(input.rttMs)} ms round-trip lag`
+          : 'Player View (friend screen)',
         accent: '#f59e0b',
         hud: input.p2Hud,
         confirmedHud: null,
@@ -239,10 +329,10 @@ export class ArenaRenderer {
         trails: this.trailsP2,
         nowMs: input.nowMs,
         hasDrift: false,
-        isSingleView: false,
+        xrayEnabled: input.xrayEnabled,
       });
 
-      // Dedicated clean network gutter between Pane 1 and Pane 2
+      // Clean center gutter between Pane 1 and Pane 2
       const gutterX = paneW;
       const midX = paneW + SPLIT_GAP_PX / 2;
       ctx.fillStyle = '#05080d';
@@ -255,8 +345,9 @@ export class ArenaRenderer {
       ctx.lineTo(midX, h);
       ctx.stroke();
 
-      // Animated real network packets flying across the center wire
-      this.drawFlyingPackets(ctx, midX, h, input.nowMs);
+      if (input.xrayEnabled) {
+        this.drawFlyingPackets(ctx, midX, h, input.nowMs);
+      }
 
       const badgeText = input.hasDrift
         ? 'OUT OF SYNC'
@@ -275,18 +366,20 @@ export class ArenaRenderer {
         w,
         h,
         title: 'LIVE MULTIPLAYER ARENA',
-        subtitle:
-          input.syncMode === 'rollback'
-            ? `Rollback active · Predicting +${input.predictionLead}f ahead of server`
-            : 'Lockstep active · Waiting for confirmed server ticks',
+        subtitle: input.xrayEnabled
+          ? input.syncMode === 'rollback'
+            ? `X-Ray · Predicting +${input.predictionLead}f ahead of server`
+            : 'X-Ray · Waiting for confirmed server ticks'
+          : 'Player View (exact clean screen a real player sees)',
         accent: '#38bdf8',
         hud: input.p1Hud,
-        confirmedHud: input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
+        confirmedHud:
+          input.xrayEnabled && input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
         pointerTarget: input.pointerTarget,
         trails: this.trailsP1,
         nowMs: input.nowMs,
         hasDrift: input.hasDrift,
-        isSingleView: true,
+        xrayEnabled: input.xrayEnabled,
       });
     }
 
@@ -302,6 +395,14 @@ export class ArenaRenderer {
     ctx.restore();
   }
 
+  private computeRecentKbPerSec(): number {
+    let totalBytes = 0;
+    for (let i = 0; i < this.byteSamples.length; i += 1) {
+      totalBytes += this.byteSamples[i]?.bytes ?? 0;
+    }
+    return totalBytes / 1024;
+  }
+
   private drawFlyingPackets(
     ctx: CanvasRenderingContext2D,
     midX: number,
@@ -309,32 +410,38 @@ export class ArenaRenderer {
     nowMs: number,
   ): void {
     const bridgeHalf = 46;
-    const centerY = h * 0.54;
+    const centerY = h * 0.56;
+    const kbSec = this.computeRecentKbPerSec();
 
     ctx.save();
-    // Subtle labeled network bridge track
-    ctx.fillStyle = 'rgba(8, 13, 20, 0.85)';
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+    // Labeled network bridge pill + live KB/s rate
+    ctx.fillStyle = 'rgba(8, 13, 20, 0.9)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(midX - 24, centerY - 56, 48, 18, 9);
+    ctx.roundRect(midX - 38, centerY - 62, 76, 30, 8);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#cbd5e1';
     ctx.font = '700 10px ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('NET', midX, centerY - 46.5);
+    ctx.fillText('NET WIRE', midX, centerY - 52);
 
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = '600 10px ui-monospace, monospace';
+    ctx.fillText(`${kbSec.toFixed(1)} KB/s`, midX, centerY - 40);
+
+    // Top lane = Key Changes (press/release), bottom lane = 30 Hz Server Tick / Sync Check
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
-    ctx.moveTo(midX - bridgeHalf, centerY - 20);
-    ctx.lineTo(midX + bridgeHalf, centerY - 20);
-    ctx.moveTo(midX - bridgeHalf, centerY + 20);
-    ctx.lineTo(midX + bridgeHalf, centerY + 20);
+    ctx.moveTo(midX - bridgeHalf, centerY - 18);
+    ctx.lineTo(midX + bridgeHalf, centerY - 18);
+    ctx.moveTo(midX - bridgeHalf, centerY + 24);
+    ctx.lineTo(midX + bridgeHalf, centerY + 24);
     ctx.stroke();
     ctx.setLineDash([]);
 
@@ -378,15 +485,27 @@ export class ArenaRenderer {
       }
 
       const px = startX + (endX - startX) * progress;
+
+      if (pkt.kind === 'tick' || pkt.kind === 'heartbeat') {
+        // Quiet small pulse for continuous background server ticks & sync hashes
+        const color = pkt.kind === 'heartbeat' ? '#34d399' : '#64748b';
+        ctx.fillStyle = hexWithAlpha(color, pkt.kind === 'heartbeat' ? 0.72 : 0.48);
+        ctx.beginPath();
+        ctx.arc(px, y, pkt.kind === 'heartbeat' ? 3.2 : 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+
+      // Bright prominent capsule for actual player input-change packets (sent only on press/release)
       const baseColor =
         pkt.transport === 'p2p'
           ? '#c084fc'
           : pkt.fromSlot === 1
             ? '#38bdf8'
             : '#f59e0b';
-      const tailX = startX + (endX - startX) * Math.max(0, progress - 0.18);
+      const tailX = startX + (endX - startX) * Math.max(0, progress - 0.2);
 
-      ctx.strokeStyle = hexWithAlpha(baseColor, 0.5);
+      ctx.strokeStyle = hexWithAlpha(baseColor, 0.55);
       ctx.lineWidth = 4;
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -419,100 +538,115 @@ export class ArenaRenderer {
       readonly trails: readonly TrailSample[][];
       readonly nowMs: number;
       readonly hasDrift: boolean;
-      readonly isSingleView: boolean;
+      readonly xrayEnabled: boolean;
     },
   ): void {
     const { x0, y0, w, h, hud, confirmedHud, pointerTarget, trails, nowMs } = cfg;
-    const headerH = PANE_HEADER_H;
-    const playY0 = y0 + headerH;
-    const playH = Math.max(120, h - headerH);
-    const cellW = w / LAB_ARENA_W;
-    const cellH = playH / LAB_ARENA_H;
-    const playerRadius = cfg.isSingleView ? 18 : 16;
+    const layout = computePaneLayout(x0, y0, w, h);
+    const { playX, playY, playW, playH, cellSize } = layout;
+    const playerRadius = Math.max(13, Math.min(18, cellSize * 0.92));
 
     ctx.save();
     ctx.beginPath();
     ctx.rect(x0, y0, w, h);
     ctx.clip();
 
-    // Subtle spatial coordinate grid inside the playfield
+    // Subtle square playfield backdrop + crisp wall border
+    ctx.fillStyle = '#0a1019';
+    ctx.fillRect(playX, playY, playW, playH);
+
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let gx = 4; gx < LAB_ARENA_W; gx += 4) {
-      ctx.moveTo(x0 + gx * cellW, playY0);
-      ctx.lineTo(x0 + gx * cellW, playY0 + playH);
+      ctx.moveTo(playX + gx * cellSize, playY);
+      ctx.lineTo(playX + gx * cellSize, playY + playH);
     }
     for (let gy = 4; gy < LAB_ARENA_H; gy += 4) {
-      ctx.moveTo(x0, playY0 + gy * cellH);
-      ctx.lineTo(x0 + w, playY0 + gy * cellH);
+      ctx.moveTo(playX, playY + gy * cellSize);
+      ctx.lineTo(playX + playW, playY + gy * cellSize);
     }
     ctx.stroke();
 
-    // Clean inner boundary frame
+    // Crisp arena wall boundary
     ctx.strokeStyle = cfg.hasDrift
-      ? 'rgba(248, 113, 113, 0.5)'
-      : 'rgba(148, 163, 184, 0.16)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(x0 + cellW * 0.8, playY0 + cellH * 0.8, w - cellW * 1.6, playH - cellH * 1.6);
+      ? 'rgba(248, 113, 113, 0.65)'
+      : 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(playX, playY, playW, playH);
 
-    // Click / drag steering target marker
+    // Click / drag steering target marker + subtle leash to P1
     if (pointerTarget !== null) {
-      const tx = x0 + pointerTarget.xTile * cellW;
-      const ty = playY0 + pointerTarget.yTile * cellH;
+      const tx = playX + pointerTarget.xTile * cellSize;
+      const ty = playY + pointerTarget.yTile * cellSize;
       const age = Math.max(0, nowMs - pointerTarget.clickedAtMs);
-      if (age < 650) {
-        const t = age / 650;
+      if (age < 600) {
+        const t = age / 600;
         ctx.strokeStyle = hexWithAlpha('#38bdf8', (1 - t) * 0.9);
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(tx, ty, 8 + t * 28, 0, Math.PI * 2);
+        ctx.arc(tx, ty, 6 + t * 24, 0, Math.PI * 2);
         ctx.stroke();
       }
       if (pointerTarget.active) {
+        const p1 = hud?.players[0];
+        if (p1 !== undefined) {
+          const px = playX + (p1.xQ10 / Q10_SCALE) * cellSize;
+          const py = playY + (p1.yQ10 / Q10_SCALE) * cellSize;
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(px, py);
+          ctx.lineTo(tx, ty);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(tx, ty, 10, 0, Math.PI * 2);
-        ctx.moveTo(tx - 15, ty);
-        ctx.lineTo(tx - 6, ty);
-        ctx.moveTo(tx + 6, ty);
-        ctx.lineTo(tx + 15, ty);
-        ctx.moveTo(tx, ty - 15);
-        ctx.lineTo(tx, ty - 6);
-        ctx.moveTo(tx, ty + 6);
-        ctx.lineTo(tx, ty + 15);
+        ctx.arc(tx, ty, 9, 0, Math.PI * 2);
+        ctx.moveTo(tx - 13, ty);
+        ctx.lineTo(tx - 5, ty);
+        ctx.moveTo(tx + 5, ty);
+        ctx.lineTo(tx + 13, ty);
+        ctx.moveTo(tx, ty - 13);
+        ctx.lineTo(tx, ty - 5);
+        ctx.moveTo(tx, ty + 5);
+        ctx.lineTo(tx, ty + 13);
         ctx.stroke();
       }
     }
 
     if (hud !== undefined) {
-      // Clean emerald target orbs (crisp ring + glowing core, zero muddy halo fog)
+      // Clean emerald target orbs
       const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.005);
+      const orbR = Math.max(6, Math.min(8, cellSize * 0.45));
       for (let i = 0; i < hud.orbs.length; i += 1) {
         const orb = hud.orbs[i];
         if (orb === undefined) continue;
-        const ox = x0 + (orb.xQ10 / Q10_SCALE) * cellW;
-        const oy = playY0 + (orb.yQ10 / Q10_SCALE) * cellH;
+        const ox = playX + (orb.xQ10 / Q10_SCALE) * cellSize;
+        const oy = playY + (orb.yQ10 / Q10_SCALE) * cellSize;
 
         ctx.strokeStyle = 'rgba(52, 211, 153, 0.5)';
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(ox, oy, 11 + pulse * 2.5, 0, Math.PI * 2);
+        ctx.arc(ox, oy, orbR + 3.5 + pulse * 2, 0, Math.PI * 2);
         ctx.stroke();
 
         ctx.fillStyle = '#10b981';
         ctx.beginPath();
-        ctx.arc(ox, oy, 7.5, 0, Math.PI * 2);
+        ctx.arc(ox, oy, orbR, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.fillStyle = '#d1fae5';
         ctx.beginPath();
-        ctx.arc(ox - 2, oy - 2, 2.3, 0, Math.PI * 2);
+        ctx.arc(ox - 2, oy - 2, 2.2, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Smooth fading ribbon trails (clearly shows direction without cluttered arrows)
+      // Smooth fading motion trails
       for (let i = 0; i < hud.players.length; i += 1) {
         const trail = trails[i];
         if (trail === undefined || trail.length < 2) continue;
@@ -523,27 +657,27 @@ export class ArenaRenderer {
           if (prev === undefined || curr === undefined) continue;
           const frac = k / trail.length;
           ctx.strokeStyle = hexWithAlpha(baseColor, frac * 0.34);
-          ctx.lineWidth = 2 + frac * 7;
+          ctx.lineWidth = 2 + frac * 6.5;
           ctx.lineCap = 'round';
           ctx.beginPath();
-          ctx.moveTo(x0 + prev.x * cellW, playY0 + prev.y * cellH);
-          ctx.lineTo(x0 + curr.x * cellW, playY0 + curr.y * cellH);
+          ctx.moveTo(playX + prev.x * cellSize, playY + prev.y * cellSize);
+          ctx.lineTo(playX + curr.x * cellSize, playY + curr.y * cellSize);
           ctx.stroke();
         }
       }
 
-      // Confirmed "Server Truth" ghost ring + readable SERVER pill when lagging behind P1
-      if (confirmedHud !== null) {
+      // X-Ray only: Confirmed "Server Truth" ghost ring (only when visibly separated > 14px)
+      if (cfg.xrayEnabled && confirmedHud !== null) {
         const cp = confirmedHud.players[0];
         const pp = hud.players[0];
         if (cp !== undefined && pp !== undefined) {
-          const cx = x0 + (cp.xQ10 / Q10_SCALE) * cellW;
-          const cy = playY0 + (cp.yQ10 / Q10_SCALE) * cellH;
-          const px = x0 + (pp.xQ10 / Q10_SCALE) * cellW;
-          const py = playY0 + (pp.yQ10 / Q10_SCALE) * cellH;
+          const cx = playX + (cp.xQ10 / Q10_SCALE) * cellSize;
+          const cy = playY + (cp.yQ10 / Q10_SCALE) * cellSize;
+          const px = playX + (pp.xQ10 / Q10_SCALE) * cellSize;
+          const py = playY + (pp.yQ10 / Q10_SCALE) * cellSize;
           const dist = Math.hypot(px - cx, py - cy);
 
-          if (dist > 10) {
+          if (dist > 14) {
             ctx.strokeStyle = 'rgba(125, 211, 252, 0.72)';
             ctx.lineWidth = 2.2;
             ctx.setLineDash([5, 4]);
@@ -551,22 +685,18 @@ export class ArenaRenderer {
             ctx.moveTo(cx, cy);
             ctx.lineTo(px, py);
             ctx.stroke();
+
+            ctx.strokeStyle = 'rgba(125, 211, 252, 0.9)';
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            ctx.arc(cx, cy, playerRadius + 1, 0, Math.PI * 2);
+            ctx.stroke();
             ctx.setLineDash([]);
-          }
 
-          ctx.strokeStyle = 'rgba(125, 211, 252, 0.88)';
-          ctx.lineWidth = 2.4;
-          ctx.setLineDash([5, 4]);
-          ctx.beginPath();
-          ctx.arc(cx, cy, playerRadius + 1, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          if (dist > 22) {
             this.drawPill(
               ctx,
               cx,
-              cy - playerRadius - 14,
+              Math.max(playY + 14, cy - playerRadius - 14),
               'SERVER',
               'rgba(12, 34, 56, 0.92)',
               'rgba(125, 211, 252, 0.85)',
@@ -577,17 +707,16 @@ export class ArenaRenderer {
         }
       }
 
-      // Large, clean, high-contrast player discs (zero spiky arrow clutter)
+      // Clean high-contrast player discs
       for (let i = 0; i < hud.players.length; i += 1) {
         const p = hud.players[i];
         if (p === undefined) continue;
-        const px = x0 + (p.xQ10 / Q10_SCALE) * cellW;
-        const py = playY0 + (p.yQ10 / Q10_SCALE) * cellH;
+        const px = playX + (p.xQ10 / Q10_SCALE) * cellSize;
+        const py = playY + (p.yQ10 / Q10_SCALE) * cellSize;
         const color = PLAYER_COLORS[i] ?? '#e6edf7';
 
-        // Drift red alert ring on P1
         if (i === 0 && cfg.hasDrift) {
-          const alertR = playerRadius + 8 + 4 * Math.sin(nowMs * 0.015);
+          const alertR = playerRadius + 7 + 4 * Math.sin(nowMs * 0.015);
           ctx.strokeStyle = 'rgba(248, 113, 113, 0.95)';
           ctx.lineWidth = 3;
           ctx.beginPath();
@@ -595,54 +724,53 @@ export class ArenaRenderer {
           ctx.stroke();
         }
 
-        // Crisp dark outline + solid vibrant disc
         ctx.fillStyle = color;
         ctx.beginPath();
         ctx.arc(px, py, playerRadius, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.strokeStyle = '#070b10';
-        ctx.lineWidth = 2.8;
+        ctx.lineWidth = 2.6;
         ctx.stroke();
 
-        // Inner highlight ring for polish
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
         ctx.lineWidth = 1.2;
         ctx.beginPath();
-        ctx.arc(px, py, playerRadius - 2.5, 0, Math.PI * 2);
+        ctx.arc(px, py, playerRadius - 2.4, 0, Math.PI * 2);
         ctx.stroke();
 
         ctx.fillStyle = '#070b10';
-        ctx.font = '800 13px system-ui, -apple-system, sans-serif';
+        ctx.font = `800 ${Math.max(11, Math.round(playerRadius * 0.78))}px system-ui, -apple-system, sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(`P${p.slot}`, px, py + 0.5);
       }
     }
 
-    // Readable shockwave bursts & crisp pill popups (+1, REWIND 5f, SYNC DRIFT!)
+    // Readable shockwave bursts & crisp pill popups (+1 always; REWIND only in X-Ray mode)
     for (let i = 0; i < this.bursts.length; i += 1) {
       const b = this.bursts[i];
       if (b === undefined || b.pane !== cfg.pane) continue;
+      if (!cfg.xrayEnabled && b.kind === 'rewind') continue;
       const t = (nowMs - b.startMs) / b.durationMs;
       if (t < 0 || t >= 1) continue;
-      const bx = x0 + b.x * cellW;
-      const by = playY0 + b.y * cellH;
+      const bx = playX + b.x * cellSize;
+      const by = playY + b.y * cellSize;
       const fade = t < 0.7 ? 1 : (1 - t) / 0.3;
       const ringAlpha = 1 - t;
       const radius = playerRadius + t * b.maxRadius;
 
       ctx.strokeStyle = hexWithAlpha(b.color, ringAlpha * 0.85);
-      ctx.lineWidth = 2.5 * ringAlpha + 0.8;
+      ctx.lineWidth = 2.4 * ringAlpha + 0.8;
       ctx.beginPath();
       ctx.arc(bx, by, radius, 0, Math.PI * 2);
       ctx.stroke();
 
       if (b.label !== '') {
-        const pillY = Math.max(playY0 + 18, by - playerRadius - 14 - t * 22);
+        const pillY = Math.max(playY + 16, by - playerRadius - 14 - t * 20);
         this.drawPill(
           ctx,
-          Math.max(x0 + 48, Math.min(x0 + w - 48, bx)),
+          Math.max(playX + 46, Math.min(playX + playW - 46, bx)),
           pillY,
           b.label,
           b.pillBg,
@@ -654,17 +782,16 @@ export class ArenaRenderer {
       }
     }
 
-    // Clean full-width top header bar per pane (zero cramped floating box)
+    // Clean full-width top header bar per pane
     ctx.fillStyle = '#0d1522';
-    ctx.fillRect(x0, y0, w, headerH);
+    ctx.fillRect(x0, y0, w, PANE_HEADER_H);
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(x0, playY0);
-    ctx.lineTo(x0 + w, playY0);
+    ctx.moveTo(x0, y0 + PANE_HEADER_H);
+    ctx.lineTo(x0 + w, y0 + PANE_HEADER_H);
     ctx.stroke();
 
-    // Accent dot + bold readable header title & subtitle
     ctx.fillStyle = cfg.accent;
     ctx.beginPath();
     ctx.arc(x0 + 16, y0 + 17, 4.5, 0, Math.PI * 2);
@@ -717,6 +844,7 @@ export class ArenaRenderer {
       const prev = prevOrbs[o];
       if (prev !== undefined && scored && (prev.x !== nx || prev.y !== ny)) {
         this.bursts.push({
+          kind: 'score',
           pane,
           x: prev.x,
           y: prev.y,
@@ -724,9 +852,9 @@ export class ArenaRenderer {
           pillBg: 'rgba(6, 78, 59, 0.94)',
           pillFg: '#d1fae5',
           label: '+1',
-          maxRadius: 26,
+          maxRadius: 24,
           startMs: nowMs,
-          durationMs: 850,
+          durationMs: 800,
         });
         if (this.bursts.length > 18) this.bursts.shift();
       }
@@ -758,6 +886,18 @@ export class ArenaRenderer {
     this.packets.length = write;
   }
 
+  private pruneByteSamples(nowMs: number): void {
+    let write = 0;
+    for (let i = 0; i < this.byteSamples.length; i += 1) {
+      const s = this.byteSamples[i];
+      if (s !== undefined && nowMs - s.atMs <= 1000) {
+        this.byteSamples[write] = s;
+        write += 1;
+      }
+    }
+    this.byteSamples.length = write;
+  }
+
   private drawPill(
     ctx: CanvasRenderingContext2D,
     cx: number,
@@ -773,8 +913,8 @@ export class ArenaRenderer {
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
     ctx.font = `700 ${fontSizePx}px ui-monospace, SFMono-Regular, monospace`;
     const tw = ctx.measureText(text).width;
-    const pw = tw + 18;
-    const ph = fontSizePx + 11;
+    const pw = tw + 16;
+    const ph = fontSizePx + 10;
     const x = cx - pw / 2;
     const y = cy - ph / 2;
     const r = ph / 2;

@@ -234,6 +234,9 @@ const elPillTick = byId('pill-tick', HTMLSpanElement);
 const elStoryBanner = byId('story-banner', HTMLDivElement);
 const elBtnViewSplit = byId('btn-view-split', HTMLButtonElement);
 const elBtnViewSingle = byId('btn-view-single', HTMLButtonElement);
+const elBtnXrayOn = byId('btn-xray-on', HTMLButtonElement);
+const elBtnXrayOff = byId('btn-xray-off', HTMLButtonElement);
+const elLossHint = byId('loss-hint', HTMLParagraphElement);
 const elValRtt = byId('val-rtt', HTMLElement);
 const elValRb = byId('val-rb', HTMLElement);
 const elValLead = byId('val-lead', HTMLElement);
@@ -299,6 +302,7 @@ let autoInputDelay = query.get('autoDelay') !== '0';
 let p2pEnabled = query.get('p2p') === '1' || query.get('p2p') === 'true';
 let autopilot = query.get('autopilot') !== '0';
 let splitView = topology === 'sandbox';
+let xrayEnabled = true;
 const hasExplicitQueryRoom = query.has('room') && (query.get('room')?.trim() ?? '') !== '';
 let userCustomizedRoom = hasExplicitQueryRoom;
 const hasCustomQueryPreset =
@@ -398,6 +402,11 @@ function syncViewButtons(): void {
   elBtnViewSplit.setAttribute('aria-pressed', effectiveSplit ? 'true' : 'false');
   elBtnViewSingle.classList.toggle('active', !effectiveSplit);
   elBtnViewSingle.setAttribute('aria-pressed', !effectiveSplit ? 'true' : 'false');
+
+  elBtnXrayOn.classList.toggle('active', xrayEnabled);
+  elBtnXrayOn.setAttribute('aria-pressed', xrayEnabled ? 'true' : 'false');
+  elBtnXrayOff.classList.toggle('active', !xrayEnabled);
+  elBtnXrayOff.setAttribute('aria-pressed', !xrayEnabled ? 'true' : 'false');
 }
 
 function updateStoryFromCurrentSettings(): void {
@@ -463,6 +472,7 @@ function updateLabels(): void {
   elLblRtt.textContent = `${profile.rttMs} ms`;
   elLblJitter.textContent = `${profile.jitterMs} ms`;
   elLblLoss.textContent = `${profile.lossPct}%`;
+  elLossHint.hidden = p2pEnabled || profile.lossPct <= 0;
   elLiveRow.hidden = topology !== 'live';
   const room = encodeURIComponent(elInpRoom.value.trim() || 'lab-room');
   elLinkTab2.href = `?mode=live&room=${room}&sync=${syncMode}&p2p=${p2pEnabled ? '1' : '0'}&autoDelay=${autoInputDelay ? '1' : '0'}`;
@@ -912,30 +922,47 @@ async function startSession(): Promise<boolean> {
   if (mySeq !== sessionSeq) return false;
   updateStoryFromCurrentSettings();
 
-  let phaseCounter = 0;
+  let tickCounter = 0;
   botIntervalId = window.setInterval(() => {
-    phaseCounter += 1;
+    tickCounter += 1;
     if (primaryPeer !== null && primaryPeer.client.getState().phase === 'connected') {
       const slot = primaryPeer.client.getState().slot || 1;
       const p1Hud = primaryPeer.host.getFrontFrame()?.meta.hud;
-      const mask = autopilot
-        ? computeSmartBotMask(p1Hud, slot, phaseCounter)
-        : readManualMask(p1Hud, slot);
-      if (mask !== primaryPeer.lastMask) {
-        primaryPeer.lastMask = mask;
-        primaryPeer.client.sendCommands([createLabInputCmd(slot, mask)]);
+      if (autopilot) {
+        if (tickCounter % 3 === 0) {
+          const mask = computeSmartBotMask(p1Hud, slot, tickCounter);
+          if (mask !== primaryPeer.lastMask) {
+            primaryPeer.lastMask = mask;
+            primaryPeer.client.sendCommands([createLabInputCmd(slot, mask)]);
+          }
+        }
+      } else {
+        flushLocalManualInput();
       }
     }
-    if (botPeer !== null && botPeer.client.getState().phase === 'connected') {
+    if (tickCounter % 3 === 0 && botPeer !== null && botPeer.client.getState().phase === 'connected') {
       const p2Hud = botPeer.host.getFrontFrame()?.meta.hud;
-      const mask2 = computeSmartBotMask(p2Hud, 2, phaseCounter + 17);
+      const mask2 = computeSmartBotMask(p2Hud, 2, tickCounter + 17);
       if (mask2 !== botPeer.lastMask) {
         botPeer.lastMask = mask2;
         botPeer.client.sendCommands([createLabInputCmd(2, mask2)]);
       }
     }
-  }, 110);
+  }, 33);
   return true;
+}
+
+function flushLocalManualInput(): void {
+  if (autopilot || primaryPeer === null || primaryPeer.client.getState().phase !== 'connected') {
+    return;
+  }
+  const slot = primaryPeer.client.getState().slot || 1;
+  const p1Hud = primaryPeer.host.getFrontFrame()?.meta.hud;
+  const mask = readManualMask(p1Hud, slot);
+  if (mask !== primaryPeer.lastMask) {
+    primaryPeer.lastMask = mask;
+    primaryPeer.client.sendCommands([createLabInputCmd(slot, mask)]);
+  }
 }
 
 function readKeyboardMask(): number {
@@ -947,6 +974,10 @@ function readKeyboardMask(): number {
   return mask;
 }
 
+/**
+ * Smooth 8-sector cone steering toward pointer target (outside LabSim).
+ * Eliminates independent X/Y deadzone zig-zagging while snapping cleanly to P1's 8-way input.
+ */
 function readManualMask(hud: LabHud | undefined, slot: number): number {
   const keyMask = readKeyboardMask();
   if (keyMask !== 0) {
@@ -959,18 +990,27 @@ function readManualMask(hud: LabHud | undefined, slot: number): number {
   if (me === undefined) return 0;
   const dx = pointerTarget.xTile - me.xQ10 / Q10_SCALE;
   const dy = pointerTarget.yTile - me.yQ10 / Q10_SCALE;
-  if (Math.hypot(dx, dy) < 0.75) {
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.65) {
     if (!pointerDown) {
       pointerTarget = { ...pointerTarget, active: false };
     }
     return 0;
   }
-  let mask = 0;
-  if (dx > 0.45) mask |= INPUT_RIGHT;
-  else if (dx < -0.45) mask |= INPUT_LEFT;
-  if (dy > 0.45) mask |= INPUT_DOWN;
-  else if (dy < -0.45) mask |= INPUT_UP;
-  return mask;
+  // Divide 360° into 8 clean 45° cones centered on E, SE, S, SW, W, NW, N, NE
+  const sector = Math.round(Math.atan2(dy, dx) / (Math.PI / 4));
+  const normalized = ((sector % 8) + 8) % 8;
+  switch (normalized) {
+    case 0: return INPUT_RIGHT;
+    case 1: return INPUT_RIGHT | INPUT_DOWN;
+    case 2: return INPUT_DOWN;
+    case 3: return INPUT_LEFT | INPUT_DOWN;
+    case 4: return INPUT_LEFT;
+    case 5: return INPUT_LEFT | INPUT_UP;
+    case 6: return INPUT_UP;
+    case 7: return INPUT_RIGHT | INPUT_UP;
+    default: return 0;
+  }
 }
 
 /**
@@ -1108,6 +1148,7 @@ function renderArenaAndTelemetry(): void {
     nowMs,
     syncMode,
     splitView: splitView && topology === 'sandbox',
+    xrayEnabled,
     p1Hud,
     p1ConfirmedHud: lastConfirmedHud,
     p2Hud,
@@ -1280,6 +1321,26 @@ for (let i = 0; i < presetButtons.length; i += 1) {
   );
 }
 
+elBtnXrayOn.addEventListener(
+  'click',
+  () => {
+    xrayEnabled = true;
+    syncViewButtons();
+    renderArenaAndTelemetry();
+  },
+  { signal },
+);
+
+elBtnXrayOff.addEventListener(
+  'click',
+  () => {
+    xrayEnabled = false;
+    syncViewButtons();
+    renderArenaAndTelemetry();
+  },
+  { signal },
+);
+
 elBtnViewSplit.addEventListener(
   'click',
   () => {
@@ -1448,7 +1509,7 @@ elBtnReset.addEventListener(
 
 // Interactive Click / Drag Steering on Arena Canvas
 const steerToPointer = (ev: PointerEvent, isNewClick: boolean): void => {
-  const tile = arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY);
+  const tile = arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY, isNewClick);
   if (tile === null) return;
   if (autopilot) {
     autopilot = false;
@@ -1460,13 +1521,14 @@ const steerToPointer = (ev: PointerEvent, isNewClick: boolean): void => {
     active: true,
     clickedAtMs: isNewClick ? performance.now() : (pointerTarget?.clickedAtMs ?? performance.now()),
   };
+  flushLocalManualInput();
 };
 
 elCanvas.addEventListener(
   'pointerdown',
   (ev) => {
     if (ev.button !== 0) return;
-    if (arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY) === null) {
+    if (arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY, true) === null) {
       return;
     }
     pointerDown = true;
@@ -1510,15 +1572,27 @@ const onKeyDown = (ev: KeyboardEvent): void => {
       autopilot = false;
       elChkAutopilot.checked = false;
     }
+    flushLocalManualInput();
   }
 };
 
 const onKeyUp = (ev: KeyboardEvent): void => {
-  pressedKeys.delete(ev.code);
+  if (pressedKeys.delete(ev.code)) {
+    flushLocalManualInput();
+  }
+};
+
+const onWindowBlur = (): void => {
+  if (pressedKeys.size > 0 || pointerDown) {
+    pressedKeys.clear();
+    pointerDown = false;
+    flushLocalManualInput();
+  }
 };
 
 window.addEventListener('keydown', onKeyDown, { signal });
 window.addEventListener('keyup', onKeyUp, { signal });
+window.addEventListener('blur', onWindowBlur, { signal });
 
 window.__IRONSTEP_LAB__ = {
   getSnapshot() {

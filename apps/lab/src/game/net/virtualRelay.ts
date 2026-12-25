@@ -40,6 +40,8 @@ export interface VirtualPacketEvent {
   readonly fromSlot: 1 | 2;
   readonly toSlot: 1 | 2;
   readonly transport: 'ws' | 'p2p';
+  readonly kind: 'input' | 'tick' | 'heartbeat' | 'p2p';
+  readonly bytes: number;
   readonly dropped: boolean;
   readonly durationMs: number;
 }
@@ -89,6 +91,8 @@ class VirtualDataChannel implements RtcDataChannelLike {
         fromSlot: this.ownerSlot,
         toSlot,
         transport: 'p2p',
+        kind: 'p2p',
+        bytes: data.byteLength,
         dropped: true,
         durationMs: Math.max(90, this.relay.profile.rttMs * 0.45),
       });
@@ -107,6 +111,8 @@ class VirtualDataChannel implements RtcDataChannelLike {
       fromSlot: this.ownerSlot,
       toSlot,
       transport: 'p2p',
+      kind: 'p2p',
+      bytes: data.byteLength,
       dropped: false,
       durationMs: Math.max(70, delayMs),
     });
@@ -420,15 +426,29 @@ export class VirtualLabRelay {
         const effDelay = this.scheduleFifoWs(peer, 'up', true, () => {
           if (peer.open) this.handleClientFrame(slot, copy);
         });
-        // Emit visual packet dot for real player command frames (opcode 0x01)
-        if (copy[0] === 0x01 && (slot === 1 || slot === 2)) {
-          this.emitPacketEvent({
-            fromSlot: slot,
-            toSlot: slot === 1 ? 2 : 1,
-            transport: 'ws',
-            dropped: false,
-            durationMs: Math.max(90, effDelay * 2),
-          });
+        // Emit honest telemetry packet events: input changes (0x01) and sync-check heartbeats (0x02)
+        if (slot === 1 || slot === 2) {
+          if (copy[0] === 0x01) {
+            this.emitPacketEvent({
+              fromSlot: slot,
+              toSlot: slot === 1 ? 2 : 1,
+              transport: 'ws',
+              kind: 'input',
+              bytes: copy.byteLength,
+              dropped: false,
+              durationMs: Math.max(100, effDelay * 2),
+            });
+          } else if (copy[0] === 0x02) {
+            this.emitPacketEvent({
+              fromSlot: slot,
+              toSlot: slot === 1 ? 2 : 1,
+              transport: 'ws',
+              kind: 'heartbeat',
+              bytes: copy.byteLength,
+              dropped: false,
+              durationMs: Math.max(110, effDelay * 2),
+            });
+          }
         }
       },
       close: () => {
@@ -501,6 +521,16 @@ export class VirtualLabRelay {
         this.tickRows.push({ tick: nextTick, commandsBlob });
       }
       this.broadcastRaw(frame, true);
+      // Report total room 30 Hz server tick downlink traffic (visualized subtly without spamming input bursts)
+      this.emitPacketEvent({
+        fromSlot: nextTick % 2 === 0 ? 1 : 2,
+        toSlot: nextTick % 2 === 0 ? 2 : 1,
+        transport: 'ws',
+        kind: 'tick',
+        bytes: frame.byteLength * Math.max(1, this.peers.size),
+        dropped: false,
+        durationMs: Math.max(90, this.profile.rttMs),
+      });
     }, periodMs);
   }
 

@@ -37,16 +37,37 @@
                 aria-label="About guided demos"
               >?</button>
               <div id="tip-presets" class="tip-pop" popover="hint">
-                Pick any one-click scenario to see how Ironstep handles smooth internet, heavy cross-ocean lag, sync bugs, or slow frames—no setup needed.
+                Pick any one-click scenario to see how Ironstep handles smooth internet, heavy cross-ocean lag, sync bugs, or slow frames with zero setup.
               </div>
             </div>
-            <div class="view-toggle" role="group" aria-label="Arena camera view">
-              <button id="btn-view-split" type="button" class="seg-btn active" aria-pressed="true">
-                Split: P1 vs P2
-              </button>
-              <button id="btn-view-single" type="button" class="seg-btn" aria-pressed="false">
-                Single Arena
-              </button>
+            <div class="toggle-group">
+              <div class="view-toggle" role="group" aria-label="Diagnostic overlay mode">
+                <button id="btn-xray-on" type="button" class="seg-btn active" aria-pressed="true">
+                  X-Ray View
+                </button>
+                <button id="btn-xray-off" type="button" class="seg-btn" aria-pressed="false">
+                  Player View
+                </button>
+              </div>
+              <button
+                type="button"
+                class="tip-btn sm"
+                interestfor="tip-xray"
+                popovertarget="tip-xray"
+                popovertargetaction="show"
+                aria-label="About X-Ray View vs Player View"
+              >?</button>
+              <div id="tip-xray" class="tip-pop" popover="hint">
+                Player View shows the clean screen a real player sees in a game. X-Ray View peels back the curtain to reveal server truth, heavy lag rewinds, and network traffic.
+              </div>
+              <div class="view-toggle" role="group" aria-label="Arena camera view">
+                <button id="btn-view-split" type="button" class="seg-btn active" aria-pressed="true">
+                  Split: P1 vs P2
+                </button>
+                <button id="btn-view-single" type="button" class="seg-btn" aria-pressed="false">
+                  Single Arena
+                </button>
+              </div>
             </div>
           </div>
 
@@ -97,14 +118,18 @@
             </span>
             <span class="legend-item">
               <span class="leg-packets" aria-hidden="true"><i></i><i></i></span>
-              <span><strong>Live Packets</strong> (inputs in flight)</span>
+              <span><strong>Key Change</strong> (sent only on press/release)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-tick-dot" aria-hidden="true"></span>
+              <span><strong>Sync Tick</strong> (30 Hz background clock)</span>
             </span>
             <span class="legend-item">
               <span class="leg-rewind" aria-hidden="true">REWIND</span>
-              <span><strong>Lag Fix</strong> (instant rollback)</span>
+              <span><strong>Lag Fix</strong> (3+ frame correction)</span>
             </span>
           </div>
-          <p class="legend-hint">Click or drag inside Peer 1&rsquo;s box (or press WASD / Arrows) to steer manually.</p>
+          <p class="legend-hint">Click or drag inside Peer 1&rsquo;s box (or hold WASD / Arrows) to steer manually. All directions move at identical speed.</p>
         </section>
 
         <section class="panel" aria-label="Live telemetry sparklines">
@@ -132,7 +157,7 @@
                   <span>Ping (RTT)</span>
                   <button type="button" class="tip-btn sm" interestfor="tip-rtt" popovertarget="tip-rtt" popovertargetaction="show" aria-label="About Ping RTT">?</button>
                   <div id="tip-rtt" class="tip-pop" popover="hint">
-                    Round-Trip Time in milliseconds—how long a message takes to reach the server and come back. Higher means more lag (20 ms = local Wi-Fi, 200 ms = across an ocean).
+                    Round-Trip Time in milliseconds: how long a message takes to reach the server and come back. Higher means more lag (20 ms = local Wi-Fi, 200 ms = across an ocean).
                   </div>
                 </span>
                 <strong id="val-rtt" class="mono">0 ms</strong>
@@ -324,6 +349,9 @@
               <span id="lbl-loss" class="mono">0%</span>
             </label>
             <input id="rng-loss" type="range" min="0" max="25" step="1" value="0" />
+            <p id="loss-hint" class="slider-hint" hidden>
+              Enable <strong>Direct P2P (WebRTC)</strong> above to see dropped UDP packets (WebSocket relay never drops frames).
+            </p>
           </div>
         </section>
 
