@@ -89,11 +89,16 @@ const CREATE_ROOM_DESYNC_SQL = `
   );
 `;
 
+const verifiedCanonicalDesyncTablePorts = new WeakSet<RoomSqlPort>();
+
 /**
  * Ensures an existing `room_desync` table uses canonical `slot0_a..slot4_a` / `slot0_b..slot4_b`
- * column names, migrating any single-row legacy schema in place without losing active desync state.
+ * column names, migrating any single-row legacy schema atomically in place without losing active desync state.
  */
 function ensureCanonicalRoomDesyncTableSync(sql: RoomSqlPort): boolean {
+  if (verifiedCanonicalDesyncTablePorts.has(sql)) {
+    return true;
+  }
   const cols = sql.query('PRAGMA table_info(room_desync)');
   if (cols.length === 0) {
     return false;
@@ -106,53 +111,57 @@ function ensureCanonicalRoomDesyncTableSync(sql: RoomSqlPort): boolean {
     }
   }
   if (colNames.includes('slot0_a')) {
+    verifiedCanonicalDesyncTablePorts.add(sql);
     return true;
   }
-  const legacyRows = sql.query('SELECT * FROM room_desync WHERE id = 1');
-  const legacy = legacyRows[0];
-  sql.run('DROP TABLE room_desync');
-  sql.execScript(CREATE_ROOM_DESYNC_SQL);
+  sql.transactionSync(() => {
+    const legacyRows = sql.query('SELECT * FROM room_desync WHERE id = 1');
+    const legacy = legacyRows[0];
+    sql.run('DROP TABLE room_desync');
+    sql.execScript(CREATE_ROOM_DESYNC_SQL);
 
-  if (legacy !== undefined && colNames.length >= 18) {
-    const readInt = (colIdx: number): number => {
-      const colName = colNames[colIdx];
-      const val = colName !== undefined ? legacy[colName] : 0;
-      return typeof val === 'number' ? val >>> 0 : 0;
-    };
-    const readSigned = (colIdx: number): number => {
-      const colName = colNames[colIdx];
-      const val = colName !== undefined ? legacy[colName] : 0;
-      return typeof val === 'number' ? val | 0 : 0;
-    };
-    const subCol = colNames[5];
-    const rawSub = subCol !== undefined ? legacy[subCol] : 'root';
-    const subsystem = typeof rawSub === 'string' ? rawSub : 'root';
+    if (legacy !== undefined && colNames.length >= 18) {
+      const readInt = (colIdx: number): number => {
+        const colName = colNames[colIdx];
+        const val = colName !== undefined ? legacy[colName] : 0;
+        return typeof val === 'number' ? val >>> 0 : 0;
+      };
+      const readSigned = (colIdx: number): number => {
+        const colName = colNames[colIdx];
+        const val = colName !== undefined ? legacy[colName] : 0;
+        return typeof val === 'number' ? val | 0 : 0;
+      };
+      const subCol = colNames[5];
+      const rawSub = subCol !== undefined ? legacy[subCol] : 'root';
+      const subsystem = typeof rawSub === 'string' ? rawSub : 'root';
 
-    sql.run(
-      `INSERT INTO room_desync (
-         id, branch_id, tick, slot_a, slot_b, subsystem,
-         slot0_a, slot1_a, slot2_a, slot3_a, slot4_a, root_a,
-         slot0_b, slot1_b, slot2_b, slot3_b, slot4_b, root_b
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      readInt(1),
-      readInt(2),
-      readSigned(3),
-      readSigned(4),
-      subsystem,
-      readInt(6),
-      readInt(7),
-      readInt(8),
-      readInt(9),
-      readInt(10),
-      readInt(11),
-      readInt(12),
-      readInt(13),
-      readInt(14),
-      readInt(15),
-      readInt(16),
-      readInt(17),
-    );
-  }
+      sql.run(
+        `INSERT INTO room_desync (
+           id, branch_id, tick, slot_a, slot_b, subsystem,
+           slot0_a, slot1_a, slot2_a, slot3_a, slot4_a, root_a,
+           slot0_b, slot1_b, slot2_b, slot3_b, slot4_b, root_b
+         ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        readInt(1),
+        readInt(2),
+        readSigned(3),
+        readSigned(4),
+        subsystem,
+        readInt(6),
+        readInt(7),
+        readInt(8),
+        readInt(9),
+        readInt(10),
+        readInt(11),
+        readInt(12),
+        readInt(13),
+        readInt(14),
+        readInt(15),
+        readInt(16),
+        readInt(17),
+      );
+    }
+  });
+  verifiedCanonicalDesyncTablePorts.add(sql);
   return true;
 }
 
@@ -295,6 +304,7 @@ export function ensureRoomSchema(sql: RoomSqlPort): void {
       declined_mask INTEGER NOT NULL DEFAULT 0
     );
   `);
+  verifiedCanonicalDesyncTablePorts.add(sql);
   ensureRoomMetaLobbyColumnsSync(sql);
   ensureSnapshotsBlobSha256ColumnSync(sql);
 }

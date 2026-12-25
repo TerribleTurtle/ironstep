@@ -54,6 +54,7 @@ import type {
 import { RoomCommandQueue } from './roomCommandQueue.ts';
 import { RoomConsensusController } from './roomConsensusController.ts';
 import {
+  createRoomCapacityLimitedError,
   createRoomFullError,
   createRoomNotInitializedError,
   generateSeedU32,
@@ -77,6 +78,42 @@ export const RTC_SIGNAL_RATE_LIMIT_MAX = 64 as const;
 export const RTC_SIGNAL_RATE_LIMIT_WINDOW_MS = 5000 as const;
 export const DEFAULT_MAX_CONNECTED_SPECTATORS = 32 as const;
 
+export function createUninitializedRoomInspection<
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+  TMatchStatus extends number = number,
+>(options: {
+  readonly simVersion: string;
+  readonly matchStatus: TMatchStatus;
+  readonly seed?: number;
+  readonly branchId?: number;
+  readonly currentTick?: number;
+  readonly paused?: boolean;
+  readonly activeTimer?: boolean;
+  readonly connectedSockets?: number;
+}): RoomInspectionSummary<TSlotLabel, TMatchStatus> {
+  return {
+    initialized: false,
+    simVersion: options.simVersion,
+    seed: options.seed ?? 1337,
+    branchId: options.branchId ?? 0,
+    currentTick: options.currentTick ?? 0,
+    paused: options.paused ?? false,
+    matchStatus: options.matchStatus,
+    activeTimer: options.activeTimer ?? false,
+    connectedSockets: options.connectedSockets ?? 0,
+    connectedPlayerMask: 0,
+    uploaderSlot: 0,
+    tickCommandRowCount: 0,
+    snapshotTicks: [],
+    safeSpots: [],
+    desync: null,
+    inLobby: false,
+    lobbyReadyMask: 0,
+    lobbyCountdownMs: 0,
+    peerLinkStatuses: {},
+  };
+}
+
 export interface LockstepRoomCoreOptions<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
@@ -98,6 +135,7 @@ export interface LockstepRoomCoreOptions<
   readonly sql: RoomSqlPort;
   readonly host: RoomHostPort<TPeer>;
   readonly roomIdLabel?: string;
+  readonly maxConnectedSpectators?: number;
   readonly nowMs?: () => number;
   readonly quota?: RoomQuotaPort;
 }
@@ -131,6 +169,7 @@ export class LockstepRoomCore<
   >;
 
   private readonly host: RoomHostPort<TPeer>;
+  private readonly maxConnectedSpectators: number;
   private readonly nowMsOverride: (() => number) | undefined;
   private readonly store: RoomSqlStore;
   private readonly quota: RoomQuotaPort | undefined;
@@ -179,6 +218,15 @@ export class LockstepRoomCore<
   ) {
     const { adapter, sql, host } = options;
     if (
+      options.maxConnectedSpectators !== undefined &&
+      (!Number.isInteger(options.maxConnectedSpectators) ||
+        options.maxConnectedSpectators < 0)
+    ) {
+      throw new RangeError(
+        `Invalid maxConnectedSpectators: ${options.maxConnectedSpectators} (expected integer >= 0)`,
+      );
+    }
+    if (
       adapter.maxConnectedSpectators !== undefined &&
       (!Number.isInteger(adapter.maxConnectedSpectators) ||
         adapter.maxConnectedSpectators < 0)
@@ -189,6 +237,10 @@ export class LockstepRoomCore<
     }
     this.adapter = adapter;
     this.host = host;
+    this.maxConnectedSpectators =
+      options.maxConnectedSpectators ??
+      adapter.maxConnectedSpectators ??
+      DEFAULT_MAX_CONNECTED_SPECTATORS;
     this.nowMsOverride = options.nowMs;
     this.roomIdLabel = options.roomIdLabel ?? 'room';
     this.simVersion = adapter.simVersion;
@@ -299,6 +351,7 @@ export class LockstepRoomCore<
         this.paused = true;
         this.pausedBySlot = 0;
         this.store.transactionSync(() => {
+          this.store.deleteSnapshotAtTick(desyncRecord.tick);
           this.store.upsertRoomDesync(desyncRecord);
           this.persistRoomMetaSync();
         });
@@ -453,9 +506,7 @@ export class LockstepRoomCore<
       return true;
     }
     const maxSpectators =
-      maxSpectatorsOverride ??
-      this.adapter.maxConnectedSpectators ??
-      DEFAULT_MAX_CONNECTED_SPECTATORS;
+      maxSpectatorsOverride ?? this.maxConnectedSpectators;
     let connectedOtherSpectators = 0;
     const peers = this.getOpenPeers(excludePeer);
     for (let i = 0; i < peers.length; i++) {
@@ -620,19 +671,26 @@ export class LockstepRoomCore<
     request?: TJoinReq,
     options: CreateOrJoinRoomOptions = {},
   ): Promise<JoinRoomResponse<TMatchStatus>> {
+    this.assertNotDisposed();
     this.roomIdLabel = roomId;
     const req = request;
 
-    if (!this.initialized && this.pendingRoomInit !== null) {
+    while (!this.initialized && this.pendingRoomInit !== null) {
       try {
         await this.pendingRoomInit;
       } catch {
-        // Prior creator failed; evaluate this request cleanly.
+        // Prior creator failed; re-check pendingRoomInit before attempting initialization.
       }
+      this.assertNotDisposed();
     }
 
-    if (req?.sessionToken !== undefined && req.sessionToken.length > 0) {
+    if (
+      this.initialized &&
+      req?.sessionToken !== undefined &&
+      req.sessionToken.length > 0
+    ) {
       const existing = await this.authenticateSessionToken(req.sessionToken);
+      this.assertNotDisposed();
       const wantsSpectator = req.spectator === true;
       if (
         existing !== null &&
@@ -660,7 +718,6 @@ export class LockstepRoomCore<
       }
     }
 
-    let createdNewRoom = false;
     if (!this.initialized) {
       if (req?.spectator === true) {
         throw createRoomNotInitializedError(
@@ -680,9 +737,18 @@ export class LockstepRoomCore<
         req?.waitingRoom === true ||
         (req?.waitingRoom === undefined && this.adapter.defaultWaitingRoom === true);
       const initialPaused = startInLobby;
+      const creatorSessionToken = generateSessionTokenHex();
+      const creatorPlayerUid = crypto.randomUUID();
+      const creatorDisplayName =
+        (req?.displayName !== undefined
+          ? sanitizeDisplayName(req.displayName)
+          : null) ?? formatDefaultPlayerName(1);
 
+      let creatorResponse: JoinRoomResponse<TMatchStatus> | null = null;
       const initPromise = (async () => {
+        const creatorTokenHash = await sha256TokenBytes(creatorSessionToken);
         await this.quota?.assertAndConsumeNewRoom(options.creatorIpHash);
+        this.assertNotDisposed();
         if (this.initialized) {
           return;
         }
@@ -695,10 +761,16 @@ export class LockstepRoomCore<
             matchStatus: activeStatus,
             inLobby: startInLobby,
           });
+          this.store.insertPlayer({
+            slot: 1,
+            playerUid: creatorPlayerUid,
+            role: 'host',
+            tokenSha256: creatorTokenHash,
+            displayName: creatorDisplayName,
+          });
         });
 
         this.initialized = true;
-        createdNewRoom = true;
         this.simVersion = this.adapter.simVersion;
         this.seed = seed;
         this.roomConfig = config;
@@ -715,6 +787,13 @@ export class LockstepRoomCore<
           this.nowMs(),
           false,
         );
+        creatorResponse = this.buildJoinResponse(
+          roomId,
+          1,
+          creatorPlayerUid,
+          creatorSessionToken,
+          'host',
+        );
       })();
 
       this.pendingRoomInit = initPromise;
@@ -725,14 +804,16 @@ export class LockstepRoomCore<
           this.pendingRoomInit = null;
         }
       }
+      if (creatorResponse !== null) {
+        return creatorResponse;
+      }
     }
 
-    if (!createdNewRoom) {
-      this.quota?.recordDirectRequest();
-    }
+    this.quota?.recordDirectRequest();
 
     const sessionToken = generateSessionTokenHex();
     const tokenHash = await sha256TokenBytes(sessionToken);
+    this.assertNotDisposed();
     const playerUid = crypto.randomUUID();
 
     if (req?.spectator === true) {
@@ -743,31 +824,31 @@ export class LockstepRoomCore<
     }
 
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
-    const takenSlots = this.store.readTakenPlayerSlots();
-
-    let assignedSlot = 0;
-    for (let candidate = 1; candidate <= playerCount; candidate++) {
-      if (!takenSlots.has(candidate)) {
-        assignedSlot = candidate;
-        break;
+    const { assignedSlot, role } = this.store.transactionSync(() => {
+      const takenSlots = this.store.readTakenPlayerSlots();
+      let candidateSlot = 0;
+      for (let candidate = 1; candidate <= playerCount; candidate++) {
+        if (!takenSlots.has(candidate)) {
+          candidateSlot = candidate;
+          break;
+        }
       }
-    }
-
-    if (assignedSlot === 0) {
-      throw createRoomFullError(roomId, playerCount);
-    }
-
-    const role: RoomRole = assignedSlot === 1 ? 'host' : 'guest';
-    const displayName =
-      (req?.displayName !== undefined
-        ? sanitizeDisplayName(req.displayName)
-        : null) ?? formatDefaultPlayerName(assignedSlot);
-    this.store.insertPlayer({
-      slot: assignedSlot,
-      playerUid,
-      role,
-      tokenSha256: tokenHash,
-      displayName,
+      if (candidateSlot === 0) {
+        throw createRoomFullError(roomId, playerCount);
+      }
+      const resolvedRole: RoomRole = candidateSlot === 1 ? 'host' : 'guest';
+      const displayName =
+        (req?.displayName !== undefined
+          ? sanitizeDisplayName(req.displayName)
+          : null) ?? formatDefaultPlayerName(candidateSlot);
+      this.store.insertPlayer({
+        slot: candidateSlot,
+        playerUid,
+        role: resolvedRole,
+        tokenSha256: tokenHash,
+        displayName,
+      });
+      return { assignedSlot: candidateSlot, role: resolvedRole };
     });
 
     return this.buildJoinResponse(roomId, assignedSlot, playerUid, sessionToken, role);
@@ -787,8 +868,7 @@ export class LockstepRoomCore<
   > {
     this.quota?.recordDirectRequest();
     if (!this.initialized) {
-      return {
-        initialized: false,
+      return createUninitializedRoomInspection({
         simVersion: this.simVersion,
         seed: this.seed,
         branchId: this.branchId,
@@ -797,17 +877,7 @@ export class LockstepRoomCore<
         matchStatus: this.matchStatus,
         activeTimer: this.metronome.isActive || this.lobby.hasActiveTimer,
         connectedSockets: this.getOpenPeers().length,
-        connectedPlayerMask: 0,
-        uploaderSlot: 0,
-        tickCommandRowCount: 0,
-        snapshotTicks: [],
-        safeSpots: [],
-        desync: null,
-        inLobby: false,
-        lobbyReadyMask: 0,
-        lobbyCountdownMs: 0,
-        peerLinkStatuses: {},
-      };
+      });
     }
 
     return {
@@ -912,7 +982,7 @@ export class LockstepRoomCore<
   public async authenticateSessionToken(
     sessionToken: string,
   ): Promise<SocketAttachment | null> {
-    if (!this.initialized) {
+    if (this.disposed || !this.initialized) {
       return null;
     }
     const normalized = sessionToken.trim().toLowerCase();
@@ -920,6 +990,9 @@ export class LockstepRoomCore<
       return null;
     }
     const candidateHash = await sha256TokenBytes(normalized);
+    if (this.disposed || !this.initialized) {
+      return null;
+    }
 
     const playerRows = this.store.readPlayerAuthRows();
     for (let i = 0; i < playerRows.length; i++) {
@@ -1741,7 +1814,7 @@ export class LockstepRoomCore<
         this.roomConfig,
       );
     }
-    this.syncMetronome(excludePeer);
+    this.syncMetronome(excludePeer, false);
     this.persistRoomMetaSync();
     this.broadcastBinary(
       this.adapter.protocol.encodeServerPauseStateFrame({
@@ -1816,7 +1889,7 @@ export class LockstepRoomCore<
     );
 
     // Restart metronome if needed so any tickHz change takes effect immediately
-    this.metronome.restart(shouldRun);
+    this.metronome.restart(shouldRun, false);
 
     this.broadcastBinary(
       this.adapter.protocol.encodeServerRoomResetFrame({
@@ -1885,6 +1958,12 @@ export class LockstepRoomCore<
     return this.adapter.protocol.isValidMatchStatus(raw)
       ? raw
       : this.adapter.activeMatchStatus;
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw createRoomCapacityLimitedError('Room unavailable');
+    }
   }
 
   private assertInitialized(): void {
@@ -2270,10 +2349,10 @@ export class LockstepRoomCore<
     return this.getConnectedPlayerCount(excludePeer) > 0;
   }
 
-  private syncMetronome(excludePeer?: TPeer): void {
+  private syncMetronome(excludePeer?: TPeer, persistMetaOnStop = true): void {
     const running = this.shouldRunMetronome(excludePeer);
     this.peerLinkTracker.setActiveTicking(running, this.nowMs());
-    this.metronome.sync(running);
+    this.metronome.sync(running, persistMetaOnStop);
   }
 
   private persistRoomMetaSync(): void {
@@ -2429,7 +2508,7 @@ export class LockstepRoomCore<
       this.shouldRunMetronome(excludePeer),
     );
 
-    this.syncMetronome(excludePeer);
+    this.syncMetronome(excludePeer, false);
 
     this.broadcastBinary(
       this.adapter.protocol.encodeServerRemoteBranchFrame({

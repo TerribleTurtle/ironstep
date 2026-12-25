@@ -521,6 +521,7 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
 
       const res2 = await upgrade(spec2.sessionToken);
       expect(res2.status).toBe(503);
+      expect(res2.headers.get('Retry-After')).toBe('60');
 
       const res1Reconnect = await upgrade(spec1.sessionToken);
       expect(res1Reconnect.status).toBe(101);

@@ -149,4 +149,51 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
       });
     });
   });
+
+  it('commits QuotaDO.lastPrunedUtcDay only after transactionSync succeeds so rolled-back prunes retry on the next write', async () => {
+    const quotaStub = env.QUOTA_DO.getByName('engine-quota-prune-rollback-test');
+    const nowMs = Date.UTC(2026, 11, 25, 12, 0, 0);
+
+    await runInDurableObject(quotaStub, async (instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec('DROP TABLE ip_daily_creates');
+      sql.exec(`
+        CREATE TABLE ip_daily_creates (
+          utc_day TEXT NOT NULL,
+          ip_hash TEXT NOT NULL,
+          rooms_created INTEGER NOT NULL DEFAULT 0 CHECK(rooms_created < 2),
+          PRIMARY KEY (utc_day, ip_hash)
+        );
+      `);
+      sql.exec(
+        `INSERT INTO quota_daily (utc_day, direct_requests, ws_messages, rooms_created)
+         VALUES ('2026-12-20', 5, 0, 1)`,
+      );
+      sql.exec(
+        `INSERT INTO ip_daily_creates (utc_day, ip_hash, rooms_created)
+         VALUES ('2026-12-25', 'boom-ip', 1)`,
+      );
+
+      // 'boom-ip' hits CHECK(rooms_created < 2) AFTER prune deletes '2026-12-20' inside transactionSync
+      await expect(
+        instance.recordRoomCreated('boom-ip', nowMs),
+      ).rejects.toThrow();
+
+      // Expired row survived the rolled-back transaction
+      const afterAbort = sql
+        .exec<{ utc_day: string }>('SELECT utc_day FROM quota_daily ORDER BY utc_day ASC')
+        .toArray()
+        .map((r) => r.utc_day);
+      expect(afterAbort).toEqual(['2026-12-20']);
+
+      // Next write for 'clean-ip' on the SAME utcDay must still prune '2026-12-20'!
+      await instance.recordRoomCreated('clean-ip', nowMs);
+
+      const afterRetry = sql
+        .exec<{ utc_day: string }>('SELECT utc_day FROM quota_daily ORDER BY utc_day ASC')
+        .toArray()
+        .map((r) => r.utc_day);
+      expect(afterRetry).toEqual(['2026-12-25']);
+    });
+  });
 });

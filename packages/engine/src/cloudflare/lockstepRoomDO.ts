@@ -28,6 +28,7 @@ import type {
 import { isSendableCloseCode } from '../room/roomHelpers.ts';
 import type { SocketAttachment } from '../room/roomHelpers.ts';
 import {
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
   extractWsAuthToken,
   selectWsSubprotocol,
 } from '../room/roomHttpCore.ts';
@@ -276,7 +277,10 @@ export class LockstepRoomDO<
     if (!this.core.canAcceptAuthenticatedPeer(identity)) {
       return Response.json(
         { error: 'Room spectator capacity reached' },
-        { status: 503 },
+        {
+          status: 503,
+          headers: { 'Retry-After': EDGE_RATE_LIMIT_RETRY_AFTER_SEC },
+        },
       );
     }
 

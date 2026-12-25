@@ -334,7 +334,6 @@ export class RoomConsensusController<
           hashes,
         );
         if (diff !== null) {
-          this.deps.deleteSnapshotAtTick(tick);
           this.recordDesyncAndHaltSync(
             tick,
             otherSlot,
@@ -352,7 +351,6 @@ export class RoomConsensusController<
           otherReport.snapshotSha256 !== undefined &&
           !timingSafeEqualBytes(otherReport.snapshotSha256, snapshotSha256)
         ) {
-          this.deps.deleteSnapshotAtTick(tick);
           this.recordDesyncAndHaltSync(
             tick,
             otherSlot,
@@ -374,7 +372,6 @@ export class RoomConsensusController<
       const snapRoot = snapRow.rootHash;
       const peerRoot = hashes.root >>> 0;
       if (snapRoot !== peerRoot) {
-        this.deps.deleteSnapshotAtTick(tick);
         const uploaderRep = reportsAtTick?.get(snapRow.uploaderSlot);
         if (uploaderRep !== undefined) {
           const diff = this.deps.findFirstDivergingSubsystem(
@@ -585,7 +582,6 @@ export class RoomConsensusController<
       for (const [peerSlot, rep] of reportsAtTick.entries()) {
         if ((rep.hashes.root >>> 0) !== (rootHash >>> 0)) {
           if (peerSlot !== uploaderSlot) {
-            this.deps.deleteSnapshotAtTick(targetTick);
             this.recordDesyncAndHaltSync(
               targetTick,
               peerSlot,

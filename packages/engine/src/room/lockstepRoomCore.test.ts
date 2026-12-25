@@ -1301,4 +1301,251 @@ describe('host-agnostic LockstepRoomCore', () => {
       sqlH.close();
     }
   });
+
+  it('serializes concurrent first-join room creation so creator atomically claims slot 1 with 1x quota and eliminates double room_meta writes & split desync snapshot deletes', async () => {
+    const sqlH = createSqliteHarness();
+    let metaUpdates = 0;
+    let txDepth = 0;
+    const opsInCurrentTx: string[] = [];
+    const committedTxOps: string[][] = [];
+
+    const tracedSql: RoomSqlPort = {
+      query: (q, ...b) => sqlH.sql.query(q, ...b),
+      queryOne: (q, ...b) => sqlH.sql.queryOne(q, ...b),
+      run: (q, ...b) => {
+        const trimmed = q.trim();
+        if (trimmed.startsWith('UPDATE room_meta')) {
+          metaUpdates += 1;
+        }
+        if (txDepth > 0) {
+          opsInCurrentTx.push(trimmed.split(/\s+/).slice(0, 3).join(' '));
+        }
+        sqlH.sql.run(q, ...b);
+      },
+      execScript: (q) => sqlH.sql.execScript(q),
+      transactionSync: <T>(fn: () => T): T => {
+        const outer = txDepth === 0;
+        if (outer) {
+          opsInCurrentTx.length = 0;
+        }
+        txDepth += 1;
+        try {
+          const res = sqlH.sql.transactionSync(fn);
+          if (outer) {
+            committedTxOps.push([...opsInCurrentTx]);
+          }
+          return res;
+        } finally {
+          txDepth -= 1;
+        }
+      },
+    };
+
+    const peers = new Set<MemoryPeer>();
+    const host: RoomHostPort<MemoryPeer> = {
+      getOpenPeers: () => [...peers].filter((p) => p.open),
+      readPeerAttachment: (p) => p.attachment,
+      writePeerAttachment: (p, att) => {
+        p.attachment = att;
+      },
+      sendBinary: (p, bytes, delivery = 'reliable') => {
+        if (p.open) p.sentBinary.push({ bytes: bytes.slice(), delivery });
+      },
+      sendText: () => {},
+      closePeer: (p) => {
+        p.open = false;
+        peers.delete(p);
+      },
+    };
+
+    const quotaAttempts: string[] = [];
+    let directRequests = 0;
+    const quota: RoomQuotaPort = {
+      async assertAndConsumeNewRoom(creatorIpHash) {
+        const key = creatorIpHash ?? 'anon';
+        quotaAttempts.push(key);
+        await new Promise((r) => globalThis.setTimeout(r, 15));
+        if (key === 'capped-ip') {
+          throw new Error('[ROOM_RATE_LIMITED] IP cap hit');
+        }
+      },
+      recordDirectRequest() {
+        directRequests += 1;
+      },
+      recordWsMessage() {},
+      flush() {},
+    };
+
+    const adapter: RoomLockstepAdapter<
+      TestConfig,
+      TestCmd,
+      TestJoinReq,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      0 | 1,
+      CustomC2S,
+      MemoryPeer
+    > = {
+      simVersion: '0.1.0-core',
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      protocol: TEST_PROTOCOL,
+      createDefaultConfig: () => ({ tickHz: 20, playerCount: 3 }),
+      createRoomConfig: (req) => ({ tickHz: 20, playerCount: req.playerCount ?? 3 }),
+      configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+      getPlayerCount: (cfg) => cfg.playerCount,
+      stampIngressCommand: (cmd, tick, seq, slot) => ({
+        ...cmd,
+        tick,
+        seq,
+        playerId: slot,
+      }),
+      inspectSnapshotHeader: (blob) => {
+        const r = new BinaryReader(blob);
+        const seed = r.readU32LE();
+        const tick = r.readU32LE();
+        const hz = r.readByte();
+        const playerCount = r.readByte();
+        if (hz !== 20) throw new RangeError('bad hz');
+        return { seed, tick, config: { tickHz: 20, playerCount } };
+      },
+      encodeReplayCommandStream: TEST_CMD_CODEC.encodeReplayCommandStream,
+    };
+
+    const core = new LockstepRoomCore({
+      adapter,
+      sql: tracedSql,
+      host,
+      quota,
+      roomIdLabel: 'race-room',
+    });
+
+    try {
+      // 1. Concurrent 4-way first-join race:
+      //    - Caller 1 ('capped-ip', with stale sessionToken) fails quota after 15ms
+      //    - Caller 2 ('creator-ip', with stale sessionToken) wins creation and MUST atomically claim slot 1 ('host')
+      //    - Callers 3 & 4 ('guest-a', 'guest-b') MUST wait on Caller 2's init (zero duplicate quota!) and get slots 2 & 3
+      const staleToken = 'a'.repeat(64);
+      const [r1, r2, r3, r4] = await Promise.allSettled([
+        core.createOrJoinRoom(
+          'race-room',
+          { playerCount: 3, seed: 9001, sessionToken: staleToken, displayName: 'Blocked' },
+          { creatorIpHash: 'capped-ip' },
+        ),
+        core.createOrJoinRoom(
+          'race-room',
+          { playerCount: 3, seed: 7777, sessionToken: staleToken, displayName: 'Creator' },
+          { creatorIpHash: 'creator-ip' },
+        ),
+        core.createOrJoinRoom(
+          'race-room',
+          { displayName: 'GuestA' },
+          { creatorIpHash: 'guest-a-ip' },
+        ),
+        core.createOrJoinRoom(
+          'race-room',
+          { displayName: 'GuestB' },
+          { creatorIpHash: 'guest-b-ip' },
+        ),
+      ]);
+
+      expect(r1.status).toBe('rejected');
+      expect(r2.status).toBe('fulfilled');
+      expect(r3.status).toBe('fulfilled');
+      expect(r4.status).toBe('fulfilled');
+      if (
+        r2.status !== 'fulfilled' ||
+        r3.status !== 'fulfilled' ||
+        r4.status !== 'fulfilled'
+      ) {
+        return;
+      }
+
+      // Strictly 1 failed quota attempt + 1 successful creator quota attempt (zero duplicate guest quota charges!)
+      expect(quotaAttempts).toEqual(['capped-ip', 'creator-ip']);
+      expect(directRequests).toBe(2);
+      expect(r2.value.slot).toBe(1);
+      expect(r2.value.role).toBe('host');
+      expect(r2.value.seed).toBe(7777);
+      expect([r3.value.slot, r4.value.slot].sort()).toEqual([2, 3]);
+      expect(r3.value.role).toBe('guest');
+      expect(r4.value.role).toBe('guest');
+
+      // `room_meta` + creator `room_players` row were inserted together in ONE atomic transactionSync
+      expect(committedTxOps[0]).toEqual([
+        'INSERT INTO room_meta',
+        'INSERT INTO room_players',
+      ]);
+
+      // 2. Connect players, step to tick 2, upload unverified snapshot at tick 2, then trigger heartbeat desync:
+      //    deleteSnapshotAtTick + upsertRoomDesync + updateRoomMeta MUST commit inside ONE transactionSync!
+      const connectToken = async (token: string): Promise<MemoryPeer> => {
+        const auth = await core.authenticateSessionToken(token);
+        if (auth === null) throw new Error('expected auth');
+        const p = new MemoryPeer();
+        peers.add(p);
+        core.attachAuthenticatedPeer(p, auth);
+        return p;
+      };
+      const p1 = await connectToken(r2.value.sessionToken);
+      const p2 = await connectToken(r3.value.sessionToken);
+      await core.stepAuthoritativeTicks(2);
+
+      const snapBlob = (() => {
+        const w = new BinaryWriter(16);
+        w.writeU32LE(7777);
+        w.writeU32LE(2);
+        w.writeByte(20);
+        w.writeByte(3);
+        w.writeU32LE(123);
+        return w.toUint8Array();
+      })();
+      expect(
+        (await core.uploadSnapshot(r2.value.sessionToken, 0, 2, 0x1111, snapBlob))
+          .accepted,
+      ).toBe(true);
+
+      committedTxOps.length = 0;
+      core.handlePeerMessage(
+        p2,
+        encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 2,
+          matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          hashes: { root: 0x2222, slots: [1, 2, 3, 4, 5] },
+        }),
+      );
+      expect(committedTxOps).toHaveLength(1);
+      expect(committedTxOps[0]).toEqual([
+        'DELETE FROM snapshots',
+        'INSERT OR REPLACE',
+        'UPDATE room_meta SET',
+      ]);
+
+      // 3. Rewind commit (paused), pause/unpause, and resetRoomMatchSync each write `UPDATE room_meta` strictly ONCE!
+      metaUpdates = 0;
+      core.handlePeerMessage(p1, encodeClientRewindVoteFrame(0, 0, true, 'desync'));
+      core.handlePeerMessage(p2, encodeClientRewindVoteFrame(0, 0, true, 'desync'));
+      expect(metaUpdates).toBe(1);
+
+      metaUpdates = 0;
+      core.setPausedStateSync(false, 1);
+      expect(metaUpdates).toBe(1);
+
+      metaUpdates = 0;
+      core.setPausedStateSync(true, 1);
+      expect(metaUpdates).toBe(1);
+
+      metaUpdates = 0;
+      core.resetRoomMatchSync({
+        actorSlot: 1,
+        seed: 8888,
+        config: { tickHz: 20, playerCount: 3 },
+        paused: true,
+        enterLobby: true,
+      });
+      expect(metaUpdates).toBe(1);
+    } finally {
+      core.dispose();
+      sqlH.close();
+    }
+  });
 });

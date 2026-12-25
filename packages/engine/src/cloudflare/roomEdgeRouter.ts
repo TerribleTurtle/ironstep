@@ -76,7 +76,6 @@ export interface RoomEdgeRouteOptions<
   readonly roomApiRateLimiter?: EdgeRateLimiterLike | undefined;
   readonly maxJoinJsonBytes?: number;
   readonly rateLimitRetryAfterSec?: string;
-  readonly extractWsToken?: (request: Request) => string | null;
   /**
    * Require a valid room session `Authorization: Bearer <token>` on read endpoints
    * (`GET /catchup`, `/status`, `/bug-bundle`). Defaults to `false` (public-by-roomId).
@@ -209,6 +208,10 @@ export async function handleRoomEdgeRoute<
     );
   }
 
+  if (request.method.toUpperCase() === 'HEAD') {
+    return jsonNoStore({ error: 'Method Not Allowed' }, 405);
+  }
+
   const clientIpKey = resolveClientIpKey(request);
   const retryAfterSec =
     options.rateLimitRetryAfterSec ?? EDGE_RATE_LIMIT_RETRY_AFTER_SEC;
@@ -230,13 +233,10 @@ export async function handleRoomEdgeRoute<
         403,
       );
     }
-    const sessionToken =
-      options.extractWsToken !== undefined
-        ? options.extractWsToken(request)
-        : extractWsAuthToken(
-            request.headers.get('Sec-WebSocket-Protocol'),
-            request.headers.get('Authorization'),
-          );
+    const sessionToken = extractWsAuthToken(
+      request.headers.get('Sec-WebSocket-Protocol'),
+      request.headers.get('Authorization'),
+    );
     if (sessionToken === null) {
       return jsonNoStore(
         { error: 'Missing or malformed session token' },

@@ -58,11 +58,11 @@ export class RoomMetronome<TTimer = unknown> {
     return this.cancelActiveTimer !== null;
   }
 
-  public sync(shouldRun: boolean): void {
+  public sync(shouldRun: boolean, persistMetaOnStop = true): void {
     if (shouldRun) {
       this.start();
     } else {
-      this.stop(true);
+      this.stop(persistMetaOnStop);
     }
   }
 
@@ -91,9 +91,9 @@ export class RoomMetronome<TTimer = unknown> {
     this.deps.onStop(persistMeta);
   }
 
-  public restart(shouldRun: boolean): void {
+  public restart(shouldRun: boolean, persistMetaOnStop = true): void {
     this.clearTimer();
-    this.sync(shouldRun);
+    this.sync(shouldRun, persistMetaOnStop);
   }
 
   private scheduleNextWake(delayMs: number): void {

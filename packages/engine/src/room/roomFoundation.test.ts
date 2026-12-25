@@ -9,14 +9,18 @@ import {
   RoomLobbyController,
   RoomSqlStore,
   computeDailyBilledRequests,
+  ensureRoomSchema,
   formatUtcDay,
   isAllowedSecFetchSite,
   isJsonContentType,
   parseCatchupQueryParams,
   parseRoomApiRoute,
+  readRoomDesyncSync,
   secondsUntilNextUtcDay,
   timingSafeEqualBytes,
+  upsertRoomDesyncSync,
 } from './index.ts';
+import { validateJoinRequestHeaders } from './roomHttpCore.ts';
 import type { RoomSqlPort, RoomSqlRow } from './sqlPort.ts';
 
 const FOUNDATION_PROTOCOL = createLockstepProtocolCodec<BaseSimConfig, BaseSimCommand>({
@@ -316,5 +320,191 @@ describe('host-agnostic room foundation (packages/engine/src/room)', () => {
     expect(lobby.inLobby).toBe(false);
     expect(launchedBy).toBe(1);
     expect(broadcasts.length).toBe(0);
+  });
+
+  it('allows cross-site and same-site Sec-Fetch-Site on POST /join only when Origin explicitly matched allowedOrigins', () => {
+    const relayOrigin = 'https://relay.example.com';
+    const allowed = ['https://app.example.com', 'https://partner.other.net'];
+
+    // 1. Explicit allowedOrigins match permits cross-site and same-site Sec-Fetch-Site
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          Origin: 'https://partner.other.net',
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+        allowed,
+      ),
+    ).toBeNull();
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          Origin: 'https://app.example.com',
+          'Sec-Fetch-Site': 'same-site',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+        allowed,
+      ),
+    ).toBeNull();
+
+    // 2. Unlisted Origin still rejected with 403
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          Origin: 'https://evil.other.net',
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+        allowed,
+      ),
+    ).toEqual({ status: 403, error: 'Cross-origin join request rejected' });
+
+    // 3. Absent Origin with allowedOrigins configured keeps strict Sec-Fetch-Site enforcement
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+        allowed,
+      ),
+    ).toEqual({ status: 403, error: 'Cross-site join request rejected' });
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          'Sec-Fetch-Site': 'same-site',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+        allowed,
+      ),
+    ).toEqual({ status: 403, error: 'Cross-site join request rejected' });
+
+    // 4. Default strict same-origin mode (allowedOrigins omitted or empty) still rejects cross-site / same-site
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          Origin: relayOrigin,
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+      ),
+    ).toEqual({ status: 403, error: 'Cross-site join request rejected' });
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          Origin: relayOrigin,
+          'Sec-Fetch-Site': 'same-site',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+        [],
+      ),
+    ).toEqual({ status: 403, error: 'Cross-site join request rejected' });
+
+    // 5. Garbage Sec-Fetch-Site value rejected even when Origin matched allowedOrigins
+    expect(
+      validateJoinRequestHeaders(
+        new Headers({
+          Origin: 'https://app.example.com',
+          'Sec-Fetch-Site': 'unknown-token',
+          'Content-Type': 'application/json',
+        }),
+        relayOrigin,
+        allowed,
+      ),
+    ).toEqual({ status: 403, error: 'Cross-site join request rejected' });
+  });
+
+  it('wraps legacy room_desync migration in sql.transactionSync and caches verified ports in a WeakSet', () => {
+    const { port, close } = createTestSqlitePort();
+    try {
+      port.execScript(`
+        CREATE TABLE room_desync (
+          id INTEGER PRIMARY KEY CHECK(id = 1),
+          branch_id INTEGER NOT NULL,
+          tick INTEGER NOT NULL,
+          slot_a INTEGER NOT NULL,
+          slot_b INTEGER NOT NULL,
+          subsystem TEXT NOT NULL,
+          u_a INTEGER NOT NULL,
+          b_a INTEGER NOT NULL,
+          e_a INTEGER NOT NULL,
+          r_a INTEGER NOT NULL,
+          f_a INTEGER NOT NULL,
+          root_a INTEGER NOT NULL,
+          u_b INTEGER NOT NULL,
+          b_b INTEGER NOT NULL,
+          e_b INTEGER NOT NULL,
+          r_b INTEGER NOT NULL,
+          f_b INTEGER NOT NULL,
+          root_b INTEGER NOT NULL
+        );
+      `);
+      port.run(
+        `INSERT INTO room_desync VALUES (1, 2, 75, 1, 2, 'slot2', 1, 2, 3, 4, 5, 6, 1, 2, 9, 4, 5, 7)`,
+      );
+
+      let failMigrationInsertOnce = true;
+      let pragmaCalls = 0;
+      const instrumentedPort: RoomSqlPort = {
+        query(sql, ...bindings) {
+          if (sql.includes('PRAGMA table_info(room_desync)')) {
+            pragmaCalls += 1;
+          }
+          return port.query(sql, ...bindings);
+        },
+        queryOne: (sql, ...bindings) => port.queryOne(sql, ...bindings),
+        run(sql, ...bindings) {
+          if (failMigrationInsertOnce && sql.includes('INSERT INTO room_desync')) {
+            failMigrationInsertOnce = false;
+            throw new Error('simulated migration insert failure');
+          }
+          port.run(sql, ...bindings);
+        },
+        execScript: (sql) => port.execScript(sql),
+        transactionSync: (fn) => port.transactionSync(fn),
+      };
+
+      // First migration throws mid-way -> transactionSync rolls back DROP TABLE so legacy row survives!
+      expect(() =>
+        readRoomDesyncSync(instrumentedPort, 2, DEFAULT_DIGEST_SLOT_LABELS),
+      ).toThrow('simulated migration insert failure');
+      expect(port.query('SELECT * FROM room_desync WHERE id = 1')).toHaveLength(1);
+
+      // Retry succeeds, preserves active desync record, and caches instrumentedPort in WeakSet
+      const migrated = readRoomDesyncSync(
+        instrumentedPort,
+        2,
+        DEFAULT_DIGEST_SLOT_LABELS,
+      );
+      expect(migrated?.tick).toBe(75);
+      expect(migrated?.hashesB.slots[2]).toBe(9);
+      const pragmasAfterMigration = pragmaCalls;
+
+      // Subsequent reads, upserts, and ensureRoomSchema hit WeakSet with 0 extra PRAGMA table_info(room_desync) queries
+      expect(
+        readRoomDesyncSync(instrumentedPort, 2, DEFAULT_DIGEST_SLOT_LABELS)?.tick,
+      ).toBe(75);
+      upsertRoomDesyncSync(instrumentedPort, {
+        branchId: 2,
+        tick: 90,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'root',
+        hashesA: { root: 10, slots: [1, 2, 3, 4, 5] },
+        hashesB: { root: 20, slots: [1, 2, 3, 4, 5] },
+      });
+      ensureRoomSchema(instrumentedPort);
+      expect(pragmaCalls).toBe(pragmasAfterMigration);
+    } finally {
+      close();
+    }
   });
 });
