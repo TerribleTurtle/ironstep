@@ -16,16 +16,18 @@ packages/
 │       │                     # SimModule.query?, u32 entityHandle, 1 B InputDeltaTracker, RollbackSnapshotRing,
 │       │                     # InputPredictor, SyncTestReproBundle, DevBudgetWarning types, Timeline & ReplayCodec
 │       ├── spatial/          # Optional deterministic octile FlowField & 0-GC SpatialGrid (/sim only)
-│       ├── protocol/         # Headless binary WS, Catchup v3 & WebRTC signaling/DataChannel K-tick bundle codecs (0 DOM RTC*)
-│       ├── runtime/          # Shared SimHost (pushPeerInputHints), WorkerHost/WorkerRuntime (query() RPC, RuntimeBudgetAdvisor, startSimWorker),
+│       ├── protocol/         # Headless binary WS, Catchup v3, protocolCodec & WebRTC signaling/DataChannel K-tick bundle codecs (0 DOM RTC*)
+│       ├── runtime/          # Shared SimHost/SimHostCore base, WorkerHost/WorkerRuntime (query() RPC, RuntimeBudgetAdvisor, startSimWorker),
 │       │                     # DirectSimHost, PresentationDriver, RollbackDriver (early peer hints) + VisualErrorSmoother,
 │       │                     # ProceduralSoundEngine, desync repro/determinism kit (replayBugBundle, runDeterminismCheck),
 │       │                     # 3-buffer Transferable bridge & mobile input (/sim only)
-│       ├── net/              # Browser LockstepClient (ClientP2pController, ClientCheckpointCoordinator, lobby, live config sync, opt-in 2–4P P2P +
-│       │                     # WS fallback, auto-frozen desync bundles, opt-in P2P budget warning), RtcPeerMesh (browserRtcAdapter), RollbackClockController,
-│       │                     # createLockstepHostBridge, createLockstepClientAdapter, resolveP2pPreference, summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
-│       ├── room/             # Internal runtime-free LockstepRoomCore (RoomConsensusController, RoomCommandQueue, RoomSqlPort, RoomHostPort,
-│       │                     # roomHttpCore structural HTTP/WS ingress checks, FrameDeliveryMode, LobbyLaunchPolicy, PeerLinkTracker, RTC signaling; 0 cloudflare:* / 0 node:*)
+│       ├── net/              # Browser LockstepClient (ClientSessionState, ClientP2pController, ClientCheckpointCoordinator, lobby, live config sync,
+│       │                     # opt-in 2–4P P2P + WS fallback, auto-frozen desync bundles, opt-in P2P budget warning), RtcPeerMesh (browserRtcAdapter),
+│       │                     # PeerLink* types, RollbackClockController, createLockstepHostBridge, createLockstepClientAdapter, resolveP2pPreference,
+│       │                     # summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
+│       ├── room/             # Internal runtime-free LockstepRoomCore (RoomPeerRegistry, RoomConsensusController, RoomCommandQueue, RoomLobbyController,
+│       │                     # RoomSqlPort, RoomHostPort, roomHttpCore structural HTTP/WS ingress checks, FrameDeliveryMode, LobbyLaunchPolicy,
+│       │                     # PeerLinkTracker, RTC signaling; 0 cloudflare:* / 0 node:*)
 │       ├── cloudflare/       # Hibernating SQLite LockstepRoomDO (over LockstepRoomCore, RoomLockstepAdapter),
 │       │                     # QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
 │       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, NodeRoomRegistry, nodeHttpUtil strict Host whitelist, attachNodeHttpUpgrade,
@@ -97,7 +99,7 @@ GitHub Actions (`https://github.com/TerribleTurtle/ironstep`, `permissions: { co
 ## Seven-Subpath Engine Boundaries
 
 1. **Zero Root Barrel & Strict Subpath Isolation:** `@terribleturtles/ironstep` publishes seven explicit subpaths (`/sim`, `/spatial`, `/protocol`, `/runtime`, `/net`, `/cloudflare`, `/node`) backed by an internal runtime-free `room` core with no `.` barrel. Browser and Worker builds never pull `cloudflare:workers`, `node:*`, or internal `room`; Cloudflare Durable Objects never pull `node:*` or browser globals; and Node/Bun servers never pull `cloudflare:workers`, DOM, PixiJS, Web Audio, or Web Worker runtime code.
-2. **Scoped Source Condition for Instant DX, Compiled `dist/` for Production:** Workspace apps resolve `"@terribleturtles/source"` during `tsc` typechecking, `vite` dev HMR (`client` + `worker`), and Vitest SSR (`ssr.noExternal`), while `"prepare": "npm run build"` compiles `packages/engine/dist/` with `.js` relative `.d.ts` specifiers (`scripts/rewrite-dts-extensions.mjs`), `prepack`/`postpack` strips `"@terribleturtles/source"` cleanly from published tarballs, and `boundary.test.ts` (fail-hard in CI when `dist/` is missing) verifies compiled `dist/` execution and external `NodeNext`/`Bundler` consumers across 4 isolated TypeScript environments (ES2022, pure Browser, pure Headless Node, and Cloudflare Workers) with zero leaked `../room/` types.
+2. **Scoped Source Condition for Instant DX, Compiled `dist/` for Production:** Workspace apps resolve `"@terribleturtles/source"` during `tsc` typechecking, `vite` dev HMR (`client` + `worker`), and Vitest SSR (`ssr.noExternal`), while `npm run build -w packages/engine` (and `"prepublishOnly"`) compiles `packages/engine/dist/` with `.js` relative `.d.ts` specifiers (`scripts/rewrite-dts-extensions.mjs`), `prepack`/`postpack` strips `"@terribleturtles/source"` and internal scripts cleanly from published tarballs, and `boundary.test.ts` (fail-hard in CI when `dist/` is missing) verifies compiled `dist/` execution and external `NodeNext`/`Bundler` consumers across 4 isolated TypeScript environments (ES2022, pure Browser, pure Headless Node, and Cloudflare Workers) with zero leaked `../room/` types.
 3. **Fail-Closed Lint & AST Guards:** `eslint.config.js` and `packages/engine/src/boundary.test.ts` enforce module boundaries, determinism purity (forbidding floating-point `Math.*`, `Date`, `performance.now`, `JSON`, and browser globals in pure sim/spatial code), zero DOM `RTCPeerConnection`/`RTCDataChannel`/`RTC*` types in headless modules and `.d.ts` files, zero relative engine imports from `apps/*`, zero `setAlarm()` calls in Durable Objects, and non-empty file matches across every ESLint boundary rule and Vitest project glob.
 
 ## Showcase Games & Roadmap
