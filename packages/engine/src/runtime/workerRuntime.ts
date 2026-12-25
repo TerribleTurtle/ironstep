@@ -396,6 +396,7 @@ export class WorkerRuntime<
             message.sessionId,
             message.requestId,
             message.includeCommands ?? false,
+            message.targetTick,
           );
           return;
 
@@ -1239,6 +1240,7 @@ export class WorkerRuntime<
     sessionId: number,
     requestId: number,
     includeCommands: boolean,
+    targetTick?: number,
   ): void {
     if ((sessionId >>> 0) !== this.sessionId) {
       return;
@@ -1248,6 +1250,103 @@ export class WorkerRuntime<
     }
     if (!this.initialized) {
       throw new Error('WorkerRuntime session is not initialized');
+    }
+
+    if (targetTick !== undefined) {
+      const confirmedUpper =
+        this.clockMode === 'rollback' && this.rollbackDriver !== null
+          ? this.rollbackDriver.getConfirmedTick()
+          : this.clockMode === 'remote'
+            ? this.confirmedRemoteTick
+            : this.currentTick;
+      if (
+        Number.isInteger(targetTick) &&
+        targetTick >= this.timeline.minReplayableTick &&
+        targetTick <= confirmedUpper
+      ) {
+        const uTarget = targetTick >>> 0;
+        const postHistorical = (
+          snapshot: Uint8Array,
+          hashes: ReturnType<
+            SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+          >,
+        ): void => {
+          const owned =
+            snapshot.byteOffset === 0 &&
+            snapshot.byteLength === snapshot.buffer.byteLength
+              ? snapshot
+              : snapshot.slice();
+          this.transport.postMessage(
+            {
+              type: 'exportedState',
+              sessionId: this.sessionId,
+              requestId,
+              tick: uTarget,
+              branchId: this.timeline.branchId,
+              minReplayableTick: this.timeline.minReplayableTick,
+              maxRecordedTick: this.maxRecordedTick,
+              hashes,
+              snapshot: owned,
+              ...(includeCommands
+                ? {
+                    commands: this.timeline
+                      .getAllCommands()
+                      .filter((c) => (c.tick >>> 0) <= uTarget),
+                  }
+                : {}),
+            },
+            [owned.buffer],
+          );
+        };
+
+        if (this.rollbackDriver !== null) {
+          const fromRing = this.rollbackDriver.exportConfirmedStateAtTick(uTarget);
+          if (fromRing !== null) {
+            postHistorical(fromRing.snapshot, fromRing.hashes);
+            return;
+          }
+          if (uTarget === this.rollbackDriver.getConfirmedTick()) {
+            const confirmedNow = this.rollbackDriver.exportConfirmedState(this.sim);
+            postHistorical(confirmedNow.snapshot, confirmedNow.hashes);
+            return;
+          }
+        } else if (uTarget === this.currentTick) {
+          this.sim.setBranchId?.(this.timeline.branchId);
+          postHistorical(this.sim.serialize().slice(), this.sim.hash());
+          return;
+        }
+
+        const unconfirmedEntry = this.unconfirmedRemoteStates.get(uTarget);
+        if (unconfirmedEntry !== undefined) {
+          postHistorical(
+            unconfirmedEntry.snapshot.slice(),
+            unconfirmedEntry.hashes,
+          );
+          return;
+        }
+
+        const nearest = this.timeline.findNearestSnapshot(uTarget);
+        if (nearest !== null) {
+          if (nearest.tick === uTarget) {
+            postHistorical(nearest.bytes.slice(), nearest.hashes);
+            return;
+          }
+          const savedSimBytes = this.sim.serialize().slice();
+          const savedTick = this.currentTick;
+          this.sim.deserialize(nearest.bytes);
+          this.sim.setBranchId?.(this.timeline.branchId);
+          for (let t = nearest.tick + 1; t <= uTarget; t += 1) {
+            this.sim.step(t, this.timeline.getCommandsForTick(t));
+          }
+          const targetSnap = this.sim.serialize().slice();
+          const targetHashes = this.sim.hash();
+          this.sim.deserialize(savedSimBytes);
+          this.sim.setBranchId?.(this.timeline.branchId);
+          this.currentTick = savedTick;
+          postHistorical(targetSnap, targetHashes);
+          return;
+        }
+      }
     }
 
     if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {

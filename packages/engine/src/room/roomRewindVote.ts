@@ -34,6 +34,7 @@ export interface RecordRewindVoteInput {
   readonly rawTargetTick: number;
   readonly currentTick: number;
   readonly connectedPlayerCount: number;
+  readonly connectedPlayerMask?: number;
   readonly pause?: boolean;
   readonly reason?: RewindProposalReason;
 }
@@ -95,6 +96,23 @@ export class RoomRewindVoteState {
     this.proposal = null;
   }
 
+  private pruneOfflineSlots(connectedPlayerMask: number): void {
+    const prop = this.proposal;
+    if (prop === null) {
+      return;
+    }
+    for (const s of [...prop.votedSlots]) {
+      if ((connectedPlayerMask & (1 << (s - 1))) === 0) {
+        prop.votedSlots.delete(s);
+      }
+    }
+    for (const s of [...prop.declinedSlots]) {
+      if ((connectedPlayerMask & (1 << (s - 1))) === 0) {
+        prop.declinedSlots.delete(s);
+      }
+    }
+  }
+
   /**
    * Rehydrates an active proposal from SQLite storage. Returns `true` when an
    * existing stored row was stale/invalid and should be deleted from storage.
@@ -103,6 +121,7 @@ export class RoomRewindVoteState {
     row: StoredRewindProposalRow | null,
     branchId: number,
     maxPersistedTick: number,
+    connectedPlayerMask?: number,
   ): boolean {
     if (
       row !== null &&
@@ -117,10 +136,28 @@ export class RoomRewindVoteState {
       } catch {
         parsedReason = undefined;
       }
-      const votedSlots = maskToSlotSet(row.votedMask, this.maxPlayers);
+      const effectiveVotedMask =
+        connectedPlayerMask !== undefined
+          ? row.votedMask & connectedPlayerMask
+          : row.votedMask;
+      const effectiveDeclinedMask =
+        connectedPlayerMask !== undefined
+          ? row.declinedMask & connectedPlayerMask
+          : row.declinedMask;
+      const votedSlots = maskToSlotSet(effectiveVotedMask, this.maxPlayers);
+      const declinedSlots = maskToSlotSet(effectiveDeclinedMask, this.maxPlayers);
       if (votedSlots.size === 0) {
         this.proposal = null;
         return true;
+      }
+      if (connectedPlayerMask !== undefined) {
+        const connectedCount = countMaskBits(connectedPlayerMask);
+        const votesRequired = computeMajorityVotesRequired(connectedCount);
+        const possibleYesVotes = connectedCount - declinedSlots.size;
+        if (connectedCount === 0 || possibleYesVotes < votesRequired) {
+          this.proposal = null;
+          return true;
+        }
       }
       this.proposal = {
         branchId,
@@ -129,7 +166,7 @@ export class RoomRewindVoteState {
         pause: decodeStoredPauseCode(row.pauseCode),
         reason: parsedReason,
         votedSlots,
-        declinedSlots: maskToSlotSet(row.declinedMask, this.maxPlayers),
+        declinedSlots,
       };
       return false;
     }
@@ -153,10 +190,16 @@ export class RoomRewindVoteState {
     };
   }
 
-  public buildActivePayload(activePlayers: number): ServerRewindProposalPayload {
+  public buildActivePayload(
+    activePlayers: number,
+    connectedPlayerMask?: number,
+  ): ServerRewindProposalPayload {
     const prop = this.proposal;
     if (prop === null) {
       throw new Error('No active rewindProposal');
+    }
+    if (connectedPlayerMask !== undefined) {
+      this.pruneOfflineSlots(connectedPlayerMask);
     }
     const votesRequired = computeMajorityVotesRequired(activePlayers);
     const votedMask = slotSetToMask(prop.votedSlots, this.maxPlayers);
@@ -176,10 +219,18 @@ export class RoomRewindVoteState {
   public buildCatchupProposal(
     branchId: number,
     activePlayers: number,
+    connectedPlayerMask?: number,
   ): RoomCatchupRewindProposal | null {
     const prop = this.proposal;
     if (prop === null || prop.branchId !== branchId) {
       return null;
+    }
+    if (connectedPlayerMask !== undefined) {
+      this.pruneOfflineSlots(connectedPlayerMask);
+      if (prop.votedSlots.size === 0) {
+        this.proposal = null;
+        return null;
+      }
     }
     return {
       proposerSlot: prop.proposerSlot,
@@ -208,13 +259,20 @@ export class RoomRewindVoteState {
     }
 
     const targetTick = input.rawTargetTick >>> 0;
+    if (input.connectedPlayerMask !== undefined) {
+      this.pruneOfflineSlots(input.connectedPlayerMask);
+      if (this.proposal !== null && this.proposal.votedSlots.size === 0) {
+        this.proposal = null;
+      }
+    }
     const activePlayers = Math.max(1, input.connectedPlayerCount);
     const votesRequired = computeMajorityVotesRequired(activePlayers);
 
     if (
       this.proposal === null ||
       this.proposal.branchId !== input.currentBranchId ||
-      this.proposal.targetTick !== targetTick
+      (this.proposal.targetTick !== targetTick &&
+        input.voterSlot === this.proposal.proposerSlot)
     ) {
       this.proposal = {
         branchId: input.currentBranchId,
@@ -225,6 +283,10 @@ export class RoomRewindVoteState {
         votedSlots: new Set<number>([input.voterSlot]),
         declinedSlots: new Set<number>(),
       };
+    } else if (this.proposal.targetTick !== targetTick) {
+      throw new RangeError(
+        `Active rewind proposal for tick ${this.proposal.targetTick} is already pending; cancel or decline it first`,
+      );
     } else {
       this.proposal.declinedSlots.delete(input.voterSlot);
       this.proposal.votedSlots.add(input.voterSlot);
@@ -318,6 +380,7 @@ export class RoomRewindVoteState {
     if (prop === null) {
       return { kind: 'noop' };
     }
+    this.pruneOfflineSlots(connectedMask);
     const votesRequired = computeMajorityVotesRequired(remainingPlayers);
     const votedMask = slotSetToMask(prop.votedSlots, this.maxPlayers);
     const declinedMask = slotSetToMask(prop.declinedSlots, this.maxPlayers);

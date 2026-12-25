@@ -15,6 +15,7 @@ import {
   formatDisconnectSafeSpotReason,
   resolveLockstepTickIntervals,
   sanitizeDisplayName,
+  sha256Bytes,
 } from '../protocol/index.ts';
 import type {
   BaseJoinRoomRequest,
@@ -55,6 +56,7 @@ import type {
   PeerLinkTransition,
 } from './peerLinkTracker.ts';
 import {
+  canonicalizeTickCommandsByPlayer,
   computePeerConsensusTarget,
   createRoomFullError,
   createRoomNotInitializedError,
@@ -81,12 +83,26 @@ import type { RoomSqlPort } from './sqlPort.ts';
 interface PeerHeartbeatReport<TMatchStatus extends number> {
   readonly hashes: StateDigest;
   readonly matchStatus: TMatchStatus;
+  snapshotSha256?: Uint8Array | undefined;
+}
+
+interface RateTokenBucketState {
+  tokens: number;
+  lastMs: number;
+  lastTick: number;
 }
 
 export const CLOCK_PING_COOLDOWN_MS = 250 as const;
 export const RTC_SIGNAL_RATE_LIMIT_MAX = 64 as const;
 export const RTC_SIGNAL_RATE_LIMIT_WINDOW_MS = 5000 as const;
+export const DEFAULT_MAX_CONNECTED_SPECTATORS = 32 as const;
 const MAX_FUTURE_SCHEDULE_TICKS = 8 as const;
+const MAX_TRACKED_HEARTBEAT_TICKS = 48 as const;
+const HEARTBEAT_BUCKET_CAPACITY = 24 as const;
+const HEARTBEAT_REFILL_PER_MS = 8 / 1000;
+const HEARTBEAT_REFILL_PER_TICK = 0.25;
+const SNAPSHOT_UPLOAD_BUCKET_CAPACITY = 3 as const;
+const SNAPSHOT_UPLOAD_REFILL_PER_MS = 1 / 1000;
 
 export interface LockstepRoomCoreOptions<
   TConfig extends BaseSimConfig,
@@ -165,6 +181,7 @@ export class LockstepRoomCore<
 
   private pendingCommands: TCmd[] = [];
   private nextPendingSeq = 0;
+  private pendingPausedMergedCount = 0;
   private readonly scheduledFutureCommands = new Map<number, TCmd[]>();
   private pendingRoomInit: Promise<void> | null = null;
 
@@ -172,6 +189,8 @@ export class LockstepRoomCore<
   private readonly supersededPeers = new WeakSet<TPeer>();
   private readonly lastClockPingByPeer = new WeakMap<TPeer, number>();
   private readonly rtcSignalTimestampsByPeer = new Map<TPeer, number[]>();
+  private readonly heartbeatBucketsBySlot = new Map<number, RateTokenBucketState>();
+  private snapshotUploadBucket: RateTokenBucketState | null = null;
   private readonly tickHeartbeats = new Map<
     number,
     Map<number, PeerHeartbeatReport<TMatchStatus>>
@@ -190,6 +209,15 @@ export class LockstepRoomCore<
     >,
   ) {
     const { adapter, sql, host } = options;
+    if (
+      adapter.maxConnectedSpectators !== undefined &&
+      (!Number.isInteger(adapter.maxConnectedSpectators) ||
+        adapter.maxConnectedSpectators < 0)
+    ) {
+      throw new RangeError(
+        `Invalid maxConnectedSpectators: ${adapter.maxConnectedSpectators} (expected integer >= 0)`,
+      );
+    }
     this.adapter = adapter;
     this.host = host;
     this.nowMsOverride = options.nowMs;
@@ -293,6 +321,8 @@ export class LockstepRoomCore<
         this.seed = nextSeed;
         this.roomConfig = validatedConfig;
         this.tickHeartbeats.clear();
+        this.heartbeatBucketsBySlot.clear();
+        this.snapshotUploadBucket = null;
       },
       onMatchLaunch: (actorSlot) => {
         this.paused = false;
@@ -343,6 +373,39 @@ export class LockstepRoomCore<
     return this.host.getOpenPeers().length;
   }
 
+  public getConnectedPlayerCount(excludePeer?: TPeer): number {
+    return countMaskBits(this.getConnectedPlayerMask(excludePeer));
+  }
+
+  public canAcceptAuthenticatedPeer(
+    identity: SocketAttachment,
+    maxSpectatorsOverride?: number,
+    excludePeer?: TPeer,
+  ): boolean {
+    if (identity.role !== 'spectator') {
+      return true;
+    }
+    const maxSpectators =
+      maxSpectatorsOverride ??
+      this.adapter.maxConnectedSpectators ??
+      DEFAULT_MAX_CONNECTED_SPECTATORS;
+    let connectedOtherSpectators = 0;
+    const peers = this.getOpenPeers(excludePeer);
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i];
+      if (peer === undefined) continue;
+      const att = this.readPeerAttachment(peer);
+      if (
+        att !== null &&
+        att.role === 'spectator' &&
+        att.playerUid !== identity.playerUid
+      ) {
+        connectedOtherSpectators++;
+      }
+    }
+    return connectedOtherSpectators < maxSpectators;
+  }
+
   public dispose(): void {
     if (this.disposed) {
       return;
@@ -364,6 +427,21 @@ export class LockstepRoomCore<
 
   public rehydrateFromStorageSync(): void {
     const maxPlayers = this.adapter.protocol.maxPlayers;
+
+    this.peerAttachments.clear();
+    const peers = this.host.getOpenPeers();
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i];
+      if (peer === undefined) continue;
+      const parsed = parseSocketAttachment(
+        this.host.readPeerAttachment(peer),
+        maxPlayers,
+      );
+      if (parsed !== null) {
+        this.peerAttachments.set(peer, parsed);
+      }
+    }
+    const rehydratedMask = this.getConnectedPlayerMask();
 
     if (this.store.hasRoomMetaTable()) {
       this.store.ensureMetaLobbyColumns();
@@ -404,9 +482,14 @@ export class LockstepRoomCore<
           );
           this.pendingCommands = restored;
           this.nextPendingSeq = restored.length >>> 0;
+          this.pendingPausedMergedCount =
+            this.paused && this.adapter.mergePausedCommands !== undefined
+              ? restored.length
+              : 0;
         } else {
           this.pendingCommands = [];
           this.nextPendingSeq = 0;
+          this.pendingPausedMergedCount = 0;
         }
         this.scheduledFutureCommands.clear();
 
@@ -416,8 +499,17 @@ export class LockstepRoomCore<
         );
 
         const rewindRow = this.store.readRewindProposal();
-        if (this.rewindVote.rehydrate(rewindRow, branchId, maxPersistedTick)) {
+        if (
+          this.rewindVote.rehydrate(
+            rewindRow,
+            branchId,
+            maxPersistedTick,
+            rehydratedMask,
+          )
+        ) {
           this.store.clearRewindProposal();
+        } else if (rewindRow !== null) {
+          this.persistRewindProposalSync();
         }
 
         if (maxPersistedTick !== meta.currentTick) {
@@ -426,22 +518,7 @@ export class LockstepRoomCore<
       }
     }
 
-    this.peerAttachments.clear();
-    const peers = this.host.getOpenPeers();
-    for (let i = 0; i < peers.length; i++) {
-      const peer = peers[i];
-      if (peer === undefined) continue;
-      const parsed = parseSocketAttachment(
-        this.host.readPeerAttachment(peer),
-        maxPlayers,
-      );
-      if (parsed !== null) {
-        this.peerAttachments.set(peer, parsed);
-      }
-    }
-
     this.lobby.reconcileAfterRehydrate();
-    const rehydratedMask = this.getConnectedPlayerMask();
     const claimedSlots = this.initialized
       ? this.store.readTakenPlayerSlots()
       : new Set<number>();
@@ -695,6 +772,7 @@ export class LockstepRoomCore<
   public async exportBugBundle(
     roomId = this.roomIdLabel,
   ): Promise<RoomBugBundle<TSlotLabel>> {
+    this.quotaTracker.recordDirectRequest();
     this.assertInitialized();
     const rows = this.store.readTickCommandsUpTo(this.currentTick);
 
@@ -812,9 +890,13 @@ export class LockstepRoomCore<
     peer: TPeer,
     identity: SocketAttachment,
   ): void {
-    this.supersedeExistingPeersForUid(identity.playerUid, peer);
+    if (!this.canAcceptAuthenticatedPeer(identity, undefined, peer)) {
+      this.host.closePeer(peer, 1008, 'Room spectator capacity reached');
+      return;
+    }
     this.host.writePeerAttachment(peer, identity);
     this.peerAttachments.set(peer, identity);
+    this.supersedeExistingPeersForUid(identity.playerUid, peer);
 
     const connectedMask = this.getConnectedPlayerMask();
     const uploaderSlot = this.getDesignatedUploaderSlot();
@@ -867,7 +949,10 @@ export class LockstepRoomCore<
       this.sendBinarySafe(
         peer,
         this.adapter.protocol.encodeServerRewindProposalFrame(
-          this.rewindVote.buildActivePayload(this.getConnectedPlayerCount()),
+          this.rewindVote.buildActivePayload(
+            this.getConnectedPlayerCount(),
+            connectedMask,
+          ),
         ),
       );
     }
@@ -1088,7 +1173,25 @@ export class LockstepRoomCore<
           );
           return;
         }
-        if (decoded.branchId !== this.branchId || decoded.tick > this.currentTick) {
+        if (
+          decoded.branchId !== this.branchId ||
+          decoded.tick > this.currentTick
+        ) {
+          return;
+        }
+        const hbWindowTicks = Math.max(
+          128,
+          resolveLockstepTickIntervals(this.resolveRoomTickHz())
+            .snapshotUploadIntervalTicks,
+        );
+        const minHeartbeatTick =
+          this.currentTick > hbWindowTicks
+            ? (this.currentTick - hbWindowTicks) >>> 0
+            : 0;
+        if (decoded.tick < minHeartbeatTick) {
+          return;
+        }
+        if (!this.consumeHeartbeatQuota(attachment.slot)) {
           return;
         }
         this.handlePeerHeartbeatSync(
@@ -1096,6 +1199,7 @@ export class LockstepRoomCore<
           decoded.tick,
           decoded.hashes,
           decoded.matchStatus,
+          decoded.snapshotSha256,
         );
         this.recordPeerLinkActivitySync(
           attachment.slot,
@@ -1405,6 +1509,9 @@ export class LockstepRoomCore<
       this.metronome.stop(false);
       return;
     }
+    if (wasSuperseded) {
+      return;
+    }
 
     if (!wasSuperseded && attachment !== null && attachment.slot >= 1) {
       this.adapter.onPeerDisconnect?.({
@@ -1571,9 +1678,12 @@ export class LockstepRoomCore<
     this.activeDesync = null;
     this.pendingCommands = [];
     this.nextPendingSeq = 0;
+    this.pendingPausedMergedCount = 0;
     this.scheduledFutureCommands.clear();
     this.rewindVote.clear();
     this.tickHeartbeats.clear();
+    this.heartbeatBucketsBySlot.clear();
+    this.snapshotUploadBucket = null;
     this.adapter.onRoomReset?.(input.config);
     const shouldRun = this.shouldRunMetronome();
     this.peerLinkTracker.reset(
@@ -1783,6 +1893,70 @@ export class LockstepRoomCore<
     return true;
   }
 
+  private consumeHeartbeatQuota(slot: number): boolean {
+    const now = this.nowMs();
+    const tick = this.currentTick;
+    let bucket = this.heartbeatBucketsBySlot.get(slot);
+    if (bucket === undefined) {
+      bucket = {
+        tokens: HEARTBEAT_BUCKET_CAPACITY - 1,
+        lastMs: now,
+        lastTick: tick,
+      };
+      this.heartbeatBucketsBySlot.set(slot, bucket);
+      return true;
+    }
+    const elapsedMs = Math.max(0, now - bucket.lastMs);
+    const elapsedTicks = Math.max(0, tick - bucket.lastTick);
+    if (elapsedMs > 0 || elapsedTicks > 0) {
+      bucket.tokens = Math.min(
+        HEARTBEAT_BUCKET_CAPACITY,
+        bucket.tokens +
+          elapsedMs * HEARTBEAT_REFILL_PER_MS +
+          elapsedTicks * HEARTBEAT_REFILL_PER_TICK,
+      );
+      bucket.lastMs = now;
+      bucket.lastTick = tick;
+    }
+    if (bucket.tokens < 1) {
+      return false;
+    }
+    bucket.tokens -= 1;
+    return true;
+  }
+
+  private consumeSnapshotUploadQuota(): boolean {
+    const now = this.nowMs();
+    const tick = this.currentTick;
+    const tickRefillRate = 1 / Math.max(1, this.resolveRoomTickHz());
+    const bucket = this.snapshotUploadBucket;
+    if (bucket === null) {
+      this.snapshotUploadBucket = {
+        tokens: SNAPSHOT_UPLOAD_BUCKET_CAPACITY - 1,
+        lastMs: now,
+        lastTick: tick,
+      };
+      return true;
+    }
+    const elapsedMs = Math.max(0, now - bucket.lastMs);
+    const elapsedTicks = Math.max(0, tick - bucket.lastTick);
+    if (elapsedMs > 0 || elapsedTicks > 0) {
+      bucket.tokens = Math.min(
+        SNAPSHOT_UPLOAD_BUCKET_CAPACITY,
+        bucket.tokens +
+          elapsedMs * SNAPSHOT_UPLOAD_REFILL_PER_MS +
+          elapsedTicks * tickRefillRate,
+      );
+      bucket.lastMs = now;
+      bucket.lastTick = tick;
+    }
+    if (bucket.tokens < 1) {
+      return false;
+    }
+    bucket.tokens -= 1;
+    return true;
+  }
+
   private getConnectedPlayerMask(excludePeer?: TPeer): number {
     let mask = 0;
     const maxPlayers = this.adapter.protocol.maxPlayers;
@@ -1796,10 +1970,6 @@ export class LockstepRoomCore<
       }
     }
     return mask;
-  }
-
-  private getConnectedPlayerCount(excludePeer?: TPeer): number {
-    return countMaskBits(this.getConnectedPlayerMask(excludePeer));
   }
 
   private getDesignatedUploaderSlot(excludePeer?: TPeer): number {
@@ -1848,11 +2018,11 @@ export class LockstepRoomCore<
 
   private getCanonicalPendingCommandsSync(): TCmd[] {
     const targetTick = (this.currentTick + 1) >>> 0;
-    return this.pendingCommands.map((cmd, idx) => ({
-      ...cmd,
-      tick: targetTick,
-      seq: idx >>> 0,
-    }));
+    return canonicalizeTickCommandsByPlayer(
+      this.pendingCommands,
+      targetTick,
+      this.pendingPausedMergedCount,
+    );
   }
 
   private encodePendingCommandsFrameSync(): Uint8Array {
@@ -1895,11 +2065,11 @@ export class LockstepRoomCore<
 
     // Fast path: encode all drained commands in a single O(N) check
     if (allDrained.length <= MAX_COMMANDS_PER_TICK) {
-      const canonicalAll = allDrained.map((cmd, idx) => ({
-        ...cmd,
-        tick: targetTick,
-        seq: idx >>> 0,
-      }));
+      const canonicalAll = canonicalizeTickCommandsByPlayer(
+        allDrained,
+        targetTick,
+        this.pendingPausedMergedCount,
+      );
       try {
         encodeBoundedPendingCommandsBlob(
           canonicalAll,
@@ -1928,11 +2098,11 @@ export class LockstepRoomCore<
         }
         const cmd = bucket[j];
         if (cmd === undefined) continue;
-        const nextCandidate = [...merged, cmd].map((entry, idx) => ({
-          ...entry,
-          tick: targetTick,
-          seq: idx >>> 0,
-        }));
+        const nextCandidate = canonicalizeTickCommandsByPlayer(
+          [...merged, cmd],
+          targetTick,
+          this.pendingPausedMergedCount,
+        );
         try {
           encodeBoundedPendingCommandsBlob(
             nextCandidate,
@@ -1947,11 +2117,11 @@ export class LockstepRoomCore<
       }
     }
     this.scheduledFutureCommands.clear();
-    this.pendingCommands = merged.map((cmd, idx) => ({
-      ...cmd,
-      tick: targetTick,
-      seq: idx >>> 0,
-    }));
+    this.pendingCommands = canonicalizeTickCommandsByPlayer(
+      merged,
+      targetTick,
+      this.pendingPausedMergedCount,
+    );
     this.nextPendingSeq = this.pendingCommands.length >>> 0;
   }
 
@@ -2000,12 +2170,9 @@ export class LockstepRoomCore<
           `Pending tick command count exceeds MAX_COMMANDS_PER_TICK (${MAX_COMMANDS_PER_TICK})`,
         );
       }
-      const canonicalFuture = [...existingFuture, ...incomingFuture].map(
-        (cmd, idx) => ({
-          ...cmd,
-          tick: targetTick,
-          seq: idx >>> 0,
-        }),
+      const canonicalFuture = canonicalizeTickCommandsByPlayer(
+        [...existingFuture, ...incomingFuture],
+        targetTick,
       );
       encodeBoundedPendingCommandsBlob(
         canonicalFuture,
@@ -2038,6 +2205,7 @@ export class LockstepRoomCore<
     }
 
     let candidatePending: readonly TCmd[];
+    let nextPausedMergedCount = this.pendingPausedMergedCount;
     if (isPausedQueue && this.adapter.mergePausedCommands !== undefined) {
       const merged = this.adapter.mergePausedCommands(
         this.pendingCommands,
@@ -2053,6 +2221,7 @@ export class LockstepRoomCore<
         return;
       }
       candidatePending = merged.nextPending;
+      nextPausedMergedCount = merged.nextPending.length;
     } else {
       if (this.pendingCommands.length + incomingStamped.length > MAX_COMMANDS_PER_TICK) {
         throw new RangeError(
@@ -2062,11 +2231,11 @@ export class LockstepRoomCore<
       candidatePending = [...this.pendingCommands, ...incomingStamped];
     }
 
-    const canonicalNext = candidatePending.map((cmd, idx) => ({
-      ...cmd,
-      tick: targetTick,
-      seq: idx >>> 0,
-    }));
+    const canonicalNext = canonicalizeTickCommandsByPlayer(
+      candidatePending,
+      targetTick,
+      nextPausedMergedCount,
+    );
     const pendingBlob =
       canonicalNext.length === 0
         ? null
@@ -2088,12 +2257,14 @@ export class LockstepRoomCore<
       this.store.updatePendingCommandsBlob(pendingBlob);
       this.pendingCommands = canonicalNext;
       this.nextPendingSeq = canonicalNext.length >>> 0;
+      this.pendingPausedMergedCount = nextPausedMergedCount;
       this.broadcastBinary(pendingFrame, excludePeer);
       return;
     }
 
     this.pendingCommands = canonicalNext;
     this.nextPendingSeq = canonicalNext.length >>> 0;
+    this.pendingPausedMergedCount = nextPausedMergedCount;
   }
 
   private closeNextTickSync(): void {
@@ -2103,11 +2274,11 @@ export class LockstepRoomCore<
     const commandsForTick: TCmd[] =
       queued.length === 0
         ? []
-        : queued.map((cmd, idx) => ({
-            ...cmd,
-            tick: closedTick,
-            seq: idx >>> 0,
-          }));
+        : canonicalizeTickCommandsByPlayer(
+            queued,
+            closedTick,
+            this.pendingPausedMergedCount,
+          );
 
     const { frame, commandsBlob } = this.adapter.protocol.encodeServerTickFrame(
       this.branchId,
@@ -2130,6 +2301,7 @@ export class LockstepRoomCore<
     }
 
     this.currentTick = closedTick;
+    this.pendingPausedMergedCount = 0;
     const nextQueuedTick = (closedTick + 1) >>> 0;
     const promoted = this.scheduledFutureCommands.get(nextQueuedTick);
     if (promoted !== undefined) {
@@ -2334,16 +2506,42 @@ export class LockstepRoomCore<
     tick: number,
     hashes: StateDigest,
     reportedStatus: TMatchStatus,
+    snapshotSha256?: Uint8Array,
   ): void {
     let reportsAtTick = this.tickHeartbeats.get(tick);
     if (reportsAtTick === undefined) {
+      if (this.tickHeartbeats.size >= MAX_TRACKED_HEARTBEAT_TICKS) {
+        let lowestTick = 0xffffffff;
+        for (const existingTick of this.tickHeartbeats.keys()) {
+          if (existingTick < lowestTick) {
+            lowestTick = existingTick;
+          }
+        }
+        if (tick <= lowestTick) {
+          return;
+        }
+        this.tickHeartbeats.delete(lowestTick);
+      }
       reportsAtTick = new Map<number, PeerHeartbeatReport<TMatchStatus>>();
       this.tickHeartbeats.set(tick, reportsAtTick);
-      if (this.tickHeartbeats.size > 48) {
-        const oldestKey = this.tickHeartbeats.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.tickHeartbeats.delete(oldestKey);
-        }
+    }
+
+    const existingForSlot = reportsAtTick.get(slot);
+    if (existingForSlot !== undefined) {
+      if (
+        this.adapter.protocol.findFirstDivergingSubsystem(
+          existingForSlot.hashes,
+          hashes,
+        ) !== null
+      ) {
+        return;
+      }
+      if (
+        existingForSlot.snapshotSha256 !== undefined &&
+        snapshotSha256 !== undefined &&
+        !timingSafeEqualBytes(existingForSlot.snapshotSha256, snapshotSha256)
+      ) {
+        return;
       }
     }
 
@@ -2367,7 +2565,28 @@ export class LockstepRoomCore<
         );
         return;
       }
+      if (
+        snapshotSha256 !== undefined &&
+        otherReport.snapshotSha256 !== undefined &&
+        !timingSafeEqualBytes(otherReport.snapshotSha256, snapshotSha256)
+      ) {
+        this.store.deleteSnapshotAtTick(tick);
+        this.recordDesyncAndHaltSync(
+          tick,
+          otherSlot,
+          slot,
+          'root',
+          otherReport.hashes,
+          hashes,
+          otherReport.hashes.root >>> 0,
+          hashes.root >>> 0,
+        );
+        return;
+      }
     }
+
+    const resolvedSnapSha =
+      snapshotSha256 ?? existingForSlot?.snapshotSha256;
 
     const snapRow = this.store.readSnapshotVerification(this.branchId, tick);
     if (snapRow !== null) {
@@ -2408,16 +2627,50 @@ export class LockstepRoomCore<
         return;
       }
 
-      const nextMask = snapRow.voterMask | (1 << (slot - 1));
-      const neededVotes = computePeerConsensusTarget(this.getConnectedPlayerCount());
-      const nextVerified =
-        snapRow.verified !== 0 || countMaskBits(nextMask) >= neededVotes ? 1 : 0;
-      if (nextMask !== snapRow.voterMask || nextVerified !== snapRow.verified) {
-        this.store.updateSnapshotVerification(tick, nextMask, nextVerified);
+      if (resolvedSnapSha !== undefined) {
+        if (!timingSafeEqualBytes(snapRow.blobSha256, resolvedSnapSha)) {
+          if (snapRow.verified === 0) {
+            this.store.deleteSnapshotAtTick(tick);
+            const uploaderPeer = this.findOpenPeerBySlot(snapRow.uploaderSlot);
+            if (uploaderPeer !== null) {
+              this.sendBinarySafe(
+                uploaderPeer,
+                this.adapter.protocol.encodeServerErrorFrame(
+                  WS_ERR_INVALID_SNAPSHOT,
+                  `Snapshot stateBlob SHA-256 rejected by peer slot ${slot}`,
+                ),
+              );
+            }
+          }
+          reportsAtTick.set(slot, {
+            hashes,
+            matchStatus: reportedStatus,
+            snapshotSha256: resolvedSnapSha,
+          });
+          return;
+        }
+
+        const nextMask = snapRow.voterMask | (1 << (slot - 1));
+        const neededVotes = computePeerConsensusTarget(
+          this.getConnectedPlayerCount(),
+        );
+        const nextVerified =
+          snapRow.verified !== 0 || countMaskBits(nextMask) >= neededVotes
+            ? 1
+            : 0;
+        if (nextMask !== snapRow.voterMask || nextVerified !== snapRow.verified) {
+          this.store.updateSnapshotVerification(tick, nextMask, nextVerified);
+        }
       }
     }
 
-    reportsAtTick.set(slot, { hashes, matchStatus: reportedStatus });
+    reportsAtTick.set(slot, {
+      hashes,
+      matchStatus: reportedStatus,
+      ...(resolvedSnapSha !== undefined
+        ? { snapshotSha256: resolvedSnapSha }
+        : {}),
+    });
 
     if (
       reportedStatus !== this.adapter.activeMatchStatus &&
@@ -2508,6 +2761,31 @@ export class LockstepRoomCore<
       };
     }
 
+    const existingSnap = this.store.readSnapshotVerification(
+      this.branchId,
+      targetTick,
+    );
+    if (existingSnap !== null) {
+      if (existingSnap.verified !== 0) {
+        return {
+          accepted: false,
+          reason: `Snapshot at tick ${targetTick} is already verified`,
+        };
+      }
+      return {
+        accepted: false,
+        reason: `Snapshot at tick ${targetTick} is already pending verification`,
+      };
+    }
+
+    if (!this.consumeSnapshotUploadQuota()) {
+      return {
+        accepted: false,
+        reason: 'Snapshot upload rate limit exceeded',
+      };
+    }
+
+    const blobSha256 = sha256Bytes(stateBlob);
     let voterMask = 1 << (uploaderSlot - 1);
     const reportsAtTick = this.tickHeartbeats.get(targetTick);
     if (reportsAtTick !== undefined) {
@@ -2531,7 +2809,20 @@ export class LockstepRoomCore<
             reason: `Snapshot rootHash 0x${(rootHash >>> 0).toString(16)} conflicts with peer slot ${peerSlot} heartbeat`,
           };
         }
-        voterMask |= 1 << (peerSlot - 1);
+        if (rep.snapshotSha256 !== undefined) {
+          if (!timingSafeEqualBytes(rep.snapshotSha256, blobSha256)) {
+            this.store.deleteSnapshotAtTick(targetTick);
+            return {
+              accepted: false,
+              reason: `Snapshot stateBlob SHA-256 conflicts with peer slot ${peerSlot} heartbeat`,
+            };
+          }
+          voterMask |= 1 << (peerSlot - 1);
+        }
+      }
+      const uploaderRep = reportsAtTick.get(uploaderSlot);
+      if (uploaderRep !== undefined && uploaderRep.snapshotSha256 === undefined) {
+        uploaderRep.snapshotSha256 = blobSha256;
       }
     }
 
@@ -2546,6 +2837,7 @@ export class LockstepRoomCore<
         voterMask,
         verified,
         rootHash: rootHash >>> 0,
+        blobSha256,
         stateBlob,
       });
       this.store.updateCurrentTick(this.currentTick);
@@ -2615,13 +2907,15 @@ export class LockstepRoomCore<
     pause?: boolean,
     reason?: RewindProposalReason,
   ): void {
+    const connectedMask = this.getConnectedPlayerMask();
     const outcome = this.rewindVote.recordVote({
       voterSlot,
       branchId,
       currentBranchId: this.branchId,
       rawTargetTick,
       currentTick: this.currentTick,
-      connectedPlayerCount: this.getConnectedPlayerCount(),
+      connectedPlayerCount: countMaskBits(connectedMask),
+      connectedPlayerMask: connectedMask,
       ...(pause !== undefined ? { pause } : {}),
       ...(reason !== undefined ? { reason } : {}),
     });
@@ -2683,9 +2977,12 @@ export class LockstepRoomCore<
     this.activeDesync = null;
     this.pendingCommands = [];
     this.nextPendingSeq = 0;
+    this.pendingPausedMergedCount = 0;
     this.scheduledFutureCommands.clear();
     this.rewindVote.clear();
     this.tickHeartbeats.clear();
+    this.heartbeatBucketsBySlot.clear();
+    this.snapshotUploadBucket = null;
     this.peerLinkTracker.onRewind(
       this.nowMs(),
       this.shouldRunMetronome(excludePeer),
@@ -2731,6 +3028,7 @@ export class LockstepRoomCore<
     const rewindProposal = this.rewindVote.buildCatchupProposal(
       this.branchId,
       activePlayers,
+      connectedMask,
     );
 
     return {

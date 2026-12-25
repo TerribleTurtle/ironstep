@@ -1369,4 +1369,355 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('enforces P1-9..P1-16 hardening: re-entrant supersede ordering, 0 orphaned .sqlite files, activeJoins race guard, spectator cap & playerless eviction, trustedProxyHops XFF, and constructor RangeErrors', async () => {
+    // 1. P1-16: Non-finite / out-of-range numeric options throw RangeError
+    expect(
+      () =>
+        new NodeRoomServer({
+          adapter: createServerAdapter(),
+          openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+          parseJoinRequest: parseBaseJoinRoomRequest,
+          maxRooms: Number.NaN,
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new NodeRoomServer({
+          adapter: createServerAdapter(),
+          openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+          parseJoinRequest: parseBaseJoinRoomRequest,
+          maxJoinJsonBytes: Number.NaN,
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new NodeRoomServer({
+          adapter: createServerAdapter(),
+          openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+          parseJoinRequest: parseBaseJoinRoomRequest,
+          maxRooms: 0,
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new NodeRoomServer({
+          adapter: createServerAdapter(),
+          openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+          parseJoinRequest: parseBaseJoinRoomRequest,
+          trustedProxyHops: 0,
+        }),
+    ).toThrow(RangeError);
+
+    // 2. P1-10: Unauthenticated spectator & bad-config /join probes leave 0 .sqlite files on disk
+    const tempDir = mkdtempSync(join(tmpdir(), 'ironstep-node-hardening-'));
+    const storage = createDirectorySqliteRoomStorage(tempDir);
+    let nowMs = 10_000;
+    const seenRateIps: string[] = [];
+
+    const strictAdapter: RoomLockstepAdapter<
+      CounterConfig,
+      CounterCmd,
+      BaseJoinRoomRequest,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      0 | 1,
+      never,
+      NodeWebSocketLike
+    > = {
+      ...createServerAdapter(),
+      createRoomConfig: (req) => {
+        const pc = req.playerCount ?? 2;
+        if (pc < 1 || pc > 4) {
+          throw new RangeError(`Invalid playerCount ${pc}`);
+        }
+        return { tickHz: 20, playerCount: pc };
+      },
+    };
+
+    const server = new NodeRoomServer({
+      adapter: strictAdapter,
+      roomExists: storage.roomExists,
+      openRoomSql: storage.openRoomSql,
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      trustProxyHeaders: true,
+      trustedProxyHops: 2,
+      maxConnectedSpectators: 2,
+      idleEvictMs: 1_000,
+      nowMs: () => nowMs,
+      checkRateLimit: async (input) => {
+        seenRateIps.push(`${input.action}:${input.clientIp}`);
+        if (input.action === 'join' && input.roomId === 'quota-fail-room') {
+          return { allowed: true };
+        }
+        return { allowed: true };
+      },
+    });
+
+    try {
+      const specProbe = await server.handleFetch(
+        new Request('http://node.local/api/rooms/ghost-spec-room/join', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': '198.51.100.77, 203.0.113.42, 10.0.0.2',
+          },
+          body: JSON.stringify({ spectator: true }),
+        }),
+        '10.0.0.1',
+      );
+      expect(specProbe.status).toBe(404);
+
+      const badCfgProbe = await server.handleFetch(
+        new Request('http://node.local/api/rooms/ghost-badcfg-room/join', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': 'not-an-ip-literal',
+          },
+          body: JSON.stringify({ playerCount: 99 }),
+        }),
+        '192.0.2.55',
+      );
+      expect(badCfgProbe.status).toBe(400);
+
+      expect(readdirSync(tempDir)).toEqual([]);
+      expect(storage.roomExists('ghost-spec-room')).toBe(false);
+      expect(storage.roomExists('ghost-badcfg-room')).toBe(false);
+
+      // P1-11: Right-to-left 2-hop X-Forwarded-For extracted 203.0.113.42 (ignoring spoofed 198.51.100.77),
+      // and non-IP literal fell back to remoteIp 192.0.2.55!
+      expect(seenRateIps).toEqual([
+        'join:203.0.113.42',
+        'join:192.0.2.55',
+      ]);
+
+      // 3. P1-14: Concurrent GET /catchup probe while POST /join is suspended awaiting async work
+      //    must NEVER close SQLite out from under the creator!
+      let notifyJoinSuspended: () => void = () => {};
+      const joinSuspended = new Promise<void>((r) => {
+        notifyJoinSuspended = r;
+      });
+      const origOpenSql = storage.openRoomSql;
+      const delayedRaceServer = new NodeRoomServer({
+        adapter: strictAdapter,
+        roomExists: storage.roomExists,
+        openRoomSql: async (id, ctx) => {
+          const opened = await origOpenSql(id, ctx);
+          if (opened !== null && ctx.createIfMissing) {
+            queueMicrotask(() => {
+              notifyJoinSuspended();
+            });
+          }
+          return opened;
+        },
+        parseJoinRequest: parseBaseJoinRoomRequest,
+      });
+      const joinPromise = delayedRaceServer.handleFetch(
+        new Request('http://node.local/api/rooms/race-join-room/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            playerCount: 2,
+            seed: 888,
+            sessionToken: 'a'.repeat(64),
+          }),
+        }),
+        '127.0.0.1',
+      );
+      await joinSuspended;
+      const concurrentCatchup = await delayedRaceServer.handleFetch(
+        new Request('http://node.local/api/rooms/race-join-room/catchup'),
+        '127.0.0.1',
+      );
+      const joinRes = await joinPromise;
+      expect(joinRes.status).toBe(200);
+      expect([200, 404]).toContain(concurrentCatchup.status);
+      expect(delayedRaceServer.activeRoomCount).toBe(1);
+      await delayedRaceServer.close();
+
+      // 4. P1-9: Re-entrant synchronous-close socket supersede sends WELCOME before PEER_ROSTER
+      //    and NEVER promotes an unverified snapshot to verified=1!
+      const joinP1Res = await server.handleFetch(
+        new Request('http://node.local/api/rooms/live-hard-room/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playerCount: 2, seed: 777 }),
+        }),
+        '127.0.0.1',
+      );
+      const joinP1 = COUNTER_PROTOCOL.parseJoinRoomResponse(await joinP1Res.json());
+      const joinP2Res = await server.handleFetch(
+        new Request('http://node.local/api/rooms/live-hard-room/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        '127.0.0.1',
+      );
+      const joinP2 = COUNTER_PROTOCOL.parseJoinRoomResponse(await joinP2Res.json());
+
+      const makeSyncCloseSocket = () => {
+        let state: number = NODE_WS_READY_STATE_OPEN;
+        const sent: Uint8Array[] = [];
+        const listeners = new Map<string, ((...args: readonly unknown[]) => void)[]>();
+        const sock: NodeWebSocketLike = {
+          get readyState() {
+            return state;
+          },
+          send(data) {
+            if (state === NODE_WS_READY_STATE_OPEN && data instanceof Uint8Array) {
+              sent.push(data.slice());
+            }
+          },
+          close(code = 1000, reason = '') {
+            if (state === NODE_WS_READY_STATE_CLOSED) return;
+            state = NODE_WS_READY_STATE_CLOSED;
+            // Re-entrantly emit 'close' synchronously!
+            for (const fn of listeners.get('close') ?? []) {
+              fn(code, reason);
+            }
+          },
+          on(event, fn) {
+            const list = listeners.get(event) ?? [];
+            list.push(fn);
+            listeners.set(event, list);
+          },
+        };
+        return { sock, sent };
+      };
+
+      const p1SockA = makeSyncCloseSocket();
+      const p2SockA = makeSyncCloseSocket();
+      expect(
+        (
+          await server.attachWebSocket('live-hard-room', p1SockA.sock, {
+            protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinP1.sessionToken).join(', '),
+            originHeader: 'http://node.local',
+            expectedOrigin: 'http://node.local',
+          })
+        ).accepted,
+      ).toBe(true);
+      expect(
+        (
+          await server.attachWebSocket('live-hard-room', p2SockA.sock, {
+            protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinP2.sessionToken).join(', '),
+            originHeader: 'http://node.local',
+            expectedOrigin: 'http://node.local',
+          })
+        ).accepted,
+      ).toBe(true);
+
+      const core = server.getRoomCore('live-hard-room')!;
+      await core.stepAuthoritativeTicks(2);
+
+      // Slot 1 uploads an unverified snapshot at tick 2 (no heartbeat from Slot 2)
+      const unverifiedBlob = (() => {
+        const w = new BinaryWriter(16);
+        w.writeU32LE(777);
+        w.writeU32LE(2);
+        w.writeByte(20);
+        w.writeByte(2);
+        w.writeI32LE(0);
+        return w.toUint8Array();
+      })();
+      const upRes = await core.uploadSnapshot(
+        joinP1.sessionToken,
+        0,
+        2,
+        0x12345678,
+        unverifiedBlob,
+      );
+      expect(upRes.accepted).toBe(true);
+      expect((await core.getRoomInspection()).snapshotTicks).toEqual([]);
+
+      // Slot 2 reconnects with p2SockB while p2SockA emits 'close' synchronously on supersede!
+      const p2SockB = makeSyncCloseSocket();
+      expect(
+        (
+          await server.attachWebSocket('live-hard-room', p2SockB.sock, {
+            protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinP2.sessionToken).join(', '),
+            originHeader: 'http://node.local',
+            expectedOrigin: 'http://node.local',
+          })
+        ).accepted,
+      ).toBe(true);
+
+      // WELCOME (0x12) MUST be p2SockB's first frame, and unverified snapshot MUST remain unverified!
+      expect(p2SockB.sent[0]?.[0]).toBe(0x12);
+      expect((await core.getRoomInspection()).snapshotTicks).toEqual([]);
+
+      // 5. P1-10: maxConnectedSpectators = 2 caps connected spectator sockets while allowing reconnect supersede,
+      //    and playerless rooms are evicted even when spectators stay open and send keepalives!
+      const joinSpec = async () => {
+        const r = await server.handleFetch(
+          new Request('http://node.local/api/rooms/live-hard-room/join', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ spectator: true }),
+          }),
+          '127.0.0.1',
+        );
+        return COUNTER_PROTOCOL.parseJoinRoomResponse(await r.json());
+      };
+      const sp1 = await joinSpec();
+      const sp2 = await joinSpec();
+      const sp3 = await joinSpec();
+
+      const spSock1 = makeSyncCloseSocket();
+      const spSock2 = makeSyncCloseSocket();
+      const spSock3 = makeSyncCloseSocket();
+      expect(
+        (
+          await server.attachWebSocket('live-hard-room', spSock1.sock, {
+            protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(sp1.sessionToken).join(', '),
+            originHeader: 'http://node.local',
+            expectedOrigin: 'http://node.local',
+          })
+        ).accepted,
+      ).toBe(true);
+      expect(
+        (
+          await server.attachWebSocket('live-hard-room', spSock2.sock, {
+            protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(sp2.sessionToken).join(', '),
+            originHeader: 'http://node.local',
+            expectedOrigin: 'http://node.local',
+          })
+        ).accepted,
+      ).toBe(true);
+
+      const thirdSpecRes = await server.attachWebSocket('live-hard-room', spSock3.sock, {
+        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(sp3.sessionToken).join(', '),
+        originHeader: 'http://node.local',
+        expectedOrigin: 'http://node.local',
+      });
+      expect(thirdSpecRes.accepted).toBe(false);
+      if (!thirdSpecRes.accepted) {
+        expect(thirdSpecRes.status).toBe(503);
+      }
+
+      // Reconnecting existing sp1 succeeds by superseding spSock1
+      const spSock1Reconnect = makeSyncCloseSocket();
+      expect(
+        (
+          await server.attachWebSocket('live-hard-room', spSock1Reconnect.sock, {
+            protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(sp1.sessionToken).join(', '),
+            originHeader: 'http://node.local',
+            expectedOrigin: 'http://node.local',
+          })
+        ).accepted,
+      ).toBe(true);
+
+      // Disconnect all players, leaving 2 spectators connected; advance idleEvictMs -> room MUST evict!
+      p1SockA.sock.close(1000, 'leave');
+      p2SockB.sock.close(1000, 'leave');
+      nowMs += 500;
+      core.handlePeerMessage(spSock2.sock, COUNTER_PROTOCOL.keepalivePing);
+      nowMs += 600;
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      expect(server.activeRoomCount).toBe(0);
+    } finally {
+      await server.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

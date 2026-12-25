@@ -137,6 +137,8 @@ export interface RoomLockstepAdapter<
   readonly lobbyPolicy?: LobbyLaunchPolicy<TConfig>;
   readonly peerLinkPolicy?: PeerLinkRoomPolicy;
   readonly peerLinkThresholds?: Partial<PeerLinkThresholds>;
+  /** Maximum concurrent connected spectator sockets per room (defaults to `32`). */
+  readonly maxConnectedSpectators?: number;
   readonly nowMs?: () => number;
   readonly protocol: LockstepProtocolCodec<
     TConfig,

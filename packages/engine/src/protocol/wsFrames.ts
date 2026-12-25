@@ -1,13 +1,13 @@
 import { decodeVarintU32, encodeVarintU32 } from '../sim/replayCodec.ts';
 import type { CommandPacket } from '../sim/replayCodec.ts';
 import type { BaseSimCommand } from '../sim/types.ts';
+import { SNAPSHOT_SHA256_BYTES } from './sha256.ts';
 import {
   MAX_CONFIG_WIRE_BYTES,
   MAX_RTC_SIGNAL_BYTES,
   MAX_SUPPORTED_PLAYERS,
   NET_TUNING,
   UTF8_DECODER,
-  UTF8_ENCODER,
   WS_C2S_CLOCK_PING,
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
@@ -46,6 +46,7 @@ import {
   encodePauseFlagCode,
   encodePlayerDirectoryRecords,
   encodeRewindReasonCode,
+  encodeTruncatedUtf8,
   isU8MatchStatus,
   readPlayerDirectoryRecords,
   writePlayerDirectoryRecords,
@@ -195,8 +196,14 @@ export function encodeClientHeartbeatFrame(
   if (!isValidMatchStatus(hb.matchStatus)) {
     throw new RangeError(`Invalid wire matchStatus: ${hb.matchStatus}`);
   }
+  const snapSha = hb.snapshotSha256;
+  if (snapSha !== undefined && snapSha.byteLength !== SNAPSHOT_SHA256_BYTES) {
+    throw new RangeError(
+      `Invalid heartbeat.snapshotSha256 byteLength: ${snapSha.byteLength} (expected ${SNAPSHOT_SHA256_BYTES})`,
+    );
+  }
 
-  const out = new Uint8Array(34);
+  const out = new Uint8Array(snapSha !== undefined ? 34 + SNAPSHOT_SHA256_BYTES : 34);
   const view = new DataView(out.buffer);
   out[0] = WS_C2S_HEARTBEAT;
   out[1] = hb.matchStatus & 0xff;
@@ -208,6 +215,9 @@ export function encodeClientHeartbeatFrame(
   view.setUint32(22, hb.hashes.slots[2] >>> 0, true);
   view.setUint32(26, hb.hashes.slots[3] >>> 0, true);
   view.setUint32(30, hb.hashes.slots[4] >>> 0, true);
+  if (snapSha !== undefined) {
+    out.set(snapSha, 34);
+  }
   return out;
 }
 
@@ -459,8 +469,8 @@ export function encodeServerSafeSpotFrame(payload: ServerSafeSpotPayload): Uint8
 }
 
 export function encodeServerErrorFrame(errorCode: number, message: string): Uint8Array {
-  const msgBytes = UTF8_ENCODER.encode(message).subarray(
-    0,
+  const msgBytes = encodeTruncatedUtf8(
+    message,
     NET_TUNING.maxErrorMessageBytes,
   );
   const out = new Uint8Array(2 + msgBytes.byteLength);
@@ -715,10 +725,15 @@ export function createWsFrameCodecs<
           return { kind: 'core', frame: { type: 'commands', packet } };
         }
         case WS_C2S_HEARTBEAT: {
-          if (bytes.byteLength !== 34) {
+          if (
+            bytes.byteLength !== 34 &&
+            bytes.byteLength !== 34 + SNAPSHOT_SHA256_BYTES
+          ) {
             throw new RangeError(`Invalid heartbeat frame length: ${bytes.byteLength}`);
           }
           const matchStatus = assertMatchStatus(bytes[1] ?? 0);
+          const hasSnapshotSha256 =
+            bytes.byteLength === 34 + SNAPSHOT_SHA256_BYTES;
           return {
             kind: 'core',
             frame: {
@@ -736,6 +751,9 @@ export function createWsFrameCodecs<
                   view.getUint32(30, true),
                 ],
               },
+              ...(hasSnapshotSha256
+                ? { snapshotSha256: bytes.slice(34, 34 + SNAPSHOT_SHA256_BYTES) }
+                : {}),
             },
           };
         }

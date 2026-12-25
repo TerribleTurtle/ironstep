@@ -43,6 +43,8 @@ export interface LockstepBridgeConfirmedTick {
 /** Structural telemetry view matching `WorkerTelemetry` without importing `/runtime`. */
 export interface LockstepBridgeTelemetry {
   readonly sessionId: number;
+  readonly clockMode?: 'local' | 'remote' | 'rollback';
+  readonly confirmedTick?: number;
 }
 
 /** Minimal `LockstepClient` notification target accepted by `LockstepHostBridge`. */
@@ -147,13 +149,18 @@ export function createLockstepHostBridge<THud = unknown>(options?: {
         resolveMatchStatus !== undefined
           ? resolveMatchStatus(frame.meta.hud, frame.meta.tick)
           : defaultMatchStatus;
-      lastMatchStatus = status;
+      const isSpeculative =
+        telemetry.confirmedTick !== undefined &&
+        (frame.meta.tick >>> 0) > (telemetry.confirmedTick >>> 0);
+      if (!isSpeculative) {
+        lastMatchStatus = status;
+      }
       target?.notifySimFrame(
         telemetry.sessionId,
         frame.meta.tick,
         frame.meta.branchId,
         frame.meta.hashes,
-        status,
+        isSpeculative ? lastMatchStatus : status,
       );
     },
     onConfirmedTick(

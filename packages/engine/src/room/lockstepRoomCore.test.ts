@@ -2,12 +2,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import {
   LOCKSTEP_MATCH_ACTIVE,
+  WS_ERR_INVALID_SNAPSHOT,
   createLockstepProtocolCodec,
   encodeClientClockPingFrame,
   encodeClientHeartbeatFrame,
   encodeClientLobbyReadyFrame,
   encodeClientPauseFrame,
   encodeClientRewindVoteFrame,
+  encodeClientSnapshotUploadFrame,
+  sha256Bytes,
 } from '../protocol/index.ts';
 import { BinaryReader, BinaryWriter, createCommandStreamCodec } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
@@ -253,11 +256,23 @@ function createRoomHarness(options?: {
       seq,
       playerId: slot,
     }),
-    inspectSnapshotHeader: () => ({
-      seed: 1234,
-      tick: 2,
-      config: { tickHz: 20, playerCount: 2 },
-    }),
+    inspectSnapshotHeader: (blob) => {
+      const r = new BinaryReader(blob);
+      if (blob.byteLength >= 10) {
+        const seed = r.readU32LE();
+        const tick = r.readU32LE();
+        const hz = r.readByte();
+        const playerCount = r.readByte();
+        if (hz === 20 && playerCount >= 1 && playerCount <= 4) {
+          return { seed, tick, config: { tickHz: 20, playerCount } };
+        }
+      }
+      return {
+        seed: 1234,
+        tick: 2,
+        config: { tickHz: 20, playerCount: 2 },
+      };
+    },
     encodeReplayCommandStream: TEST_CMD_CODEC.encodeReplayCommandStream,
     handleCustomFrame(frame, ctx) {
       if (frame.type === 'ephemeralPing') {
@@ -517,6 +532,386 @@ describe('host-agnostic LockstepRoomCore', () => {
       expect((catchup.pendingCommands ?? []).map((c) => c.value)).toEqual([99]);
     } finally {
       h.dispose();
+    }
+  });
+
+  it('requires canonical sha256(stateBlob) peer consensus, blocks verified=1 overwrites, and rate-limits snapshotUpload floods', async () => {
+    const h = createRoomHarness();
+    try {
+      const join1 = await h.core.createOrJoinRoom('room-snap-sec', {
+        playerCount: 2,
+        seed: 1234,
+      });
+      const join2 = await h.core.createOrJoinRoom('room-snap-sec', {});
+      const peer1 = await h.connect(join1.sessionToken);
+      const peer2 = await h.connect(join2.sessionToken);
+
+      await h.core.stepAuthoritativeTicks(4);
+
+      const buildBlob = (tick: number, bodyByte: number): Uint8Array => {
+        const w = new BinaryWriter(16);
+        w.writeU32LE(1234);
+        w.writeU32LE(tick);
+        w.writeByte(20);
+        w.writeByte(2);
+        w.writeU32LE(bodyByte);
+        return w.toUint8Array();
+      };
+
+      const honestHashes = { root: 0x12345678, slots: [1, 2, 3, 4, 5] as const };
+      const honestBlobTick2 = buildBlob(2, 0xaaaa);
+      const poisonedBlobTick2 = buildBlob(2, 0xbbbb);
+
+      // 1. Peer 2 reports honest digest + sha256(honestBlobTick2) BEFORE Slot 1 uploads a poisoned body with honest rootHash -> rejected at upload time!
+      h.core.handlePeerMessage(
+        peer2,
+        encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 2,
+          matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          hashes: honestHashes,
+          snapshotSha256: sha256Bytes(honestBlobTick2),
+        }),
+      );
+      const poisonUploadRes = await h.core.uploadSnapshot(
+        join1.sessionToken,
+        0,
+        2,
+        honestHashes.root,
+        poisonedBlobTick2,
+      );
+      expect(poisonUploadRes.accepted).toBe(false);
+      expect((await h.core.getRoomInspection()).snapshotTicks).toEqual([]);
+
+      // 2. Slot 1 uploads poisoned body FIRST at tick 3 -> 34-byte digest-only heartbeat from Peer 2 must NOT verify it;
+      //    66-byte heartbeat with honest sha256 deletes the poisoned upload!
+      const honestBlobTick3 = buildBlob(3, 0x1111);
+      const poisonedBlobTick3 = buildBlob(3, 0x2222);
+      const firstTick3Res = await h.core.uploadSnapshot(
+        join1.sessionToken,
+        0,
+        3,
+        honestHashes.root,
+        poisonedBlobTick3,
+      );
+      expect(firstTick3Res.accepted).toBe(true);
+      expect((await h.core.getRoomInspection()).snapshotTicks).toEqual([]);
+
+      h.core.handlePeerMessage(
+        peer2,
+        encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 3,
+          matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          hashes: honestHashes,
+        }),
+      );
+      expect((await h.core.getRoomInspection()).snapshotTicks).toEqual([]);
+
+      h.core.handlePeerMessage(
+        peer2,
+        encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 3,
+          matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          hashes: honestHashes,
+          snapshotSha256: sha256Bytes(honestBlobTick3),
+        }),
+      );
+      expect((await h.core.getRoomInspection()).snapshotTicks).toEqual([]);
+
+      // 3. Honest upload at tick 4 + matching sha256 from Peer 2 -> reaches verified=1 and cannot be overwritten!
+      h.setNow(20_000);
+      const honestBlobTick4 = buildBlob(4, 0x7777);
+      const validUpload = await h.core.uploadSnapshot(
+        join1.sessionToken,
+        0,
+        4,
+        honestHashes.root,
+        honestBlobTick4,
+      );
+      expect(validUpload.accepted).toBe(true);
+      h.core.handlePeerMessage(
+        peer2,
+        encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 4,
+          matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          hashes: honestHashes,
+          snapshotSha256: sha256Bytes(honestBlobTick4),
+        }),
+      );
+      expect((await h.core.getRoomInspection()).snapshotTicks).toEqual([4]);
+
+      const overwriteAttempt = await h.core.uploadSnapshot(
+        join1.sessionToken,
+        0,
+        4,
+        honestHashes.root,
+        buildBlob(4, 0x9999),
+      );
+      expect(overwriteAttempt.accepted).toBe(false);
+      const catchup = TEST_PROTOCOL.decodeCatchupBundle(
+        await h.core.getCatchupBundleBytes(),
+      );
+      expect(catchup.snapshot?.stateBlob).toEqual(honestBlobTick4);
+
+      // 4. Flooding WS_C2S_SNAPSHOT_UPLOAD within the same second triggers rate-limit rejection
+      await h.core.stepAuthoritativeTicks(10);
+      peer1.sentBinary.length = 0;
+      for (let t = 5; t <= 12; t++) {
+        h.core.handlePeerMessage(
+          peer1,
+          encodeClientSnapshotUploadFrame({
+            branchId: 0,
+            tick: t,
+            rootHash: honestHashes.root,
+            stateBlob: buildBlob(t, t),
+          }),
+        );
+      }
+      const errFrames = peer1.sentBinary
+        .map((f) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes))
+        .filter(
+          (f) => f.type === 'error' && f.errorCode === WS_ERR_INVALID_SNAPSHOT,
+        );
+      expect(errFrames.length).toBeGreaterThan(0);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('prevents old-tick heartbeat floods from evicting recent digests in tickHeartbeats', async () => {
+    const h = createRoomHarness();
+    try {
+      const join1 = await h.core.createOrJoinRoom('room-hb-evict', {
+        playerCount: 2,
+        seed: 1234,
+      });
+      const join2 = await h.core.createOrJoinRoom('room-hb-evict', {});
+      const peer1 = await h.connect(join1.sessionToken);
+      const peer2 = await h.connect(join2.sessionToken);
+
+      await h.core.stepAuthoritativeTicks(500);
+
+      // Honest Slot 1 reports digest at recent tick 500
+      h.core.handlePeerMessage(
+        peer1,
+        encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 500,
+          matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          hashes: { root: 0x1111, slots: [1, 2, 3, 4, 5] },
+        }),
+      );
+
+      // Malicious Slot 2 sends 60 old-tick heartbeats (both far outside window 1..20 and older in-window 440..495)
+      for (let t = 1; t <= 20; t++) {
+        h.setNow(10_000 + t * 500);
+        h.core.handlePeerMessage(
+          peer2,
+          encodeClientHeartbeatFrame({
+            branchId: 0,
+            tick: t,
+            matchStatus: LOCKSTEP_MATCH_ACTIVE,
+            hashes: { root: 0x9999, slots: [9, 9, 9, 9, 9] },
+          }),
+        );
+      }
+      for (let t = 440; t < 495; t++) {
+        h.setNow(25_000 + t * 500);
+        h.core.handlePeerMessage(
+          peer2,
+          encodeClientHeartbeatFrame({
+            branchId: 0,
+            tick: t,
+            matchStatus: LOCKSTEP_MATCH_ACTIVE,
+            hashes: { root: 0x9999, slots: [9, 9, 9, 9, 9] },
+          }),
+        );
+      }
+
+      // Now Slot 2 reports a divergent digest at tick 500 -> Slot 1's tick-500 digest MUST still be retained and trigger desync!
+      h.setNow(300_000);
+      h.core.handlePeerMessage(
+        peer2,
+        encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 500,
+          matchStatus: LOCKSTEP_MATCH_ACTIVE,
+          hashes: { root: 0x2222, slots: [1, 99, 3, 4, 5] },
+        }),
+      );
+
+      const summary = await h.core.getRoomInspection();
+      expect(summary.paused).toBe(true);
+      expect(summary.desync?.tick).toBe(500);
+      expect(summary.desync?.subsystem).toBe('slot1');
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it('orders concurrent player commands canonically by (tick, playerId, perPlayerSeq) regardless of packet arrival order and meters exportBugBundle quota', async () => {
+    const quotaBatches: { roomRequests: number; wsMessages: number }[] = [];
+    const { sql, close } = createSqliteHarness();
+    const peers = new Set<MemoryPeer>();
+    const host: RoomHostPort<MemoryPeer> = {
+      getOpenPeers: () => [...peers].filter((p) => p.open),
+      readPeerAttachment: (peer) => peer.attachment,
+      writePeerAttachment: (peer, att) => {
+        peer.attachment = att;
+      },
+      sendBinary: (peer, bytes, delivery = 'reliable') => {
+        if (peer.open) peer.sentBinary.push({ bytes: bytes.slice(), delivery });
+      },
+      sendText: () => {},
+      closePeer: (peer) => {
+        peer.open = false;
+        peers.delete(peer);
+      },
+    };
+    const adapter: RoomLockstepAdapter<
+      TestConfig,
+      TestCmd,
+      TestJoinReq,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      0 | 1,
+      CustomC2S,
+      MemoryPeer
+    > = {
+      simVersion: '0.1.0-core',
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      protocol: TEST_PROTOCOL,
+      createDefaultConfig: () => ({ tickHz: 20, playerCount: 2 }),
+      createRoomConfig: (req: TestJoinReq) => ({
+        tickHz: 20,
+        playerCount: req.playerCount ?? 2,
+      }),
+      configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+      getPlayerCount: (cfg) => cfg.playerCount,
+      stampIngressCommand: (cmd, tick, seq, slot) => ({
+        ...cmd,
+        tick,
+        seq,
+        playerId: slot,
+      }),
+      inspectSnapshotHeader: () => ({
+        seed: 1,
+        tick: 0,
+        config: { tickHz: 20, playerCount: 2 },
+      }),
+      encodeReplayCommandStream: TEST_CMD_CODEC.encodeReplayCommandStream,
+    };
+    const core = new LockstepRoomCore({
+      adapter,
+      sql,
+      host,
+      roomIdLabel: 'canon-order-room',
+      getQuotaBinding: () => ({
+        getByName: () => ({
+          tryConsumeNewRoom: async () => ({
+            allowed: true,
+            reason: 'ok' as const,
+            retryAfterSec: 0,
+            utcDay: '2026-12-24',
+            billedRequests: 1,
+            dailyBilledCap: 80_000,
+            ipRoomsCreated: 1,
+            ipDailyCap: 20,
+          }),
+          recordRoomUsage: async (wsMessages, directRequests = 0) => {
+            quotaBatches.push({ roomRequests: directRequests, wsMessages });
+          },
+        }),
+      }),
+    });
+
+    try {
+      const j1 = await core.createOrJoinRoom('canon-order-room', { playerCount: 2 });
+      const j2 = await core.createOrJoinRoom('canon-order-room', {});
+      const p1 = new MemoryPeer();
+      const p2 = new MemoryPeer();
+      peers.add(p1);
+      peers.add(p2);
+      core.attachAuthenticatedPeer(
+        p1,
+        (await core.authenticateSessionToken(j1.sessionToken))!,
+      );
+      core.attachAuthenticatedPeer(
+        p2,
+        (await core.authenticateSessionToken(j2.sessionToken))!,
+      );
+      p1.sentBinary.length = 0;
+
+      // Slot 2's packets arrive BEFORE Slot 1's packets on both immediate tick 1 and future tick 3!
+      core.handlePeerMessage(
+        p2,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 1,
+          commands: [
+            { tick: 1, seq: 0, playerId: 2, kind: 1, value: 200 },
+            { tick: 1, seq: 1, playerId: 2, kind: 1, value: 201 },
+          ],
+        }),
+      );
+      core.handlePeerMessage(
+        p1,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 1,
+          commands: [
+            { tick: 1, seq: 0, playerId: 1, kind: 1, value: 100 },
+            { tick: 1, seq: 1, playerId: 1, kind: 1, value: 101 },
+          ],
+        }),
+      );
+
+      core.handlePeerMessage(
+        p2,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 3,
+          commands: [{ tick: 3, seq: 0, playerId: 2, kind: 1, value: 230 }],
+        }),
+      );
+      core.handlePeerMessage(
+        p1,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 3,
+          commands: [{ tick: 3, seq: 0, playerId: 1, kind: 1, value: 130 }],
+        }),
+      );
+
+      await core.stepAuthoritativeTicks(3);
+      const tickFrames = p1.sentBinary
+        .map((f) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes))
+        .filter((f) => f.type === 'tick');
+      expect(tickFrames[0]?.type === 'tick' ? tickFrames[0].commands : []).toEqual([
+        { tick: 1, seq: 0, playerId: 1, kind: 1, value: 100 },
+        { tick: 1, seq: 1, playerId: 1, kind: 1, value: 101 },
+        { tick: 1, seq: 2, playerId: 2, kind: 1, value: 200 },
+        { tick: 1, seq: 3, playerId: 2, kind: 1, value: 201 },
+      ]);
+      expect(tickFrames[2]?.type === 'tick' ? tickFrames[2].commands : []).toEqual([
+        { tick: 3, seq: 0, playerId: 1, kind: 1, value: 130 },
+        { tick: 3, seq: 1, playerId: 2, kind: 1, value: 230 },
+      ]);
+
+      // P2-17: exportBugBundle records direct request activity on RoomQuotaTracker
+      quotaBatches.length = 0;
+      await core.exportBugBundle();
+      core.dispose();
+      const totalDirectRequests = quotaBatches.reduce(
+        (acc, b) => acc + b.roomRequests,
+        0,
+      );
+      expect(totalDirectRequests).toBeGreaterThanOrEqual(1);
+    } finally {
+      core.dispose();
+      close();
     }
   });
 });

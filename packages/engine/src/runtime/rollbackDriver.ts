@@ -173,7 +173,6 @@ export class RollbackDriver<
   private inputDelayTicks: number;
   private confirmedTick = 0;
   private predictedTick = 0;
-  private nextSpeculativeSeq = 0;
 
   /** Ring-indexed executed commands per speculative tick (`tick % ringCapacity`). */
   private readonly executedTicks: Int32Array;
@@ -242,7 +241,9 @@ export class RollbackDriver<
         : undefined;
     this.ring = new RollbackSnapshotRing({
       capacity: this.ringCapacity,
-      ...(initialSlotBytes !== undefined ? { initialSlotBytes } : {}),
+      ...(initialSlotBytes !== undefined
+        ? { slotByteCapacity: initialSlotBytes }
+        : {}),
     });
     this.predictor = options.inputPredictor ?? new EmptyInputPredictor<TCmd>();
     this.comparator = options.commandComparator;
@@ -354,7 +355,6 @@ export class RollbackDriver<
     this.saveRingSnapshot(uTick, sim, hashes);
     this.confirmedTick = uTick;
     this.predictedTick = uTick;
-    this.nextSpeculativeSeq = 0;
     this.executedTicks.fill(-1);
     this.executedCmds.fill(EMPTY_COMMANDS);
     this.pendingLocal.length = 0;
@@ -405,8 +405,13 @@ export class RollbackDriver<
     const earliestTick = (this.predictedTick + 1 + this.inputDelayTicks) >>> 0;
     const scheduledTick =
       command.tick > earliestTick ? command.tick >>> 0 : earliestTick;
-    const seq = this.nextSpeculativeSeq;
-    this.nextSpeculativeSeq = (this.nextSpeculativeSeq + 1) >>> 0;
+    let seq = 0;
+    for (let i = 0; i < this.pendingLocal.length; i += 1) {
+      const existing = this.pendingLocal[i];
+      if (existing !== undefined && existing.scheduledTick === scheduledTick) {
+        seq = (seq + 1) >>> 0;
+      }
+    }
     const playerId =
       this.localPlayerSlot > 0 ? this.localPlayerSlot : command.playerId >>> 0;
 
@@ -536,6 +541,32 @@ export class RollbackDriver<
       tick: this.confirmedTick,
       snapshot: copy,
       hashes: sim.hash(),
+    };
+  }
+
+  /**
+   * Return an owned `.slice()` copy of a specific confirmed tick `<= confirmedTick`
+   * if still resident in the pre-allocated rollback snapshot ring, or `null` if evicted.
+   */
+  public exportConfirmedStateAtTick(
+    targetTick: number,
+  ): ConfirmedTickSnapshot | null {
+    if (!Number.isInteger(targetTick) || targetTick < 0 || targetTick > 0xffffffff) {
+      return null;
+    }
+    const uTick = targetTick >>> 0;
+    if (uTick > this.confirmedTick) {
+      return null;
+    }
+    const ownedBytes = this.ring.copyBytes(uTick);
+    const hashes = this.ring.getHashes(uTick);
+    if (ownedBytes === null || hashes === null) {
+      return null;
+    }
+    return {
+      tick: uTick,
+      snapshot: ownedBytes,
+      hashes,
     };
   }
 
@@ -1020,7 +1051,27 @@ export class RollbackDriver<
     if (assembled === null || assembled.length === 0) {
       return EMPTY_COMMANDS;
     }
-    return sortCommandsIfNeeded(assembled);
+    // Canonical (tick, playerId, perPlayerSeq) ordering matching LockstepRoomCore:
+    // ES2019+ Array.prototype.sort is stable, preserving per-player command sequence 0, 1, ...
+    assembled.sort((a, b) => {
+      const ap = a.playerId >>> 0;
+      const bp = b.playerId >>> 0;
+      if (ap !== bp) {
+        return ap < bp ? -1 : 1;
+      }
+      const as = a.seq >>> 0;
+      const bs = b.seq >>> 0;
+      return as < bs ? -1 : as > bs ? 1 : 0;
+    });
+    for (let i = 0; i < assembled.length; i += 1) {
+      const item = assembled[i];
+      if (item === undefined) continue;
+      const expectedSeq = i >>> 0;
+      if (item.tick !== targetTick || item.seq !== expectedSeq) {
+        assembled[i] = { ...item, tick: targetTick, seq: expectedSeq };
+      }
+    }
+    return assembled;
   }
 
   private storeExecutedCommands(tick: number, cmds: readonly TCmd[]): void {

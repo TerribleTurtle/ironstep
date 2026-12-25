@@ -102,6 +102,8 @@ export interface InitFromSnapshotOptions<TCmd extends BaseSimCommand> {
 
 export interface ExportStateOptions {
   readonly includeCommands?: boolean;
+  /** Optional historical confirmed tick to serialize (`minReplayableTick <= targetTick <= confirmedTick`). */
+  readonly targetTick?: number;
 }
 
 export interface ViteHotLike {

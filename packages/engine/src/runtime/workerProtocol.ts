@@ -164,6 +164,7 @@ export type HostToWorkerMessage<
       readonly sessionId: number;
       readonly requestId: number;
       readonly includeCommands?: boolean;
+      readonly targetTick?: number;
     }
   | {
       readonly type: 'query';

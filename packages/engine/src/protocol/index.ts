@@ -46,6 +46,10 @@ import type {
   RtcTickBundlePayload,
 } from './rtcFrames.ts';
 import {
+  SNAPSHOT_SHA256_BYTES,
+  sha256Bytes,
+} from './sha256.ts';
+import {
   CLOSE_REASON_SUPERSEDED,
   DEFAULT_DIGEST_SLOT_LABELS,
   DEFAULT_WS_KEEPALIVE_PING,
@@ -220,6 +224,7 @@ export {
   RtcSlidingTickWindow,
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
+  SNAPSHOT_SHA256_BYTES,
   WS_C2S_CLOCK_PING,
   WS_C2S_COMMANDS,
   WS_C2S_DISMISS_SAFE_SPOT,
@@ -307,6 +312,7 @@ export {
   parseRoomBugBundle,
   resolveLockstepTickIntervals,
   sanitizeDisplayName,
+  sha256Bytes,
   toUint8Array,
   validateRtcRedundancyK,
 };

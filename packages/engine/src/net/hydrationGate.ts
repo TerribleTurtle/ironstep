@@ -11,6 +11,8 @@ import type { RoomFetchFn } from './browserSocket.ts';
 
 export interface PendingHydrationGate {
   readonly expectedSessionId: number;
+  inStartCall: boolean;
+  syncSettledSessionId: number | null;
   settled: boolean;
   readonly resolve: () => void;
   readonly reject: (err: Error) => void;
@@ -50,6 +52,8 @@ export class HydrationGate {
       const predictedSession = ((prevSession + 1) >>> 0) || 1;
       const activeGate: PendingHydrationGate = {
         expectedSessionId: predictedSession,
+        inStartCall: true,
+        syncSettledSessionId: null,
         settled: false,
         resolve: () => {
           if (gateRef !== null) {
@@ -73,10 +77,12 @@ export class HydrationGate {
       try {
         actualSessionId = startSessionFn();
       } catch (err: unknown) {
+        activeGate.inStartCall = false;
         this.pending = null;
         reject(err instanceof Error ? err : new Error(String(err)));
         return;
       }
+      activeGate.inStartCall = false;
 
       if (activeGate.settled) {
         this.pending = null;
@@ -87,9 +93,16 @@ export class HydrationGate {
         }
         return;
       }
+      if (activeGate.syncSettledSessionId === actualSessionId) {
+        this.pending = null;
+        resolve();
+        return;
+      }
 
       gateRef = {
         expectedSessionId: actualSessionId,
+        inStartCall: false,
+        syncSettledSessionId: null,
         settled: false,
         resolve,
         reject,
@@ -99,16 +112,18 @@ export class HydrationGate {
   }
 
   public settle(sessionId: number): boolean {
-    if (
-      this.pending !== null &&
-      !this.pending.settled &&
-      sessionId === this.pending.expectedSessionId
-    ) {
+    if (this.pending === null || this.pending.settled) {
+      return false;
+    }
+    if (sessionId === this.pending.expectedSessionId) {
       this.pending.settled = true;
       const gate = this.pending;
       this.pending = null;
       gate.resolve();
       return true;
+    }
+    if (this.pending.inStartCall) {
+      this.pending.syncSettledSessionId = sessionId;
     }
     return false;
   }

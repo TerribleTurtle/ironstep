@@ -115,6 +115,8 @@ export interface GameLockstepAdapter<
   readonly lobbyPolicy?: LobbyLaunchPolicy<TConfig>;
   readonly peerLinkPolicy?: PeerLinkRoomPolicy;
   readonly peerLinkThresholds?: Partial<PeerLinkThresholds>;
+  /** Maximum concurrent connected spectator sockets per room (defaults to `32`). */
+  readonly maxConnectedSpectators?: number;
   readonly nowMs?: () => number;
   readonly protocol: LockstepProtocolCodec<
     TConfig,
@@ -219,6 +221,9 @@ function adaptCloudflareLockstepAdapter<
       : {}),
     ...(adapter.peerLinkThresholds !== undefined
       ? { peerLinkThresholds: adapter.peerLinkThresholds }
+      : {}),
+    ...(adapter.maxConnectedSpectators !== undefined
+      ? { maxConnectedSpectators: adapter.maxConnectedSpectators }
       : {}),
     ...(nowMs !== undefined ? { nowMs: () => nowMs.call(adapter) } : {}),
     protocol: adapter.protocol,
@@ -495,8 +500,12 @@ export class LockstepRoomDO<
     if (identity === null) {
       return Response.json({ error: 'Invalid room session token' }, { status: 401 });
     }
-
-    this.core.supersedeExistingPeersForUid(identity.playerUid);
+    if (!this.core.canAcceptAuthenticatedPeer(identity)) {
+      return Response.json(
+        { error: 'Room spectator capacity reached' },
+        { status: 503 },
+      );
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];

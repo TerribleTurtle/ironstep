@@ -206,6 +206,20 @@ describe('host-agnostic room foundation (packages/engine/src/room)', () => {
       });
       expect(store.readVerifiedSnapshotTicks()).toEqual([1]);
 
+      // Already-verified snapshot row on the same branch cannot be overwritten
+      store.upsertSnapshot({
+        tick: 1,
+        branchId: 0,
+        uploaderSlot: 1,
+        voterMask: 0b11,
+        verified: 1,
+        rootHash: 0xdeadbeef,
+        stateBlob: new Uint8Array([9, 9, 9, 9]),
+      });
+      expect(Array.from(store.readLatestVerifiedSnapshot(1)?.stateBlob ?? [])).toEqual([
+        1, 2, 3, 4,
+      ]);
+
       store.upsertRoomDesync({
         branchId: 0,
         tick: 1,

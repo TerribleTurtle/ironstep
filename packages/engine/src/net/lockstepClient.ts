@@ -7,6 +7,7 @@ import {
   hexToBytes,
   isValidRoomId,
   resolveLockstepTickIntervals,
+  sha256Bytes,
   toUint8Array,
 } from '../protocol/index.ts';
 import type {
@@ -299,6 +300,7 @@ export class LockstepClient<
   private readonly confirmedHashRing: (VerifiedHashSample | null)[] = new Array<
     VerifiedHashSample | null
   >(CONFIRMED_HASH_RING_SIZE).fill(null);
+  private readonly corroboratingTicks = new Set<number>();
   private cancelClockPingInterval: (() => void) | null = null;
   private nextClockPingSeq = 1;
   private readonly peerLinkStates = new Map<number, PeerLinkState>();
@@ -990,13 +992,9 @@ export class LockstepClient<
       this.phase = 'connected';
       this.syncP2pMeshState();
 
-      const buffered = this.preHydrationFrames;
-      this.preHydrationFrames = [];
-      for (let i = 0; i < buffered.length; i++) {
-        const raw = buffered[i];
-        if (raw !== undefined) {
-          this.processDecodedServerFrame(raw);
-        }
+      this.drainPreHydrationFrames(epoch);
+      if (epoch !== this.connectionEpoch) {
+        return this.getState();
       }
 
       this.syncP2pMeshState();
@@ -1110,6 +1108,7 @@ export class LockstepClient<
     this.lastConfirmedProcessedTick = -1;
     this.lastConfirmedProcessedBranch = -1;
     this.confirmedHashRing.fill(null);
+    this.corroboratingTicks.clear();
   }
 
   private applyConfirmedFrame(
@@ -1159,6 +1158,31 @@ export class LockstepClient<
       verifiedBranchId === this.lastConfirmedProcessedBranch &&
       verifiedTick <= this.lastConfirmedProcessedTick
     ) {
+      if (
+        verifiedTick === this.lastConfirmedProcessedTick &&
+        resolvedStatus !== this.matchStatus &&
+        resolvedStatus !== this.adapter.activeMatchStatus
+      ) {
+        this.matchStatus = resolvedStatus;
+        this.syncClockPingLoop();
+        if (
+          this.socket !== null &&
+          this.slot >= 1 &&
+          this.role !== 'spectator' &&
+          resolvedStatus !== this.lastReportedMatchStatus
+        ) {
+          this.lastHeartbeatTick = this.appliedTick;
+          this.lastReportedMatchStatus = resolvedStatus;
+          this.socket.send(
+            this.adapter.protocol.encodeClientHeartbeatFrame({
+              branchId: this.branchId,
+              tick: this.appliedTick,
+              matchStatus: resolvedStatus,
+              hashes,
+            }),
+          );
+        }
+      }
       return;
     }
     this.lastConfirmedProcessedBranch = verifiedBranchId;
@@ -1217,6 +1241,18 @@ export class LockstepClient<
       this.appliedTick > 0 &&
       this.appliedTick !== this.lastUploadedSnapshotTick &&
       this.appliedTick % snapshotUploadInterval === 0;
+
+    if (
+      !dueForPeriodicSnapshot &&
+      this.slot !== this.uploaderSlot &&
+      this.appliedTick > 0 &&
+      this.appliedTick % snapshotUploadInterval === 0
+    ) {
+      void this.sendSnapshotCorroborationHeartbeat(
+        this.branchId,
+        this.appliedTick,
+      );
+    }
 
     if (dueForPeriodicSnapshot || this.deferredSnapshotUploadRequested) {
       if (this.uploadInFlight) {
@@ -1497,12 +1533,22 @@ export class LockstepClient<
         return false;
       }
 
+      const snapshotSha256 = sha256Bytes(exported.snapshot);
+      const cachedSample = this.findConfirmedHash(
+        exported.branchId,
+        exported.tick,
+      );
+      if (cachedSample !== null) {
+        cachedSample.snapshotSha256 = snapshotSha256;
+      }
+
       socket.send(
         this.adapter.protocol.encodeClientHeartbeatFrame({
           branchId: exported.branchId,
           tick: exported.tick,
           matchStatus: this.matchStatus,
           hashes: exported.hashes,
+          snapshotSha256,
         }),
       );
 
@@ -1531,6 +1577,65 @@ export class LockstepClient<
         this.deferredSnapshotUploadRequested = false;
         void this.executeSnapshotUpload(true);
       }
+    }
+  }
+
+  private async sendSnapshotCorroborationHeartbeat(
+    targetBranchId: number,
+    targetTick: number,
+  ): Promise<void> {
+    if (
+      this.getActivePlayerSocket() === null ||
+      this.awaitingMismatchRehydration ||
+      (targetBranchId >>> 0) !== this.branchId
+    ) {
+      return;
+    }
+    const uTick = targetTick >>> 0;
+    if (this.corroboratingTicks.has(uTick)) {
+      return;
+    }
+    const existingSample = this.findConfirmedHash(this.branchId, uTick);
+    if (existingSample?.snapshotSha256 !== undefined) {
+      return;
+    }
+    this.corroboratingTicks.add(uTick);
+    try {
+      const exported = await this.host.exportState({ targetTick: uTick });
+      const socket = this.getActivePlayerSocket();
+      if (
+        socket === null ||
+        this.awaitingMismatchRehydration ||
+        (exported.branchId >>> 0) !== this.branchId ||
+        this.branchId !== (targetBranchId >>> 0) ||
+        (exported.tick >>> 0) !== uTick
+      ) {
+        return;
+      }
+      const hasUnverifiedGossipLead =
+        this.p2pGossipPendingBlobs.size > 0 ||
+        this.highestDispatchedTick > this.highestWsVerifiedTick;
+      if (hasUnverifiedGossipLead && uTick > this.highestWsVerifiedTick) {
+        return;
+      }
+      const snapshotSha256 = sha256Bytes(exported.snapshot);
+      const sample = this.findConfirmedHash(this.branchId, uTick);
+      if (sample !== null) {
+        sample.snapshotSha256 = snapshotSha256;
+      }
+      socket.send(
+        this.adapter.protocol.encodeClientHeartbeatFrame({
+          branchId: this.branchId,
+          tick: uTick,
+          matchStatus: this.matchStatus,
+          hashes: exported.hashes,
+          snapshotSha256,
+        }),
+      );
+    } catch {
+      // Ignore if session was superseded or disposed while historical export was in flight
+    } finally {
+      this.corroboratingTicks.delete(uTick);
     }
   }
 
@@ -1719,6 +1824,36 @@ export class LockstepClient<
           result.pausedPendingCommands,
           this.appliedTick,
         );
+      }
+    }
+  }
+
+  private drainPreHydrationFrames(epoch: number): void {
+    const queued = this.preHydrationFrames;
+    this.preHydrationFrames = [];
+    for (let i = 0; i < queued.length; i++) {
+      if (epoch !== this.connectionEpoch) {
+        return;
+      }
+      if (this.hydrating) {
+        const remaining: Uint8Array[] = [];
+        for (let j = i; j < queued.length; j++) {
+          const tail = queued[j];
+          if (tail !== undefined) {
+            remaining.push(tail);
+          }
+        }
+        if (remaining.length > 0) {
+          this.preHydrationFrames =
+            this.preHydrationFrames.length > 0
+              ? [...remaining, ...this.preHydrationFrames]
+              : remaining;
+        }
+        return;
+      }
+      const raw = queued[i];
+      if (raw !== undefined) {
+        this.processDecodedServerFrame(raw);
       }
     }
   }
@@ -2009,7 +2144,7 @@ export class LockstepClient<
         }
         if (
           this.resolveHostClockMode() !== 'rollback' &&
-          this.appliedTick !== frame.tick
+          this.appliedTick < frame.tick
         ) {
           return;
         }
@@ -2021,8 +2156,17 @@ export class LockstepClient<
             tick: sample.tick,
             matchStatus: this.matchStatus,
             hashes: sample.hashes,
+            ...(sample.snapshotSha256 !== undefined
+              ? { snapshotSha256: sample.snapshotSha256 }
+              : {}),
           }),
         );
+        if (sample.snapshotSha256 === undefined) {
+          void this.sendSnapshotCorroborationHeartbeat(
+            sample.branchId,
+            sample.tick,
+          );
+        }
         return;
       }
 
@@ -2235,14 +2379,9 @@ export class LockstepClient<
           await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
           if (epoch !== this.connectionEpoch) return;
           this.hydrating = false;
-          const queued = this.preHydrationFrames;
-          this.preHydrationFrames = [];
-          for (let i = 0; i < queued.length; i++) {
-            const raw = queued[i];
-            if (raw !== undefined) {
-              this.processDecodedServerFrame(raw);
-            }
-          }
+          this.drainPreHydrationFrames(epoch);
+          if (epoch !== this.connectionEpoch) return;
+          this.syncP2pMeshState();
           this.refreshPeerLinkStates();
           this.syncClockPingLoop();
           this.emitState();
@@ -2960,14 +3099,8 @@ export class LockstepClient<
         await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
         if (epoch !== this.connectionEpoch) return;
         this.hydrating = false;
-        const queued = this.preHydrationFrames;
-        this.preHydrationFrames = [];
-        for (let i = 0; i < queued.length; i++) {
-          const raw = queued[i];
-          if (raw !== undefined) {
-            this.processDecodedServerFrame(raw);
-          }
-        }
+        this.drainPreHydrationFrames(epoch);
+        if (epoch !== this.connectionEpoch) return;
         this.syncP2pMeshState();
         this.refreshPeerLinkStates();
         this.syncClockPingLoop();

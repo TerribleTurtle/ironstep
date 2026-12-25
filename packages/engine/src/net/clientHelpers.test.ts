@@ -136,6 +136,36 @@ describe('net convenience helpers', () => {
       { sessionId: 1 },
     );
     expect(narrowedStatuses).toEqual([1]);
+
+    // P1-6: Speculative rollback frames (tick > telemetry.confirmedTick) MUST NOT pollute lastMatchStatus
+    const rbBridge = createLockstepHostBridge<0 | 1, { readonly ended: boolean }>({
+      defaultMatchStatus: 0,
+      resolveMatchStatus: (hud) => (hud?.ended === true ? 1 : 0),
+    });
+    const confirmedReported: number[] = [];
+    rbBridge.attach({
+      notifySimFrame: () => {},
+      notifyConfirmedTick: (_sid, _tick, _branch, _hashes, status) => {
+        confirmedReported.push(status);
+      },
+    });
+    rbBridge.onFrame(
+      { meta: { tick: 8, branchId: 0, hashes: digest, hud: { ended: true } } },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 4 },
+    );
+    rbBridge.onConfirmedTick(
+      { tick: 5, branchId: 0, hashes: digest },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 5 },
+    );
+    rbBridge.onFrame(
+      { meta: { tick: 8, branchId: 0, hashes: digest, hud: { ended: true } } },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 8 },
+    );
+    rbBridge.onConfirmedTick(
+      { tick: 8, branchId: 0, hashes: digest },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 8 },
+    );
+    expect(confirmedReported).toEqual([0, 1]);
   });
 
   it('createLockstepClientAdapter applies sensible defaults and infers tickHz from default config', () => {

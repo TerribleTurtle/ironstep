@@ -239,6 +239,128 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
     }
   });
 
+  it('defers programmatic ws.close() event via queueMicrotask, enforces writableLength backpressure cap, and rate-limits Ping floods', async () => {
+    // 1. Programmatic ws.close() flips readyState synchronously and emits 'close' on microtask (preventing re-entrant supersede bugs)
+    const { sock: closeSock } = createMockDuplex();
+    const wsDefer = createRfc6455WebSocketAdapter(closeSock);
+    const deferredCloses: { code: unknown; reason: unknown }[] = [];
+    wsDefer.on?.('close', (code, reason) => {
+      deferredCloses.push({ code, reason });
+    });
+    wsDefer.close(1000, 'Superseded');
+    expect(wsDefer.readyState).toBe(NODE_WS_READY_STATE_CLOSED);
+    expect(deferredCloses).toEqual([]);
+    await new Promise<void>((r) => queueMicrotask(r));
+    expect(deferredCloses).toEqual([{ code: 1000, reason: 'Superseded' }]);
+
+    // 2. Slow consumer stalling TCP writes beyond maxSendBufferBytes is closed & destroyed
+    const stalledSock = new Duplex({
+      highWaterMark: 16_384,
+      read() {},
+      write(_chunk, _enc, _cb) {
+        // Intentionally never invoke _cb to simulate stalled TCP peer buffering in writableLength
+      },
+    });
+    const wsStalled = createRfc6455WebSocketAdapter(stalledSock, undefined, {
+      maxSendBufferBytes: 2048,
+    });
+    const stalledCloses: number[] = [];
+    wsStalled.on?.('close', (code) => {
+      if (typeof code === 'number') stalledCloses.push(code);
+    });
+    for (let i = 0; i < 8; i++) {
+      wsStalled.send(new Uint8Array(600));
+    }
+    await new Promise<void>((r) => queueMicrotask(r));
+    expect(wsStalled.readyState).toBe(NODE_WS_READY_STATE_CLOSED);
+    expect(stalledSock.destroyed).toBe(true);
+    expect(stalledCloses.length).toBe(1);
+
+    // 3. Ping flood exceeding maxPingsPerWindow closes socket with 1008
+    const { sock: pingSock, written: pingWritten } = createMockDuplex();
+    const wsPing = createRfc6455WebSocketAdapter(pingSock, undefined, {
+      maxPingsPerWindow: 4,
+    });
+    const pingCloses: number[] = [];
+    wsPing.on?.('close', (code) => {
+      if (typeof code === 'number') pingCloses.push(code);
+    });
+    for (let i = 0; i < 8; i++) {
+      pingSock.emit(
+        'data',
+        buildClientFrame({ opcode: 0x09, payload: new Uint8Array([i]) }),
+      );
+    }
+    expect(wsPing.readyState).toBe(NODE_WS_READY_STATE_CLOSED);
+    expect(pingCloses).toEqual([1008]);
+    const pongsSent = pingWritten.filter((b) => b[0] === 0x8a);
+    expect(pongsSent.length).toBeLessThanOrEqual(4);
+  });
+
+  it('normalizes uppercase and default-port Host headers while rejecting invalid or missing Host headers with 400', async () => {
+    const httpServer = createServer();
+    const capturedExpectedOrigins: (string | null | undefined)[] = [];
+    const fakeRoomServer: Pick<
+      NodeRoomServer<BaseSimConfig, BaseSimCommand>,
+      'authenticateWsUpgrade' | 'attachAuthenticatedWebSocket'
+    > = {
+      authenticateWsUpgrade: async (_roomId, headers) => {
+        capturedExpectedOrigins.push(headers.expectedOrigin);
+        return {
+          ok: false as const,
+          status: 401 as const,
+          error: 'unauth',
+        };
+      },
+      attachAuthenticatedWebSocket: () => ({
+        accepted: false as const,
+        status: 401 as const,
+        error: 'unauth',
+      }),
+    };
+    const detach = attachNodeHttpUpgrade(httpServer, fakeRoomServer);
+    try {
+      const sendUpgrade = (hostHeader: string | undefined): string => {
+        const { sock, written } = createMockDuplex();
+        const headers: Record<string, string> = {
+          upgrade: 'websocket',
+          connection: 'Upgrade',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': Buffer.alloc(16, 3).toString('base64'),
+          origin: 'http://victim.example',
+        };
+        if (hostHeader !== undefined) {
+          headers['host'] = hostHeader;
+        }
+        httpServer.emit(
+          'upgrade',
+          {
+            method: 'GET',
+            url: '/api/rooms/room-1/ws',
+            headers,
+            socket: { remoteAddress: '127.0.0.1' },
+          },
+          sock,
+          Buffer.alloc(0),
+        );
+        return Buffer.concat(written).toString('utf8');
+      };
+
+      // Invalid & missing Host must reject with 400 before calling authenticateWsUpgrade
+      expect(sendUpgrade('evil/host')).toContain('400 Bad Request');
+      expect(sendUpgrade('victim.example:99999')).toContain('400 Bad Request');
+      expect(sendUpgrade(undefined)).toContain('400 Bad Request');
+      expect(capturedExpectedOrigins).toEqual([]);
+
+      // Valid uppercase + default port :80 normalizes to 'http://victim.example' and reaches authenticateWsUpgrade
+      sendUpgrade('Victim.EXAMPLE:80');
+      await new Promise((r) => globalThis.setTimeout(r, 10));
+      expect(capturedExpectedOrigins).toEqual(['http://victim.example']);
+    } finally {
+      detach();
+    }
+  });
+
   it('rejects protocol-relative //attacker.com CSWSH upgrade URLs with 400, bad WS versions with 426, and avoids zombie peers on async disconnect', async () => {
     const httpServer = createServer();
     let attachedCount = 0;

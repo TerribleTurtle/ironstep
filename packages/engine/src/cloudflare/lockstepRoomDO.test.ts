@@ -447,4 +447,57 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
       }
     });
   });
+
+  it('enforces maxConnectedSpectators on LockstepRoomDO while permitting spectator reconnect supersede', async () => {
+    const stub = env.ROOM_DO.getByName('engine-spectator-cap-do-test');
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const adapter: GameLockstepAdapter<
+        RtcDoConfig,
+        RtcDoCmd,
+        RtcDoJoinReq,
+        'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+        0 | 1
+      > = {
+        ...createRtcDoAdapter(() => 10_000),
+        maxConnectedSpectators: 1,
+      };
+      const doInstance = new CapturingRtcRoomDO(state, {}, adapter);
+
+      await doInstance.createOrJoinRoom('spec-cap-room', {
+        playerCount: 2,
+        waitingRoom: true,
+      });
+      const spec1 = await doInstance.createOrJoinRoom('spec-cap-room', {
+        spectator: true,
+      });
+      const spec2 = await doInstance.createOrJoinRoom('spec-cap-room', {
+        spectator: true,
+      });
+
+      const upgrade = (token: string) =>
+        doInstance.fetch(
+          new Request('https://example.test/api/rooms/spec-cap-room/ws', {
+            headers: {
+              Upgrade: 'websocket',
+              'Sec-WebSocket-Protocol': RTC_DO_PROTOCOL.buildClientWsProtocols(token).join(', '),
+            },
+          }),
+        );
+
+      const res1 = await upgrade(spec1.sessionToken);
+      expect(res1.status).toBe(101);
+
+      const res2 = await upgrade(spec2.sessionToken);
+      expect(res2.status).toBe(503);
+
+      const res1Reconnect = await upgrade(spec1.sessionToken);
+      expect(res1Reconnect.status).toBe(101);
+
+      res1.webSocket?.accept();
+      res1.webSocket?.close();
+      res1Reconnect.webSocket?.accept();
+      res1Reconnect.webSocket?.close();
+    });
+  });
 });

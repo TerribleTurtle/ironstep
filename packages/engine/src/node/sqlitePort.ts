@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { coerceBinaryPayload, isValidRoomId } from '../protocol/index.ts';
 import type { RoomSqlPort, RoomSqlRow } from '../room/sqlPort.ts';
@@ -29,6 +29,8 @@ export interface SyncSqliteDatabaseLike {
 export interface ManagedRoomSqlPort {
   readonly port: RoomSqlPort;
   close(): void;
+  /** Optional cleanup hook invoked when a newly created room file fails initialization before schema commit. */
+  removeUninitialized?: () => void;
 }
 
 export interface NodeSqliteOpenOptions {
@@ -226,11 +228,32 @@ export function createDirectorySqliteRoomStorage(
       context?: { readonly createIfMissing?: boolean },
     ): Promise<ManagedRoomSqlPort | null> {
       const dbPath = resolveRoomDbPath(roomId);
-      if (context?.createIfMissing === false && !existsSync(dbPath)) {
+      const existedBeforeOpen = existsSync(dbPath);
+      if (context?.createIfMissing === false && !existedBeforeOpen) {
         return null;
       }
       mkdirSync(dirPath, { recursive: true });
-      return openNodeSqliteRoomPort(dbPath, options);
+      const managed = await openNodeSqliteRoomPort(dbPath, options);
+      if (existedBeforeOpen) {
+        return managed;
+      }
+      return {
+        port: managed.port,
+        close: () => managed.close(),
+        removeUninitialized: () => {
+          try {
+            managed.close();
+          } finally {
+            for (const suffix of ['', '-wal', '-shm']) {
+              try {
+                rmSync(`${dbPath}${suffix}`, { force: true });
+              } catch {
+                // Best-effort unlink on close failure
+              }
+            }
+          }
+        },
+      };
     },
   };
 }

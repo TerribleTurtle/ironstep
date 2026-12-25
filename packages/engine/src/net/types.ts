@@ -94,6 +94,7 @@ export interface LockstepSimHost<
   pushRemoteBranch(branchId: number, targetTick: number, pause?: boolean): void;
   exportState(options?: {
     readonly includeCommands?: boolean;
+    readonly targetTick?: number;
   }): Promise<LockstepSimExportView<TCmd>>;
   getTelemetry(): LockstepSimTelemetryView | null;
 }
@@ -376,4 +377,5 @@ export interface VerifiedHashSample {
   readonly branchId: number;
   readonly tick: number;
   readonly hashes: StateDigest;
+  snapshotSha256?: Uint8Array | undefined;
 }

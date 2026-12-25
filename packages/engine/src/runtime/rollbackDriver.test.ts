@@ -999,4 +999,97 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 20 });
     expect(driver.getTelemetry().rollbackCount).toBe(2);
   });
+
+  it('sorts concurrent local and remote speculative commands by (tick, playerId, perPlayerSeq) with 0 spurious rollbacks and pre-sizes RollbackSnapshotRing slots upfront', () => {
+    // 1. P2-14: initialSlotByteCapacity pre-allocates exact slotByteCapacity on tick 0 without 4096-byte default reallocation
+    let seenDestCapacity = 0;
+    const baseSim = new RollbackFixtureSim();
+    const origSerializeInto = baseSim.serializeInto.bind(baseSim);
+    const customSim: typeof baseSim & {
+      serializeInto(dest: Uint8Array): number;
+    } = Object.assign(baseSim, {
+      serializeInto(dest: Uint8Array): number {
+        if (seenDestCapacity === 0) {
+          seenDestCapacity = dest.byteLength;
+        }
+        return origSerializeInto(dest);
+      },
+    });
+    const cfg: RbConfig = { maxUnits: 8, tickHz: 20 };
+    customSim.init(101, cfg);
+    const sizedDriver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 8, localPlayerSlot: 2, inputDelayTicks: 0 },
+      initialSlotByteCapacity: 16_384,
+    });
+    sizedDriver.reset(0, customSim, customSim.hash());
+    expect(seenDestCapacity).toBe(16_384);
+
+    // 2. P1-4: Local player is slot 2 (> remote slot 1), issuing commands across 4 consecutive ticks
+    //    while remote slot 1 sends early P2P hints (including 2 commands on tick 2).
+    //    Authoritative WS ticks arrive in canonical (tick, playerId, perPlayerSeq) order -> 0 rollbacks!
+    const sim = new RollbackFixtureSim();
+    sim.init(202, cfg);
+    const timeline = new Timeline<RbCmd>();
+    timeline.saveSnapshot(0, sim.serialize(), sim.hash());
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 8, localPlayerSlot: 2, inputDelayTicks: 0 },
+    });
+    driver.reset(0, sim, sim.hash());
+
+    for (let t = 1; t <= 4; t++) {
+      // Local slot 2 enqueues command(s) for tick t
+      expect(
+        driver.enqueueLocalCommand({
+          tick: 0,
+          seq: 0,
+          playerId: 2,
+          kind: CMD_MOVE,
+          dx: t,
+          dy: 0,
+        }),
+      ).toBe(t);
+      // Remote slot 1 P2P hint arrives before speculative step
+      const p1Cmds: RbCmd[] =
+        t === 2
+          ? [
+              { tick: 2, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 5, dy: 0 },
+              { tick: 2, seq: 1, playerId: 1, kind: CMD_MOVE, dx: 3, dy: 0 },
+            ]
+          : [{ tick: t, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 2, dy: 0 }];
+      driver.applyPeerInputHints(1, [{ tick: t, commands: p1Cmds }], sim, () => t * 10);
+      expect(driver.stepSpeculativeTick(sim, timeline, () => t * 10 + 1)).toBe(true);
+    }
+
+    // Authoritative server ticks 1..4 arrive in canonical (tick, playerId, perPlayerSeq) order with dense seq 0..N-1
+    const authBatch = [1, 2, 3, 4].map((t) => ({
+      tick: t,
+      commands:
+        t === 2
+          ? [
+              { tick: 2, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 5, dy: 0 },
+              { tick: 2, seq: 1, playerId: 1, kind: CMD_MOVE, dx: 3, dy: 0 },
+              { tick: 2, seq: 2, playerId: 2, kind: CMD_MOVE, dx: 2, dy: 0 },
+            ]
+          : [
+              { tick: t, seq: 0, playerId: 1, kind: CMD_MOVE, dx: 2, dy: 0 },
+              { tick: t, seq: 1, playerId: 2, kind: CMD_MOVE, dx: t, dy: 0 },
+            ],
+    }));
+
+    const res = driver.applyAuthoritativeTicks(
+      0,
+      authBatch,
+      sim,
+      timeline,
+      40,
+      () => 100,
+      () => {},
+      () => {
+        throw new Error('Unexpected timeline fallback');
+      },
+    );
+    expect(res.didRollback).toBe(false);
+    expect(driver.getTelemetry().rollbackCount).toBe(0);
+    expect(driver.getTelemetry().mispredictionCount).toBe(0);
+  });
 });

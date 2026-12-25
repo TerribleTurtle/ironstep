@@ -1,6 +1,8 @@
 import {
   DEFAULT_DIGEST_SLOT_LABELS,
   NET_TUNING,
+  SNAPSHOT_SHA256_BYTES,
+  sha256Bytes,
 } from '../protocol/index.ts';
 import type {
   DefaultDigestSlotLabel,
@@ -11,6 +13,7 @@ import type {
 } from '../protocol/index.ts';
 import {
   readSqlBlob,
+  readSqlNullableBlob,
   readSqlNullableNumber,
   readSqlNumber,
   readSqlString,
@@ -22,6 +25,7 @@ export interface SnapshotVerificationRecord {
   readonly voterMask: number;
   readonly verified: number;
   readonly rootHash: number;
+  readonly blobSha256: Uint8Array;
 }
 
 export interface UpsertSnapshotInput {
@@ -32,6 +36,7 @@ export interface UpsertSnapshotInput {
   readonly verified: number;
   readonly rootHash: number;
   readonly stateBlob: Uint8Array;
+  readonly blobSha256?: Uint8Array;
 }
 
 function decodeStoredSubsystem<TSlotLabel extends string>(
@@ -183,6 +188,39 @@ export function ensureRoomMetaLobbyColumnsSync(sql: RoomSqlPort): void {
 }
 
 /**
+ * Ensures pre-existing `snapshots` tables include the 32-byte `blob_sha256` column,
+ * backfilling digests for any legacy rows in place.
+ */
+function ensureSnapshotsBlobSha256ColumnSync(sql: RoomSqlPort): boolean {
+  const cols = sql.query('PRAGMA table_info(snapshots)');
+  if (cols.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < cols.length; i++) {
+    const colRow = cols[i];
+    if (colRow !== undefined && colRow['name'] === 'blob_sha256') {
+      return true;
+    }
+  }
+  sql.run('ALTER TABLE snapshots ADD COLUMN blob_sha256 BLOB DEFAULT NULL');
+  const legacyRows = sql.query(
+    'SELECT tick, state_blob FROM snapshots WHERE blob_sha256 IS NULL',
+  );
+  for (let i = 0; i < legacyRows.length; i++) {
+    const row = legacyRows[i];
+    if (row === undefined) continue;
+    const tick = readSqlNumber(row, 'tick') >>> 0;
+    const blob = readSqlBlob(row, 'state_blob');
+    sql.run(
+      'UPDATE snapshots SET blob_sha256 = ? WHERE tick = ?',
+      sha256Bytes(blob),
+      tick,
+    );
+  }
+  return true;
+}
+
+/**
  * Lazy schema initializer called only on the first validated room creation write.
  */
 export function ensureRoomSchema(sql: RoomSqlPort): void {
@@ -228,6 +266,7 @@ export function ensureRoomSchema(sql: RoomSqlPort): void {
       voter_mask INTEGER NOT NULL DEFAULT 1,
       verified INTEGER NOT NULL DEFAULT 0,
       root_hash INTEGER NOT NULL,
+      blob_sha256 BLOB NOT NULL,
       state_blob BLOB NOT NULL
     );
     CREATE TABLE IF NOT EXISTS safe_spots (
@@ -250,6 +289,7 @@ export function ensureRoomSchema(sql: RoomSqlPort): void {
     );
   `);
   ensureRoomMetaLobbyColumnsSync(sql);
+  ensureSnapshotsBlobSha256ColumnSync(sql);
 }
 
 // --- Isolated `snapshots` Synchronous RoomSqlPort I/O ---
@@ -303,8 +343,11 @@ export function readSnapshotVerificationSync(
   branchId: number,
   tick: number,
 ): SnapshotVerificationRecord | null {
+  if (!ensureSnapshotsBlobSha256ColumnSync(sql)) {
+    return null;
+  }
   const row = sql.query(
-    `SELECT uploader_slot, voter_mask, verified, root_hash
+    `SELECT uploader_slot, voter_mask, verified, root_hash, blob_sha256, state_blob
      FROM snapshots WHERE tick = ? AND branch_id = ?`,
     tick >>> 0,
     branchId >>> 0,
@@ -312,11 +355,16 @@ export function readSnapshotVerificationSync(
   if (row === undefined) {
     return null;
   }
+  const storedDigest = readSqlNullableBlob(row, 'blob_sha256');
   return {
     uploaderSlot: readSqlNumber(row, 'uploader_slot'),
     voterMask: readSqlNumber(row, 'voter_mask'),
     verified: readSqlNumber(row, 'verified'),
     rootHash: readSqlNumber(row, 'root_hash') >>> 0,
+    blobSha256:
+      storedDigest !== null && storedDigest.byteLength === SNAPSHOT_SHA256_BYTES
+        ? storedDigest
+        : sha256Bytes(readSqlBlob(row, 'state_blob')),
   };
 }
 
@@ -348,16 +396,33 @@ export function upsertSnapshotSync(
   sql: RoomSqlPort,
   input: UpsertSnapshotInput,
 ): void {
+  ensureSnapshotsBlobSha256ColumnSync(sql);
+  const blobSha256 = input.blobSha256 ?? sha256Bytes(input.stateBlob);
+  if (blobSha256.byteLength !== SNAPSHOT_SHA256_BYTES) {
+    throw new RangeError(
+      `Invalid snapshot blobSha256 byteLength: ${blobSha256.byteLength}`,
+    );
+  }
   sql.run(
-    `INSERT OR REPLACE INTO snapshots (
-       tick, branch_id, uploader_slot, voter_mask, verified, root_hash, state_blob
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO snapshots (
+       tick, branch_id, uploader_slot, voter_mask, verified, root_hash, blob_sha256, state_blob
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(tick) DO UPDATE SET
+       branch_id = excluded.branch_id,
+       uploader_slot = excluded.uploader_slot,
+       voter_mask = excluded.voter_mask,
+       verified = excluded.verified,
+       root_hash = excluded.root_hash,
+       blob_sha256 = excluded.blob_sha256,
+       state_blob = excluded.state_blob
+     WHERE snapshots.verified = 0 OR snapshots.branch_id != excluded.branch_id`,
     input.tick >>> 0,
     input.branchId >>> 0,
     input.uploaderSlot,
     input.voterMask,
     input.verified,
     input.rootHash >>> 0,
+    blobSha256,
     input.stateBlob,
   );
 }

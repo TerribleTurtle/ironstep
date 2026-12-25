@@ -34,7 +34,11 @@ import type {
   SimModule,
   StateDigest,
 } from '../sim/types.ts';
-import { LockstepClient, TabTokenLease } from './index.ts';
+import {
+  LockstepClient,
+  TabTokenLease,
+  createLockstepHostBridge,
+} from './index.ts';
 import type {
   ClientDiagnosticBugBundle,
   CreateRtcPeerConnectionFn,
@@ -2942,5 +2946,289 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
     expect(sentUploads).toEqual([3]);
 
     client.dispose();
+  });
+
+  it('orders DirectSimHost onFrame before onConfirmedTick without dropping same-tick terminal transitions and re-buffers preHydrationFrames when drain re-enters hydration', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 500,
+      maxPlayers: 2,
+      turbo: false,
+    };
+
+    // 1. P1-6: DirectSimHost + createLockstepHostBridge + LockstepClient in rollback mode:
+    //    when predictedTick === confirmedTick on terminal tick 1 (hud.x >= 10 -> matchStatus = 1),
+    //    terminal WS_C2S_HEARTBEAT (matchStatus = 1) MUST be sent immediately on tick 1 and appliedCount fires once!
+    const sim1 = new ArenaSim();
+    const bridge = createLockstepHostBridge<0 | 1, ArenaHud>({
+      defaultMatchStatus: 0,
+      resolveMatchStatus: (hud) => ((hud?.x ?? 0) >= 10 ? 1 : 0),
+    });
+    const fakeSched: RuntimeScheduler = {
+      now: () => 0,
+      setTimeout: () => ({ id: 1 }),
+      clearTimeout: () => {},
+    };
+    const host1 = new DirectSimHost(sim1, {
+      tickHz: 60,
+      scheduler: fakeSched,
+      onFrame: bridge.onFrame,
+      onConfirmedTick: bridge.onConfirmedTick,
+    });
+
+    const sentHb1: { tick: number; matchStatus: 0 | 1 }[] = [];
+    const appliedTicks1: number[] = [];
+    const wsBox1: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    const adapter1: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: 0,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      createDefaultConfig: () => arenaCfg,
+    };
+
+    const client1 = new LockstepClient(host1, adapter1, {
+      baseOrigin: 'http://arena.local',
+      syncMode: 'rollback',
+      autoUploadSnapshots: false,
+      heartbeatIntervalTicks: 1000,
+      scheduleInterval: () => () => {},
+      onSimFrameApplied: (t) => appliedTicks1.push(t),
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          return Response.json({
+            roomId: 'term-room',
+            slot: 1,
+            playerUid: 'u1',
+            sessionToken: 'a'.repeat(64),
+            role: 'host',
+            simVersion: '1.0.0',
+            seed: 42,
+            configHex: bytesToHex(encodeArenaConfig(arenaCfg)),
+            branchId: 0,
+            currentTick: 0,
+            paused: false,
+            matchStatus: 0,
+          });
+        }
+        return new Response(
+          new Uint8Array(
+            ARENA_PROTOCOL.encodeCatchupBundle({
+              simVersion: '1.0.0',
+              seed: 42,
+              config: arenaCfg,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: 0,
+              snapshot: null,
+              tickCommands: [],
+              safeSpots: [],
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+      openSocketFn: (_u, _p, handlers) => {
+        wsBox1.handlers = handlers;
+        handlers.onOpen();
+        return {
+          send(bytes) {
+            if (bytes instanceof Uint8Array && bytes[0] === 0x02) {
+              const dec = ARENA_PROTOCOL.decodeClientWsFrame(bytes, arenaCfg);
+              if ('type' in dec && dec.type === 'heartbeat') {
+                sentHb1.push({ tick: dec.tick, matchStatus: dec.matchStatus });
+              }
+            }
+          },
+          close() {},
+        };
+      },
+    });
+    bridge.attach(client1);
+    await client1.connect('term-room');
+    appliedTicks1.length = 0;
+
+    // Authoritative tick 1 arrives while predictedTick === confirmedTick === 0, moving x to +15 (terminal status = 1!)
+    wsBox1.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerTickFrame(
+        0,
+        1,
+        [{ tick: 1, seq: 0, playerId: 1, kind: 1, dx: 15, dy: 0 }],
+        arenaCfg,
+      ).frame,
+    );
+    expect(appliedTicks1).toEqual([1]);
+    expect(sentHb1).toEqual([{ tick: 1, matchStatus: 1 }]);
+    bridge.detach();
+    client1.dispose();
+    host1.dispose();
+
+    // 2. P2-15: When draining preHydrationFrames re-enters this.hydrating = true (e.g. remoteBranch outside local window),
+    //    trailing frames in preHydrationFrames MUST be re-buffered and applied AFTER the nested hydration completes!
+    const sim2 = new ArenaSim();
+    const bridge2 = createLockstepHostBridge<0 | 1, ArenaHud>({
+      defaultMatchStatus: 0,
+    });
+    const host2 = new DirectSimHost(sim2, {
+      tickHz: 60,
+      onFrame: bridge2.onFrame,
+      onConfirmedTick: bridge2.onConfirmedTick,
+    });
+    const wsBox2: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    let catchupCount = 0;
+    let resolveFirstCatchup: ((res: Response) => void) | null = null;
+    let resolveSecondCatchup: ((res: Response) => void) | null = null;
+
+    const snapSim20 = new ArenaSim();
+    snapSim20.init(42, arenaCfg);
+    for (let t = 1; t <= 20; t++) snapSim20.step(t, []);
+    const snap20Bytes = snapSim20.serialize();
+    const snap20Root = snapSim20.hash().root;
+
+    const snapSim10 = new ArenaSim();
+    snapSim10.init(42, arenaCfg);
+    snapSim10.setBranchId(1);
+    for (let t = 1; t <= 10; t++) snapSim10.step(t, []);
+    const snap10Bytes = snapSim10.serialize();
+    const snap10Root = snapSim10.hash().root;
+
+    const client2 = new LockstepClient(host2, adapter1, {
+      baseOrigin: 'http://arena.local',
+      jitterBufferTicks: 0,
+      autoUploadSnapshots: false,
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          return Response.json({
+            roomId: 'nested-hyd-room',
+            slot: 1,
+            playerUid: 'u1',
+            sessionToken: 'b'.repeat(64),
+            role: 'host',
+            simVersion: '1.0.0',
+            seed: 42,
+            configHex: bytesToHex(encodeArenaConfig(arenaCfg)),
+            branchId: 0,
+            currentTick: 20,
+            paused: true,
+            matchStatus: 0,
+          });
+        }
+        catchupCount += 1;
+        if (catchupCount === 1) {
+          return new Promise<Response>((r) => {
+            resolveFirstCatchup = r;
+          });
+        }
+        return new Promise<Response>((r) => {
+          resolveSecondCatchup = r;
+        });
+      },
+      openSocketFn: (_u, _p, handlers) => {
+        wsBox2.handlers = handlers;
+        handlers.onOpen();
+        return { send() {}, close() {} };
+      },
+    });
+    bridge2.attach(client2);
+
+    const connectPromise = client2.connect('nested-hyd-room');
+    for (let i = 0; i < 12 && resolveFirstCatchup === null; i++) {
+      await Promise.resolve();
+    }
+
+    // While initial catchup (hydrated at snapshot floor tick 20) is in flight, server broadcasts:
+    //   (a) remoteBranch(branchId=1, targetTick=10, paused=true) [< minReplayableTick=20 -> forces nested catchup!]
+    //   (b) tick(branchId=1, tick=11, dx=+25) [must NOT be processed against stale pre-hydration state!]
+    wsBox2.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRemoteBranchFrame({
+        branchId: 1,
+        targetTick: 10,
+        paused: false,
+        actorSlot: 1,
+      }),
+    );
+    wsBox2.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerTickFrame(
+        1,
+        11,
+        [{ tick: 11, seq: 0, playerId: 1, kind: 1, dx: 25, dy: 0 }],
+        arenaCfg,
+      ).frame,
+    );
+
+    resolveFirstCatchup!(
+      new Response(
+        new Uint8Array(
+          ARENA_PROTOCOL.encodeCatchupBundle({
+            simVersion: '1.0.0',
+            seed: 42,
+            config: arenaCfg,
+            branchId: 0,
+            currentTick: 20,
+            paused: true,
+            matchStatus: 0,
+            snapshot: {
+              tick: 20,
+              branchId: 0,
+              rootHash: snap20Root,
+              stateBlob: snap20Bytes,
+            },
+            tickCommands: [],
+            safeSpots: [],
+          }),
+        ),
+        { status: 200 },
+      ),
+    );
+    await connectPromise;
+
+    for (let i = 0; i < 12 && resolveSecondCatchup === null; i++) {
+      await Promise.resolve();
+    }
+    expect(resolveSecondCatchup).not.toBeNull();
+
+    // Now resolve the nested branch-1 catchup at tick 10 -> re-buffered tick 11 (dx=+25) MUST replay after tick 10!
+    resolveSecondCatchup!(
+      new Response(
+        new Uint8Array(
+          ARENA_PROTOCOL.encodeCatchupBundle({
+            simVersion: '1.0.0',
+            seed: 42,
+            config: arenaCfg,
+            branchId: 1,
+            currentTick: 10,
+            paused: false,
+            matchStatus: 0,
+            snapshot: {
+              tick: 10,
+              branchId: 1,
+              rootHash: snap10Root,
+              stateBlob: snap10Bytes,
+            },
+            tickCommands: [],
+            safeSpots: [],
+          }),
+        ),
+        { status: 200 },
+      ),
+    );
+    for (let i = 0; i < 24; i++) {
+      await Promise.resolve();
+    }
+
+    expect(client2.getState().branchId).toBe(1);
+    expect(client2.getState().appliedTick).toBe(11);
+    expect(sim2.getPosition().x).toBe(25);
+
+    bridge2.detach();
+    client2.dispose();
+    host2.dispose();
   });
 });
