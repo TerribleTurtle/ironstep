@@ -418,6 +418,28 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       expect(
         runUpgrade({
           headers: {
+            host: 'victim.example%2eattacker',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': Buffer.alloc(16, 1).toString('base64'),
+          },
+        }),
+      ).toContain('400 Bad Request');
+      expect(
+        runUpgrade({
+          headers: {
+            host: 'victim.example!bad:8080',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': Buffer.alloc(16, 1).toString('base64'),
+          },
+        }),
+      ).toContain('400 Bad Request');
+      expect(
+        runUpgrade({
+          headers: {
             host: 'victim.example',
             upgrade: 'websocket',
             connection: 'Upgrade',

@@ -3,32 +3,27 @@ import type {
   InputPredictor,
 } from '../sim/inputPredictor.ts';
 import { Timeline } from '../sim/timeline.ts';
-import {
-  DEFAULT_BUDGET_SNAPSHOT_BYTES,
-  DEFAULT_BUDGET_STEP_RATIO,
-  DEFAULT_TICK_HZ,
-  validateTickHz,
-} from '../sim/types.ts';
+import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
   DevBudgetAdvisorCallback,
   DevBudgetAdvisorConfig,
-  DevBudgetWarning,
   PackedFrameMeta,
   RollbackConfig,
   SimModule,
   SyncTestReproBundle,
 } from '../sim/types.ts';
 import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
+import { RuntimeBudgetAdvisor } from './runtimeBudgetAdvisor.ts';
+import { bytesToLowerHex } from './runtimeHex.ts';
 import type {
   ConfirmedTickEvent,
   HostToWorkerMessage,
   PeerInputHintEntry,
   RemoteTickEntry,
   WorkerFrameKind,
-  WorkerMessageEventLike,
   WorkerTelemetry,
   WorkerToHostMessage,
   WorkerTransferableLike,
@@ -101,14 +96,6 @@ export interface WorkerRuntimeOptions<
   readonly budgetAdvisor?: DevBudgetAdvisorConfig;
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
 function createDefaultScheduler(): RuntimeScheduler {
   return {
     now: () => performance.now(),
@@ -155,17 +142,7 @@ export class WorkerRuntime<
   private readonly onSyncTestMismatch:
     | ((bundle: SyncTestReproBundle<TCmd>) => void)
     | undefined;
-  private readonly onBudgetWarning: DevBudgetAdvisorCallback | undefined;
-  private readonly runtimeBudgetAdvisorConfig: DevBudgetAdvisorConfig | undefined;
-
-  private budgetAdvisorActive = false;
-  private hostBudgetAdvisorActive = false;
-  private budgetStepRatio: number = DEFAULT_BUDGET_STEP_RATIO;
-  private budgetMaxSnapshotBytes: number = DEFAULT_BUDGET_SNAPSHOT_BYTES;
-  private budgetStepCooldownTicks: number = DEFAULT_TICK_HZ;
-  private lastStepBudgetWarnTick = -1;
-  private warnedMissingSerializeInto = false;
-  private lastWarnedSnapshotBytes = 0;
+  private readonly budgetAdvisor: RuntimeBudgetAdvisor;
 
   private rollbackDriver: RollbackDriver<
     TConfig,
@@ -294,8 +271,17 @@ export class WorkerRuntime<
     this.encodeConfig = options.encodeConfig;
     this.encodeReplayCommandStream = options.encodeReplayCommandStream;
     this.onSyncTestMismatch = options.onSyncTestMismatch;
-    this.onBudgetWarning = options.onBudgetWarning;
-    this.runtimeBudgetAdvisorConfig = options.budgetAdvisor;
+    this.budgetAdvisor = new RuntimeBudgetAdvisor({
+      runtimeConfig: options.budgetAdvisor,
+      onBudgetWarning: options.onBudgetWarning,
+      postWarningToHost: (warning) => {
+        this.transport.postMessage({
+          type: 'budgetWarning',
+          sessionId: this.sessionId,
+          warning,
+        });
+      },
+    });
   }
 
   public getTelemetry(): WorkerTelemetry {
@@ -491,7 +477,7 @@ export class WorkerRuntime<
       let configHex = '';
       if (this.encodeConfig !== undefined && activeConfig !== null) {
         try {
-          configHex = bytesToHex(this.encodeConfig(activeConfig));
+          configHex = bytesToLowerHex(this.encodeConfig(activeConfig));
         } catch {
           configHex = '';
         }
@@ -569,7 +555,7 @@ export class WorkerRuntime<
     this.clockMode = clockMode;
     this.paused = paused;
     this.resetSessionCounters(0);
-    this.configureBudgetAdvisor(hostBudgetAdvisor);
+    this.budgetAdvisor.configure(hostBudgetAdvisor, this.tickHz);
 
     this.sim.init(this.seed, this.config);
     this.sim.setBranchId?.(0);
@@ -581,7 +567,12 @@ export class WorkerRuntime<
     this.allocateBufferPool();
 
     this.initialized = true;
-    this.checkSessionBudgetOnInit(initSnapshot.byteLength);
+    this.budgetAdvisor.checkSessionOnInit({
+      hasSerializeInto: this.sim.serializeInto !== undefined,
+      declaredMaxSnapshotBytes: this.sim.getMaxSnapshotByteLength?.(),
+      initialSnapshotBytes: initSnapshot.byteLength,
+      tick: this.currentTick,
+    });
     this.emitFrame('seek');
     this.syncLocalLoop();
   }
@@ -641,7 +632,7 @@ export class WorkerRuntime<
     this.clockMode = message.clockMode ?? 'remote';
     this.paused = message.paused ?? false;
     this.resetSessionCounters(snapshotTick);
-    this.configureBudgetAdvisor(message.budgetAdvisor);
+    this.budgetAdvisor.configure(message.budgetAdvisor, this.tickHz);
 
     this.timeline.hydrateFromSnapshot(
       snapshotTick,
@@ -650,7 +641,12 @@ export class WorkerRuntime<
       nextBranchId,
     );
     this.allocateBufferPool();
-    this.checkSessionBudgetOnInit(message.snapshot.byteLength);
+    this.budgetAdvisor.checkSessionOnInit({
+      hasSerializeInto: this.sim.serializeInto !== undefined,
+      declaredMaxSnapshotBytes: this.sim.getMaxSnapshotByteLength?.(),
+      initialSnapshotBytes: message.snapshot.byteLength,
+      tick: this.currentTick,
+    });
 
     const catchupTicks = message.catchupTicks;
     if (catchupTicks !== undefined && catchupTicks.length > 0) {
@@ -1071,8 +1067,8 @@ export class WorkerRuntime<
         this.lastPackedTerrainVersion = -1;
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed);
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(
             this.rollbackDriver.getLastSnapshotBytes(),
             this.currentTick,
           );
@@ -1081,8 +1077,8 @@ export class WorkerRuntime<
       } else if (this.currentTick !== prevCurrentTick) {
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed / Math.max(1, this.currentTick - prevCurrentTick));
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(
             this.rollbackDriver.getLastSnapshotBytes(),
             this.currentTick,
           );
@@ -1094,8 +1090,8 @@ export class WorkerRuntime<
         this.emitFrame(resolvedKind);
       } else {
         // Speculative prediction matched: flush confirmed events + telemetry without repacking a redundant frame.
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(
             this.rollbackDriver.getLastSnapshotBytes(),
             this.currentTick,
           );
@@ -1302,7 +1298,7 @@ export class WorkerRuntime<
 
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
-    this.lastStepBudgetWarnTick = -1;
+    this.budgetAdvisor.resetStepCooldown();
     if (pause) {
       this.paused = true;
     }
@@ -1339,7 +1335,7 @@ export class WorkerRuntime<
     this.unconfirmedRemoteStates.clear();
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
-    this.lastStepBudgetWarnTick = -1;
+    this.budgetAdvisor.resetStepCooldown();
     if (this.rollbackDriver !== null) {
       this.rollbackDriver.resetOnBranch(targetTick, this.sim, this.sim.hash());
     }
@@ -1685,8 +1681,8 @@ export class WorkerRuntime<
       if (nextTick > 0 && nextTick % this.snapshotIntervalTicks === 0) {
         const snap = this.sim.serialize();
         this.timeline.saveSnapshot(nextTick, snap, hashes);
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(snap.byteLength, nextTick);
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(snap.byteLength, nextTick);
         }
       }
     } else {
@@ -1715,8 +1711,8 @@ export class WorkerRuntime<
       this.lastPackedTerrainVersion = -1;
     }
     this.recordSimTiming(elapsed);
-    if (this.budgetAdvisorActive) {
-      this.checkSnapshotSizeBudget(
+    if (this.budgetAdvisor.isActive()) {
+      this.budgetAdvisor.checkSnapshotSize(
         this.rollbackDriver.getLastSnapshotBytes(),
         this.currentTick,
       );
@@ -1732,8 +1728,8 @@ export class WorkerRuntime<
     if (tick > 0 && tick % this.snapshotIntervalTicks === 0) {
       const snap = this.sim.serialize();
       this.timeline.saveSnapshot(tick, snap, this.sim.hash());
-      if (this.budgetAdvisorActive) {
-        this.checkSnapshotSizeBudget(snap.byteLength, tick);
+      if (this.budgetAdvisor.isActive()) {
+        this.budgetAdvisor.checkSnapshotSize(snap.byteLength, tick);
       }
     }
   }
@@ -1742,122 +1738,9 @@ export class WorkerRuntime<
     this.lastSimMs = elapsedMs;
     this.simEmaMs =
       this.simEmaMs === 0 ? elapsedMs : this.simEmaMs * 0.85 + elapsedMs * 0.15;
-    if (this.budgetAdvisorActive) {
-      this.checkStepBudget(elapsedMs);
+    if (this.budgetAdvisor.isActive()) {
+      this.budgetAdvisor.checkStepBudget(elapsedMs, this.tickHz, this.currentTick);
     }
-  }
-
-  private configureBudgetAdvisor(
-    hostConfig: DevBudgetAdvisorConfig | true | undefined,
-  ): void {
-    this.hostBudgetAdvisorActive = hostConfig !== undefined;
-    this.budgetAdvisorActive =
-      this.hostBudgetAdvisorActive || this.onBudgetWarning !== undefined;
-    this.lastStepBudgetWarnTick = -1;
-    this.warnedMissingSerializeInto = false;
-    this.lastWarnedSnapshotBytes = 0;
-    if (!this.budgetAdvisorActive) {
-      return;
-    }
-    const merged: DevBudgetAdvisorConfig = {
-      ...(this.runtimeBudgetAdvisorConfig ?? {}),
-      ...(hostConfig !== undefined && hostConfig !== true ? hostConfig : {}),
-    };
-    const rawRatio = merged.stepBudgetRatio;
-    this.budgetStepRatio =
-      rawRatio !== undefined && Number.isFinite(rawRatio) && rawRatio > 0 && rawRatio <= 1
-        ? rawRatio
-        : DEFAULT_BUDGET_STEP_RATIO;
-    const rawMaxBytes = merged.maxSnapshotBytes;
-    this.budgetMaxSnapshotBytes =
-      rawMaxBytes !== undefined && Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1
-        ? Math.trunc(rawMaxBytes)
-        : DEFAULT_BUDGET_SNAPSHOT_BYTES;
-    const rawCooldown = merged.stepWarningCooldownTicks;
-    this.budgetStepCooldownTicks =
-      rawCooldown !== undefined && Number.isFinite(rawCooldown) && rawCooldown >= 0
-        ? Math.trunc(rawCooldown)
-        : this.tickHz;
-  }
-
-  private emitBudgetWarning(warning: DevBudgetWarning): void {
-    if (this.hostBudgetAdvisorActive) {
-      this.transport.postMessage({
-        type: 'budgetWarning',
-        sessionId: this.sessionId,
-        warning,
-      });
-    }
-    this.onBudgetWarning?.(warning);
-  }
-
-  private checkSessionBudgetOnInit(initialSnapshotBytes: number): void {
-    if (!this.budgetAdvisorActive) {
-      return;
-    }
-    if (!this.warnedMissingSerializeInto && this.sim.serializeInto === undefined) {
-      this.warnedMissingSerializeInto = true;
-      this.emitBudgetWarning({
-        code: 'missing_serialize_into',
-        severity: 'warn',
-        message:
-          'SimModule does not implement serializeInto(); rollback and timeline snapshots will allocate per tick.',
-        measured: 0,
-        threshold: 1,
-        tick: this.currentTick,
-      });
-    }
-    const declaredMax = this.sim.getMaxSnapshotByteLength?.();
-    const observedBytes =
-      declaredMax !== undefined && Number.isFinite(declaredMax)
-        ? Math.max(initialSnapshotBytes, Math.trunc(declaredMax))
-        : initialSnapshotBytes;
-    this.checkSnapshotSizeBudget(observedBytes, this.currentTick);
-  }
-
-  private checkSnapshotSizeBudget(byteLength: number, tick: number): void {
-    if (byteLength <= this.budgetMaxSnapshotBytes) {
-      return;
-    }
-    if (
-      this.lastWarnedSnapshotBytes > 0 &&
-      byteLength < Math.ceil(this.lastWarnedSnapshotBytes * 1.25)
-    ) {
-      return;
-    }
-    this.lastWarnedSnapshotBytes = byteLength;
-    this.emitBudgetWarning({
-      code: 'snapshot_oversized',
-      severity: 'warn',
-      message: `Snapshot size ${byteLength} B exceeds ${this.budgetMaxSnapshotBytes} B budget; consider compacting SoA state or enabling compression.`,
-      measured: byteLength,
-      threshold: this.budgetMaxSnapshotBytes,
-      tick,
-    });
-  }
-
-  private checkStepBudget(elapsedMs: number): void {
-    const tickPeriodMs = 1000 / this.tickHz;
-    const thresholdMs = tickPeriodMs * this.budgetStepRatio;
-    if (elapsedMs <= thresholdMs) {
-      return;
-    }
-    if (
-      this.lastStepBudgetWarnTick >= 0 &&
-      this.currentTick >= this.lastStepBudgetWarnTick &&
-      this.currentTick - this.lastStepBudgetWarnTick < this.budgetStepCooldownTicks
-    ) {
-      return;
-    }
-    this.lastStepBudgetWarnTick = this.currentTick;
-    this.emitBudgetWarning({
-      code: 'step_budget_exceeded',
-      severity: 'warn',
-      message: `Sim step took ${elapsedMs.toFixed(2)} ms (> ${Math.round(this.budgetStepRatio * 100)}% of ${tickPeriodMs.toFixed(1)} ms tick budget at ${this.tickHz} Hz).`,
-      measured: elapsedMs,
-      threshold: thresholdMs,
-      tick: this.currentTick,
-    });
   }
 
   private syncLocalLoop(): void {
@@ -2118,141 +2001,4 @@ export class WorkerRuntime<
     }
     return floored > this.maxRecordedTick ? this.maxRecordedTick : floored;
   }
-}
-
-/** Minimal dedicated-worker global scope contract for startSimWorker(). */
-export interface DedicatedWorkerScopeLike<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TWorldDelta,
-  THud = undefined,
-  TQueryReq = never,
-  TQueryRes = never,
-> {
-  postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
-  ): void;
-  postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
-    transfer: WorkerTransferableLike[],
-  ): void;
-  addEventListener(
-    type: 'message',
-    listener: (
-      event: WorkerMessageEventLike<
-        HostToWorkerMessage<TConfig, TCmd, TQueryReq>
-      >,
-    ) => void,
-  ): void;
-  removeEventListener(
-    type: 'message',
-    listener: (
-      event: WorkerMessageEventLike<
-        HostToWorkerMessage<TConfig, TCmd, TQueryReq>
-      >,
-    ) => void,
-  ): void;
-}
-
-/**
- * Bootstrap a SimModule inside a Web Worker global scope.
- * Called by an app worker entrypoint (e.g. `src/game/worker.ts`) so `@terribleturtles/ironstep/runtime` stays game-agnostic.
- */
-export function startSimWorker<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TWorldDelta,
-  THud = undefined,
-  TQueryReq = never,
-  TQueryRes = never,
->(
-  sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
-  options?: WorkerRuntimeOptions<TCmd, TConfig>,
-  scope?: DedicatedWorkerScopeLike<
-    TConfig,
-    TCmd,
-    TWorldDelta,
-    THud,
-    TQueryReq,
-    TQueryRes
-  >,
-): WorkerRuntime<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes> {
-  const resolvedScope =
-    scope ??
-    resolveDedicatedWorkerScope<
-      TConfig,
-      TCmd,
-      TWorldDelta,
-      THud,
-      TQueryReq,
-      TQueryRes
-    >();
-  const runtime = new WorkerRuntime(sim, resolvedScope, options);
-
-  const onMessage = (
-    event: WorkerMessageEventLike<
-      HostToWorkerMessage<TConfig, TCmd, TQueryReq>
-    >,
-  ): void => {
-    runtime.handleMessage(event.data);
-  };
-  resolvedScope.addEventListener('message', onMessage);
-
-  return runtime;
-}
-
-function resolveDedicatedWorkerScope<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TWorldDelta,
-  THud = undefined,
-  TQueryReq = never,
-  TQueryRes = never,
->(): DedicatedWorkerScopeLike<
-  TConfig,
-  TCmd,
-  TWorldDelta,
-  THud,
-  TQueryReq,
-  TQueryRes
-> {
-  if (
-    typeof DedicatedWorkerGlobalScope !== 'undefined' &&
-    globalThis instanceof DedicatedWorkerGlobalScope
-  ) {
-    const workerGlobal = globalThis;
-    return {
-      postMessage(
-        message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
-        transfer?: WorkerTransferableLike[],
-      ) {
-        if (transfer !== undefined) {
-          workerGlobal.postMessage(message, transfer);
-        } else {
-          workerGlobal.postMessage(message);
-        }
-      },
-      addEventListener(
-        type: 'message',
-        listener: (
-          event: WorkerMessageEventLike<
-            HostToWorkerMessage<TConfig, TCmd, TQueryReq>
-          >,
-        ) => void,
-      ) {
-        workerGlobal.addEventListener(type, listener);
-      },
-      removeEventListener(
-        type: 'message',
-        listener: (
-          event: WorkerMessageEventLike<
-            HostToWorkerMessage<TConfig, TCmd, TQueryReq>
-          >,
-        ) => void,
-      ) {
-        workerGlobal.removeEventListener(type, listener);
-      },
-    };
-  }
-  throw new Error('startSimWorker must run inside a DedicatedWorkerGlobalScope');
 }

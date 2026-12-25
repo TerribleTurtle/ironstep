@@ -1,7 +1,6 @@
 import {
   CLOSE_REASON_SUPERSEDED,
   HEX_TOKEN_RE,
-  NET_TUNING,
   WS_C2S_COMMANDS,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
@@ -16,27 +15,22 @@ import {
   formatDisconnectSafeSpotReason,
   resolveLockstepTickIntervals,
   sanitizeDisplayName,
-  sha256Bytes,
 } from '../protocol/index.ts';
 import type {
   BaseJoinRoomRequest,
   DefaultDigestSlotLabel,
-  DigestSubsystemName,
   JoinRoomResponse,
   RewindProposalReason,
   RoomBugBundle,
   RoomCatchupBundle,
-  RoomDesyncRecord,
   RoomPlayerProfile,
   RoomRole,
   RoomSnapshotRecord,
 } from '../protocol/index.ts';
-import { MAX_COMMANDS_PER_TICK } from '../sim/replayCodec.ts';
 import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
-  StateDigest,
 } from '../sim/types.ts';
 import type {
   CatchupQueryOptions,
@@ -57,13 +51,11 @@ import type {
   PeerLinkRoomPolicy,
   PeerLinkTransition,
 } from './peerLinkTracker.ts';
+import { RoomCommandQueue } from './roomCommandQueue.ts';
+import { RoomConsensusController } from './roomConsensusController.ts';
 import {
-  canonicalizeTickCommandsByPlayer,
-  computePeerConsensusTarget,
   createRoomFullError,
   createRoomNotInitializedError,
-  createSyntheticRootHashes,
-  encodeBoundedPendingCommandsBlob,
   generateSeedU32,
   generateSessionTokenHex,
   isActivePlayerAttachment,
@@ -80,30 +72,10 @@ import type { RewindVoteOutcome } from './roomRewindVote.ts';
 import { RoomSqlStore } from './roomStore.ts';
 import type { RoomSqlPort } from './sqlPort.ts';
 
-interface PeerHeartbeatReport<TMatchStatus extends number> {
-  readonly hashes: StateDigest;
-  readonly matchStatus: TMatchStatus;
-  snapshotSha256?: Uint8Array | undefined;
-}
-
-interface RateTokenBucketState {
-  tokens: number;
-  lastMs: number;
-  lastTick: number;
-}
-
 export const CLOCK_PING_COOLDOWN_MS = 250 as const;
 export const RTC_SIGNAL_RATE_LIMIT_MAX = 64 as const;
 export const RTC_SIGNAL_RATE_LIMIT_WINDOW_MS = 5000 as const;
 export const DEFAULT_MAX_CONNECTED_SPECTATORS = 32 as const;
-const MAX_FUTURE_SCHEDULE_TICKS = 8 as const;
-const MAX_TRACKED_HEARTBEAT_TICKS = 64 as const;
-const MAX_TRACKED_HEARTBEAT_TICKS_PER_SLOT = 12 as const;
-const HEARTBEAT_BUCKET_CAPACITY = 8 as const;
-const HEARTBEAT_REFILL_PER_MS = 3 / 1000;
-const HEARTBEAT_REFILL_PER_TICK = 0.05;
-const SNAPSHOT_UPLOAD_BUCKET_CAPACITY = 4 as const;
-const SNAPSHOT_UPLOAD_REFILL_PER_MS = 1 / 1000;
 
 export interface LockstepRoomCoreOptions<
   TConfig extends BaseSimConfig,
@@ -166,6 +138,13 @@ export class LockstepRoomCore<
   private readonly lobby: RoomLobbyController<TConfig, TPeer>;
   private readonly rewindVote: RoomRewindVoteState;
   private readonly peerLinkTracker: ServerPeerLinkTracker;
+  private readonly commandQueue: RoomCommandQueue<TConfig, TCmd>;
+  private readonly consensus: RoomConsensusController<
+    TConfig,
+    TSlotLabel,
+    TMatchStatus,
+    TPeer
+  >;
 
   private initialized = false;
   private disposed = false;
@@ -180,24 +159,12 @@ export class LockstepRoomCore<
   private matchStatus: TMatchStatus;
   private endedMatchContinueEnabled = false;
 
-  private pendingCommands: TCmd[] = [];
-  private nextPendingSeq = 0;
-  private pendingPausedMergedCount = 0;
-  private readonly scheduledFutureCommands = new Map<number, TCmd[]>();
   private pendingRoomInit: Promise<void> | null = null;
 
   private readonly peerAttachments = new Map<TPeer, SocketAttachment>();
   private readonly supersededPeers = new WeakSet<TPeer>();
   private readonly lastClockPingByUid = new Map<string, number>();
   private readonly rtcSignalTimestampsByUid = new Map<string, number[]>();
-  private readonly heartbeatBucketsBySlot = new Map<number, RateTokenBucketState>();
-  private readonly heartbeatTicksBySlot = new Map<number, number[]>();
-  private snapshotUploadBucket: RateTokenBucketState | null = null;
-  private readonly tickHeartbeats = new Map<
-    number,
-    Map<number, PeerHeartbeatReport<TMatchStatus>>
-  >();
-  private activeDesync: RoomDesyncRecord<TSlotLabel> | null = null;
 
   public constructor(
     options: LockstepRoomCoreOptions<
@@ -265,6 +232,116 @@ export class LockstepRoomCore<
       ...(hasCustomTimers && customNowMs !== undefined ? { nowMs: customNowMs } : {}),
       ...hostTimers,
     });
+    const mergePaused = adapter.mergePausedCommands;
+    this.commandQueue = new RoomCommandQueue<TConfig, TCmd>({
+      encodeTickCommands: (cmds, cfg) =>
+        this.adapter.protocol.encodeTickCommands(cmds, cfg),
+      decodeTickCommands: (bytes, tick, cfg) =>
+        this.adapter.protocol.decodeTickCommands(bytes, tick, cfg),
+      stampIngressCommand: (cmd, tick, seq, slot, cfg) =>
+        this.adapter.stampIngressCommand(cmd, tick, seq, slot, cfg),
+      ...(mergePaused !== undefined
+        ? {
+            mergePausedCommands: (existing, incoming, cfg) =>
+              mergePaused.call(this.adapter, existing, incoming, cfg),
+          }
+        : {}),
+    });
+    this.consensus = new RoomConsensusController<
+      TConfig,
+      TSlotLabel,
+      TMatchStatus,
+      TPeer
+    >({
+      getBranchId: () => this.branchId,
+      getCurrentTick: () => this.currentTick,
+      getSeed: () => this.seed,
+      getSimVersion: () => this.simVersion,
+      getRoomConfig: () => this.roomConfig,
+      getPlayerCount: () => this.adapter.getPlayerCount(this.roomConfig),
+      getConnectedPlayerCount: () => this.getConnectedPlayerCount(),
+      getDesignatedUploaderSlot: () => this.getDesignatedUploaderSlot(),
+      getActiveMatchStatus: () => this.adapter.activeMatchStatus,
+      isEndedMatchContinueEnabled: () => this.endedMatchContinueEnabled,
+      resolveRoomTickHz: () => this.resolveRoomTickHz(),
+      nowMs: () => this.nowMs(),
+      findOpenPeerBySlot: (slot) => this.findOpenPeerBySlot(slot),
+      sendErrorToPeer: (peer, code, message) => {
+        this.host.sendBinary(
+          peer,
+          this.adapter.protocol.encodeServerErrorFrame(code, message),
+          'reliable',
+        );
+      },
+      broadcastHashCheck: (branchId, tick) => {
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerHashCheckFrame(branchId, tick),
+        );
+      },
+      findFirstDivergingSubsystem: (a, b) =>
+        this.adapter.protocol.findFirstDivergingSubsystem(a, b),
+      inspectSnapshotHeader: (stateBlob, simVersion) =>
+        this.adapter.inspectSnapshotHeader(stateBlob, simVersion),
+      configsEqual: (a, b) => this.adapter.configsEqual(a, b),
+      readSnapshotVerification: (branchId, tick) =>
+        this.store.readSnapshotVerification(branchId, tick),
+      deleteSnapshotAtTick: (tick) => this.store.deleteSnapshotAtTick(tick),
+      updateSnapshotVerification: (tick, voterMask, verified) =>
+        this.store.updateSnapshotVerification(tick, voterMask, verified),
+      commitSnapshotUpsert: (input) => {
+        this.store.transactionSync(() => {
+          this.store.upsertSnapshot(input);
+          this.store.updateCurrentTick(this.currentTick);
+          this.store.pruneSnapshots();
+        });
+      },
+      commitDesyncHalt: (desyncRecord, hashA, hashB) => {
+        this.paused = true;
+        this.pausedBySlot = 0;
+        this.store.transactionSync(() => {
+          this.store.upsertRoomDesync(desyncRecord);
+          this.persistRoomMetaSync();
+        });
+        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
+        this.metronome.stop(false);
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerDesyncAlertFrame({
+            slotA: desyncRecord.slotA,
+            slotB: desyncRecord.slotB,
+            subsystem: desyncRecord.subsystem,
+            branchId: desyncRecord.branchId,
+            tick: desyncRecord.tick,
+            hashA,
+            hashB,
+          }),
+        );
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerPauseStateFrame({
+            paused: true,
+            matchStatus: this.matchStatus,
+            actorSlot: 0,
+            branchId: this.branchId,
+            currentTick: this.currentTick,
+          }),
+        );
+      },
+      commitMatchEndedConsensus: (actorSlot, reportedStatus) => {
+        this.matchStatus = reportedStatus;
+        this.paused = true;
+        this.pausedBySlot = 0;
+        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
+        this.metronome.stop(true);
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerPauseStateFrame({
+            paused: true,
+            matchStatus: this.matchStatus,
+            actorSlot,
+            branchId: this.branchId,
+            currentTick: this.currentTick,
+          }),
+        );
+      },
+    });
     const validateLobby = adapter.validateLobbyConfig;
     this.lobby = new RoomLobbyController<TConfig, TPeer>({
       isInitialized: () => this.initialized,
@@ -301,7 +378,7 @@ export class LockstepRoomCore<
         this.adapter.protocol.encodeServerPeerRosterFrame(payload),
       encodePlayerDirectoryFrame: (connectedMask) =>
         this.encodePlayerDirectoryFrameSync(connectedMask),
-      sendBinary: (peer, bytes) => this.sendBinarySafe(peer, bytes),
+      sendBinary: (peer, bytes) => this.host.sendBinary(peer, bytes, 'reliable'),
       broadcastBinary: (bytes, excludePeer) =>
         this.broadcastBinary(bytes, excludePeer),
       persistLobbyColumns: (inLobby, readyMask, launchAtMs) =>
@@ -312,9 +389,7 @@ export class LockstepRoomCore<
         });
         this.seed = nextSeed;
         this.roomConfig = validatedConfig;
-        this.tickHeartbeats.clear();
-        this.heartbeatBucketsBySlot.clear();
-        this.snapshotUploadBucket = null;
+        this.consensus.clearOnConfigUpdate();
       },
       onMatchLaunch: (actorSlot) => {
         this.paused = false;
@@ -407,8 +482,11 @@ export class LockstepRoomCore<
     this.lobby.clearCountdownTimer();
     if (this.initialized) {
       try {
-        if (this.scheduledFutureCommands.size > 0) {
-          this.drainFutureCommandsIntoPendingSync();
+        if (this.commandQueue.hasScheduledFuture) {
+          this.commandQueue.drainFutureIntoPending(
+            (this.currentTick + 1) >>> 0,
+            this.roomConfig,
+          );
         }
         this.persistRoomMetaSync();
       } catch {
@@ -470,28 +548,18 @@ export class LockstepRoomCore<
           meta.lobbyLaunchAtMs,
         );
 
-        if (meta.pendingCommandsBlob !== null) {
-          const restored = this.adapter.protocol.decodeTickCommands(
-            meta.pendingCommandsBlob,
-            (maxPersistedTick + 1) >>> 0,
-            config,
-          );
-          this.pendingCommands = restored;
-          this.nextPendingSeq = restored.length >>> 0;
-          this.pendingPausedMergedCount =
-            this.paused && this.adapter.mergePausedCommands !== undefined
-              ? restored.length
-              : 0;
-        } else {
-          this.pendingCommands = [];
-          this.nextPendingSeq = 0;
-          this.pendingPausedMergedCount = 0;
-        }
-        this.scheduledFutureCommands.clear();
+        this.commandQueue.restoreFromBlob(
+          meta.pendingCommandsBlob,
+          (maxPersistedTick + 1) >>> 0,
+          this.paused,
+          config,
+        );
 
-        this.activeDesync = this.store.readRoomDesync(
-          branchId,
-          this.adapter.protocol.digestSlotLabels,
+        this.consensus.setActiveDesync(
+          this.store.readRoomDesync(
+            branchId,
+            this.adapter.protocol.digestSlotLabels,
+          ),
         );
 
         const rewindRow = this.store.readRewindProposal();
@@ -757,7 +825,7 @@ export class LockstepRoomCore<
       tickCommandRowCount: this.store.readTickCommandCount(),
       snapshotTicks: this.store.readVerifiedSnapshotTicks(),
       safeSpots: this.store.readSafeSpots(),
-      desync: this.activeDesync,
+      desync: this.consensus.getActiveDesync(),
       inLobby: this.lobby.inLobby,
       lobbyReadyMask: this.lobby.readyMask,
       lobbyCountdownMs: this.lobby.getCountdownMs(),
@@ -782,7 +850,13 @@ export class LockstepRoomCore<
     if (this.lobby.inLobby) {
       return { accepted: false, reason: 'Room is in waiting room' };
     }
-    return this.acceptPeerSnapshotSync(auth.slot, branchId, tick, rootHash, stateBlob);
+    return this.consensus.acceptPeerSnapshotSync(
+      auth.slot,
+      branchId,
+      tick,
+      rootHash,
+      stateBlob,
+    );
   }
 
   public async exportBugBundle(
@@ -821,7 +895,7 @@ export class LockstepRoomCore<
       branchId: this.branchId,
       currentTick: this.currentTick,
       replayStreamHex: bytesToHex(replayStream),
-      desync: this.activeDesync,
+      desync: this.consensus.getActiveDesync(),
       safeSpots: this.store.readSafeSpots(),
     };
   }
@@ -917,7 +991,7 @@ export class LockstepRoomCore<
     const uploaderSlot = this.getDesignatedUploaderSlot();
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
 
-    this.sendBinarySafe(
+    this.host.sendBinary(
       peer,
       this.adapter.protocol.encodeServerWelcomeFrame({
         slot: identity.slot,
@@ -934,6 +1008,7 @@ export class LockstepRoomCore<
         currentTick: this.currentTick,
         config: this.roomConfig,
       }),
+      'reliable',
     );
 
     this.broadcastBinary(
@@ -961,7 +1036,7 @@ export class LockstepRoomCore<
     }
 
     if (this.rewindVote.hasActiveOnBranch(this.branchId)) {
-      this.sendBinarySafe(
+      this.host.sendBinary(
         peer,
         this.adapter.protocol.encodeServerRewindProposalFrame(
           this.rewindVote.buildActivePayload(
@@ -969,31 +1044,38 @@ export class LockstepRoomCore<
             connectedMask,
           ),
         ),
+        'reliable',
       );
     }
 
-    if (!this.shouldRunMetronome() && this.pendingCommands.length > 0) {
-      this.sendBinarySafe(peer, this.encodePendingCommandsFrameSync());
+    if (!this.shouldRunMetronome() && this.commandQueue.pendingCount > 0) {
+      this.host.sendBinary(
+        peer,
+        this.encodePendingCommandsFrameSync(),
+        'reliable',
+      );
     }
 
-    if (this.activeDesync !== null && this.activeDesync.branchId === this.branchId) {
-      this.sendBinarySafe(
+    const activeDesync = this.consensus.getActiveDesync();
+    if (activeDesync !== null && activeDesync.branchId === this.branchId) {
+      this.host.sendBinary(
         peer,
         this.adapter.protocol.encodeServerDesyncAlertFrame({
-          slotA: this.activeDesync.slotA,
-          slotB: this.activeDesync.slotB,
-          subsystem: this.activeDesync.subsystem,
-          branchId: this.activeDesync.branchId,
-          tick: this.activeDesync.tick,
+          slotA: activeDesync.slotA,
+          slotB: activeDesync.slotB,
+          subsystem: activeDesync.subsystem,
+          branchId: activeDesync.branchId,
+          tick: activeDesync.tick,
           hashA: this.adapter.protocol.getDigestHashForSubsystem(
-            this.activeDesync.hashesA,
-            this.activeDesync.subsystem,
+            activeDesync.hashesA,
+            activeDesync.subsystem,
           ),
           hashB: this.adapter.protocol.getDigestHashForSubsystem(
-            this.activeDesync.hashesB,
-            this.activeDesync.subsystem,
+            activeDesync.hashesB,
+            activeDesync.subsystem,
           ),
         }),
+        'reliable',
       );
     }
 
@@ -1018,24 +1100,26 @@ export class LockstepRoomCore<
 
     const attachment = this.readPeerAttachment(peer);
     if (attachment === null) {
-      this.sendBinarySafe(
+      this.host.sendBinary(
         peer,
         this.adapter.protocol.encodeServerErrorFrame(
           WS_ERR_UNAUTHORIZED,
           'Missing WebSocket attachment',
         ),
+        'reliable',
       );
       return;
     }
 
     const bytes = coerceBinaryPayload(message);
     if (bytes === null) {
-      this.sendBinarySafe(
+      this.host.sendBinary(
         peer,
         this.adapter.protocol.encodeServerErrorFrame(
           WS_ERR_BAD_FRAME,
           'Unsupported binary frame payload',
         ),
+        'reliable',
       );
       return;
     }
@@ -1053,21 +1137,23 @@ export class LockstepRoomCore<
         frameTag === WS_C2S_COMMANDS && msg.includes('disallowed')
           ? WS_ERR_DISALLOWED_CMD
           : WS_ERR_BAD_FRAME;
-      this.sendBinarySafe(
+      this.host.sendBinary(
         peer,
         this.adapter.protocol.encodeServerErrorFrame(code, msg),
+        'reliable',
       );
       return;
     }
 
     if (tagged.kind === 'custom') {
       if (this.adapter.handleCustomFrame === undefined) {
-        this.sendBinarySafe(
+        this.host.sendBinary(
           peer,
           this.adapter.protocol.encodeServerErrorFrame(
             WS_ERR_BAD_FRAME,
             `Unsupported custom client frame opcode: 0x${tagged.opcode.toString(16)}`,
           ),
+          'reliable',
         );
         return;
       }
@@ -1082,15 +1168,16 @@ export class LockstepRoomCore<
         paused: this.paused,
         matchStatus: this.matchStatus,
         endedMatchContinueEnabled: this.endedMatchContinueEnabled,
-        hasActiveDesync: this.activeDesync !== null,
+        hasActiveDesync: this.consensus.getActiveDesync() !== null,
         requirePlayerRole: (unauthorizedMessage) =>
           this.requirePlayerRole(peer, attachment, unauthorizedMessage),
         sendBinary: (targetPeer, payload, delivery) =>
-          this.sendBinarySafe(targetPeer, payload, delivery),
+          this.host.sendBinary(targetPeer, payload, delivery ?? 'reliable'),
         sendError: (errorCode, errorMessage) =>
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(errorCode, errorMessage),
+            'reliable',
           ),
         broadcastBinary: (payload, excludePeer, delivery) =>
           this.broadcastBinary(payload, excludePeer, delivery),
@@ -1098,7 +1185,7 @@ export class LockstepRoomCore<
           this.setPausedStateSync(nextPaused, actorSlot),
         enableEndedMatchContinueSync: (actorSlot) => {
           if (
-            this.activeDesync !== null ||
+            this.consensus.getActiveDesync() !== null ||
             this.matchStatus === this.adapter.activeMatchStatus
           ) {
             return;
@@ -1112,9 +1199,10 @@ export class LockstepRoomCore<
         this.adapter.handleCustomFrame(tagged.frame, customCtx);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.sendBinarySafe(
+        this.host.sendBinary(
           peer,
           this.adapter.protocol.encodeServerErrorFrame(WS_ERR_BAD_FRAME, msg),
+          'reliable',
         );
       }
       return;
@@ -1133,12 +1221,13 @@ export class LockstepRoomCore<
           return;
         }
         if (this.lobby.inLobby) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_INVALID_LOBBY,
               'Match has not started yet',
             ),
+            'reliable',
           );
           return;
         }
@@ -1157,9 +1246,10 @@ export class LockstepRoomCore<
           const code = msg.includes('disallowed')
             ? WS_ERR_DISALLOWED_CMD
             : WS_ERR_BAD_FRAME;
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(code, msg),
+            'reliable',
           );
           return;
         }
@@ -1179,12 +1269,13 @@ export class LockstepRoomCore<
           return;
         }
         if (this.lobby.inLobby) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_INVALID_LOBBY,
               'Match has not started yet',
             ),
+            'reliable',
           );
           return;
         }
@@ -1206,10 +1297,10 @@ export class LockstepRoomCore<
         if (decoded.tick < minHeartbeatTick) {
           return;
         }
-        if (!this.consumeHeartbeatQuota(attachment.slot)) {
+        if (!this.consensus.consumeHeartbeatQuota(attachment.slot)) {
           return;
         }
-        this.handlePeerHeartbeatSync(
+        this.consensus.handlePeerHeartbeatSync(
           attachment.slot,
           decoded.tick,
           decoded.hashes,
@@ -1234,16 +1325,17 @@ export class LockstepRoomCore<
           return;
         }
         if (this.lobby.inLobby) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_INVALID_LOBBY,
               'Cannot upload snapshots before match starts',
             ),
+            'reliable',
           );
           return;
         }
-        const res = this.acceptPeerSnapshotSync(
+        const res = this.consensus.acceptPeerSnapshotSync(
           attachment.slot,
           decoded.branchId,
           decoded.tick,
@@ -1253,12 +1345,13 @@ export class LockstepRoomCore<
         if (res.accepted) {
           this.recordPeerLinkActivitySync(attachment.slot);
         } else if (res.reason !== undefined && res.reason !== 'stale_branch') {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_INVALID_SNAPSHOT,
               res.reason,
             ),
+            'reliable',
           );
         }
         return;
@@ -1275,25 +1368,27 @@ export class LockstepRoomCore<
           return;
         }
         if (this.lobby.inLobby) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_INVALID_LOBBY,
               'Match has not started yet',
             ),
+            'reliable',
           );
           return;
         }
         if (decoded.branchId !== this.branchId) {
           return;
         }
-        if (!decoded.paused && this.activeDesync !== null) {
-          this.sendBinarySafe(
+        if (!decoded.paused && this.consensus.getActiveDesync() !== null) {
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_BAD_FRAME,
               'Room is halted due to desync; rewind to recover',
             ),
+            'reliable',
           );
           return;
         }
@@ -1302,12 +1397,13 @@ export class LockstepRoomCore<
           this.matchStatus !== this.adapter.activeMatchStatus &&
           !this.endedMatchContinueEnabled
         ) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_BAD_FRAME,
               'Match has ended; continue in sandbox or reset to unpause',
             ),
+            'reliable',
           );
           return;
         }
@@ -1326,12 +1422,13 @@ export class LockstepRoomCore<
           return;
         }
         if (this.lobby.inLobby) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_INVALID_LOBBY,
               'Cannot rewind before match starts',
             ),
+            'reliable',
           );
           return;
         }
@@ -1348,9 +1445,13 @@ export class LockstepRoomCore<
           );
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
-            this.adapter.protocol.encodeServerErrorFrame(WS_ERR_INVALID_REWIND, msg),
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_REWIND,
+              msg,
+            ),
+            'reliable',
           );
         }
         return;
@@ -1443,7 +1544,7 @@ export class LockstepRoomCore<
           }
         }
         this.lastClockPingByUid.set(attachment.playerUid, now);
-        this.sendBinarySafe(
+        this.host.sendBinary(
           peer,
           this.adapter.protocol.encodeServerClockPongFrame({
             branchId: this.branchId,
@@ -1451,6 +1552,7 @@ export class LockstepRoomCore<
             clientSendMs: decoded.clientSendMs,
             serverTick: this.currentTick,
           }),
+          'reliable',
         );
         return;
       }
@@ -1470,22 +1572,24 @@ export class LockstepRoomCore<
         }
         const playerCount = this.adapter.getPlayerCount(this.roomConfig);
         if (decoded.toSlot < 1 || decoded.toSlot > playerCount) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_BAD_FRAME,
               `Invalid rtcSignal target slot: ${decoded.toSlot}`,
             ),
+            'reliable',
           );
           return;
         }
         if (decoded.toSlot === attachment.slot) {
-          this.sendBinarySafe(
+          this.host.sendBinary(
             peer,
             this.adapter.protocol.encodeServerErrorFrame(
               WS_ERR_BAD_FRAME,
               'Cannot relay WebRTC signaling to self',
             ),
+            'reliable',
           );
           return;
         }
@@ -1496,7 +1600,7 @@ export class LockstepRoomCore<
         if (targetPeer === null) {
           return;
         }
-        this.sendBinarySafe(
+        this.host.sendBinary(
           targetPeer,
           this.adapter.protocol.encodeServerRtcSignalFrame({
             branchId: this.branchId,
@@ -1504,6 +1608,7 @@ export class LockstepRoomCore<
             signalKind: decoded.signalKind,
             payload: decoded.payload,
           }),
+          'reliable',
         );
         return;
       }
@@ -1533,7 +1638,7 @@ export class LockstepRoomCore<
       return;
     }
 
-    if (!wasSuperseded && attachment !== null && attachment.slot >= 1) {
+    if (attachment !== null && attachment.slot >= 1) {
       this.adapter.onPeerDisconnect?.({
         peer,
         slot: attachment.slot,
@@ -1601,7 +1706,7 @@ export class LockstepRoomCore<
       }),
       peer,
     );
-    if (!wasSuperseded && attachment !== null) {
+    if (attachment !== null) {
       this.broadcastBinary(
         this.encodePlayerDirectoryFrameSync(connectedMask, peer),
         peer,
@@ -1618,7 +1723,7 @@ export class LockstepRoomCore<
   ): void {
     if (
       !nextPaused &&
-      (this.activeDesync !== null ||
+      (this.consensus.getActiveDesync() !== null ||
         (this.matchStatus !== this.adapter.activeMatchStatus &&
           !this.endedMatchContinueEnabled))
     ) {
@@ -1631,7 +1736,10 @@ export class LockstepRoomCore<
       this.adapter.protocol.maxPlayers,
     );
     if (nextPaused) {
-      this.drainFutureCommandsIntoPendingSync();
+      this.commandQueue.drainFutureIntoPending(
+        (this.currentTick + 1) >>> 0,
+        this.roomConfig,
+      );
     }
     this.syncMetronome(excludePeer);
     this.persistRoomMetaSync();
@@ -1645,7 +1753,7 @@ export class LockstepRoomCore<
       }),
       excludePeer,
     );
-    if (this.paused && this.pendingCommands.length > 0) {
+    if (this.paused && this.commandQueue.pendingCount > 0) {
       this.broadcastPendingCommandsSync(excludePeer);
     }
   }
@@ -1695,16 +1803,9 @@ export class LockstepRoomCore<
     this.matchStatus = activeStatus;
     this.endedMatchContinueEnabled = false;
     this.lobby.resetState(enterLobby);
-    this.activeDesync = null;
-    this.pendingCommands = [];
-    this.nextPendingSeq = 0;
-    this.pendingPausedMergedCount = 0;
-    this.scheduledFutureCommands.clear();
+    this.commandQueue.clear();
     this.rewindVote.clear();
-    this.tickHeartbeats.clear();
-    this.heartbeatTicksBySlot.clear();
-    this.heartbeatBucketsBySlot.clear();
-    this.snapshotUploadBucket = null;
+    this.consensus.resetForNewBranch();
     this.adapter.onRoomReset?.(input.config);
     const shouldRun = this.shouldRunMetronome();
     this.peerLinkTracker.reset(
@@ -1748,7 +1849,7 @@ export class LockstepRoomCore<
     for (let i = 0; i < peers.length; i++) {
       const peer = peers[i];
       if (peer !== undefined) {
-        this.sendBinarySafe(peer, bytes, delivery);
+        this.host.sendBinary(peer, bytes, delivery);
       }
     }
   }
@@ -1806,12 +1907,13 @@ export class LockstepRoomCore<
   ): boolean {
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
     if (!isActivePlayerAttachment(attachment, playerCount)) {
-      this.sendBinarySafe(
+      this.host.sendBinary(
         peer,
         this.adapter.protocol.encodeServerErrorFrame(
           WS_ERR_UNAUTHORIZED,
           unauthorizedMessage,
         ),
+        'reliable',
       );
       return false;
     }
@@ -1922,75 +2024,6 @@ export class LockstepRoomCore<
     return true;
   }
 
-  private getSnapshotConsensusTarget(): number {
-    return this.adapter.getPlayerCount(this.roomConfig) <= 1 ? 1 : 2;
-  }
-
-  private consumeHeartbeatQuota(slot: number): boolean {
-    const now = this.nowMs();
-    const tick = this.currentTick;
-    let bucket = this.heartbeatBucketsBySlot.get(slot);
-    if (bucket === undefined) {
-      bucket = {
-        tokens: HEARTBEAT_BUCKET_CAPACITY - 1,
-        lastMs: now,
-        lastTick: tick,
-      };
-      this.heartbeatBucketsBySlot.set(slot, bucket);
-      return true;
-    }
-    const elapsedMs = Math.max(0, now - bucket.lastMs);
-    const elapsedTicks = Math.max(0, tick - bucket.lastTick);
-    if (elapsedMs > 0 || elapsedTicks > 0) {
-      const refill = Math.max(
-        elapsedMs * HEARTBEAT_REFILL_PER_MS,
-        elapsedTicks * HEARTBEAT_REFILL_PER_TICK,
-      );
-      bucket.tokens = Math.min(HEARTBEAT_BUCKET_CAPACITY, bucket.tokens + refill);
-      bucket.lastMs = now;
-      bucket.lastTick = tick;
-    }
-    if (bucket.tokens < 1) {
-      return false;
-    }
-    bucket.tokens -= 1;
-    return true;
-  }
-
-  private consumeSnapshotUploadQuota(): boolean {
-    const now = this.nowMs();
-    const tick = this.currentTick;
-    const tickRefillRate = 1 / Math.max(1, this.resolveRoomTickHz());
-    const bucket = this.snapshotUploadBucket;
-    if (bucket === null) {
-      this.snapshotUploadBucket = {
-        tokens: SNAPSHOT_UPLOAD_BUCKET_CAPACITY - 1,
-        lastMs: now,
-        lastTick: tick,
-      };
-      return true;
-    }
-    const elapsedMs = Math.max(0, now - bucket.lastMs);
-    const elapsedTicks = Math.max(0, tick - bucket.lastTick);
-    if (elapsedMs > 0 || elapsedTicks > 0) {
-      const refill = Math.max(
-        elapsedMs * SNAPSHOT_UPLOAD_REFILL_PER_MS,
-        elapsedTicks * tickRefillRate,
-      );
-      bucket.tokens = Math.min(
-        SNAPSHOT_UPLOAD_BUCKET_CAPACITY,
-        bucket.tokens + refill,
-      );
-      bucket.lastMs = now;
-      bucket.lastTick = tick;
-    }
-    if (bucket.tokens < 1) {
-      return false;
-    }
-    bucket.tokens -= 1;
-    return true;
-  }
-
   private getConnectedPlayerMask(excludePeer?: TPeer): number {
     let mask = 0;
     const maxPlayers = this.adapter.protocol.maxPlayers;
@@ -2051,12 +2084,7 @@ export class LockstepRoomCore<
   }
 
   private getCanonicalPendingCommandsSync(): TCmd[] {
-    const targetTick = (this.currentTick + 1) >>> 0;
-    return canonicalizeTickCommandsByPlayer(
-      this.pendingCommands,
-      targetTick,
-      this.pendingPausedMergedCount,
-    );
+    return this.commandQueue.getCanonicalPending((this.currentTick + 1) >>> 0);
   }
 
   private encodePendingCommandsFrameSync(): Uint8Array {
@@ -2075,244 +2103,39 @@ export class LockstepRoomCore<
     this.broadcastBinary(this.encodePendingCommandsFrameSync(), excludePeer);
   }
 
-  private drainFutureCommandsIntoPendingSync(): void {
-    if (this.scheduledFutureCommands.size === 0) {
-      return;
-    }
-    const targetTick = (this.currentTick + 1) >>> 0;
-    const futureTicks = Array.from(this.scheduledFutureCommands.keys()).sort(
-      (a, b) => a - b,
-    );
-    const allDrained: TCmd[] = [...this.pendingCommands];
-    for (let i = 0; i < futureTicks.length; i++) {
-      const tick = futureTicks[i];
-      if (tick === undefined) continue;
-      const bucket = this.scheduledFutureCommands.get(tick);
-      if (bucket === undefined) continue;
-      for (let j = 0; j < bucket.length; j++) {
-        const cmd = bucket[j];
-        if (cmd !== undefined) {
-          allDrained.push(cmd);
-        }
-      }
-    }
-
-    // Fast path: encode all drained commands in a single O(N) check
-    if (allDrained.length <= MAX_COMMANDS_PER_TICK) {
-      const canonicalAll = canonicalizeTickCommandsByPlayer(
-        allDrained,
-        targetTick,
-        this.pendingPausedMergedCount,
-      );
-      try {
-        encodeBoundedPendingCommandsBlob(
-          canonicalAll,
-          this.roomConfig,
-          (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
-        );
-        this.scheduledFutureCommands.clear();
-        this.pendingCommands = canonicalAll;
-        this.nextPendingSeq = canonicalAll.length >>> 0;
-        return;
-      } catch {
-        // Fall through to chronological prefix truncation below
-      }
-    }
-
-    // Slow path: retain the longest chronological prefix that fits within tick & byte caps
-    const merged: TCmd[] = [...this.pendingCommands];
-    outer: for (let i = 0; i < futureTicks.length; i++) {
-      const tick = futureTicks[i];
-      if (tick === undefined) continue;
-      const bucket = this.scheduledFutureCommands.get(tick);
-      if (bucket === undefined) continue;
-      for (let j = 0; j < bucket.length; j++) {
-        if (merged.length >= MAX_COMMANDS_PER_TICK) {
-          break outer;
-        }
-        const cmd = bucket[j];
-        if (cmd === undefined) continue;
-        const nextCandidate = canonicalizeTickCommandsByPlayer(
-          [...merged, cmd],
-          targetTick,
-          this.pendingPausedMergedCount,
-        );
-        try {
-          encodeBoundedPendingCommandsBlob(
-            nextCandidate,
-            this.roomConfig,
-            (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
-          );
-          merged.push(cmd);
-        } catch {
-          // Stop at first overflow so later ticks cannot jump ahead of dropped commands
-          break outer;
-        }
-      }
-    }
-    this.scheduledFutureCommands.clear();
-    this.pendingCommands = canonicalizeTickCommandsByPlayer(
-      merged,
-      targetTick,
-      this.pendingPausedMergedCount,
-    );
-    this.nextPendingSeq = this.pendingCommands.length >>> 0;
-  }
-
   private enqueueAuthoritativeCommandsSync(
     playerSlot: number,
     commands: readonly TCmd[],
     excludePeer?: TPeer,
     requestedTick?: number,
   ): void {
-    if (commands.length === 0) {
-      return;
-    }
-    const nextTick = (this.currentTick + 1) >>> 0;
     const isPausedQueue = !this.shouldRunMetronome(excludePeer);
-    const clampedRequestedTick =
-      !isPausedQueue && requestedTick !== undefined && requestedTick > nextTick
-        ? (Math.min(
-            requestedTick >>> 0,
-            (nextTick + MAX_FUTURE_SCHEDULE_TICKS) >>> 0,
-          ) >>> 0)
-        : nextTick;
-    const targetTick = clampedRequestedTick;
-
-    if (targetTick > nextTick) {
-      const existingFuture = this.scheduledFutureCommands.get(targetTick) ?? [];
-      const incomingFuture: TCmd[] = [];
-      let futureSeq = existingFuture.length >>> 0;
-      for (let i = 0; i < commands.length; i++) {
-        const cmd = commands[i];
-        if (cmd === undefined) continue;
-        const stamped = this.adapter.stampIngressCommand(
-          cmd,
-          targetTick,
-          futureSeq,
-          playerSlot,
-          this.roomConfig,
-        );
-        futureSeq = (futureSeq + 1) >>> 0;
-        incomingFuture.push(stamped);
-      }
-      if (incomingFuture.length === 0) {
-        return;
-      }
-      if (existingFuture.length + incomingFuture.length > MAX_COMMANDS_PER_TICK) {
-        throw new RangeError(
-          `Pending tick command count exceeds MAX_COMMANDS_PER_TICK (${MAX_COMMANDS_PER_TICK})`,
-        );
-      }
-      const canonicalFuture = canonicalizeTickCommandsByPlayer(
-        [...existingFuture, ...incomingFuture],
-        targetTick,
-      );
-      encodeBoundedPendingCommandsBlob(
-        canonicalFuture,
-        this.roomConfig,
-        (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
-      );
-      this.scheduledFutureCommands.set(targetTick, canonicalFuture);
-      return;
-    }
-
-    const incomingStamped: TCmd[] = [];
-    let candidateSeq = this.nextPendingSeq;
-    for (let i = 0; i < commands.length; i++) {
-      const cmd = commands[i];
-      if (cmd === undefined) continue;
-      const seq = candidateSeq;
-      candidateSeq = (candidateSeq + 1) >>> 0;
-      const stamped = this.adapter.stampIngressCommand(
-        cmd,
-        targetTick,
-        seq,
-        playerSlot,
-        this.roomConfig,
-      );
-      incomingStamped.push(stamped);
-    }
-
-    if (incomingStamped.length === 0) {
-      return;
-    }
-
-    let candidatePending: readonly TCmd[];
-    let nextPausedMergedCount = this.pendingPausedMergedCount;
-    if (isPausedQueue && this.adapter.mergePausedCommands !== undefined) {
-      const merged = this.adapter.mergePausedCommands(
-        this.pendingCommands,
-        incomingStamped,
-        this.roomConfig,
-      );
-      if (merged.nextPending.length > MAX_COMMANDS_PER_TICK) {
-        throw new RangeError(
-          `Pending tick command count exceeds MAX_COMMANDS_PER_TICK (${MAX_COMMANDS_PER_TICK})`,
-        );
-      }
-      if (!merged.changed) {
-        return;
-      }
-      candidatePending = merged.nextPending;
-      nextPausedMergedCount = merged.nextPending.length;
-    } else {
-      if (this.pendingCommands.length + incomingStamped.length > MAX_COMMANDS_PER_TICK) {
-        throw new RangeError(
-          `Pending tick command count exceeds MAX_COMMANDS_PER_TICK (${MAX_COMMANDS_PER_TICK})`,
-        );
-      }
-      candidatePending = [...this.pendingCommands, ...incomingStamped];
-    }
-
-    const canonicalNext = canonicalizeTickCommandsByPlayer(
-      candidatePending,
-      targetTick,
-      nextPausedMergedCount,
-    );
-    const pendingBlob =
-      canonicalNext.length === 0
-        ? null
-        : encodeBoundedPendingCommandsBlob(
-            canonicalNext,
-            this.roomConfig,
-            (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
-          );
-
-    if (isPausedQueue) {
+    const res = this.commandQueue.enqueue({
+      playerSlot,
+      commands,
+      currentTick: this.currentTick,
+      isPausedQueue,
+      config: this.roomConfig,
+      requestedTick,
+    });
+    if (res.kind === 'paused_ready') {
       const pendingFrame = this.adapter.protocol.encodeServerPendingCommandsFrame(
         {
           branchId: this.branchId,
-          tick: targetTick,
-          commands: canonicalNext,
+          tick: res.targetTick,
+          commands: res.commands,
         },
         this.roomConfig,
       );
-      this.store.updatePendingCommandsBlob(pendingBlob);
-      this.pendingCommands = canonicalNext;
-      this.nextPendingSeq = canonicalNext.length >>> 0;
-      this.pendingPausedMergedCount = nextPausedMergedCount;
+      this.store.updatePendingCommandsBlob(res.pendingBlob);
+      res.commit();
       this.broadcastBinary(pendingFrame, excludePeer);
-      return;
     }
-
-    this.pendingCommands = canonicalNext;
-    this.nextPendingSeq = canonicalNext.length >>> 0;
-    this.pendingPausedMergedCount = nextPausedMergedCount;
   }
 
   private closeNextTickSync(): void {
     const closedTick = (this.currentTick + 1) >>> 0;
-    const queued = this.pendingCommands;
-
-    const commandsForTick: TCmd[] =
-      queued.length === 0
-        ? []
-        : canonicalizeTickCommandsByPlayer(
-            queued,
-            closedTick,
-            this.pendingPausedMergedCount,
-          );
+    const commandsForTick = this.commandQueue.peekClosedTickCommands(closedTick);
 
     const { frame, commandsBlob } = this.adapter.protocol.encodeServerTickFrame(
       this.branchId,
@@ -2335,17 +2158,7 @@ export class LockstepRoomCore<
     }
 
     this.currentTick = closedTick;
-    this.pendingPausedMergedCount = 0;
-    const nextQueuedTick = (closedTick + 1) >>> 0;
-    const promoted = this.scheduledFutureCommands.get(nextQueuedTick);
-    if (promoted !== undefined) {
-      this.scheduledFutureCommands.delete(nextQueuedTick);
-      this.pendingCommands = promoted;
-      this.nextPendingSeq = promoted.length >>> 0;
-    } else {
-      this.pendingCommands = [];
-      this.nextPendingSeq = 0;
-    }
+    this.commandQueue.advanceAfterTickClosed(closedTick);
     this.broadcastBinary(frame);
 
     if (this.isMatchInProgress() && !this.paused) {
@@ -2363,7 +2176,11 @@ export class LockstepRoomCore<
   }
 
   private isMatchInProgress(): boolean {
-    if (!this.initialized || this.lobby.inLobby || this.activeDesync !== null) {
+    if (
+      !this.initialized ||
+      this.lobby.inLobby ||
+      this.consensus.getActiveDesync() !== null
+    ) {
       return false;
     }
     return (
@@ -2440,7 +2257,7 @@ export class LockstepRoomCore<
       !this.initialized ||
       this.lobby.inLobby ||
       this.paused ||
-      this.activeDesync !== null
+      this.consensus.getActiveDesync() !== null
     ) {
       return false;
     }
@@ -2460,17 +2277,14 @@ export class LockstepRoomCore<
   }
 
   private persistRoomMetaSync(): void {
-    if (!this.shouldRunMetronome() && this.scheduledFutureCommands.size > 0) {
-      this.drainFutureCommandsIntoPendingSync();
+    const nextTick = (this.currentTick + 1) >>> 0;
+    if (!this.shouldRunMetronome() && this.commandQueue.hasScheduledFuture) {
+      this.commandQueue.drainFutureIntoPending(nextTick, this.roomConfig);
     }
-    let pendingBlob: Uint8Array | null = null;
-    if (this.pendingCommands.length > 0) {
-      pendingBlob = encodeBoundedPendingCommandsBlob(
-        this.getCanonicalPendingCommandsSync(),
-        this.roomConfig,
-        (cmds, cfg) => this.adapter.protocol.encodeTickCommands(cmds, cfg),
-      );
-    }
+    const pendingBlob = this.commandQueue.encodePendingBlob(
+      nextTick,
+      this.roomConfig,
+    );
     this.store.updateRoomMeta({
       branchId: this.branchId,
       currentTick: this.currentTick,
@@ -2483,481 +2297,6 @@ export class LockstepRoomCore<
       lobbyReadyMask: this.lobby.readyMask,
       lobbyLaunchAtMs: this.lobby.launchAtMs,
     });
-  }
-
-  private recordDesyncAndHaltSync(
-    tick: number,
-    slotA: number,
-    slotB: number,
-    subsystem: DigestSubsystemName<TSlotLabel>,
-    hashesA: StateDigest,
-    hashesB: StateDigest,
-    hashA: number,
-    hashB: number,
-  ): void {
-    const desyncRecord: RoomDesyncRecord<TSlotLabel> = {
-      branchId: this.branchId,
-      tick,
-      slotA,
-      slotB,
-      subsystem,
-      hashesA,
-      hashesB,
-    };
-    this.activeDesync = desyncRecord;
-    this.paused = true;
-    this.pausedBySlot = 0;
-    this.store.transactionSync(() => {
-      this.store.upsertRoomDesync(desyncRecord);
-      this.persistRoomMetaSync();
-    });
-    this.peerLinkTracker.setActiveTicking(false, this.nowMs());
-    this.metronome.stop(false);
-    this.broadcastBinary(
-      this.adapter.protocol.encodeServerDesyncAlertFrame({
-        slotA,
-        slotB,
-        subsystem,
-        branchId: this.branchId,
-        tick,
-        hashA,
-        hashB,
-      }),
-    );
-    this.broadcastBinary(
-      this.adapter.protocol.encodeServerPauseStateFrame({
-        paused: true,
-        matchStatus: this.matchStatus,
-        actorSlot: 0,
-        branchId: this.branchId,
-        currentTick: this.currentTick,
-      }),
-    );
-  }
-
-  private handlePeerHeartbeatSync(
-    slot: number,
-    tick: number,
-    hashes: StateDigest,
-    reportedStatus: TMatchStatus,
-    snapshotSha256?: Uint8Array,
-  ): void {
-    let slotTicks = this.heartbeatTicksBySlot.get(slot);
-    if (slotTicks === undefined) {
-      slotTicks = [];
-      this.heartbeatTicksBySlot.set(slot, slotTicks);
-    }
-
-    let reportsAtTick = this.tickHeartbeats.get(tick);
-    const snapRow = this.store.readSnapshotVerification(this.branchId, tick);
-    let canPersistSlotReport = slotTicks.includes(tick);
-
-    if (!canPersistSlotReport) {
-      if (slotTicks.length < MAX_TRACKED_HEARTBEAT_TICKS_PER_SLOT) {
-        canPersistSlotReport = true;
-      } else {
-        let lowestIdx = 0;
-        for (let i = 1; i < slotTicks.length; i++) {
-          if ((slotTicks[i] ?? 0xffffffff) < (slotTicks[lowestIdx] ?? 0xffffffff)) {
-            lowestIdx = i;
-          }
-        }
-        const lowestSlotTick = slotTicks[lowestIdx] ?? 0xffffffff;
-        if (tick > lowestSlotTick) {
-          slotTicks.splice(lowestIdx, 1);
-          const oldMap = this.tickHeartbeats.get(lowestSlotTick);
-          if (oldMap !== undefined) {
-            oldMap.delete(slot);
-            if (oldMap.size === 0) {
-              this.tickHeartbeats.delete(lowestSlotTick);
-            }
-          }
-          canPersistSlotReport = true;
-        } else if (reportsAtTick === undefined && snapRow === null) {
-          // Older solo heartbeat beyond this slot's 12-tick window with no teammate digest or snapshot to cross-check
-          return;
-        }
-      }
-    }
-
-    if (reportsAtTick === undefined && canPersistSlotReport) {
-      if (this.tickHeartbeats.size >= MAX_TRACKED_HEARTBEAT_TICKS) {
-        let lowestTick = 0xffffffff;
-        for (const existingTick of this.tickHeartbeats.keys()) {
-          if (existingTick < lowestTick) {
-            lowestTick = existingTick;
-          }
-        }
-        if (tick <= lowestTick) {
-          if (snapRow === null) {
-            return;
-          }
-          canPersistSlotReport = false;
-        } else {
-          const evictedMap = this.tickHeartbeats.get(lowestTick);
-          if (evictedMap !== undefined) {
-            for (const evictedSlot of evictedMap.keys()) {
-              const list = this.heartbeatTicksBySlot.get(evictedSlot);
-              if (list !== undefined) {
-                const idx = list.indexOf(lowestTick);
-                if (idx !== -1) list.splice(idx, 1);
-              }
-            }
-          }
-          this.tickHeartbeats.delete(lowestTick);
-        }
-      }
-      if (canPersistSlotReport) {
-        reportsAtTick = new Map<number, PeerHeartbeatReport<TMatchStatus>>();
-        this.tickHeartbeats.set(tick, reportsAtTick);
-      }
-    }
-    if (canPersistSlotReport && !slotTicks.includes(tick)) {
-      slotTicks.push(tick);
-    }
-
-    const existingForSlot = reportsAtTick?.get(slot);
-    if (existingForSlot !== undefined) {
-      if (
-        this.adapter.protocol.findFirstDivergingSubsystem(
-          existingForSlot.hashes,
-          hashes,
-        ) !== null
-      ) {
-        return;
-      }
-      if (
-        existingForSlot.snapshotSha256 !== undefined &&
-        snapshotSha256 !== undefined &&
-        !timingSafeEqualBytes(existingForSlot.snapshotSha256, snapshotSha256)
-      ) {
-        return;
-      }
-    }
-
-    if (reportsAtTick !== undefined) {
-      for (const [otherSlot, otherReport] of reportsAtTick.entries()) {
-        if (otherSlot === slot) continue;
-        const diff = this.adapter.protocol.findFirstDivergingSubsystem(
-          otherReport.hashes,
-          hashes,
-        );
-        if (diff !== null) {
-          this.store.deleteSnapshotAtTick(tick);
-          this.recordDesyncAndHaltSync(
-            tick,
-            otherSlot,
-            slot,
-            diff.name,
-            otherReport.hashes,
-            hashes,
-            diff.hashA,
-            diff.hashB,
-          );
-          return;
-        }
-        if (
-          snapshotSha256 !== undefined &&
-          otherReport.snapshotSha256 !== undefined &&
-          !timingSafeEqualBytes(otherReport.snapshotSha256, snapshotSha256)
-        ) {
-          this.store.deleteSnapshotAtTick(tick);
-          this.recordDesyncAndHaltSync(
-            tick,
-            otherSlot,
-            slot,
-            'root',
-            otherReport.hashes,
-            hashes,
-            otherReport.hashes.root >>> 0,
-            hashes.root >>> 0,
-          );
-          return;
-        }
-      }
-    }
-
-    const resolvedSnapSha =
-      snapshotSha256 ?? existingForSlot?.snapshotSha256;
-
-    if (snapRow !== null) {
-      const snapRoot = snapRow.rootHash;
-      const peerRoot = hashes.root >>> 0;
-      if (snapRoot !== peerRoot) {
-        this.store.deleteSnapshotAtTick(tick);
-        const uploaderRep = reportsAtTick?.get(snapRow.uploaderSlot);
-        if (uploaderRep !== undefined) {
-          const diff = this.adapter.protocol.findFirstDivergingSubsystem(
-            uploaderRep.hashes,
-            hashes,
-          );
-          if (diff !== null) {
-            this.recordDesyncAndHaltSync(
-              tick,
-              snapRow.uploaderSlot,
-              slot,
-              diff.name,
-              uploaderRep.hashes,
-              hashes,
-              diff.hashA,
-              diff.hashB,
-            );
-            return;
-          }
-        }
-        this.recordDesyncAndHaltSync(
-          tick,
-          snapRow.uploaderSlot,
-          slot,
-          'root',
-          createSyntheticRootHashes(snapRoot),
-          hashes,
-          snapRoot,
-          peerRoot,
-        );
-        return;
-      }
-
-      if (resolvedSnapSha !== undefined) {
-        if (!timingSafeEqualBytes(snapRow.blobSha256, resolvedSnapSha)) {
-          if (snapRow.verified === 0) {
-            this.store.deleteSnapshotAtTick(tick);
-            const uploaderPeer = this.findOpenPeerBySlot(snapRow.uploaderSlot);
-            if (uploaderPeer !== null) {
-              this.sendBinarySafe(
-                uploaderPeer,
-                this.adapter.protocol.encodeServerErrorFrame(
-                  WS_ERR_INVALID_SNAPSHOT,
-                  `Snapshot stateBlob SHA-256 rejected by peer slot ${slot}`,
-                ),
-              );
-            }
-          }
-          if (canPersistSlotReport && reportsAtTick !== undefined) {
-            reportsAtTick.set(slot, {
-              hashes,
-              matchStatus: reportedStatus,
-              snapshotSha256: resolvedSnapSha,
-            });
-          }
-          return;
-        }
-
-        const nextMask = snapRow.voterMask | (1 << (slot - 1));
-        const neededVotes = this.getSnapshotConsensusTarget();
-        const nextVerified =
-          snapRow.verified !== 0 || countMaskBits(nextMask) >= neededVotes
-            ? 1
-            : 0;
-        if (nextMask !== snapRow.voterMask || nextVerified !== snapRow.verified) {
-          this.store.updateSnapshotVerification(tick, nextMask, nextVerified);
-        }
-      }
-    }
-
-    if (reportsAtTick === undefined) {
-      return;
-    }
-
-    if (canPersistSlotReport) {
-      reportsAtTick.set(slot, {
-        hashes,
-        matchStatus: reportedStatus,
-        ...(resolvedSnapSha !== undefined
-          ? { snapshotSha256: resolvedSnapSha }
-          : {}),
-      });
-    }
-
-    if (
-      reportedStatus !== this.adapter.activeMatchStatus &&
-      !this.endedMatchContinueEnabled &&
-      this.activeDesync === null
-    ) {
-      const needed = computePeerConsensusTarget(this.getConnectedPlayerCount());
-      let agreeing = 0;
-      for (const [, rep] of reportsAtTick.entries()) {
-        if (
-          rep.matchStatus === reportedStatus &&
-          (rep.hashes.root >>> 0) === (hashes.root >>> 0)
-        ) {
-          agreeing++;
-        }
-      }
-      if (agreeing >= needed) {
-        this.matchStatus = reportedStatus;
-        this.paused = true;
-        this.pausedBySlot = 0;
-        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
-        this.metronome.stop(true);
-        this.broadcastBinary(
-          this.adapter.protocol.encodeServerPauseStateFrame({
-            paused: true,
-            matchStatus: this.matchStatus,
-            actorSlot: slot,
-            branchId: this.branchId,
-            currentTick: this.currentTick,
-          }),
-        );
-      }
-    }
-  }
-
-  private acceptPeerSnapshotSync(
-    uploaderSlot: number,
-    branchId: number,
-    tick: number,
-    rootHash: number,
-    stateBlob: Uint8Array,
-  ): UploadSnapshotRpcResult {
-    if ((branchId >>> 0) !== this.branchId) {
-      return { accepted: false, reason: 'stale_branch' };
-    }
-    if (this.activeDesync !== null) {
-      return { accepted: false, reason: 'Room is halted due to active desync' };
-    }
-    const designated = this.getDesignatedUploaderSlot();
-    if (designated !== 0 && uploaderSlot !== designated) {
-      return {
-        accepted: false,
-        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
-      };
-    }
-    const targetTick = tick >>> 0;
-    if (targetTick > this.currentTick) {
-      return {
-        accepted: false,
-        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${this.currentTick})`,
-      };
-    }
-    if (stateBlob.byteLength > NET_TUNING.maxSnapshotBytes) {
-      return {
-        accepted: false,
-        reason: `Snapshot stateBlob byteLength (${stateBlob.byteLength}) exceeds maxSnapshotBytes (${NET_TUNING.maxSnapshotBytes})`,
-      };
-    }
-
-    if (!this.consumeSnapshotUploadQuota()) {
-      return {
-        accepted: false,
-        reason: 'Snapshot upload rate limit exceeded',
-      };
-    }
-
-    let header;
-    try {
-      header = this.adapter.inspectSnapshotHeader(stateBlob, this.simVersion);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { accepted: false, reason: `Snapshot header rejected: ${msg}` };
-    }
-
-    if ((header.seed >>> 0) !== this.seed) {
-      return {
-        accepted: false,
-        reason: `Snapshot seed (${header.seed}) does not match room seed (${this.seed})`,
-      };
-    }
-    if ((header.tick >>> 0) !== targetTick) {
-      return {
-        accepted: false,
-        reason: `Snapshot header tick (${header.tick}) does not match upload tick (${targetTick})`,
-      };
-    }
-    if (!this.adapter.configsEqual(header.config, this.roomConfig)) {
-      return {
-        accepted: false,
-        reason: 'Snapshot config does not match room_meta config_blob',
-      };
-    }
-
-    const existingSnap = this.store.readSnapshotVerification(
-      this.branchId,
-      targetTick,
-    );
-    if (existingSnap !== null) {
-      if (existingSnap.verified !== 0) {
-        return {
-          accepted: false,
-          reason: `Snapshot at tick ${targetTick} is already verified`,
-        };
-      }
-      if (
-        existingSnap.uploaderSlot === uploaderSlot ||
-        this.findOpenPeerBySlot(existingSnap.uploaderSlot) !== null
-      ) {
-        return {
-          accepted: false,
-          reason: `Snapshot at tick ${targetTick} is already pending verification`,
-        };
-      }
-    }
-
-    const blobSha256 = sha256Bytes(stateBlob);
-    let voterMask = 1 << (uploaderSlot - 1);
-    const reportsAtTick = this.tickHeartbeats.get(targetTick);
-    if (reportsAtTick !== undefined) {
-      for (const [peerSlot, rep] of reportsAtTick.entries()) {
-        if ((rep.hashes.root >>> 0) !== (rootHash >>> 0)) {
-          if (peerSlot !== uploaderSlot) {
-            this.store.deleteSnapshotAtTick(targetTick);
-            this.recordDesyncAndHaltSync(
-              targetTick,
-              peerSlot,
-              uploaderSlot,
-              'root',
-              rep.hashes,
-              createSyntheticRootHashes(rootHash),
-              rep.hashes.root >>> 0,
-              rootHash >>> 0,
-            );
-          }
-          return {
-            accepted: false,
-            reason: `Snapshot rootHash 0x${(rootHash >>> 0).toString(16)} conflicts with peer slot ${peerSlot} heartbeat`,
-          };
-        }
-        if (rep.snapshotSha256 !== undefined) {
-          if (!timingSafeEqualBytes(rep.snapshotSha256, blobSha256)) {
-            this.store.deleteSnapshotAtTick(targetTick);
-            return {
-              accepted: false,
-              reason: `Snapshot stateBlob SHA-256 conflicts with peer slot ${peerSlot} heartbeat`,
-            };
-          }
-          voterMask |= 1 << (peerSlot - 1);
-        }
-      }
-      const uploaderRep = reportsAtTick.get(uploaderSlot);
-      if (uploaderRep !== undefined && uploaderRep.snapshotSha256 === undefined) {
-        uploaderRep.snapshotSha256 = blobSha256;
-      }
-    }
-
-    const neededVotes = this.getSnapshotConsensusTarget();
-    const verified = countMaskBits(voterMask) >= neededVotes ? 1 : 0;
-
-    this.store.transactionSync(() => {
-      this.store.upsertSnapshot({
-        tick: targetTick,
-        branchId: this.branchId,
-        uploaderSlot,
-        voterMask,
-        verified,
-        rootHash: rootHash >>> 0,
-        blobSha256,
-        stateBlob,
-      });
-      this.store.updateCurrentTick(this.currentTick);
-      this.store.pruneSnapshots();
-    });
-
-    if (verified === 0) {
-      this.broadcastBinary(
-        this.adapter.protocol.encodeServerHashCheckFrame(this.branchId, targetTick),
-      );
-    }
-    return { accepted: true };
   }
 
   private persistRewindProposalSync(): void {
@@ -3082,16 +2421,9 @@ export class LockstepRoomCore<
     this.pausedBySlot = nextPausedBySlot;
     this.matchStatus = activeStatus;
     this.endedMatchContinueEnabled = false;
-    this.activeDesync = null;
-    this.pendingCommands = [];
-    this.nextPendingSeq = 0;
-    this.pendingPausedMergedCount = 0;
-    this.scheduledFutureCommands.clear();
+    this.commandQueue.clear();
     this.rewindVote.clear();
-    this.tickHeartbeats.clear();
-    this.heartbeatTicksBySlot.clear();
-    this.heartbeatBucketsBySlot.clear();
-    this.snapshotUploadBucket = null;
+    this.consensus.resetForNewBranch();
     this.peerLinkTracker.onRewind(
       this.nowMs(),
       this.shouldRunMetronome(excludePeer),

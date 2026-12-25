@@ -26,6 +26,7 @@ import type {
   StateDigest,
   SyncTestReproBundle,
 } from '../sim/types.ts';
+import { bytesToLowerHex } from './runtimeHex.ts';
 import type { PeerInputHintEntry, RemoteTickEntry } from './workerProtocol.ts';
 
 export const DEFAULT_MAX_ROLLBACK_FRAMES = 16 as const;
@@ -124,14 +125,6 @@ function normalizeLocalSlot(raw: number | undefined): number {
     return 0;
   }
   return clampInt(raw, 0, 8);
-}
-
-function bytesToLowerHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
 }
 
 /**
@@ -652,49 +645,13 @@ export class RollbackDriver<
       return { acceptedCount, didRollback: false, rollbackDepth: 0 };
     }
 
-    let firstChangedTick = -1;
-    for (let t = earliestSpeculativeCandidate; t <= this.predictedTick; t += 1) {
-      const prevCmds = this.getExecutedCommandsForTick(t);
-      const nextCmds = this.buildSpeculativeCommandsForTick(t);
-      if (!commandListsEqual(prevCmds, nextCmds, this.comparator)) {
-        firstChangedTick = t;
-        break;
-      }
-    }
-
-    if (firstChangedTick === -1) {
-      return { acceptedCount, didRollback: false, rollbackDepth: 0 };
-    }
-
-    const rollbackBaseTick = (firstChangedTick - 1) >>> 0;
-    const t0 = nowMs();
-    if (!this.ring.restoreIntoSim(rollbackBaseTick, sim)) {
-      return { acceptedCount, didRollback: false, rollbackDepth: 0 };
-    }
-
-    const targetPredictedTick = this.predictedTick;
-    this.ring.invalidateAfter(rollbackBaseTick);
-    this.clearExecutedAfter(rollbackBaseTick);
-
-    for (let t = firstChangedTick; t <= targetPredictedTick; t += 1) {
-      const specCmds = this.buildSpeculativeCommandsForTick(t);
-      this.storeExecutedCommands(t, specCmds);
-      sim.step(t, specCmds);
-      this.saveRingSnapshot(t, sim, sim.hash());
-    }
-
-    const elapsedMs = Math.max(0, nowMs() - t0);
-    const rollbackDepth = Math.max(1, targetPredictedTick - rollbackBaseTick);
-    this.rollbackCount = (this.rollbackCount + 1) >>> 0;
-    this.mispredictionCount = (this.mispredictionCount + 1) >>> 0;
-    this.totalResimulatedTicks = (this.totalResimulatedTicks + rollbackDepth) >>> 0;
-    this.lastRollbackDepth = rollbackDepth;
-    if (rollbackDepth > this.maxRollbackDepth) {
-      this.maxRollbackDepth = rollbackDepth;
-    }
-    this.lastRollbackMs = elapsedMs;
-
-    return { acceptedCount, didRollback: true, rollbackDepth };
+    return this.resimulateSpeculativeFromCandidate(
+      earliestSpeculativeCandidate,
+      acceptedCount,
+      true,
+      sim,
+      nowMs,
+    );
   }
 
   /**
@@ -741,6 +698,22 @@ export class RollbackDriver<
       return { acceptedCount: clearedCount, didRollback: false, rollbackDepth: 0 };
     }
 
+    return this.resimulateSpeculativeFromCandidate(
+      earliestCandidate,
+      clearedCount,
+      false,
+      sim,
+      nowMs,
+    );
+  }
+
+  private resimulateSpeculativeFromCandidate(
+    earliestCandidate: number,
+    acceptedCount: number,
+    countAsMisprediction: boolean,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    nowMs: () => number,
+  ): PeerInputHintResult {
     let firstChangedTick = -1;
     for (let t = earliestCandidate; t <= this.predictedTick; t += 1) {
       const prevCmds = this.getExecutedCommandsForTick(t);
@@ -750,14 +723,15 @@ export class RollbackDriver<
         break;
       }
     }
+
     if (firstChangedTick === -1) {
-      return { acceptedCount: clearedCount, didRollback: false, rollbackDepth: 0 };
+      return { acceptedCount, didRollback: false, rollbackDepth: 0 };
     }
 
     const rollbackBaseTick = (firstChangedTick - 1) >>> 0;
     const t0 = nowMs();
     if (!this.ring.restoreIntoSim(rollbackBaseTick, sim)) {
-      return { acceptedCount: clearedCount, didRollback: false, rollbackDepth: 0 };
+      return { acceptedCount, didRollback: false, rollbackDepth: 0 };
     }
 
     const targetPredictedTick = this.predictedTick;
@@ -774,6 +748,9 @@ export class RollbackDriver<
     const elapsedMs = Math.max(0, nowMs() - t0);
     const rollbackDepth = Math.max(1, targetPredictedTick - rollbackBaseTick);
     this.rollbackCount = (this.rollbackCount + 1) >>> 0;
+    if (countAsMisprediction) {
+      this.mispredictionCount = (this.mispredictionCount + 1) >>> 0;
+    }
     this.totalResimulatedTicks = (this.totalResimulatedTicks + rollbackDepth) >>> 0;
     this.lastRollbackDepth = rollbackDepth;
     if (rollbackDepth > this.maxRollbackDepth) {
@@ -781,7 +758,7 @@ export class RollbackDriver<
     }
     this.lastRollbackMs = elapsedMs;
 
-    return { acceptedCount: clearedCount, didRollback: true, rollbackDepth };
+    return { acceptedCount, didRollback: true, rollbackDepth };
   }
 
   /**
