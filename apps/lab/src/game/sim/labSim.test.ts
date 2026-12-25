@@ -98,6 +98,29 @@ describe('apps/lab LabSim determinism & replayBugBundle pinpoint', () => {
     expect(verdict.driftedSubsystem).toBe('players');
   });
 
+  it('moves at equal Euclidean speed across horizontal, vertical, and diagonal directions', () => {
+    const runDir = (mask: number): number => {
+      const sim = new LabSim();
+      sim.init(1337, DEFAULT_LAB_CONFIG);
+      const start = sim.packRenderFrame().hud?.players[0];
+      if (start === undefined) throw new Error('missing p1');
+      sim.step(1, [{ ...createLabInputCmd(1, mask, 1), seq: 1 }]);
+      for (let t = 2; t <= 20; t += 1) {
+        sim.step(t, []);
+      }
+      const end = sim.packRenderFrame().hud?.players[0];
+      if (end === undefined) throw new Error('missing p1');
+      return Math.hypot(end.xQ10 - start.xQ10, end.yQ10 - start.yQ10);
+    };
+
+    const horiz = runDir(INPUT_RIGHT);
+    const vert = runDir(INPUT_DOWN);
+    const diag = runDir(INPUT_RIGHT | INPUT_DOWN);
+
+    expect(horiz).toBe(vert);
+    expect(Math.abs(diag - horiz) / horiz).toBeLessThan(0.015);
+  });
+
   it('mutates position and digest via injectLocalDrift() even at x === 30 * Q10_SCALE and x === 31 * Q10_SCALE boundaries', () => {
     for (const boundaryTiles of [LAB_ARENA_W - 2, LAB_ARENA_W - 1]) {
       const sim = new LabSim();

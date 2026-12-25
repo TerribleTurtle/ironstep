@@ -12,7 +12,7 @@
     <header class="topbar">
       <div class="brand">
         <strong>IRONSTEP LAB</strong>
-        <span class="sub">Network · Rollback · Desync Inspector</span>
+        <span class="sub">Interactive Multiplayer Sync Playground</span>
       </div>
       <div class="status-pills">
         <span id="pill-mode" class="pill">SANDBOX 2P</span>
@@ -24,27 +24,183 @@
 
     <main class="layout">
       <section class="stage-col">
+        <section class="panel preset-bar" aria-label="Guided one-click demos">
+          <div class="preset-top">
+            <div class="preset-heading">
+              <span class="preset-label">Try a demo</span>
+              <button
+                type="button"
+                class="tip-btn"
+                interestfor="tip-presets"
+                popovertarget="tip-presets"
+                popovertargetaction="show"
+                aria-label="About guided demos"
+              >?</button>
+              <div id="tip-presets" class="tip-pop" popover="hint">
+                Pick any one-click scenario to see how Ironstep handles smooth internet, heavy cross-ocean lag, sync bugs, or slow frames with zero setup.
+              </div>
+            </div>
+            <div class="toggle-group">
+              <div class="view-toggle" role="group" aria-label="Diagnostic overlay mode">
+                <button id="btn-xray-on" type="button" class="seg-btn active" aria-pressed="true">
+                  X-Ray View
+                </button>
+                <button id="btn-xray-off" type="button" class="seg-btn" aria-pressed="false">
+                  Player View
+                </button>
+              </div>
+              <button
+                type="button"
+                class="tip-btn sm"
+                interestfor="tip-xray"
+                popovertarget="tip-xray"
+                popovertargetaction="show"
+                aria-label="About X-Ray View vs Player View"
+              >?</button>
+              <div id="tip-xray" class="tip-pop" popover="hint">
+                Player View shows the clean screen a real player sees in a game. X-Ray View peels back the curtain to reveal server truth, heavy lag rewinds, and network traffic.
+              </div>
+              <div class="view-toggle" role="group" aria-label="Arena camera view">
+                <button id="btn-view-split" type="button" class="seg-btn active" aria-pressed="true">
+                  Split: P1 vs P2
+                </button>
+                <button id="btn-view-single" type="button" class="seg-btn" aria-pressed="false">
+                  Single Arena
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="preset-pills" role="group" aria-label="Demo presets">
+            <button id="preset-wifi" type="button" class="preset-btn active" data-preset="wifi">
+              <span class="dot ok"></span>Smooth Wi-Fi
+            </button>
+            <button id="preset-ocean-rb" type="button" class="preset-btn" data-preset="ocean-rollback">
+              <span class="dot accent"></span>Ocean Lag · Rollback
+            </button>
+            <button id="preset-ocean-ls" type="button" class="preset-btn" data-preset="ocean-lockstep">
+              <span class="dot amber"></span>Ocean Lag · Lockstep
+            </button>
+            <button id="preset-desync" type="button" class="preset-btn" data-preset="desync">
+              <span class="dot danger"></span>Catch Sync Bug
+            </button>
+            <button id="preset-overload" type="button" class="preset-btn" data-preset="overload">
+              <span class="dot amber"></span>Overload Test
+            </button>
+          </div>
+
+          <div id="story-banner" class="story-banner" aria-live="polite">
+            <strong>What you are seeing:</strong> Both screens run the exact same game math—only tiny button presses travel across the fake network. Use WASD or Arrow keys anytime to take over P1.
+          </div>
+        </section>
+
         <div class="canvas-wrap">
           <canvas id="arena-canvas" aria-label="Deterministic arena simulation"></canvas>
-          <div id="stage-overlay" class="stage-overlay mono">WASD / Arrows to steer P1 · Cyan=Predicted · Dashed=Confirmed · Amber=P2</div>
         </div>
 
+        <section class="panel legend-bar" aria-label="Arena visual legend">
+          <div class="legend-items">
+            <span class="legend-item">
+              <span class="leg-disc cyan" aria-hidden="true">P1</span>
+              <span><strong>You</strong> (Player 1)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-disc amber" aria-hidden="true">P2</span>
+              <span><strong>Friend</strong> (Player 2)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-dashed" aria-hidden="true"></span>
+              <span><strong>Server Truth</strong> (confirmed spot)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-orb" aria-hidden="true"></span>
+              <span><strong>Orb</strong> (+1 point)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-packets" aria-hidden="true"><i></i><i></i></span>
+              <span><strong>Key Change</strong> (sent only on press/release)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-tick-dot" aria-hidden="true"></span>
+              <span><strong>Sync Tick</strong> (30 Hz background clock)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-rewind" aria-hidden="true">REWIND</span>
+              <span><strong>Lag Fix</strong> (3+ frame correction)</span>
+            </span>
+          </div>
+          <p class="legend-hint">Click or drag inside Peer 1&rsquo;s box (or hold WASD / Arrows) to steer manually. All directions move at identical speed.</p>
+        </section>
+
         <section class="panel" aria-label="Live telemetry sparklines">
+          <div class="panel-head">
+            <div class="heading-tip">
+              <h2>Live Network Dashboard</h2>
+              <button
+                type="button"
+                class="tip-btn"
+                interestfor="tip-dashboard"
+                popovertarget="tip-dashboard"
+                popovertargetaction="show"
+                aria-label="About live network dashboard"
+              >?</button>
+              <div id="tip-dashboard" class="tip-pop" popover="hint">
+                Real-time gauges showing fake internet delay, how many frames rollback had to rewind, how far ahead your screen is predicting, and how fast each simulation tick runs.
+              </div>
+            </div>
+          </div>
+
           <div class="spark-grid">
             <div class="spark-card">
-              <div class="spark-head"><span>RTT</span><strong id="val-rtt" class="mono">0 ms</strong></div>
+              <div class="spark-head">
+                <span class="heading-tip">
+                  <span>Ping (RTT)</span>
+                  <button type="button" class="tip-btn sm" interestfor="tip-rtt" popovertarget="tip-rtt" popovertargetaction="show" aria-label="About Ping RTT">?</button>
+                  <div id="tip-rtt" class="tip-pop" popover="hint">
+                    Round-Trip Time in milliseconds: how long a message takes to reach the server and come back. Higher means more lag (20 ms = local Wi-Fi, 200 ms = across an ocean).
+                  </div>
+                </span>
+                <strong id="val-rtt" class="mono">0 ms</strong>
+              </div>
               <canvas id="spark-rtt" class="spark"></canvas>
             </div>
             <div class="spark-card">
-              <div class="spark-head"><span>Rollback Depth</span><strong id="val-rb" class="mono">0 f</strong></div>
+              <div class="spark-head">
+                <span class="heading-tip">
+                  <span>Rollback Depth</span>
+                  <button type="button" class="tip-btn sm" interestfor="tip-rb" popovertarget="tip-rb" popovertargetaction="show" aria-label="About Rollback Depth">?</button>
+                  <div id="tip-rb" class="tip-pop" popover="hint">
+                    When Peer 2 presses a button your computer did not guess, Ironstep rewinds this many frames and replays them instantly so both screens match.
+                  </div>
+                </span>
+                <strong id="val-rb" class="mono">0 f</strong>
+              </div>
               <canvas id="spark-rb" class="spark"></canvas>
             </div>
             <div class="spark-card">
-              <div class="spark-head"><span>Pred Lead</span><strong id="val-lead" class="mono">0 f</strong></div>
+              <div class="spark-head">
+                <span class="heading-tip">
+                  <span>Predict Ahead</span>
+                  <button type="button" class="tip-btn sm" interestfor="tip-lead" popovertarget="tip-lead" popovertargetaction="show" aria-label="About Predict Ahead">?</button>
+                  <div id="tip-lead" class="tip-pop" popover="hint">
+                    How many frames ahead of the server your screen is running so your controls feel instant even on high lag. Look at the dashed SERVER ring on the arena to see this gap!
+                  </div>
+                </span>
+                <strong id="val-lead" class="mono">0 f</strong>
+              </div>
               <canvas id="spark-lead" class="spark"></canvas>
             </div>
             <div class="spark-card">
-              <div class="spark-head"><span>Sim Step (60% ref)</span><strong id="val-sim" class="mono">0.0 ms</strong></div>
+              <div class="spark-head">
+                <span class="heading-tip">
+                  <span>Sim Step</span>
+                  <button type="button" class="tip-btn sm" interestfor="tip-sim" popovertarget="tip-sim" popovertargetaction="show" aria-label="About Sim Step">?</button>
+                  <div id="tip-sim" class="tip-pop" popover="hint">
+                    How many milliseconds the game math takes per frame. Staying below the dashed 60% line leaves plenty of headroom for smooth gameplay and fast rollbacks.
+                  </div>
+                </span>
+                <strong id="val-sim" class="mono">0.0 ms</strong>
+              </div>
               <canvas id="spark-sim" class="spark"></canvas>
             </div>
           </div>
@@ -60,7 +216,20 @@
 
         <section class="panel" aria-label="In-page replayBugBundle inspector">
           <div class="panel-head">
-            <h2>Desync &amp; <code>replayBugBundle()</code> Inspector</h2>
+            <div class="heading-tip">
+              <h2>Sync Bug Detector &amp; Replay Inspector</h2>
+              <button
+                type="button"
+                class="tip-btn"
+                interestfor="tip-desync"
+                popovertarget="tip-desync"
+                popovertargetaction="show"
+                aria-label="About sync bug detector"
+              >?</button>
+              <div id="tip-desync" class="tip-pop" popover="hint">
+                Click "Inject Desync" to intentionally corrupt Peer 1's position. Ironstep catches the mismatch automatically, freezes the game history, and replays it in-page to prove exactly which player drifted.
+              </div>
+            </div>
             <div class="btn-row">
               <button id="btn-desync" type="button" class="btn danger">Inject Desync</button>
               <button id="btn-budget" type="button" class="btn">Simulate Budget Spike</button>
@@ -69,7 +238,7 @@
           </div>
           <div id="desync-verdict" class="verdict mono">Clean — no desync detected. Click "Inject Desync" to trigger heartbeat alert and run replayBugBundle().</div>
           <details id="desync-details" class="details" hidden>
-            <summary>Bundle &amp; Digest Comparison JSON</summary>
+            <summary>Technical Proof (Bundle &amp; Digest JSON)</summary>
             <pre id="desync-json" class="code-box mono"></pre>
           </details>
         </section>
@@ -77,7 +246,16 @@
 
       <aside class="controls-col">
         <section class="panel" aria-label="Session and sync controls">
-          <h2>Session &amp; Sync</h2>
+          <div class="panel-head">
+            <div class="heading-tip">
+              <h2>Session &amp; Sync</h2>
+              <button type="button" class="tip-btn" interestfor="tip-session" popovertarget="tip-session" popovertargetaction="show" aria-label="About Session and Sync">?</button>
+              <div id="tip-session" class="tip-pop" popover="hint">
+                Choose between two simulated players inside this one page (Sandbox) or two real browser tabs talking over your local Node server (Live 2-Tab).
+              </div>
+            </div>
+          </div>
+
           <div class="field-row">
             <label for="sel-session">Topology</label>
             <select id="sel-session">
@@ -89,52 +267,103 @@
             <label for="inp-room">Room ID</label>
             <div class="inline-group">
               <input id="inp-room" type="text" value="lab-room" maxlength="32" />
+              <button id="btn-new-room" type="button" class="btn" title="Generate a fresh empty room code">New</button>
               <button id="btn-connect" type="button" class="btn primary">Connect</button>
               <a id="link-tab2" class="btn" href="?mode=live&room=lab-room" target="_blank" rel="noopener">Tab 2 ↗</a>
             </div>
           </div>
           <div class="field-row">
-            <label for="sel-sync">Sync Mode</label>
+            <div class="label-with-tip">
+              <label for="sel-sync">Sync Mode</label>
+              <button type="button" class="tip-btn sm" interestfor="tip-syncmode" popovertarget="tip-syncmode" popovertargetaction="show" aria-label="About Sync Mode">?</button>
+              <div id="tip-syncmode" class="tip-pop" popover="hint">
+                Rollback moves you immediately and quietly rewinds tiny mistakes later (best for action games). Lockstep waits for every player's turn before moving (best for strategy games).
+              </div>
+            </div>
             <select id="sel-sync">
-              <option value="rollback">Rollback (Speculative)</option>
-              <option value="lockstep">Lockstep (Server-Paced)</option>
+              <option value="rollback">Rollback (Instant Feel)</option>
+              <option value="lockstep">Lockstep (Wait for Server)</option>
             </select>
           </div>
           <div class="checks">
-            <label for="chk-autodelay">
-              <input id="chk-autodelay" type="checkbox" checked />
-              <span><code>autoInputDelay</code></span>
-            </label>
-            <label for="chk-p2p">
-              <input id="chk-p2p" type="checkbox" />
-              <span>Direct P2P (WebRTC)</span>
-            </label>
-            <label for="chk-autopilot">
-              <input id="chk-autopilot" type="checkbox" checked />
-              <span>P1 Autopilot</span>
-            </label>
+            <div class="check-row">
+              <label for="chk-autodelay">
+                <input id="chk-autodelay" type="checkbox" checked />
+                <span>Auto Input Delay</span>
+              </label>
+              <button type="button" class="tip-btn sm" interestfor="tip-autodelay" popovertarget="tip-autodelay" popovertargetaction="show" aria-label="About Auto Input Delay">?</button>
+              <div id="tip-autodelay" class="tip-pop" popover="hint">
+                Adds a tiny 1–3 frame cushion on high lag so there are fewer visual rollback snaps. Turn it OFF during Ocean Lag to see bigger rollback rewinds!
+              </div>
+            </div>
+            <div class="check-row">
+              <label for="chk-p2p">
+                <input id="chk-p2p" type="checkbox" />
+                <span>Direct P2P (WebRTC)</span>
+              </label>
+              <button type="button" class="tip-btn sm" interestfor="tip-p2p" popovertarget="tip-p2p" popovertargetaction="show" aria-label="About Direct P2P">?</button>
+              <div id="tip-p2p" class="tip-pop" popover="hint">
+                Sends fast input hints directly player-to-player while keeping the server as the final referee. Falls back safely to the server if blocked by a firewall.
+              </div>
+            </div>
+            <div class="check-row">
+              <label for="chk-autopilot">
+                <input id="chk-autopilot" type="checkbox" checked />
+                <span>P1 Autopilot</span>
+              </label>
+              <button type="button" class="tip-btn sm" interestfor="tip-autopilot" popovertarget="tip-autopilot" popovertargetaction="show" aria-label="About P1 Autopilot">?</button>
+              <div id="tip-autopilot" class="tip-pop" popover="hint">
+                Automatically drives Player 1 around the arena. Press WASD or Arrow keys anytime to take manual control right away.
+              </div>
+            </div>
           </div>
         </section>
 
         <section class="panel" aria-label="Network impairment sliders">
-          <h2>Network Impairment</h2>
+          <div class="panel-head">
+            <div class="heading-tip">
+              <h2>Fake Bad-Internet Controls</h2>
+              <button type="button" class="tip-btn" interestfor="tip-impairment" popovertarget="tip-impairment" popovertargetaction="show" aria-label="About fake bad-internet controls">?</button>
+              <div id="tip-impairment" class="tip-pop" popover="hint">
+                Drag these sliders live to simulate slow internet, unstable Wi-Fi spikes, or dropped packets—and watch the arena react immediately.
+              </div>
+            </div>
+          </div>
           <div class="slider-row">
-            <label for="rng-rtt">RTT <span id="lbl-rtt" class="mono">60 ms</span></label>
+            <label for="rng-rtt">
+              <span>Lag / Ping (RTT)</span>
+              <span id="lbl-rtt" class="mono">60 ms</span>
+            </label>
             <input id="rng-rtt" type="range" min="0" max="300" step="5" value="60" />
           </div>
           <div class="slider-row">
-            <label for="rng-jitter">Jitter <span id="lbl-jitter" class="mono">15 ms</span></label>
+            <label for="rng-jitter">
+              <span>Wi-Fi Instability (Jitter)</span>
+              <span id="lbl-jitter" class="mono">15 ms</span>
+            </label>
             <input id="rng-jitter" type="range" min="0" max="100" step="5" value="15" />
           </div>
           <div class="slider-row">
-            <label for="rng-loss">P2P Loss <span id="lbl-loss" class="mono">0%</span></label>
+            <label for="rng-loss">
+              <span>Dropped P2P Packets</span>
+              <span id="lbl-loss" class="mono">0%</span>
+            </label>
             <input id="rng-loss" type="range" min="0" max="25" step="1" value="0" />
+            <p id="loss-hint" class="slider-hint" hidden>
+              Enable <strong>Direct P2P (WebRTC)</strong> above to see dropped UDP packets (WebSocket relay never drops frames).
+            </p>
           </div>
         </section>
 
         <section class="panel" aria-label="Dev Budget Advisor">
           <div class="panel-head">
-            <h2>Dev Budget Advisor</h2>
+            <div class="heading-tip">
+              <h2>Performance Watchdog</h2>
+              <button type="button" class="tip-btn" interestfor="tip-advisor" popovertarget="tip-advisor" popovertargetaction="show" aria-label="About Performance Watchdog">?</button>
+              <div id="tip-advisor" class="tip-pop" popover="hint">
+                Optional safety alarm for game developers. It stays silent during normal play and warns immediately if frame math gets too slow or snapshots grow too large.
+              </div>
+            </div>
             <span id="advisor-count" class="pill mono">0 warns</span>
           </div>
           <ul id="advisor-list" class="advisor-list mono">

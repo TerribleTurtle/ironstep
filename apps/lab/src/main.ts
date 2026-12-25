@@ -1,189 +1,28 @@
-import type { BaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
-import {
-  DEFAULT_RTC_STUN_SERVERS,
-  LockstepClient,
-  createLockstepClientAdapter,
-  createLockstepHostBridge,
-  defaultCreateRtcPeerConnection,
-  defaultOpenBrowserSocket,
-  summarizeNetTransport,
-} from '@terribleturtles/ironstep/net';
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
 import type {
   ClientDiagnosticBugBundle,
-  CreateRtcPeerConnectionFn,
-  LockstepHostBridge,
   LockstepSyncMode,
-  OpenRoomSocketFn,
-  RtcDataChannelLike,
-  RtcIceServerConfig,
-  RtcPeerConnectionLike,
 } from '@terribleturtles/ironstep/net';
-import {
-  DirectSimHost,
-  replayBugBundle,
-} from '@terribleturtles/ironstep/runtime';
 import type { ReplayBugBundleResult } from '@terribleturtles/ironstep/runtime';
-import {
-  Q10_SCALE,
-  RepeatLastCommandPredictor,
-} from '@terribleturtles/ironstep/sim';
-import type {
-  DevBudgetWarning,
-  PackedFrameMeta,
-  SimModule,
-  StateDigest,
-} from '@terribleturtles/ironstep/sim';
-import { LAB_DIGEST_SLOTS, LAB_PROTOCOL } from './game/net/protocol.ts';
+import type { DevBudgetWarning } from '@terribleturtles/ironstep/sim';
+import type { IceTestMode } from './impairmentTransport.ts';
 import type { LabDigestSlot } from './game/net/protocol.ts';
-import { VirtualLabRelay } from './game/net/virtualRelay.ts';
 import type { VirtualNetProfile } from './game/net/virtualRelay.ts';
-import {
-  DEFAULT_LAB_CONFIG,
-  INPUT_DOWN,
-  INPUT_LEFT,
-  INPUT_RIGHT,
-  INPUT_UP,
-  LAB_ARENA_H,
-  LAB_ARENA_W,
-  LAB_CMD_CODEC,
-  LAB_REPLAY_CODEC,
-  LAB_SIM_VERSION,
-  LAB_TICK_HZ,
-  LabSim,
-  createLabInputCmd,
-  decodeLabConfig,
-} from './game/sim/labSim.ts';
-import type { LabCommand, LabConfig, LabHud } from './game/sim/labSim.ts';
+import { LAB_TICK_HZ } from './game/sim/labSim.ts';
+import type { LabConfig } from './game/sim/labSim.ts';
+import { LabSessionController } from './sessionController.ts';
+import type {
+  LabDiagnosticSnapshot,
+  TopologyMode,
+} from './sessionController.ts';
+import { ArenaRenderer } from './ui/arenaRenderer.ts';
 import { SparklineChart } from './ui/sparkline.ts';
+import { initToggletips } from './ui/toggletips.ts';
 
-type TopologyMode = 'sandbox' | 'live';
-type IceTestMode = 'stun' | 'turn' | 'reject' | 'blackhole';
-
-/** Optional non-sim wrapper allowing 1-click Dev Budget Advisor & durable rollback-safe drift demos while keeping LabSim pure. */
-class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud> {
-  public readonly simVersion = LAB_SIM_VERSION;
-  public readonly inner: LabSim;
-  public extraStepWorkMs = 0;
-  public extraSnapshotBytes = 0;
-  public pendingDrift = false;
-  public pendingDriftTick: number | null = null;
-  public driftSlot = 1;
-
-  public constructor(inner: LabSim) {
-    this.inner = inner;
-  }
-
-  public init(seed: number, config: LabConfig): void {
-    this.inner.init(seed, config);
-  }
-
-  public step(tick: number, commands: readonly LabCommand[]): void {
-    this.inner.step(tick, commands);
-    if (this.pendingDrift && this.pendingDriftTick === null) {
-      this.pendingDriftTick = tick >>> 0;
-      this.pendingDrift = false;
-    }
-    if (this.pendingDriftTick !== null && (tick >>> 0) === this.pendingDriftTick) {
-      this.inner.injectLocalDrift(this.driftSlot);
-    }
-    if (this.extraStepWorkMs > 0) {
-      const target = performance.now() + this.extraStepWorkMs;
-      while (performance.now() < target) {
-        // intentional busy-wait for Dev Budget Advisor demonstration
-      }
-      this.extraStepWorkMs = 0;
-    }
-  }
-
-  public hash(): StateDigest {
-    return this.inner.hash();
-  }
-
-  public serializeInto(dest: Uint8Array): number {
-    const baseLen = this.inner.serializeInto(dest);
-    if (this.extraSnapshotBytes <= 0) {
-      return baseLen;
-    }
-    const total = baseLen + this.extraSnapshotBytes;
-    if (dest.byteLength < total) {
-      throw new RangeError(`Buffer too small for spiked snapshot (${dest.byteLength} < ${total})`);
-    }
-    dest.fill(0, baseLen, total);
-    this.extraSnapshotBytes = 0;
-    return total;
-  }
-
-  public serialize(): Uint8Array {
-    const base = this.inner.serialize();
-    if (this.extraSnapshotBytes <= 0) return base;
-    const padded = new Uint8Array(base.byteLength + this.extraSnapshotBytes);
-    padded.set(base);
-    this.extraSnapshotBytes = 0;
-    return padded;
-  }
-
-  public deserializeInPlace(bytes: Uint8Array): void {
-    this.inner.deserializeInPlace(bytes);
-  }
-
-  public deserialize(bytes: Uint8Array): void {
-    this.inner.deserialize(bytes);
-  }
-
-  public getMaxSnapshotByteLength(): number {
-    return this.inner.getMaxSnapshotByteLength() + this.extraSnapshotBytes;
-  }
-
-  public getRenderBufferByteLength(): number {
-    return 0;
-  }
-
-  public setBranchId(branchId: number): void {
-    this.inner.setBranchId(branchId);
-  }
-
-  public getTick(): number {
-    return this.inner.getTick();
-  }
-
-  public packRenderFrame(): PackedFrameMeta<null, LabHud> {
-    return this.inner.packRenderFrame();
-  }
-}
-
-interface LabPeerRig {
-  readonly sim: LabSim;
-  readonly proxy: BudgetLabSimProxy;
-  readonly host: DirectSimHost<LabConfig, LabCommand, null, LabHud>;
-  readonly bridge: LockstepHostBridge<number, LabHud>;
-  readonly client: LockstepClient<
-    LabConfig,
-    LabCommand,
-    BaseJoinRoomRequest,
-    LabDigestSlot,
-    number
-  >;
-  readonly errors: string[];
-  lastMask: number;
-}
+type DemoPresetId = 'wifi' | 'ocean-rollback' | 'ocean-lockstep' | 'desync' | 'overload' | 'custom';
 
 interface LabDiagnosticApi {
-  getSnapshot(): {
-    readonly topology: TopologyMode;
-    readonly syncMode: LockstepSyncMode;
-    readonly phase: string;
-    readonly slot: number;
-    readonly tick: number;
-    readonly confirmedTick: number;
-    readonly rollbackCount: number;
-    readonly inputDelayTicks: number;
-    readonly transport: string;
-    readonly rootHash: number;
-    readonly resolvedIceUrls: readonly string[];
-    readonly budgetWarnings: readonly DevBudgetWarning[];
-    readonly errors: readonly string[];
-    readonly desyncVerdict: ReplayBugBundleResult<LabConfig, LabDigestSlot> | null;
-  };
+  getSnapshot(): LabDiagnosticSnapshot;
   injectDesync(): Promise<ReplayBugBundleResult<LabConfig, LabDigestSlot> | null>;
   triggerBudgetSpike(): void;
   setImpairment(rttMs: number, jitterMs: number, lossPct: number): void;
@@ -205,11 +44,47 @@ function byId<T extends HTMLElement>(id: string, ctor: new () => T): T {
   return el;
 }
 
+function generateFreshRoomId(): string {
+  const suffix = Math.floor(Math.random() * 0x10000)
+    .toString(36)
+    .padStart(4, '0');
+  return `lab-${suffix}`;
+}
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable
+  );
+}
+
+function parseClampedQueryInt(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(parsed)));
+}
+
 const elCanvas = byId('arena-canvas', HTMLCanvasElement);
 const elPillMode = byId('pill-mode', HTMLSpanElement);
 const elPillTransport = byId('pill-transport', HTMLSpanElement);
 const elPillSync = byId('pill-sync', HTMLSpanElement);
 const elPillTick = byId('pill-tick', HTMLSpanElement);
+const elStoryBanner = byId('story-banner', HTMLDivElement);
+const elBtnViewSplit = byId('btn-view-split', HTMLButtonElement);
+const elBtnViewSingle = byId('btn-view-single', HTMLButtonElement);
+const elBtnXrayOn = byId('btn-xray-on', HTMLButtonElement);
+const elBtnXrayOff = byId('btn-xray-off', HTMLButtonElement);
+const elLossHint = byId('loss-hint', HTMLParagraphElement);
 const elValRtt = byId('val-rtt', HTMLElement);
 const elValRb = byId('val-rb', HTMLElement);
 const elValLead = byId('val-lead', HTMLElement);
@@ -228,6 +103,7 @@ const elAdvisorList = byId('advisor-list', HTMLUListElement);
 const elSelSession = byId('sel-session', HTMLSelectElement);
 const elLiveRow = byId('live-room-row', HTMLDivElement);
 const elInpRoom = byId('inp-room', HTMLInputElement);
+const elBtnNewRoom = byId('btn-new-room', HTMLButtonElement);
 const elLinkTab2 = byId('link-tab2', HTMLAnchorElement);
 const elSelSync = byId('sel-sync', HTMLSelectElement);
 const elChkAutoDelay = byId('chk-autodelay', HTMLInputElement);
@@ -244,12 +120,16 @@ const elBtnDesync = byId('btn-desync', HTMLButtonElement);
 const elBtnBudget = byId('btn-budget', HTMLButtonElement);
 const elBtnReset = byId('btn-reset', HTMLButtonElement);
 
+const presetButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-preset]'));
+const toggletips = initToggletips(document);
+const arenaRenderer = new ArenaRenderer(elCanvas);
+
 const sparkRtt = new SparklineChart(byId('spark-rtt', HTMLCanvasElement), {
   color: '#38bdf8',
-  maxCap: 200,
+  maxCap: 220,
 });
 const sparkRb = new SparklineChart(byId('spark-rb', HTMLCanvasElement), {
-  color: '#f87171',
+  color: '#fb7185',
   maxCap: 12,
 });
 const sparkLead = new SparklineChart(byId('spark-lead', HTMLCanvasElement), {
@@ -269,6 +149,21 @@ let syncMode: LockstepSyncMode = query.get('sync') === 'lockstep' ? 'lockstep' :
 let autoInputDelay = query.get('autoDelay') !== '0';
 let p2pEnabled = query.get('p2p') === '1' || query.get('p2p') === 'true';
 let autopilot = query.get('autopilot') !== '0';
+let splitView = topology === 'sandbox';
+let xrayEnabled = true;
+
+const hasExplicitQueryRoom = query.has('room') && (query.get('room')?.trim() ?? '') !== '';
+let userCustomizedRoom = hasExplicitQueryRoom;
+const hasCustomQueryPreset =
+  query.has('mode') ||
+  query.has('sync') ||
+  query.has('rtt') ||
+  query.has('jitter') ||
+  query.has('loss') ||
+  query.has('autoDelay') ||
+  query.has('p2p');
+let activePreset: DemoPresetId = hasCustomQueryPreset ? 'custom' : 'wifi';
+
 const iceModeParam = query.get('iceMode');
 const iceTestMode: IceTestMode =
   iceModeParam === 'turn' || iceModeParam === 'reject' || iceModeParam === 'blackhole'
@@ -281,21 +176,9 @@ const customConnectTimeoutMs =
     : undefined;
 const tamperGossipOnce = query.get('tamperGossip') === '1';
 
-function parseClampedQueryInt(
-  raw: string | null,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (raw === null || raw.trim() === '') return fallback;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(parsed)));
-}
-
 const profile: VirtualNetProfile = {
-  rttMs: parseClampedQueryInt(query.get('rtt'), topology === 'live' ? 0 : 60, 0, 300),
-  jitterMs: parseClampedQueryInt(query.get('jitter'), topology === 'live' ? 0 : 15, 0, 100),
+  rttMs: parseClampedQueryInt(query.get('rtt'), topology === 'live' ? 0 : 25, 0, 300),
+  jitterMs: parseClampedQueryInt(query.get('jitter'), topology === 'live' ? 0 : 5, 0, 100),
   lossPct: parseClampedQueryInt(query.get('loss'), 0, 0, 25),
 };
 
@@ -304,52 +187,145 @@ elSelSync.value = syncMode;
 elChkAutoDelay.checked = autoInputDelay;
 elChkP2p.checked = p2pEnabled;
 elChkAutopilot.checked = autopilot;
-elInpRoom.value = query.get('room') ?? 'lab-room';
+elInpRoom.value = hasExplicitQueryRoom
+  ? (query.get('room') ?? 'lab-room')
+  : generateFreshRoomId();
 elRngRtt.value = String(profile.rttMs);
 elRngJitter.value = String(profile.jitterMs);
 elRngLoss.value = String(profile.lossPct);
 
-let virtualRelay: VirtualLabRelay | null = null;
-let primaryPeer: LabPeerRig | null = null;
-let botPeer: LabPeerRig | null = null;
-let lastConfirmedHud: LabHud | null = null;
-let lastDesyncVerdict: ReplayBugBundleResult<LabConfig, LabDigestSlot> | null = null;
-let lastObservedRollbackCount = 0;
-let pendingMaxRollbackDepth = 0;
-const budgetWarnings: DevBudgetWarning[] = [];
-const resolvedIceUrls: string[] = [];
-const pressedKeys = new Set<string>();
-let botIntervalId: number | null = null;
-let sessionSeq = 0;
+let presetSeq = 0;
+let lastSeenRollbackPulseCount = 0;
+let budgetFlashUntilMs = 0;
+const renderedWarnings: DevBudgetWarning[] = [];
+
+function setStoryBanner(tone: 'info' | 'warn' | 'danger', headline: string, body: string): void {
+  elStoryBanner.className = tone === 'info' ? 'story-banner' : `story-banner ${tone}`;
+  elStoryBanner.replaceChildren();
+  const strong = document.createElement('strong');
+  strong.textContent = `${headline} `;
+  elStoryBanner.appendChild(strong);
+  elStoryBanner.appendChild(document.createTextNode(body));
+}
+
+function syncPresetButtons(): void {
+  for (let i = 0; i < presetButtons.length; i += 1) {
+    const btn = presetButtons[i];
+    if (btn === undefined) continue;
+    const isCurrent = btn.dataset['preset'] === activePreset;
+    btn.classList.toggle('active', isCurrent);
+    btn.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
+  }
+}
+
+function syncViewButtons(): void {
+  const splitAvailable = topology === 'sandbox';
+  elBtnViewSplit.disabled = !splitAvailable;
+  const effectiveSplit = splitView && splitAvailable;
+  elBtnViewSplit.classList.toggle('active', effectiveSplit);
+  elBtnViewSplit.setAttribute('aria-pressed', effectiveSplit ? 'true' : 'false');
+  elBtnViewSingle.classList.toggle('active', !effectiveSplit);
+  elBtnViewSingle.setAttribute('aria-pressed', !effectiveSplit ? 'true' : 'false');
+
+  elBtnXrayOn.classList.toggle('active', xrayEnabled);
+  elBtnXrayOn.setAttribute('aria-pressed', xrayEnabled ? 'true' : 'false');
+  elBtnXrayOff.classList.toggle('active', !xrayEnabled);
+  elBtnXrayOff.setAttribute('aria-pressed', !xrayEnabled ? 'true' : 'false');
+}
+
+function updateStoryFromCurrentSettings(): void {
+  const connectError = session.getLastConnectError();
+  if (connectError !== null) {
+    const isFull = connectError.includes('409') || connectError.toLowerCase().includes('full');
+    setStoryBanner(
+      'danger',
+      isFull ? 'That room is already full!' : 'Connection failed:',
+      isFull
+        ? 'Click "New" next to Room ID to generate a fresh empty room, or switch back to In-Page 2P Sandbox.'
+        : connectError,
+    );
+    return;
+  }
+  const verdict = session.getLastDesyncVerdict();
+  if (verdict?.hasDrift === true) {
+    const driftedWho =
+      verdict.driftedSlots.length > 0
+        ? verdict.driftedSlots.map((s) => `Peer ${s}`).join(' & ')
+        : 'a peer';
+    setStoryBanner(
+      'danger',
+      'Sync bug caught!',
+      `Ironstep froze the match history, replayed it from tick 0, and proved ${driftedWho} drifted inside "${verdict.driftedSubsystem ?? 'state'}".`,
+    );
+    return;
+  }
+  if (performance.now() < budgetFlashUntilMs) {
+    setStoryBanner(
+      'warn',
+      'Performance Watchdog triggered!',
+      'We intentionally slowed down a frame and inflated a snapshot—the advisor caught both spikes in the right sidebar.',
+    );
+    return;
+  }
+  if (topology === 'live') {
+    setStoryBanner(
+      'info',
+      'Live 2-Tab Mode:',
+      'Open "Tab 2 ↗" on the right to play across two real browser tabs connected through your local Node server.',
+    );
+    return;
+  }
+  if (syncMode === 'lockstep' && profile.rttMs >= 140) {
+    setStoryBanner(
+      'warn',
+      activePreset === 'ocean-lockstep' ? 'Ocean Lag · Lockstep:' : 'Custom Lag · Lockstep:',
+      `At ${profile.rttMs} ms ping, Lockstep waits for the server before moving. Click anywhere on the arena to feel the delay—then switch to Rollback to compare!`,
+    );
+    return;
+  }
+  if (syncMode === 'rollback' && profile.rttMs >= 140) {
+    setStoryBanner(
+      'info',
+      activePreset === 'ocean-rollback' ? 'Ocean Lag · Rollback:' : 'Custom Lag · Rollback:',
+      `At ${profile.rttMs} ms ping, P1 still responds instantly! Click anywhere on Pane 1 to steer and watch the dashed SERVER ring and flying packets catch up.`,
+    );
+    return;
+  }
+  setStoryBanner(
+    'info',
+    activePreset === 'wifi' ? 'Smooth Wi-Fi:' : 'Custom Network:',
+    'Both screens run the exact same game math—watch the tiny cyan/amber input packets fly across the center wire. Click the arena or press WASD anytime to steer P1.',
+  );
+}
 
 function updateLabels(): void {
   elLblRtt.textContent = `${profile.rttMs} ms`;
   elLblJitter.textContent = `${profile.jitterMs} ms`;
   elLblLoss.textContent = `${profile.lossPct}%`;
+  elLossHint.hidden = p2pEnabled || profile.lossPct <= 0;
   elLiveRow.hidden = topology !== 'live';
   const room = encodeURIComponent(elInpRoom.value.trim() || 'lab-room');
   elLinkTab2.href = `?mode=live&room=${room}&sync=${syncMode}&p2p=${p2pEnabled ? '1' : '0'}&autoDelay=${autoInputDelay ? '1' : '0'}`;
   elPillMode.textContent = topology === 'live' ? `LIVE · ${elInpRoom.value.trim()}` : 'SANDBOX 2P';
   elPillSync.textContent = syncMode.toUpperCase();
+  syncViewButtons();
+  syncPresetButtons();
+  updateStoryFromCurrentSettings();
 }
 
-function pushBudgetWarning(warning: DevBudgetWarning): void {
-  budgetWarnings.unshift(warning);
-  if (budgetWarnings.length > 20) budgetWarnings.pop();
-  elAdvisorCount.textContent = `${budgetWarnings.length} warn${budgetWarnings.length === 1 ? '' : 's'}`;
-  elAdvisorCount.className = budgetWarnings.length > 0 ? 'pill warn mono' : 'pill mono';
-  elAdvisorList.replaceChildren();
-  for (let i = 0; i < budgetWarnings.length; i += 1) {
-    const w = budgetWarnings[i];
-    if (w === undefined) continue;
-    const li = document.createElement('li');
-    li.textContent = `[${w.code}] ${w.message}`;
-    elAdvisorList.appendChild(li);
+function formatBudgetWarningPlain(w: DevBudgetWarning): string {
+  if (w.code === 'step_budget_exceeded') {
+    return `Slow frame math: ${w.message} [${w.code}]`;
   }
+  if (w.code === 'snapshot_oversized') {
+    return `Oversized save state: ${w.message} [${w.code}]`;
+  }
+  return `[${w.code}] ${w.message}`;
 }
 
-function clearBudgetWarnings(): void {
-  budgetWarnings.length = 0;
+function clearBudgetWarningsUi(): void {
+  renderedWarnings.length = 0;
+  budgetFlashUntilMs = 0;
   elAdvisorCount.textContent = '0 warns';
   elAdvisorCount.className = 'pill mono';
   elAdvisorList.replaceChildren();
@@ -359,13 +335,41 @@ function clearBudgetWarnings(): void {
   elAdvisorList.appendChild(li);
 }
 
+function renderBudgetWarning(warning: DevBudgetWarning): void {
+  renderedWarnings.unshift(warning);
+  if (renderedWarnings.length > 20) renderedWarnings.pop();
+  budgetFlashUntilMs = performance.now() + 1400;
+  elAdvisorCount.textContent = `${renderedWarnings.length} warn${renderedWarnings.length === 1 ? '' : 's'}`;
+  elAdvisorCount.className = renderedWarnings.length > 0 ? 'pill warn mono' : 'pill mono';
+  elAdvisorList.replaceChildren();
+  for (let i = 0; i < renderedWarnings.length; i += 1) {
+    const w = renderedWarnings[i];
+    if (w === undefined) continue;
+    const li = document.createElement('li');
+    li.textContent = formatBudgetWarningPlain(w);
+    elAdvisorList.appendChild(li);
+  }
+  updateStoryFromCurrentSettings();
+}
+
+function formatPlainDesyncVerdict(
+  result: ReplayBugBundleResult<LabConfig, LabDigestSlot>,
+): string {
+  if (!result.hasDrift) {
+    return `All clear — canonical replay matched both players cleanly. [${result.verdict}]`;
+  }
+  const sub = result.driftedSubsystem ?? 'state';
+  const slots = result.driftedSlots.map((s) => `Player ${s}`).join(' & ');
+  const who = slots !== '' ? slots : 'A player';
+  return `Caught! ${who} drifted out of sync in "${sub}" at tick ${result.replayedTick}. (${result.summary}) [${result.verdict}]`;
+}
+
 function renderDesyncResult(
   result: ReplayBugBundleResult<LabConfig, LabDigestSlot>,
   rawBundle: ClientDiagnosticBugBundle<LabDigestSlot>,
 ): void {
-  lastDesyncVerdict = result;
   elVerdict.className = result.hasDrift ? 'verdict drift mono' : 'verdict clean mono';
-  elVerdict.textContent = `[${result.verdict}] ${result.summary}`;
+  elVerdict.textContent = formatPlainDesyncVerdict(result);
   elDetails.hidden = false;
   elJson.textContent = JSON.stringify(
     {
@@ -381,597 +385,94 @@ function renderDesyncResult(
     null,
     2,
   );
-}
-
-function inspectFrozenBundle(
-  bundle: ClientDiagnosticBugBundle<LabDigestSlot>,
-): ReplayBugBundleResult<LabConfig, LabDigestSlot> | null {
-  try {
-    const result = replayBugBundle<LabConfig, LabCommand, null, LabHud, LabDigestSlot>({
-      bundle,
-      createSim: () => new LabSim(),
-      decodeConfig: decodeLabConfig,
-      decodeReplayCommandStream: LAB_CMD_CODEC.decodeReplayCommandStream,
-      digestSlotLabels: LAB_DIGEST_SLOTS,
-    });
-    renderDesyncResult(result, bundle);
-    return result;
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    elVerdict.className = 'verdict drift mono';
-    elVerdict.textContent = `replayBugBundle() error: ${msg}`;
-    return null;
-  }
-}
-
-function createThrottledBrowserSocket(): OpenRoomSocketFn {
-  return async (url, protocols, handlers) => {
-    let closed = false;
-    let lastUpDeliverAt = 0;
-    let lastDownDeliverAt = 0;
-    const timers = new Set<number>();
-
-    const clearTimers = (): void => {
-      for (const id of timers) {
-        window.clearTimeout(id);
-      }
-      timers.clear();
-    };
-
-    const scheduleFifo = (direction: 'up' | 'down', fn: () => void): void => {
-      if (closed) return;
-      const baseOneWay = Math.max(0, profile.rttMs / 2);
-      const jitter = Math.max(0, profile.jitterMs);
-      const sampled = Math.max(
-        0,
-        Math.round(baseOneWay + (jitter > 0 ? (Math.random() * 2 - 1) * jitter : 0)),
+  const players = session.getPrimaryPeer()?.host.getFrontFrame()?.meta.hud?.players;
+  if (players !== undefined && result.hasDrift) {
+    const driftedSlot =
+      result.driftedSlots[0] ?? (session.getPrimaryPeer()?.client.getState().slot || 1);
+    const driftedPlayer = players[driftedSlot - 1] ?? players[0];
+    if (driftedPlayer !== undefined) {
+      arenaRenderer.triggerDesyncBurst(
+        driftedPlayer.xQ10,
+        driftedPlayer.yQ10,
+        performance.now(),
       );
-      const now = performance.now();
-      const prev = direction === 'up' ? lastUpDeliverAt : lastDownDeliverAt;
-      const deliverAt = now + sampled >= prev ? now + sampled : prev;
-      if (direction === 'up') {
-        lastUpDeliverAt = deliverAt;
-      } else {
-        lastDownDeliverAt = deliverAt;
-      }
-      const delay = Math.max(0, Math.ceil(deliverAt - now));
-      if (delay <= 0) {
-        fn();
-        return;
-      }
-      const id = window.setTimeout(() => {
-        timers.delete(id);
-        if (!closed) fn();
-      }, delay);
-      timers.add(id);
-    };
-
-    const inner = await defaultOpenBrowserSocket(url, protocols, {
-      onOpen: () => handlers.onOpen(),
-      onClose: (code, reason) => {
-        closed = true;
-        clearTimers();
-        handlers.onClose(code, reason);
-      },
-      onError: (msg) => handlers.onError(msg),
-      onMessage: (data) => scheduleFifo('down', () => handlers.onMessage(data)),
-    });
-    return {
-      send: (payload) => {
-        if (closed) return;
-        if (typeof payload === 'string') {
-          inner.send(payload);
-          return;
-        }
-        const copy = new Uint8Array(payload.byteLength);
-        copy.set(payload);
-        scheduleFifo('up', () => {
-          if (!closed) inner.send(copy);
-        });
-      },
-      close: (code, reason) => {
-        closed = true;
-        clearTimers();
-        inner.close(code, reason);
-      },
-    };
-  };
-}
-
-function createLiveRtcPeerConnectionFactory(): CreateRtcPeerConnectionFn {
-  let tampered = false;
-  return (iceServers: readonly RtcIceServerConfig[]): RtcPeerConnectionLike | null => {
-    for (let i = 0; i < iceServers.length; i += 1) {
-      const srv = iceServers[i];
-      if (srv === undefined) continue;
-      const urls = typeof srv.urls === 'string' ? [srv.urls] : srv.urls;
-      for (const u of urls) {
-        if (!resolvedIceUrls.includes(u)) resolvedIceUrls.push(u);
-      }
     }
-    const base = defaultCreateRtcPeerConnection(iceServers);
-    if (base === null) return null;
-    if (iceTestMode === 'blackhole') {
-      // Suppress ICE trickle & reject remote ICE to deterministically exercise the 8 s NAT fallback in real Chrome
-      return {
-        get connectionState() { return base.connectionState ?? 'new'; },
-        get iceConnectionState() { return base.iceConnectionState ?? 'new'; },
-        get onicecandidate() { return base.onicecandidate; },
-        set onicecandidate(_fn) { base.onicecandidate = null; },
-        get ondatachannel() { return base.ondatachannel; },
-        set ondatachannel(fn) { base.ondatachannel = fn; },
-        get onconnectionstatechange() { return base.onconnectionstatechange; },
-        set onconnectionstatechange(fn) { base.onconnectionstatechange = fn; },
-        get oniceconnectionstatechange() { return base.oniceconnectionstatechange; },
-        set oniceconnectionstatechange(fn) { base.oniceconnectionstatechange = fn; },
-        createDataChannel: (label, init) => base.createDataChannel(label, init),
-        createOffer: () => base.createOffer(),
-        createAnswer: () => base.createAnswer(),
-        setLocalDescription: (desc) => base.setLocalDescription(desc),
-        setRemoteDescription: (desc) => base.setRemoteDescription(desc),
-        addIceCandidate: async () => {},
-        close: () => base.close(),
-      };
-    }
-
-    const channelCleanups: (() => void)[] = [];
-    const wrapDataChannel = (dc: RtcDataChannelLike): RtcDataChannelLike => {
-      const origSend = dc.send.bind(dc);
-      const origClose = dc.close.bind(dc);
-      const timers = new Set<number>();
-      let closed = false;
-
-      const clearTimers = (): void => {
-        for (const id of timers) {
-          window.clearTimeout(id);
-        }
-        timers.clear();
-      };
-      channelCleanups.push(() => {
-        closed = true;
-        clearTimers();
-      });
-
-      const sampleP2pDelayMs = (): number => {
-        const baseOneWay = Math.max(0, (profile.rttMs * 0.6) / 2);
-        const jitter = Math.max(0, profile.jitterMs * 0.6);
-        const offset = jitter > 0 ? (Math.random() * 2 - 1) * jitter : 0;
-        return Math.max(0, Math.round(baseOneWay + offset));
-      };
-
-      const shouldDropP2p = (): boolean =>
-        profile.lossPct > 0 && Math.random() * 100 < profile.lossPct;
-
-      dc.send = (data: Uint8Array) => {
-        if (closed) return;
-        let outbound = data;
-        if (tamperGossipOnce && !tampered && data[0] === 0xd2) {
-          try {
-            const decoded = LAB_PROTOCOL.decodeRtcPeerFrame(data, DEFAULT_LAB_CONFIG);
-            if (decoded.type === 'tickBundle' && decoded.entries.length > 0) {
-              tampered = true;
-              const forged = decoded.entries.map((entry, idx) =>
-                idx === decoded.entries.length - 1
-                  ? {
-                      tick: entry.tick,
-                      commands: [createLabInputCmd(1, INPUT_RIGHT | INPUT_DOWN, entry.tick)],
-                    }
-                  : { tick: entry.tick, commands: entry.commands },
-              );
-              outbound = LAB_PROTOCOL.encodeRtcTickBundleFrame(
-                {
-                  branchId: decoded.branchId,
-                  senderSlot: decoded.senderSlot,
-                  entries: forged,
-                },
-                DEFAULT_LAB_CONFIG,
-              );
-            }
-          } catch {
-            // Fall through to unmodified frame
-          }
-        }
-        if (shouldDropP2p()) {
-          return;
-        }
-        const delayMs = sampleP2pDelayMs();
-        if (delayMs <= 0) {
-          origSend(outbound);
-          return;
-        }
-        const copy = new Uint8Array(outbound.byteLength);
-        copy.set(outbound);
-        const id = window.setTimeout(() => {
-          timers.delete(id);
-          if (!closed && dc.readyState === 'open') {
-            origSend(copy);
-          }
-        }, delayMs);
-        timers.add(id);
-      };
-
-      dc.close = () => {
-        closed = true;
-        clearTimers();
-        origClose();
-      };
-
-      return dc;
-    };
-
-    let userOnDataChannel: ((event: { readonly channel: RtcDataChannelLike }) => void) | null = null;
-    return {
-      get connectionState() { return base.connectionState ?? 'new'; },
-      get iceConnectionState() { return base.iceConnectionState ?? 'new'; },
-      get onicecandidate() { return base.onicecandidate; },
-      set onicecandidate(fn) { base.onicecandidate = fn; },
-      get ondatachannel() { return userOnDataChannel; },
-      set ondatachannel(fn) {
-        userOnDataChannel = fn;
-        base.ondatachannel =
-          fn === null
-            ? null
-            : (evt) => {
-                fn({ channel: wrapDataChannel(evt.channel) });
-              };
-      },
-      get onconnectionstatechange() { return base.onconnectionstatechange; },
-      set onconnectionstatechange(fn) { base.onconnectionstatechange = fn; },
-      get oniceconnectionstatechange() { return base.oniceconnectionstatechange; },
-      set oniceconnectionstatechange(fn) { base.oniceconnectionstatechange = fn; },
-      createDataChannel: (label, init) => wrapDataChannel(base.createDataChannel(label, init)),
-      createOffer: () => base.createOffer(),
-      createAnswer: () => base.createAnswer(),
-      setLocalDescription: (desc) => base.setLocalDescription(desc),
-      setRemoteDescription: (desc) => base.setRemoteDescription(desc),
-      addIceCandidate: (cand) => base.addIceCandidate(cand),
-      close: () => {
-        for (const cleanup of channelCleanups) {
-          cleanup();
-        }
-        channelCleanups.length = 0;
-        base.close();
-      },
-    };
-  };
-}
-
-function buildIceResolver(): (() => Promise<readonly RtcIceServerConfig[]>) | undefined {
-  if (iceTestMode === 'turn') {
-    return async () => [
-      ...DEFAULT_RTC_STUN_SERVERS,
-      {
-        urls: 'turn:turn.ironstep.invalid:3478?transport=udp',
-        username: 'lab-turn',
-        credential: 'ephemeral-token',
-      },
-    ];
   }
-  if (iceTestMode === 'reject') {
-    return async () => {
-      throw new Error('Simulated TURN credential endpoint failure');
-    };
-  }
-  return undefined;
+  updateStoryFromCurrentSettings();
 }
 
-function createPeerRig(
-  isPrimary: boolean,
-  relay: VirtualLabRelay | null,
-): LabPeerRig {
-  const sim = new LabSim();
-  const proxy = new BudgetLabSimProxy(sim);
-  const bridge = createLockstepHostBridge<LabHud>();
-  const errors: string[] = [];
-
-  const recordRollbackDepth = (rollbackCount: number, lastDepth: number): void => {
-    if (rollbackCount > lastObservedRollbackCount) {
-      lastObservedRollbackCount = rollbackCount;
-      if (lastDepth > pendingMaxRollbackDepth) {
-        pendingMaxRollbackDepth = lastDepth;
-      }
-    }
-  };
-
-  const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(proxy, {
-    tickHz: LAB_TICK_HZ,
-    inputPredictor: new RepeatLastCommandPredictor<LabCommand>(),
-    ...(isPrimary
-      ? {
-          onBudgetWarning: pushBudgetWarning,
-          budgetAdvisor: {
-            stepBudgetRatio: 0.6,
-            maxSnapshotBytes: 16_384,
-            stepWarningCooldownTicks: 15,
-          },
-        }
-      : {}),
-    onFrame: (frame, tel) => {
-      bridge.onFrame(frame, tel);
-      if (isPrimary) {
-        if (tel.rollback !== undefined) {
-          recordRollbackDepth(tel.rollback.rollbackCount, tel.rollback.lastRollbackDepth);
-        }
-        if (
-          frame.meta.hud !== undefined &&
-          (tel.clockMode !== 'rollback' || frame.meta.tick <= (tel.confirmedTick ?? 0))
-        ) {
-          lastConfirmedHud = frame.meta.hud;
-        }
-      }
-    },
-    onConfirmedTick: (ev, tel) => {
-      bridge.onConfirmedTick(ev, tel);
-      if (isPrimary) {
-        if (tel.rollback !== undefined) {
-          recordRollbackDepth(tel.rollback.rollbackCount, tel.rollback.lastRollbackDepth);
-        }
-        if (ev.hud !== undefined) {
-          lastConfirmedHud = ev.hud;
-        }
-      }
-    },
-  });
-
-  const adapter = createLockstepClientAdapter({
-    protocol: LAB_PROTOCOL,
-    replayCodec: LAB_REPLAY_CODEC,
-    simVersion: LAB_SIM_VERSION,
-    createDefaultConfig: () => DEFAULT_LAB_CONFIG,
-  });
-
-  const resolveIce = relay === null ? buildIceResolver() : undefined;
-  const client = new LockstepClient<
-    LabConfig,
-    LabCommand,
-    BaseJoinRoomRequest,
-    LabDigestSlot,
-    number
-  >(host, adapter, {
-    baseOrigin: relay !== null ? 'http://virtual.lab' : window.location.origin,
-    ...(relay !== null
-      ? { fetchFn: relay.fetchFn, openSocketFn: relay.openSocketFn }
-      : { openSocketFn: createThrottledBrowserSocket() }),
-    syncMode,
-    rollback: { maxRollbackFrames: 24, inputDelayTicks: 0 },
-    autoInputDelay,
-    heartbeatIntervalTicks: 15,
-    tabProbeTimeoutMs: 20,
-    ...(isPrimary ? { onBudgetWarning: pushBudgetWarning } : {}),
-    p2p: {
-      enabled: p2pEnabled,
-      enableTickGossip: true,
-      createPeerConnection:
-        relay !== null
-          ? relay.createPeerConnectionFactory()
-          : createLiveRtcPeerConnectionFactory(),
-      ...(resolveIce !== undefined ? { resolveIceServers: resolveIce } : {}),
-      ...(customConnectTimeoutMs !== undefined
-        ? { connectTimeoutMs: customConnectTimeoutMs }
-        : {}),
-    },
-    onDesyncBundleFrozen: isPrimary
-      ? (bundle) => {
-          inspectFrozenBundle(bundle);
-        }
-      : undefined,
-    onError: (msg) => {
-      errors.push(msg);
-    },
-  });
-  bridge.attach(client);
-  return { sim, proxy, host, bridge, client, errors, lastMask: 0 };
-}
-
-function teardownSession(): void {
-  if (botIntervalId !== null) {
-    window.clearInterval(botIntervalId);
-    botIntervalId = null;
-  }
-  primaryPeer?.bridge.detach();
-  botPeer?.bridge.detach();
-  primaryPeer?.client.dispose();
-  primaryPeer?.host.dispose();
-  botPeer?.client.dispose();
-  botPeer?.host.dispose();
-  virtualRelay?.dispose();
-  primaryPeer = null;
-  botPeer = null;
-  virtualRelay = null;
-  lastConfirmedHud = null;
-  lastObservedRollbackCount = 0;
-  pendingMaxRollbackDepth = 0;
-}
-
-async function startSession(): Promise<void> {
-  const mySeq = ++sessionSeq;
-  teardownSession();
-  clearBudgetWarnings();
-  resolvedIceUrls.length = 0;
-  lastDesyncVerdict = null;
-  elVerdict.className = 'verdict mono';
-  elVerdict.textContent =
-    'Clean — no desync detected. Click "Inject Desync" to trigger heartbeat alert and run replayBugBundle().';
-  elDetails.hidden = true;
-  sparkRtt.clear();
-  sparkRb.clear();
-  sparkLead.clear();
-  sparkSim.clear();
-  updateLabels();
-
-  const roomId = elInpRoom.value.trim() || 'lab-room';
-  try {
-    if (topology === 'sandbox') {
-      const relay = new VirtualLabRelay(roomId, 1337, profile, DEFAULT_LAB_CONFIG);
-      virtualRelay = relay;
-      const p1 = createPeerRig(true, relay);
-      const p2 = createPeerRig(false, relay);
-      primaryPeer = p1;
-      botPeer = p2;
-      await p1.client.connect(roomId, { seed: 1337, playerCount: 2, displayName: 'Peer-1' });
-      if (mySeq !== sessionSeq) return;
-      await p2.client.connect(roomId, { displayName: 'Peer-2-Bot' });
-    } else {
-      const p1 = createPeerRig(true, null);
-      primaryPeer = p1;
-      await p1.client.connect(roomId, { seed: 1337, playerCount: 2, displayName: 'Lab-Tab' });
-    }
-  } catch (err: unknown) {
-    if (mySeq !== sessionSeq) return;
-    const msg = err instanceof Error ? err.message : String(err);
+const session = new LabSessionController({
+  isAutopilot: () => autopilot,
+  onPacketEvent: (ev) => arenaRenderer.pushPacket(ev, performance.now()),
+  onBudgetWarning: renderBudgetWarning,
+  onDesyncResult: renderDesyncResult,
+  onDesyncError: (message) => {
+    elVerdict.className = 'verdict drift mono';
+    elVerdict.textContent = message;
+  },
+  onSessionReset: () => {
+    clearBudgetWarningsUi();
+    arenaRenderer.clear();
+    lastSeenRollbackPulseCount = 0;
+    elVerdict.className = 'verdict mono';
+    elVerdict.textContent =
+      'Clean — no desync detected. Click "Inject Desync" to trigger heartbeat alert and run replayBugBundle().';
+    elDetails.hidden = true;
+    sparkRtt.clear();
+    sparkRb.clear();
+    sparkLead.clear();
+    sparkSim.clear();
+    updateLabels();
+  },
+  onConnectError: (msg) => {
     elVerdict.className = 'verdict drift mono';
     elVerdict.textContent = `Session connect failed: ${msg}`;
-    return;
-  }
-  if (mySeq !== sessionSeq) return;
+    updateStoryFromCurrentSettings();
+  },
+  onSessionConnected: () => {
+    updateStoryFromCurrentSettings();
+  },
+  onDesyncArmed: () => {
+    const armedSlot = session.getPrimaryPeer()?.client.getState().slot || 1;
+    elDetails.hidden = true;
+    elVerdict.className = 'verdict mono';
+    elVerdict.textContent = 'Drift armed for next sim tick — waiting for heartbeat desync alert...';
+    setStoryBanner(
+      'warn',
+      'Injecting sync bug...',
+      `Corrupting Peer ${armedSlot} position on the next tick to see if the engine catches it automatically.`,
+    );
+  },
+});
 
-  let phaseCounter = 0;
-  botIntervalId = window.setInterval(() => {
-    phaseCounter += 1;
-    if (primaryPeer !== null && primaryPeer.client.getState().phase === 'connected') {
-      const slot = primaryPeer.client.getState().slot || 1;
-      const mask = autopilot ? computeBotMask(phaseCounter, slot) : readKeyboardMask();
-      if (mask !== primaryPeer.lastMask) {
-        primaryPeer.lastMask = mask;
-        primaryPeer.client.sendCommands([createLabInputCmd(slot, mask)]);
-      }
-    }
-    if (botPeer !== null && botPeer.client.getState().phase === 'connected') {
-      const mask2 = computeBotMask(phaseCounter + 17, 2);
-      if (mask2 !== botPeer.lastMask) {
-        botPeer.lastMask = mask2;
-        botPeer.client.sendCommands([createLabInputCmd(2, mask2)]);
-      }
-    }
-  }, 140);
-}
-
-function readKeyboardMask(): number {
-  let mask = 0;
-  if (pressedKeys.has('KeyW') || pressedKeys.has('ArrowUp')) mask |= INPUT_UP;
-  if (pressedKeys.has('KeyS') || pressedKeys.has('ArrowDown')) mask |= INPUT_DOWN;
-  if (pressedKeys.has('KeyA') || pressedKeys.has('ArrowLeft')) mask |= INPUT_LEFT;
-  if (pressedKeys.has('KeyD') || pressedKeys.has('ArrowRight')) mask |= INPUT_RIGHT;
-  return mask;
-}
-
-function computeBotMask(step: number, slot: number): number {
-  const dirs = [INPUT_RIGHT, INPUT_DOWN, INPUT_LEFT, INPUT_UP];
-  const idx = (Math.floor(step / 6) + slot) % dirs.length;
-  return dirs[idx] ?? INPUT_RIGHT;
+function startCurrentSession(): Promise<boolean> {
+  return session.start({
+    topology,
+    syncMode,
+    autoInputDelay,
+    p2pEnabled,
+    roomId: elInpRoom.value,
+    profile,
+    iceTestMode,
+    customConnectTimeoutMs,
+    tamperGossipOnce,
+  });
 }
 
 function renderArenaAndTelemetry(): void {
-  const ctx = elCanvas.getContext('2d');
-  if (ctx !== null) {
-    const dpr = Math.max(1, window.devicePixelRatio || 1);
-    const w = elCanvas.clientWidth || 640;
-    const h = elCanvas.clientHeight || 400;
-    const pw = Math.round(w * dpr);
-    const ph = Math.round(h * dpr);
-    if (elCanvas.width !== pw || elCanvas.height !== ph) {
-      elCanvas.width = pw;
-      elCanvas.height = ph;
-    }
+  const nowMs = performance.now();
+  const primaryPeer = session.getPrimaryPeer();
+  const botPeer = session.getBotPeer();
+  const p1Frame = primaryPeer?.host.getFrontFrame() ?? null;
+  const p2Frame = botPeer?.host.getFrontFrame() ?? null;
+  const p1Hud = p1Frame?.meta.hud;
+  const p2Hud = p2Frame?.meta.hud;
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.fillStyle = '#090d12';
-    ctx.fillRect(0, 0, w, h);
-
-    // Subtle coordinate grid
-    ctx.strokeStyle = 'rgba(139, 155, 180, 0.1)';
-    ctx.lineWidth = 1;
-    const cellW = w / LAB_ARENA_W;
-    const cellH = h / LAB_ARENA_H;
-    ctx.beginPath();
-    for (let gx = 1; gx < LAB_ARENA_W; gx += 4) {
-      ctx.moveTo(gx * cellW, 0);
-      ctx.lineTo(gx * cellW, h);
-    }
-    for (let gy = 1; gy < LAB_ARENA_H; gy += 4) {
-      ctx.moveTo(0, gy * cellH);
-      ctx.lineTo(w, gy * cellH);
-    }
-    ctx.stroke();
-
-    const frame = primaryPeer?.host.getFrontFrame() ?? null;
-    const hud = frame?.meta.hud;
-    if (hud !== undefined) {
-      // Orbs
-      for (let i = 0; i < hud.orbs.length; i += 1) {
-        const orb = hud.orbs[i];
-        if (orb === undefined) continue;
-        const ox = (orb.xQ10 / Q10_SCALE) * cellW;
-        const oy = (orb.yQ10 / Q10_SCALE) * cellH;
-        ctx.fillStyle = '#34d399';
-        ctx.beginPath();
-        ctx.arc(ox, oy, 6, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      const colors = ['#38bdf8', '#f59e0b', '#c084fc', '#fb7185'];
-      const ghostColors = [
-        'rgba(56, 189, 248, 0.55)',
-        'rgba(245, 158, 11, 0.55)',
-        'rgba(192, 132, 252, 0.55)',
-        'rgba(251, 113, 133, 0.55)',
-      ];
-      const localSlot = primaryPeer?.client.getState().slot ?? 1;
-      const localIndex =
-        localSlot >= 1 && localSlot <= hud.players.length ? localSlot - 1 : 0;
-      const remoteIndex =
-        hud.players.length > 1 ? (localIndex === 0 ? 1 : 0) : -1;
-
-      // Confirmed ghost rings for local & remote peers when rollback prediction is ahead
-      if (lastConfirmedHud !== null && syncMode === 'rollback') {
-        const ghostIndices =
-          remoteIndex >= 0 ? [localIndex, remoteIndex] : [localIndex];
-        for (let g = 0; g < ghostIndices.length; g += 1) {
-          const pIdx = ghostIndices[g];
-          if (pIdx === undefined) continue;
-          const cp = lastConfirmedHud.players[pIdx];
-          const pp = hud.players[pIdx];
-          if (cp === undefined) continue;
-          if (
-            pIdx !== localIndex &&
-            pp !== undefined &&
-            cp.xQ10 === pp.xQ10 &&
-            cp.yQ10 === pp.yQ10
-          ) {
-            continue;
-          }
-          const cx = (cp.xQ10 / Q10_SCALE) * cellW;
-          const cy = (cp.yQ10 / Q10_SCALE) * cellH;
-          ctx.strokeStyle = ghostColors[pIdx] ?? 'rgba(56, 189, 248, 0.55)';
-          ctx.lineWidth = pIdx === localIndex ? 2 : 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          ctx.arc(cx, cy, 13, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-      }
-
-      for (let i = 0; i < hud.players.length; i += 1) {
-        const p = hud.players[i];
-        if (p === undefined) continue;
-        const px = (p.xQ10 / Q10_SCALE) * cellW;
-        const py = (p.yQ10 / Q10_SCALE) * cellH;
-        ctx.fillStyle = colors[i] ?? '#e6edf7';
-        ctx.beginPath();
-        ctx.arc(px, py, 11, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#090d12';
-        ctx.font = 'bold 10px ui-monospace, monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(`P${p.slot}`, px, py);
-      }
-      elKpiScore.textContent = String(hud.score);
-    }
-    ctx.restore();
-  }
+  let rttMs = topology === 'sandbox' ? profile.rttMs : 0;
+  let lead = 0;
+  let p1RollbackCount = 0;
+  let p1LocalSlot = 1;
+  const p2RollbackCount = botPeer?.client.getRollbackNetMetrics()?.rollbackCount ?? 0;
 
   if (primaryPeer !== null) {
     const state = primaryPeer.client.getState();
@@ -984,19 +485,35 @@ function renderArenaAndTelemetry(): void {
     elPillTransport.className = transport.mode === 'p2p' ? 'pill accent' : 'pill';
     elPillTick.textContent = `t=${tel?.tick ?? state.appliedTick}`;
 
-    const rttMs = metrics?.rttMs ?? (topology === 'sandbox' ? profile.rttMs : 0);
-    const curRbCount = metrics?.rollbackCount ?? 0;
-    if (curRbCount > lastObservedRollbackCount) {
-      lastObservedRollbackCount = curRbCount;
-      const depth = metrics?.lastRollbackDepth ?? 0;
-      if (depth > pendingMaxRollbackDepth) {
-        pendingMaxRollbackDepth = depth;
+    rttMs = metrics?.rttMs ?? rttMs;
+    const rbDepth = session.consumePendingRollbackDepth();
+    p1RollbackCount = metrics?.rollbackCount ?? 0;
+    p1LocalSlot = state.slot || 1;
+    lead = metrics?.predictionFrames ?? 0;
+    const simMs = tel?.simEmaMs ?? 0;
+
+    if (p1RollbackCount > lastSeenRollbackPulseCount) {
+      lastSeenRollbackPulseCount = p1RollbackCount;
+      const localIdx =
+        p1Hud !== undefined && p1LocalSlot >= 1 && p1LocalSlot <= p1Hud.players.length
+          ? p1LocalSlot - 1
+          : 0;
+      const remoteIdx =
+        p1Hud !== undefined && p1Hud.players.length > 1
+          ? localIdx === 0
+            ? 1
+            : 0
+          : localIdx;
+      const remotePlayer = p1Hud?.players[remoteIdx] ?? p1Hud?.players[0];
+      if (remotePlayer !== undefined && rbDepth > 0) {
+        arenaRenderer.triggerRollbackPulse(
+          remotePlayer.xQ10,
+          remotePlayer.yQ10,
+          rbDepth,
+          nowMs,
+        );
       }
     }
-    const rbDepth = pendingMaxRollbackDepth;
-    pendingMaxRollbackDepth = 0;
-    const lead = metrics?.predictionFrames ?? 0;
-    const simMs = tel?.simEmaMs ?? 0;
 
     elValRtt.textContent = `${Math.round(rttMs)} ms`;
     elValRb.textContent = `${rbDepth} f`;
@@ -1004,9 +521,12 @@ function renderArenaAndTelemetry(): void {
     elValSim.textContent = `${simMs.toFixed(2)} ms`;
     elKpiConfirmed.textContent = String(metrics?.confirmedTick ?? state.appliedTick);
     elKpiDelay.textContent = `${metrics?.inputDelayTicks ?? 0} f`;
-    elKpiRollbacks.textContent = String(metrics?.rollbackCount ?? 0);
+    elKpiRollbacks.textContent = String(p1RollbackCount);
     elKpiMispreds.textContent = String(metrics?.mispredictionCount ?? 0);
     elKpiDilation.textContent = `${(metrics?.clockDilationPct ?? 0).toFixed(1)}%`;
+    if (p1Hud !== undefined) {
+      elKpiScore.textContent = String(p1Hud.score);
+    }
 
     sparkRtt.push(rttMs);
     sparkRb.push(rbDepth);
@@ -1017,154 +537,324 @@ function renderArenaAndTelemetry(): void {
     sparkLead.draw();
     sparkSim.draw();
   }
+
+  arenaRenderer.draw({
+    nowMs,
+    syncMode,
+    splitView: splitView && topology === 'sandbox',
+    xrayEnabled,
+    p1Hud,
+    p1Tick: p1Frame?.meta.tick ?? 0,
+    p1RollbackCount,
+    p1LocalSlot,
+    p1ConfirmedHud: session.getLastConfirmedHud(),
+    p2Hud,
+    p2Tick: p2Frame?.meta.tick ?? 0,
+    p2RollbackCount,
+    pointerTarget: session.getPointerTarget(),
+    predictionLead: lead,
+    rttMs,
+    hasDrift: session.getLastDesyncVerdict()?.hasDrift === true,
+    driftedSlots: session.getLastDesyncVerdict()?.driftedSlots ?? [],
+    driftArmed: session.isDriftArmed(),
+    budgetFlashUntilMs,
+  });
 }
 
-async function runInjectDesync(): Promise<ReplayBugBundleResult<LabConfig, LabDigestSlot> | null> {
-  const rig = primaryPeer;
-  if (rig === null) return null;
-  const mySeq = sessionSeq;
-  lastDesyncVerdict = null;
-  elDetails.hidden = true;
-  // Latch durable drift onto the very next executed step() tick so neither
-  // prediction lead (skipping confirmedTick + 2) nor rollback resimulation can bypass it.
-  rig.proxy.driftSlot = rig.client.getState().slot || 1;
-  rig.proxy.pendingDriftTick = null;
-  rig.proxy.pendingDrift = true;
-  elVerdict.className = 'verdict mono';
-  elVerdict.textContent = 'Drift armed for next sim tick — waiting for heartbeat desync alert...';
+function applySlidersToDom(): void {
+  elRngRtt.value = String(profile.rttMs);
+  elRngJitter.value = String(profile.jitterMs);
+  elRngLoss.value = String(profile.lossPct);
+  elSelSession.value = topology;
+  elSelSync.value = syncMode;
+  elChkAutoDelay.checked = autoInputDelay;
+  elChkAutopilot.checked = autopilot;
+}
 
-  const deadline = performance.now() + 4000;
-  while (lastDesyncVerdict === null && mySeq === sessionSeq && performance.now() < deadline) {
-    await new Promise<void>((r) => window.setTimeout(r, 40));
+async function applyDemoPreset(preset: Exclude<DemoPresetId, 'custom'>): Promise<void> {
+  const myPresetSeq = ++presetSeq;
+  activePreset = preset;
+  if (preset === 'wifi') {
+    topology = 'sandbox';
+    syncMode = 'rollback';
+    autoInputDelay = true;
+    autopilot = true;
+    profile.rttMs = 25;
+    profile.jitterMs = 5;
+    profile.lossPct = 0;
+    applySlidersToDom();
+    await startCurrentSession();
+    return;
   }
-  if (mySeq !== sessionSeq) {
-    return null;
+  if (preset === 'ocean-rollback') {
+    topology = 'sandbox';
+    syncMode = 'rollback';
+    autoInputDelay = false;
+    profile.rttMs = 220;
+    profile.jitterMs = 35;
+    profile.lossPct = 0;
+    applySlidersToDom();
+    await startCurrentSession();
+    return;
   }
-  if (lastDesyncVerdict !== null) {
-    return lastDesyncVerdict;
+  if (preset === 'ocean-lockstep') {
+    topology = 'sandbox';
+    syncMode = 'lockstep';
+    autoInputDelay = false;
+    profile.rttMs = 220;
+    profile.jitterMs = 35;
+    profile.lossPct = 0;
+    applySlidersToDom();
+    await startCurrentSession();
+    return;
   }
-  try {
-    const manualBundle = await rig.client.exportDesyncBugBundle();
-    if (mySeq !== sessionSeq) return null;
-    return inspectFrozenBundle(manualBundle);
-  } catch (err: unknown) {
-    if (mySeq !== sessionSeq) return null;
-    const msg = err instanceof Error ? err.message : String(err);
-    elVerdict.className = 'verdict drift mono';
-    elVerdict.textContent = `Desync inspection failed: ${msg}`;
-    return null;
+  if (preset === 'desync') {
+    if (topology !== 'sandbox' || session.needsResetForDemo()) {
+      topology = 'sandbox';
+      syncMode = 'rollback';
+      profile.rttMs = 40;
+      profile.jitterMs = 10;
+      profile.lossPct = 0;
+      applySlidersToDom();
+      const ok = await startCurrentSession();
+      if (!ok || myPresetSeq !== presetSeq) return;
+    }
+    syncPresetButtons();
+    await session.injectDesync();
+    return;
+  }
+  if (preset === 'overload') {
+    if (session.needsResetForDemo()) {
+      if (topology !== 'sandbox') {
+        topology = 'sandbox';
+        applySlidersToDom();
+      }
+      const ok = await startCurrentSession();
+      if (!ok || myPresetSeq !== presetSeq) return;
+    }
+    syncPresetButtons();
+    session.triggerBudgetSpike();
   }
 }
 
-function triggerBudgetSpike(): void {
-  if (primaryPeer === null) return;
-  primaryPeer.proxy.extraStepWorkMs = 26; // > 60% of 33.3 ms @ 30 Hz
-  primaryPeer.proxy.extraSnapshotBytes = 20_000; // > 16 KiB lab advisor threshold
+const uiListeners = new AbortController();
+const { signal } = uiListeners;
+
+for (let i = 0; i < presetButtons.length; i += 1) {
+  const btn = presetButtons[i];
+  if (btn === undefined) continue;
+  btn.addEventListener(
+    'click',
+    () => {
+      const id = btn.dataset['preset'];
+      if (
+        id === 'wifi' ||
+        id === 'ocean-rollback' ||
+        id === 'ocean-lockstep' ||
+        id === 'desync' ||
+        id === 'overload'
+      ) {
+        void applyDemoPreset(id);
+      }
+    },
+    { signal },
+  );
 }
+
+elBtnXrayOn.addEventListener('click', () => {
+  xrayEnabled = true;
+  syncViewButtons();
+  renderArenaAndTelemetry();
+}, { signal });
+
+elBtnXrayOff.addEventListener('click', () => {
+  xrayEnabled = false;
+  syncViewButtons();
+  renderArenaAndTelemetry();
+}, { signal });
+
+elBtnViewSplit.addEventListener('click', () => {
+  splitView = true;
+  syncViewButtons();
+  renderArenaAndTelemetry();
+}, { signal });
+
+elBtnViewSingle.addEventListener('click', () => {
+  splitView = false;
+  syncViewButtons();
+  renderArenaAndTelemetry();
+}, { signal });
 
 elSelSession.addEventListener('change', () => {
+  activePreset = 'custom';
   topology = elSelSession.value === 'live' ? 'live' : 'sandbox';
-  if (topology === 'live' && profile.rttMs === 60) {
-    profile.rttMs = 0;
-    profile.jitterMs = 0;
-    elRngRtt.value = '0';
-    elRngJitter.value = '0';
+  if (topology === 'live') {
+    if (!userCustomizedRoom) {
+      elInpRoom.value = generateFreshRoomId();
+    }
+    if (profile.rttMs === 25) {
+      profile.rttMs = 0;
+      profile.jitterMs = 0;
+      elRngRtt.value = '0';
+      elRngJitter.value = '0';
+    }
   }
-  void startSession();
-});
+  void startCurrentSession();
+}, { signal });
 
 elSelSync.addEventListener('change', () => {
+  activePreset = 'custom';
   syncMode = elSelSync.value === 'lockstep' ? 'lockstep' : 'rollback';
-  void startSession();
-});
+  void startCurrentSession();
+}, { signal });
 
 elChkAutoDelay.addEventListener('change', () => {
+  activePreset = 'custom';
   autoInputDelay = elChkAutoDelay.checked;
-  void startSession();
-});
+  void startCurrentSession();
+}, { signal });
 
 elChkP2p.addEventListener('change', () => {
+  activePreset = 'custom';
   p2pEnabled = elChkP2p.checked;
-  void startSession();
-});
+  void startCurrentSession();
+}, { signal });
 
 elChkAutopilot.addEventListener('change', () => {
   autopilot = elChkAutopilot.checked;
-});
+  if (autopilot) {
+    session.clearPointerTarget();
+  }
+}, { signal });
 
 elRngRtt.addEventListener('input', () => {
+  activePreset = 'custom';
   profile.rttMs = Number(elRngRtt.value);
   updateLabels();
-});
+}, { signal });
 
 elRngJitter.addEventListener('input', () => {
+  activePreset = 'custom';
   profile.jitterMs = Number(elRngJitter.value);
   updateLabels();
-});
+}, { signal });
 
 elRngLoss.addEventListener('input', () => {
+  activePreset = 'custom';
   profile.lossPct = Number(elRngLoss.value);
   updateLabels();
-});
+}, { signal });
 
-elInpRoom.addEventListener('input', updateLabels);
+elInpRoom.addEventListener('input', () => {
+  userCustomizedRoom = true;
+  updateLabels();
+}, { signal });
+
+elBtnNewRoom.addEventListener('click', () => {
+  userCustomizedRoom = true;
+  elInpRoom.value = generateFreshRoomId();
+  updateLabels();
+  if (topology === 'live') {
+    void startCurrentSession();
+  }
+}, { signal });
+
 elBtnConnect.addEventListener('click', () => {
-  void startSession();
-});
-elBtnDesync.addEventListener('click', () => {
-  void runInjectDesync();
-});
-elBtnBudget.addEventListener('click', triggerBudgetSpike);
-elBtnReset.addEventListener('click', () => {
-  void startSession();
-});
+  void startCurrentSession();
+}, { signal });
 
-const onKeyDown = (ev: KeyboardEvent): void => {
+elBtnDesync.addEventListener('click', () => {
+  activePreset = 'desync';
+  syncPresetButtons();
+  void session.injectDesync();
+}, { signal });
+
+elBtnBudget.addEventListener('click', () => {
+  void applyDemoPreset('overload');
+}, { signal });
+
+elBtnReset.addEventListener('click', () => {
+  if (activePreset === 'desync' || activePreset === 'overload') {
+    activePreset = 'custom';
+  }
+  void startCurrentSession();
+}, { signal });
+
+// Interactive Click / Drag Steering on Arena Canvas
+const steerToPointer = (ev: PointerEvent, isNewClick: boolean): void => {
+  const tile = arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY, isNewClick);
+  if (tile === null) return;
+  if (autopilot) {
+    autopilot = false;
+    elChkAutopilot.checked = false;
+  }
+  const existing = session.getPointerTarget();
+  session.setPointerTarget({
+    xTile: tile.xTile,
+    yTile: tile.yTile,
+    active: true,
+    clickedAtMs: isNewClick ? performance.now() : (existing?.clickedAtMs ?? performance.now()),
+  });
+  session.flushLocalManualInput();
+};
+
+elCanvas.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0) return;
+  if (arenaRenderer.clientPointToP1Tile(ev.clientX, ev.clientY, true) === null) {
+    return;
+  }
+  session.setPointerDown(true);
+  try {
+    elCanvas.setPointerCapture(ev.pointerId);
+  } catch {
+    // Ignore synthetic events without an active pointer ID
+  }
+  steerToPointer(ev, true);
+}, { signal });
+
+elCanvas.addEventListener('pointermove', (ev) => {
+  if (!session.isPointerDown()) return;
+  steerToPointer(ev, false);
+}, { signal });
+
+const onPointerEnd = (): void => {
+  session.setPointerDown(false);
+};
+elCanvas.addEventListener('pointerup', onPointerEnd, { signal });
+elCanvas.addEventListener('pointercancel', onPointerEnd, { signal });
+elCanvas.addEventListener('lostpointercapture', onPointerEnd, { signal });
+
+window.addEventListener('keydown', (ev: KeyboardEvent) => {
+  if (isEditableEventTarget(ev.target)) {
+    return;
+  }
   if (
     ev.code === 'KeyW' || ev.code === 'KeyA' || ev.code === 'KeyS' || ev.code === 'KeyD' ||
     ev.code === 'ArrowUp' || ev.code === 'ArrowDown' || ev.code === 'ArrowLeft' || ev.code === 'ArrowRight'
   ) {
-    pressedKeys.add(ev.code);
+    session.addPressedKey(ev.code);
     if (autopilot) {
       autopilot = false;
       elChkAutopilot.checked = false;
     }
+    session.flushLocalManualInput();
   }
-};
+}, { signal });
 
-const onKeyUp = (ev: KeyboardEvent): void => {
-  pressedKeys.delete(ev.code);
-};
+window.addEventListener('keyup', (ev: KeyboardEvent) => {
+  if (session.removePressedKey(ev.code)) {
+    session.flushLocalManualInput();
+  }
+}, { signal });
 
-window.addEventListener('keydown', onKeyDown);
-window.addEventListener('keyup', onKeyUp);
+window.addEventListener('blur', () => {
+  session.handleWindowBlur();
+}, { signal });
 
 window.__IRONSTEP_LAB__ = {
-  getSnapshot() {
-    const state = primaryPeer?.client.getState();
-    const tel = primaryPeer?.host.getTelemetry();
-    const metrics = primaryPeer?.client.getRollbackNetMetrics();
-    const links = primaryPeer?.client.getPeerLinkStates() ?? [];
-    const transport = summarizeNetTransport(state, links, { p2pEnabled });
-    return {
-      topology,
-      syncMode,
-      phase: state?.phase ?? 'disconnected',
-      slot: state?.slot ?? 0,
-      tick: tel?.tick ?? state?.appliedTick ?? 0,
-      confirmedTick: metrics?.confirmedTick ?? state?.appliedTick ?? 0,
-      rollbackCount: metrics?.rollbackCount ?? 0,
-      inputDelayTicks: metrics?.inputDelayTicks ?? 0,
-      transport: transport.label,
-      rootHash: primaryPeer !== null ? primaryPeer.sim.hash().root >>> 0 : 0,
-      resolvedIceUrls: resolvedIceUrls.slice(),
-      budgetWarnings: budgetWarnings.slice(),
-      errors: primaryPeer?.errors.slice() ?? [],
-      desyncVerdict: lastDesyncVerdict,
-    };
-  },
-  injectDesync: runInjectDesync,
-  triggerBudgetSpike,
+  getSnapshot: () => session.getDiagnosticSnapshot(topology, syncMode, p2pEnabled),
+  injectDesync: () => session.injectDesync(),
+  triggerBudgetSpike: () => session.triggerBudgetSpike(),
   setImpairment(rttMs: number, jitterMs: number, lossPct: number) {
     profile.rttMs = rttMs;
     profile.jitterMs = jitterMs;
@@ -1177,12 +867,12 @@ window.__IRONSTEP_LAB__ = {
   async setSyncMode(mode: LockstepSyncMode) {
     syncMode = mode;
     elSelSync.value = mode;
-    await startSession();
+    await startCurrentSession();
   },
   async setAutoInputDelay(enabled: boolean) {
     autoInputDelay = enabled;
     elChkAutoDelay.checked = enabled;
-    await startSession();
+    await startCurrentSession();
   },
 };
 
@@ -1192,12 +882,12 @@ function rafLoop(): void {
   rafId = window.requestAnimationFrame(rafLoop);
 }
 
-void startSession();
+void startCurrentSession();
 rafId = window.requestAnimationFrame(rafLoop);
 
 import.meta.hot?.dispose(() => {
   window.cancelAnimationFrame(rafId);
-  window.removeEventListener('keydown', onKeyDown);
-  window.removeEventListener('keyup', onKeyUp);
-  teardownSession();
+  uiListeners.abort();
+  toggletips.dispose();
+  session.teardown();
 });

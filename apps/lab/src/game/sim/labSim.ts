@@ -10,6 +10,8 @@ import {
   deriveSeed,
   fnv1aI32Array,
   fnv1aU32,
+  isqrt,
+  mulQ10,
 } from '@terribleturtles/ironstep/sim';
 import type {
   BaseSimCommand,
@@ -30,6 +32,9 @@ const MAX_X_Q10 = (LAB_ARENA_W - 1) * Q10_SCALE;
 const MAX_Y_Q10 = (LAB_ARENA_H - 1) * Q10_SCALE;
 const ACCEL_Q10 = 128 as const;
 const MAX_VEL_Q10 = 320 as const;
+const MAX_VEL_SQ = MAX_VEL_Q10 * MAX_VEL_Q10;
+/** Exact Q10 diagonal normalization (`floor(1024 / sqrt(2)) = 724`). */
+const DIAG_NORM_Q10 = 724 as const;
 const PICKUP_DIST_Q10 = 1280 as const;
 
 export const LAB_CMD_INPUT = 1 as const;
@@ -225,12 +230,26 @@ export class LabSim implements SimModule<LabConfig, LabCommand, null, LabHud> {
     for (let p = 0; p < this.cfg.playerCount; p += 1) {
       const base = p * 4;
       const m = this.held[p] ?? 0;
-      const ax = (((m & INPUT_RIGHT) !== 0 ? 1 : 0) - ((m & INPUT_LEFT) !== 0 ? 1 : 0)) * ACCEL_Q10;
-      const ay = (((m & INPUT_DOWN) !== 0 ? 1 : 0) - ((m & INPUT_UP) !== 0 ? 1 : 0)) * ACCEL_Q10;
-      let vx = clampInt(((this.players[base + 2] ?? 0) * 3) / 4 | 0, -MAX_VEL_Q10, MAX_VEL_Q10);
-      let vy = clampInt(((this.players[base + 3] ?? 0) * 3) / 4 | 0, -MAX_VEL_Q10, MAX_VEL_Q10);
-      vx = clampInt(vx + ax, -MAX_VEL_Q10, MAX_VEL_Q10);
-      vy = clampInt(vy + ay, -MAX_VEL_Q10, MAX_VEL_Q10);
+      const dirX = ((m & INPUT_RIGHT) !== 0 ? 1 : 0) - ((m & INPUT_LEFT) !== 0 ? 1 : 0);
+      const dirY = ((m & INPUT_DOWN) !== 0 ? 1 : 0) - ((m & INPUT_UP) !== 0 ? 1 : 0);
+      const accel = dirX !== 0 && dirY !== 0 ? mulQ10(ACCEL_Q10, DIAG_NORM_Q10) : ACCEL_Q10;
+      const ax = dirX * accel;
+      const ay = dirY * accel;
+
+      // Symmetric integer damping + circular speed clamp so cardinal and diagonal speeds match
+      let vx = Math.trunc(((this.players[base + 2] ?? 0) * 3) / 4) | 0;
+      let vy = Math.trunc(((this.players[base + 3] ?? 0) * 3) / 4) | 0;
+      vx = (vx + ax) | 0;
+      vy = (vy + ay) | 0;
+
+      const speedSq = vx * vx + vy * vy;
+      if (speedSq > MAX_VEL_SQ) {
+        const speed = isqrt(speedSq);
+        if (speed > 0) {
+          vx = Math.trunc((vx * MAX_VEL_Q10) / speed) | 0;
+          vy = Math.trunc((vy * MAX_VEL_Q10) / speed) | 0;
+        }
+      }
 
       let nx = (this.players[base] ?? 0) + vx;
       let ny = (this.players[base + 1] ?? 0) + vy;
