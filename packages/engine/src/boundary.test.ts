@@ -59,7 +59,7 @@ const ENGINE_SIM_ROOT = join(ENGINE_SRC_ROOT, 'sim');
 
 function verifyCompiledDistBoundaries(
   distDir: string,
-  ciEnv: string | undefined = process.env.CI,
+  ciEnv: string | undefined,
 ): void {
   const hasDistDir = existsSync(distDir) && statSync(distDir).isDirectory();
   if (ciEnv === 'true') {
