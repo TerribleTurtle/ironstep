@@ -84,6 +84,7 @@ export interface RoomLobbyControllerDeps<
   ) => void;
   readonly onMatchLaunch: (actorSlot: number) => void;
   readonly onReturnToLobby: (actorSlot: number) => void;
+  readonly consumeReadyQuota?: (playerUid: string) => boolean;
   readonly setTimer?: (fn: () => void, delayMs: number) => TTimer;
   readonly clearTimer?: (handle: TTimer) => void;
 }
@@ -264,9 +265,19 @@ export class RoomLobbyController<
       return;
     }
     const slotBit = 1 << (attachment.slot - 1);
-    this._readyMask = ready
+    const nextReadyMask = ready
       ? (this._readyMask | slotBit) & 0xff
       : this._readyMask & ~slotBit & 0xff;
+    if (nextReadyMask === this._readyMask) {
+      return;
+    }
+    if (
+      this.deps.consumeReadyQuota !== undefined &&
+      !this.deps.consumeReadyQuota(attachment.playerUid)
+    ) {
+      return;
+    }
+    this._readyMask = nextReadyMask;
     this.applyPolicy('ready', attachment.slot);
   }
 

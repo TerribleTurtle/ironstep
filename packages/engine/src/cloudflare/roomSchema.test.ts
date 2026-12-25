@@ -136,15 +136,17 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
           in_lobby: number;
           lobby_ready_mask: number;
           lobby_launch_at_ms: number;
+          tick_dirty: number;
           current_tick: number;
         }>(
-          'SELECT in_lobby, lobby_ready_mask, lobby_launch_at_ms, current_tick FROM room_meta WHERE id = 1',
+          'SELECT in_lobby, lobby_ready_mask, lobby_launch_at_ms, tick_dirty, current_tick FROM room_meta WHERE id = 1',
         )
         .one();
       expect(row).toEqual({
         in_lobby: 0,
         lobby_ready_mask: 0,
         lobby_launch_at_ms: 0,
+        tick_dirty: 0,
         current_tick: 120,
       });
     });

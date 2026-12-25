@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { BaseJoinRoomRequest } from '../protocol/index.ts';
 import type {
   CatchupQueryOptions,
@@ -502,5 +502,135 @@ describe('roomEdgeRouter.ts reusable Cloudflare edge room routing & guards', () 
     expect(harness.calls.catchupArgs).toHaveLength(1);
     expect(harness.calls.statusCalls).toBe(1);
     expect(harness.calls.bugBundleRoomIds).toEqual(['alpha1']);
+  });
+
+  it('catches DO-wake throws on /ws upgrades, rejects malformed join JSON with 400 before waking DOs, and sanitizes unknown DO errors to 500', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let stubWakes = 0;
+      let wsWakeError: unknown = Object.assign(new Error('DO code update reset'), {
+        retryable: true,
+      });
+      let joinRpcError: unknown = new Error(
+        'SQLITE_IOERR: disk I/O error at /var/do/secret-path.sqlite',
+      );
+
+      const stub: RoomEdgeStubLike = {
+        async fetch() {
+          throw wsWakeError;
+        },
+        async createOrJoinRoom() {
+          throw joinRpcError;
+        },
+        async getCatchupBundleBytes() {
+          throw new Error('unexpected internal buffer failure');
+        },
+        async getRoomInspection() {
+          return { initialized: false };
+        },
+        async exportBugBundle() {
+          return { ok: true };
+        },
+      };
+
+      const dispatch = (req: Request) =>
+        handleRoomEdgeRoute(req, new URL(req.url), {
+          getRoomStub: () => {
+            stubWakes += 1;
+            return stub;
+          },
+          parseJoinRequest: (raw) => {
+            if (
+              typeof raw === 'object' &&
+              raw !== null &&
+              'badRange' in raw
+            ) {
+              throw new RangeError('badRange out of bounds');
+            }
+            return {};
+          },
+        });
+
+      // 1. Malformed JSON and RangeError in parseJoinRequest return 400 with ZERO DO wakes
+      const badJsonRes = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{not-valid-json',
+        }),
+      );
+      expect(badJsonRes?.status).toBe(400);
+      expect(stubWakes).toBe(0);
+
+      const badRangeRes = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ badRange: true }),
+        }),
+      );
+      expect(badRangeRes?.status).toBe(400);
+      expect(await badRangeRes?.json()).toEqual({ error: 'badRange out of bounds' });
+      expect(stubWakes).toBe(0);
+
+      // 2. Retryable / overloaded DO-wake failure on /ws returns 503 + Retry-After: 60 without crashing Worker
+      const wsRetryableRes = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/ws`, {
+          headers: {
+            Upgrade: 'websocket',
+            Origin: ORIGIN,
+            Authorization: `Bearer ${VALID_HEX_TOKEN}`,
+          },
+        }),
+      );
+      expect(wsRetryableRes?.status).toBe(503);
+      expect(wsRetryableRes?.headers.get('Retry-After')).toBe('60');
+      const wsRetryJson: { error: string } = await wsRetryableRes!.json();
+      expect(wsRetryJson.error).not.toContain('DO code update reset');
+
+      // 3. Non-retryable unexpected DO throw on /ws, /join, and /catchup returns sanitized 500 Internal Server Error
+      wsWakeError = new Error('unhandled DO constructor panic /srv/internal');
+      const ws500Res = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/ws`, {
+          headers: {
+            Upgrade: 'websocket',
+            Origin: ORIGIN,
+            Authorization: `Bearer ${VALID_HEX_TOKEN}`,
+          },
+        }),
+      );
+      expect(ws500Res?.status).toBe(500);
+      expect(await ws500Res?.json()).toEqual({ error: 'Internal Server Error' });
+
+      const join500Res = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+      );
+      expect(join500Res?.status).toBe(500);
+      expect(await join500Res?.json()).toEqual({ error: 'Internal Server Error' });
+
+      const catchup500Res = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/catchup`),
+      );
+      expect(catchup500Res?.status).toBe(500);
+      expect(await catchup500Res?.json()).toEqual({ error: 'Internal Server Error' });
+
+      // 4. RangeError thrown inside DO createRoomConfig still returns 400 with validation message
+      joinRpcError = new RangeError('Invalid mapLayoutId: 99');
+      const join400Res = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+      );
+      expect(join400Res?.status).toBe(400);
+      expect(await join400Res?.json()).toEqual({ error: 'Invalid mapLayoutId: 99' });
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

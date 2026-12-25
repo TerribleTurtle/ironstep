@@ -8,7 +8,11 @@ import {
   createReplayCodec,
 } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
-import { buildDesyncBugBundle, buildFullReplay } from './clientDiagnostics.ts';
+import {
+  buildDesyncBugBundle,
+  buildFullReplay,
+  captureFrozenDesyncBugBundle,
+} from './clientDiagnostics.ts';
 import type { LockstepSimExportView } from './types.ts';
 
 interface MiniConfig extends BaseSimConfig {
@@ -255,5 +259,53 @@ describe('clientDiagnostics export builders', () => {
       desyncSubsystem: 'slot2',
       serverBundle,
     });
+
+    // Forwards Authorization: Bearer <sessionToken> on both buildDesyncBugBundle and captureFrozenDesyncBugBundle
+    const seenAuthHeaders: (string | null)[] = [];
+    const token = 'c'.repeat(64);
+    await buildDesyncBugBundle({
+      roomId: 'room-c',
+      baseOrigin: 'https://example.test',
+      sessionToken: token,
+      fetchFn: async (_url, init) => {
+        seenAuthHeaders.push(new Headers(init?.headers).get('Authorization'));
+        return Response.json(serverBundle);
+      },
+      host: {
+        exportState: async () => makeExportView({ tick: 40, branchId: 3 }),
+      },
+      parseRoomBugBundle: () => serverBundle,
+      getLiveDiagnostics: () => ({
+        slot: 1,
+        branchId: 3,
+        appliedTick: 40,
+        latestHashes: null,
+        desyncAlert: null,
+      }),
+    });
+    await captureFrozenDesyncBugBundle({
+      roomId: 'room-c',
+      baseOrigin: 'https://example.test',
+      sessionToken: token,
+      fetchFn: async (_url, init) => {
+        seenAuthHeaders.push(new Headers(init?.headers).get('Authorization'));
+        return Response.json(serverBundle);
+      },
+      parseRoomBugBundle: () => serverBundle,
+      capturedSlot: 1,
+      capturedTick: 40,
+      capturedBranchId: 3,
+      capturedHashes: fallbackHashes,
+      desyncAlert: {
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'slot2',
+        branchId: 3,
+        tick: 40,
+        hashA: 1,
+        hashB: 2,
+      },
+    });
+    expect(seenAuthHeaders).toEqual([`Bearer ${token}`, `Bearer ${token}`]);
   });
 });

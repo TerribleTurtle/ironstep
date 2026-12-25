@@ -194,6 +194,11 @@ export function ensureRoomMetaLobbyColumnsSync(sql: RoomSqlPort): void {
       'ALTER TABLE room_meta ADD COLUMN lobby_launch_at_ms INTEGER NOT NULL DEFAULT 0',
     );
   }
+  if (!existing.has('tick_dirty')) {
+    sql.run(
+      'ALTER TABLE room_meta ADD COLUMN tick_dirty INTEGER NOT NULL DEFAULT 0',
+    );
+  }
 }
 
 const verifiedSnapshotsSha256ColumnPorts = new WeakSet<RoomSqlPort>();
@@ -256,7 +261,8 @@ export function ensureRoomSchema(sql: RoomSqlPort): void {
       pending_commands_blob BLOB DEFAULT NULL,
       in_lobby INTEGER NOT NULL DEFAULT 0,
       lobby_ready_mask INTEGER NOT NULL DEFAULT 0,
-      lobby_launch_at_ms INTEGER NOT NULL DEFAULT 0
+      lobby_launch_at_ms INTEGER NOT NULL DEFAULT 0,
+      tick_dirty INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS room_players (
       slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 8),

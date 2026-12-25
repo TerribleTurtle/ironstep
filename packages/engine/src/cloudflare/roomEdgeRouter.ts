@@ -254,8 +254,24 @@ export async function handleRoomEdgeRoute<
         { 'Retry-After': retryAfterSec },
       );
     }
-    const stub = options.getRoomStub(parsed.roomId);
-    return stub.fetch(request);
+    try {
+      const stub = options.getRoomStub(parsed.roomId);
+      return await stub.fetch(request);
+    } catch (err: unknown) {
+      const rpcErr = formatRoomRpcHttpError(err);
+      console.error({
+        event: 'room_do_rpc_error',
+        roomId: parsed.roomId,
+        action: parsed.action,
+        code: rpcErr.code,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return jsonNoStore(
+        { error: rpcErr.message },
+        rpcErr.status,
+        rpcErr.extraHeaders,
+      );
+    }
   }
 
   try {
@@ -288,10 +304,28 @@ export async function handleRoomEdgeRoute<
       if (joinBytes.byteLength > 0) {
         const text = new TextDecoder().decode(joinBytes);
         if (text.trim().length > 0) {
-          body = JSON.parse(text);
+          try {
+            body = JSON.parse(text);
+          } catch {
+            return jsonNoStore(
+              { error: 'Invalid JSON in join request body' },
+              400,
+            );
+          }
         }
       }
-      const joinReq = options.parseJoinRequest(body);
+      let joinReq: TJoinReq;
+      try {
+        joinReq = options.parseJoinRequest(body);
+      } catch (err: unknown) {
+        const msg =
+          err instanceof RangeError ||
+          err instanceof TypeError ||
+          err instanceof SyntaxError
+            ? err.message
+            : 'Invalid join request payload';
+        return jsonNoStore({ error: msg }, 400);
+      }
       const ipHash = await hashClientIp(
         clientIpKey,
         options.ipHashSaltPrefix ?? DEFAULT_IP_HASH_SALT_PREFIX,
@@ -379,7 +413,7 @@ export async function handleRoomEdgeRoute<
       roomId: parsed.roomId,
       action: parsed.action,
       code: rpcErr.code,
-      error: rpcErr.message,
+      error: err instanceof Error ? err.message : String(err),
     });
     return jsonNoStore(
       { error: rpcErr.message },

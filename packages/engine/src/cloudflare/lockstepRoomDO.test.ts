@@ -621,4 +621,60 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
       }
     });
   });
+
+  it('restarts active metronome and bumps branchId when an unpaused LockstepRoomDO wakes after quiet-tick isolate eviction', async () => {
+    const stub = env.ROOM_DO.getByName('engine-unpaused-wake-do-test');
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const adapter = createRtcDoAdapter(() => Date.now());
+      const do1 = new CapturingRtcRoomDO(state, {}, adapter);
+
+      const j1 = await do1.createOrJoinRoom('unpaused-wake-do', {
+        playerCount: 1,
+        waitingRoom: false,
+      });
+      const res1 = await do1.fetch(
+        new Request('https://example.test/api/rooms/unpaused-wake-do/ws', {
+          headers: {
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Protocol': RTC_DO_PROTOCOL.buildClientWsProtocols(j1.sessionToken).join(', '),
+          },
+        }),
+      );
+      expect(res1.status).toBe(101);
+      const ws1 = findServerSocketBySlot(state.getWebSockets(), 1, 'host');
+      expect(ws1).toBeDefined();
+      if (ws1 === undefined) return;
+
+      try {
+        // Wait for at least 2 real quiet metronome ticks to fire on do1
+        const startMs = Date.now();
+        while ((await do1.getRoomInspection()).currentTick < 2 && Date.now() - startMs < 1500) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        expect((await do1.getRoomInspection()).currentTick).toBeGreaterThanOrEqual(2);
+
+        // Simulate isolate wake on the same DurableObjectState (without calling dispose on core)
+        const do2 = new CapturingRtcRoomDO(state, {}, adapter);
+        await state.blockConcurrencyWhile(async () => {});
+
+        const wokenInfo = await do2.getRoomInspection();
+        expect(wokenInfo.activeTimer).toBe(true);
+        expect(wokenInfo.branchId).toBe(1);
+
+        // Confirm the woken metronome actually advances ticks autonomously
+        const tickAtWake = wokenInfo.currentTick;
+        const wakeMs = Date.now();
+        while ((await do2.getRoomInspection()).currentTick <= tickAtWake && Date.now() - wakeMs < 1500) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        expect((await do2.getRoomInspection()).currentTick).toBeGreaterThan(tickAtWake);
+        await do2.webSocketClose(ws1, 1000, 'cleanup', true);
+      } finally {
+        await do1.webSocketClose(ws1, 1000, 'cleanup', true);
+        res1.webSocket?.accept();
+        res1.webSocket?.close();
+      }
+    });
+  });
 });

@@ -61,6 +61,7 @@ export interface StoredRoomMeta {
   readonly inLobby: boolean;
   readonly lobbyReadyMask: number;
   readonly lobbyLaunchAtMs: number;
+  readonly tickDirty: boolean;
 }
 
 export interface InitRoomMetaInput {
@@ -162,7 +163,7 @@ export class RoomSqlStore {
     const row = this.sql.query(
       `SELECT sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
               match_status, sandbox_continue, pending_commands_blob,
-              in_lobby, lobby_ready_mask, lobby_launch_at_ms
+              in_lobby, lobby_ready_mask, lobby_launch_at_ms, tick_dirty
        FROM room_meta WHERE id = 1`,
     )[0];
     if (row === undefined) {
@@ -182,6 +183,7 @@ export class RoomSqlStore {
       inLobby: readSqlNumber(row, 'in_lobby') !== 0,
       lobbyReadyMask: readSqlNumber(row, 'lobby_ready_mask'),
       lobbyLaunchAtMs: readSqlNumber(row, 'lobby_launch_at_ms'),
+      tickDirty: (readSqlNullableNumber(row, 'tick_dirty') ?? 0) !== 0,
     };
   }
 
@@ -190,8 +192,8 @@ export class RoomSqlStore {
     this.sql.run(
       `INSERT INTO room_meta (
          id, sim_version, seed, config_blob, branch_id, current_tick, paused, paused_by_slot,
-         match_status, in_lobby, lobby_ready_mask, lobby_launch_at_ms
-       ) VALUES (1, ?, ?, ?, 0, 0, ?, 0, ?, ?, 0, 0)`,
+         match_status, in_lobby, lobby_ready_mask, lobby_launch_at_ms, tick_dirty
+       ) VALUES (1, ?, ?, ?, 0, 0, ?, 0, ?, ?, 0, 0, 0)`,
       input.simVersion,
       input.seed,
       input.configBlob,
@@ -203,9 +205,13 @@ export class RoomSqlStore {
 
   public updateCurrentTick(tick: number): void {
     this.sql.run(
-      'UPDATE room_meta SET current_tick = ? WHERE id = 1',
+      'UPDATE room_meta SET current_tick = ?, tick_dirty = 0 WHERE id = 1',
       tick >>> 0,
     );
+  }
+
+  public markTickDirty(): void {
+    this.sql.run('UPDATE room_meta SET tick_dirty = 1 WHERE id = 1');
   }
 
   public updatePendingCommandsBlob(blob: Uint8Array | null): void {
@@ -220,7 +226,7 @@ export class RoomSqlStore {
       `UPDATE room_meta
        SET branch_id = ?, current_tick = ?, paused = ?, paused_by_slot = ?,
            match_status = ?, sandbox_continue = ?, pending_commands_blob = ?,
-           in_lobby = ?, lobby_ready_mask = ?, lobby_launch_at_ms = ?
+           in_lobby = ?, lobby_ready_mask = ?, lobby_launch_at_ms = ?, tick_dirty = 0
        WHERE id = 1`,
       input.branchId,
       input.currentTick,
@@ -267,7 +273,7 @@ export class RoomSqlStore {
        SET seed = ?, config_blob = ?, branch_id = ?, current_tick = 0,
           paused = ?, paused_by_slot = ?, match_status = ?,
           sandbox_continue = 0, pending_commands_blob = NULL,
-          in_lobby = ?, lobby_ready_mask = 0, lobby_launch_at_ms = 0
+          in_lobby = ?, lobby_ready_mask = 0, lobby_launch_at_ms = 0, tick_dirty = 0
        WHERE id = 1`,
       input.seed,
       input.configBlob,
@@ -288,7 +294,7 @@ export class RoomSqlStore {
     this.sql.run(
       `UPDATE room_meta
        SET branch_id = ?, current_tick = ?, paused = ?, paused_by_slot = ?,
-           match_status = ?, sandbox_continue = 0, pending_commands_blob = NULL
+           match_status = ?, sandbox_continue = 0, pending_commands_blob = NULL, tick_dirty = 0
        WHERE id = 1`,
       input.nextBranchId,
       input.targetTick,
@@ -309,6 +315,25 @@ export class RoomSqlStore {
       'UPDATE safe_spots SET branch_id = ? WHERE tick < ?',
       input.nextBranchId,
       input.targetTick,
+    );
+  }
+
+  public applyWakeTickRecovery(nextBranchId: number, targetTick: number): void {
+    this.sql.run(
+      `UPDATE room_meta
+       SET branch_id = ?, current_tick = ?, pending_commands_blob = NULL, tick_dirty = 0
+       WHERE id = 1`,
+      nextBranchId,
+      targetTick,
+    );
+    this.sql.run('DELETE FROM room_rewind_proposal');
+    this.sql.run('DELETE FROM tick_commands WHERE tick > ?', targetTick);
+    truncateAndRebranchSnapshotsSync(this.sql, targetTick, nextBranchId);
+    this.sql.run('DELETE FROM safe_spots WHERE tick >= ?', targetTick);
+    this.sql.run(
+      'UPDATE safe_spots SET branch_id = ? WHERE tick < ?',
+      nextBranchId,
+      targetTick,
     );
   }
 
@@ -461,7 +486,10 @@ export class RoomSqlStore {
       tick,
       commandsBlob,
     );
-    this.sql.run('UPDATE room_meta SET pending_commands_blob = NULL WHERE id = 1');
+    this.sql.run(
+      'UPDATE room_meta SET current_tick = ?, pending_commands_blob = NULL, tick_dirty = 0 WHERE id = 1',
+      tick >>> 0,
+    );
   }
 
   public readTickCommandsUpTo(maxTick: number): readonly RoomTickCommandRow[] {
@@ -628,8 +656,12 @@ export class RoomSqlStore {
     });
   }
 
-  public deleteSafeSpot(safeSpotId: number): void {
-    this.sql.run('DELETE FROM safe_spots WHERE id = ?', safeSpotId >>> 0);
+  public deleteSafeSpot(safeSpotId: number): boolean {
+    const deleted = this.sql.query(
+      'DELETE FROM safe_spots WHERE id = ? RETURNING id',
+      safeSpotId >>> 0,
+    );
+    return deleted.length > 0;
   }
 
   public readSafeSpots(): RoomSafeSpotRecord[] {

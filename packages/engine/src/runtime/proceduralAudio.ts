@@ -177,6 +177,19 @@ function clampExp(value: number, minExpValue: number): number {
   return value < minExpValue ? minExpValue : value;
 }
 
+function invokeBackendAsyncSafe(op: () => Promise<void> | void): void {
+  try {
+    const res = op();
+    if (res !== undefined && typeof res.catch === 'function') {
+      void res.catch(() => {
+        // Ignore browser autoplay / invalid-state rejections cleanly
+      });
+    }
+  } catch {
+    // Ignore synchronous AudioContext state errors cleanly
+  }
+}
+
 function fillWhiteNoise(data: Float32Array, rand: () => number): void {
   for (let i = 0; i < data.length; i++) {
     data[i] = rand() * 2 - 1;
@@ -295,20 +308,19 @@ export function createBrowserAudioBackend(
       osc.type = params.type;
 
       const t0 = params.startTime;
-      const tEnd = t0 + params.durationSec;
+      const dur = Math.max(0, params.durationSec);
+      const tEnd = t0 + dur;
       const startFreq = clampExp(params.startFreqHz, minFloor);
       const endFreq = clampExp(params.endFreqHz, minFloor);
       osc.frequency.setValueAtTime(startFreq, t0);
-      if (Math.abs(endFreq - startFreq) > 0.01) {
+      if (tEnd > t0 && Math.abs(endFreq - startFreq) > 0.01) {
         osc.frequency.exponentialRampToValueAtTime(endFreq, tEnd);
       }
 
       const peak = clampExp(params.peakGain, minFloor);
       const effectiveAttack = Math.max(0.001, params.attackSec);
       const attackEnd =
-        params.durationSec > effectiveAttack
-          ? t0 + effectiveAttack
-          : t0 + Math.max(0, params.durationSec) * 0.5;
+        dur > effectiveAttack ? t0 + effectiveAttack : t0 + dur * 0.5;
       if (attackEnd > t0 && attackEnd < tEnd) {
         gain.gain.setValueAtTime(minFloor, t0);
         gain.gain.exponentialRampToValueAtTime(peak, attackEnd);
@@ -328,7 +340,7 @@ export function createBrowserAudioBackend(
         gain.disconnect();
       };
       osc.start(t0);
-      osc.stop(params.stopTime);
+      osc.stop(Math.max(t0, params.stopTime));
     },
     playNoiseLayer(params) {
       const rawBuf = bufferMap.get(params.buffer);
@@ -337,6 +349,7 @@ export function createBrowserAudioBackend(
       }
       const src = ctx.createBufferSource();
       src.buffer = rawBuf;
+      src.loop = true;
       src.playbackRate.setValueAtTime(
         clampExp(params.playbackRate, minFloor),
         params.startTime,
@@ -345,11 +358,12 @@ export function createBrowserAudioBackend(
       const filter = ctx.createBiquadFilter();
       filter.type = params.filterType;
       const t0 = params.startTime;
-      const tEnd = t0 + params.durationSec;
+      const dur = Math.max(0, params.durationSec);
+      const tEnd = t0 + dur;
       const startF = clampExp(params.startFreqHz, minFloor);
       const endF = clampExp(params.endFreqHz, minFloor);
       filter.frequency.setValueAtTime(startF, t0);
-      if (Math.abs(endF - startF) > 0.01) {
+      if (tEnd > t0 && Math.abs(endF - startF) > 0.01) {
         filter.frequency.exponentialRampToValueAtTime(endF, tEnd);
       }
       filter.Q.setValueAtTime(Math.max(0.01, params.filterQ), t0);
@@ -357,7 +371,9 @@ export function createBrowserAudioBackend(
       const gain = ctx.createGain();
       const peak = clampExp(params.peakGain, minFloor);
       gain.gain.setValueAtTime(peak, t0);
-      gain.gain.exponentialRampToValueAtTime(minFloor, tEnd);
+      if (tEnd > t0) {
+        gain.gain.exponentialRampToValueAtTime(minFloor, tEnd);
+      }
 
       src.connect(filter);
       filter.connect(gain);
@@ -369,7 +385,7 @@ export function createBrowserAudioBackend(
         gain.disconnect();
       };
       src.start(t0);
-      src.stop(params.stopTime);
+      src.stop(Math.max(t0, params.stopTime));
     },
     sampleOutputPeak(): number {
       analyser.getFloatTimeDomainData(analyserSamples);
@@ -492,10 +508,11 @@ export class ProceduralSoundEngine<TCueId extends string> {
     }
 
     this.unlocked = true;
-    if (!this.isDocumentHidden() && this.backend.state === 'suspended') {
-      void this.backend.resume();
+    const backend = this.backend;
+    if (!this.isDocumentHidden() && backend.state === 'suspended') {
+      invokeBackendAsyncSafe(() => backend.resume());
     }
-    return this.backend.state === 'running';
+    return backend.state === 'running';
   }
 
   public setMuted(muted: boolean): void {
@@ -649,10 +666,11 @@ export class ProceduralSoundEngine<TCueId extends string> {
     this.activeVoices.length = 0;
     this.lastPlayedMs.clear();
     if (this.backend !== null) {
-      if (this.backend.state !== 'closed') {
-        void this.backend.close();
-      }
+      const backend = this.backend;
       this.backend = null;
+      if (backend.state !== 'closed') {
+        invokeBackendAsyncSafe(() => backend.close());
+      }
     }
     this.noiseBuffers = null;
   }
@@ -661,12 +679,13 @@ export class ProceduralSoundEngine<TCueId extends string> {
     if (this.disposed || this.backend === null) {
       return;
     }
+    const backend = this.backend;
     if (this.isDocumentHidden()) {
-      if (this.backend.state === 'running') {
-        void this.backend.suspend();
+      if (backend.state === 'running') {
+        invokeBackendAsyncSafe(() => backend.suspend());
       }
-    } else if (this.unlocked && this.backend.state === 'suspended') {
-      void this.backend.resume();
+    } else if (this.unlocked && backend.state === 'suspended') {
+      invokeBackendAsyncSafe(() => backend.resume());
     }
   };
 

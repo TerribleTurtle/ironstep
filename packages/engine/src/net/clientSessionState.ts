@@ -18,6 +18,7 @@ export interface ClientSessionState<
   readonly socket: RoomSocketConnection | null;
   readonly activePlayerSocket: RoomSocketConnection | null;
   readonly roomId: string | null;
+  readonly sessionToken: string | null;
   readonly slot: number;
   readonly spectator: boolean;
   readonly uploaderSlot: number;
@@ -73,6 +74,9 @@ export function createClientSessionState<
     },
     get roomId() {
       return read.roomId();
+    },
+    get sessionToken() {
+      return read.sessionToken();
     },
     get slot() {
       return read.slot();

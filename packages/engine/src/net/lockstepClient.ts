@@ -210,6 +210,7 @@ export class LockstepClient<
 
   private socket: RoomSocketConnection | null = null;
   private hydrating = false;
+  private rehydrationSeq = 0;
   private readonly hydrationGate = new HydrationGate();
   private preHydrationFrames: Uint8Array[] = [];
 
@@ -309,6 +310,7 @@ export class LockstepClient<
       socket: () => this.socket,
       activePlayerSocket: () => this.getActivePlayerSocket(),
       roomId: () => this.roomId,
+      sessionToken: () => this.sessionToken,
       slot: () => this.slot,
       spectator: () => this.role === 'spectator',
       uploaderSlot: () => this.uploaderSlot,
@@ -701,6 +703,7 @@ export class LockstepClient<
   public hasActiveHostSocket(): boolean {
     return (
       !this.disposed &&
+      !this.hydrating &&
       this.isConnected() &&
       this.socket !== null &&
       this.slot === 1 &&
@@ -1214,12 +1217,7 @@ export class LockstepClient<
 
   /** Send an encoded game-specific binary frame strictly when connected as the room host (`slot === 1 && role === 'host'`). */
   public sendCustomHostFrame(bytes: Uint8Array): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot !== 1 ||
-      this.role !== 'host'
-    ) {
+    if (!this.hasActiveHostSocket() || this.socket === null) {
       return false;
     }
     this.socket.send(bytes);
@@ -1293,6 +1291,7 @@ export class LockstepClient<
       roomId: this.roomId,
       baseOrigin: this.baseOrigin,
       fetchFn: this.fetchFn,
+      sessionToken: this.sessionToken,
       host: this.host,
       parseRoomBugBundle: (raw) => this.adapter.protocol.parseRoomBugBundle(raw),
       getLiveDiagnostics: () => ({
@@ -1310,6 +1309,7 @@ export class LockstepClient<
   private getActivePlayerSocket(): RoomSocketConnection | null {
     if (
       this.disposed ||
+      this.hydrating ||
       !this.isConnected() ||
       this.socket === null ||
       this.slot < 1 ||
@@ -1333,6 +1333,7 @@ export class LockstepClient<
       roomId,
       ignoreSnapshots,
       fromTick,
+      sessionToken: this.sessionToken,
     });
   }
 
@@ -1772,6 +1773,9 @@ export class LockstepClient<
     readonly config: TConfig;
   }): void {
     const activeStatus = this.adapter.activeMatchStatus;
+    this.rehydrationSeq += 1;
+    this.hydrating = false;
+    this.preHydrationFrames = [];
     this.seed = frame.seed;
     this.config = frame.config;
     this.syncJitterBufferTickHz();
@@ -1838,6 +1842,9 @@ export class LockstepClient<
       targetTick <= tel.maxRecordedTick;
 
     if (canBranchLocally) {
+      this.rehydrationSeq += 1;
+      this.hydrating = false;
+      this.preHydrationFrames = [];
       this.host.pushRemoteBranch(nextBranchId, targetTick, paused);
       this.appliedTick = targetTick;
       this.syncClockPingLoop();
@@ -1848,7 +1855,8 @@ export class LockstepClient<
     this.startAsyncRehydration({
       errorPrefix: 'Rewind re-hydration failed',
       guardAlreadyHydrating: false,
-      disconnectOnError: false,
+      disconnectOnError: true,
+      retryCatchupOnce: true,
     });
   }
 
@@ -1856,6 +1864,7 @@ export class LockstepClient<
     readonly errorPrefix: string;
     readonly guardAlreadyHydrating: boolean;
     readonly disconnectOnError: boolean;
+    readonly retryCatchupOnce?: boolean;
   }): void {
     const activeRoom = this.roomId;
     const epoch = this.connectionEpoch;
@@ -1865,23 +1874,52 @@ export class LockstepClient<
     ) {
       return;
     }
+    const seq = ++this.rehydrationSeq;
     this.hydrating = true;
     this.preHydrationFrames = [];
-    void this.fetchCatchupBundle(activeRoom, false)
+    this.stopClockPingLoop();
+
+    const fetchWithOptionalRetry = async (): Promise<
+      RoomCatchupBundle<TConfig, TCmd, TMatchStatus>
+    > => {
+      try {
+        return await this.fetchCatchupBundle(activeRoom, false);
+      } catch (firstErr: unknown) {
+        if (
+          options.retryCatchupOnce !== true ||
+          epoch !== this.connectionEpoch ||
+          seq !== this.rehydrationSeq ||
+          this.socket === null
+        ) {
+          throw firstErr;
+        }
+        return await this.fetchCatchupBundle(activeRoom, false);
+      }
+    };
+
+    void fetchWithOptionalRetry()
       .then(async (bundle) => {
-        if (epoch !== this.connectionEpoch) return;
+        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+          return;
+        }
         await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
-        if (epoch !== this.connectionEpoch) return;
+        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+          return;
+        }
         this.hydrating = false;
         this.drainPreHydrationFrames(epoch);
-        if (epoch !== this.connectionEpoch) return;
+        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+          return;
+        }
         this.p2p.syncMeshState();
         this.refreshPeerLinkStates();
         this.syncClockPingLoop();
         this.emitState();
       })
       .catch((err: unknown) => {
-        if (epoch !== this.connectionEpoch) return;
+        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (options.disconnectOnError) {
           const fullMessage = `${options.errorPrefix}: ${msg}`;
@@ -1922,6 +1960,7 @@ export class LockstepClient<
     this.rollbackClock.reset();
     this.peerLinkStates.clear();
     this.jitterBuffer.clear();
+    this.rehydrationSeq += 1;
     this.hydrating = false;
     this.preHydrationFrames = [];
     this.checkpoints.resetForSessionClear();

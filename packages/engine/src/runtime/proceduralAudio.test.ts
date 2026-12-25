@@ -266,6 +266,7 @@ interface FakeOscNode extends FakeNode {
 
 interface FakeBufferSourceNode extends FakeNode {
   buffer: unknown;
+  loop?: boolean;
   readonly playbackRate: FakeAudioParam;
   onended: (() => void) | null;
   startedAt: number | null;
@@ -770,6 +771,253 @@ describe('ProceduralSoundEngine (@terribleturtles/ironstep/runtime)', () => {
         Object.defineProperty(globalThis, 'AudioContext', origDesc);
       } else {
         Reflect.deleteProperty(globalThis, 'AudioContext');
+      }
+    }
+  });
+
+  it('loops shared noise buffers, guards zero/negative duration ramps (tEnd <= t0), and catches AudioContext resume/suspend/close rejections', async () => {
+    const createdOscs: FakeOscNode[] = [];
+    const createdSources: FakeBufferSourceNode[] = [];
+    const createdFilters: FakeFilterNode[] = [];
+    const createdGains: FakeGainNode[] = [];
+
+    function makeStrictAudioParam(): FakeAudioParam {
+      const base = makeFakeAudioParam();
+      return {
+        values: base.values,
+        setValueAtTime(value: number, time: number): void {
+          base.setValueAtTime(value, time);
+        },
+        exponentialRampToValueAtTime(value: number, time: number): void {
+          const last = base.values[base.values.length - 1];
+          if (last !== undefined && time <= last.time) {
+            throw new RangeError(`exponentialRampToValueAtTime endTime (${time}) <= startTime (${last.time})`);
+          }
+          base.exponentialRampToValueAtTime(value, time);
+        },
+        setTargetAtTime(value: number, time: number, tc: number): void {
+          base.setTargetAtTime(value, time, tc);
+        },
+        cancelScheduledValues(time: number): void {
+          base.cancelScheduledValues(time);
+        },
+      };
+    }
+
+    class StrictAudioContext {
+      public state: 'suspended' | 'running' | 'closed' = 'running';
+      public currentTime = 3.0;
+      public sampleRate = 48000;
+      public readonly destination = { kind: 'destination' };
+
+      public resume(): Promise<void> {
+        return Promise.resolve();
+      }
+      public suspend(): Promise<void> {
+        return Promise.resolve();
+      }
+      public close(): Promise<void> {
+        return Promise.resolve();
+      }
+      public createGain(): FakeGainNode {
+        const node: FakeGainNode = { ...makeBaseNode(), gain: makeStrictAudioParam() };
+        createdGains.push(node);
+        return node;
+      }
+      public createDynamicsCompressor() {
+        return {
+          ...makeBaseNode(),
+          threshold: makeStrictAudioParam(),
+          knee: makeStrictAudioParam(),
+          ratio: makeStrictAudioParam(),
+          attack: makeStrictAudioParam(),
+          release: makeStrictAudioParam(),
+        };
+      }
+      public createAnalyser() {
+        return {
+          ...makeBaseNode(),
+          fftSize: 256,
+          getFloatTimeDomainData(): void {},
+        };
+      }
+      public createBuffer(_c: number, length: number, sampleRate: number) {
+        const data = new Float32Array(length);
+        return { length, sampleRate, getChannelData: () => data };
+      }
+      public createOscillator(): FakeOscNode {
+        const node: FakeOscNode = {
+          ...makeBaseNode(),
+          type: 'sine',
+          frequency: makeStrictAudioParam(),
+          onended: null,
+          startedAt: null,
+          stoppedAt: null,
+          start(t: number): void {
+            this.startedAt = t;
+          },
+          stop(t: number): void {
+            if (this.startedAt !== null && t < this.startedAt) {
+              throw new RangeError('stopTime < startTime');
+            }
+            this.stoppedAt = t;
+          },
+        };
+        createdOscs.push(node);
+        return node;
+      }
+      public createBufferSource(): FakeBufferSourceNode {
+        const node: FakeBufferSourceNode = {
+          ...makeBaseNode(),
+          buffer: null,
+          loop: false,
+          playbackRate: makeStrictAudioParam(),
+          onended: null,
+          startedAt: null,
+          stoppedAt: null,
+          start(t: number): void {
+            this.startedAt = t;
+          },
+          stop(t: number): void {
+            if (this.startedAt !== null && t < this.startedAt) {
+              throw new RangeError('stopTime < startTime');
+            }
+            this.stoppedAt = t;
+          },
+        };
+        createdSources.push(node);
+        return node;
+      }
+      public createBiquadFilter(): FakeFilterNode {
+        const node: FakeFilterNode = {
+          ...makeBaseNode(),
+          type: 'lowpass',
+          frequency: makeStrictAudioParam(),
+          Q: makeStrictAudioParam(),
+        };
+        createdFilters.push(node);
+        return node;
+      }
+    }
+
+    const origAudioCtx = Object.getOwnPropertyDescriptor(globalThis, 'AudioContext');
+    const origDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'AudioContext', {
+      value: StrictAudioContext,
+      configurable: true,
+      writable: true,
+    });
+
+    const docListeners = new Set<() => void>();
+    let docHidden = false;
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        get hidden() {
+          return docHidden;
+        },
+        addEventListener(_type: string, fn: () => void) {
+          docListeners.add(fn);
+        },
+        removeEventListener(_type: string, fn: () => void) {
+          docListeners.delete(fn);
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const backend = createBrowserAudioBackend(SMALL_CAP_CONFIG);
+      expect(backend).not.toBeNull();
+      if (backend === null) return;
+
+      const noiseBuf = backend.createNoiseBuffer(64, 48000);
+      // 1. Zero / negative durationSec must NOT call exponentialRampToValueAtTime with tEnd <= t0, and noise source loops
+      expect(() =>
+        backend.playOscillatorLayer({
+          type: 'sawtooth',
+          startFreqHz: 880,
+          endFreqHz: 220,
+          startTime: 3.0,
+          attackSec: 0.01,
+          durationSec: 0,
+          peakGain: 0.5,
+          stopTime: 2.9,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        backend.playNoiseLayer({
+          buffer: noiseBuf,
+          playbackRate: 1.5,
+          filterType: 'bandpass',
+          startFreqHz: 1600,
+          endFreqHz: 300,
+          filterQ: 1.0,
+          startTime: 3.0,
+          durationSec: 0,
+          peakGain: 0.5,
+          stopTime: 2.9,
+        }),
+      ).not.toThrow();
+      expect(createdSources[0]?.loop).toBe(true);
+
+      // 2. Rejecting AudioContext resume / suspend / close promises never trigger unhandledRejection
+      let rejectState: 'suspended' | 'running' | 'closed' = 'suspended';
+      const rejectingBackend: AudioBackendPort = {
+        get state() {
+          return rejectState;
+        },
+        currentTime: 1.0,
+        sampleRate: 48000,
+        resume: () => Promise.reject(new Error('NotAllowedError')),
+        suspend: () => Promise.reject(new Error('InvalidStateError: suspend')),
+        close: () => Promise.reject(new Error('InvalidStateError: close')),
+        setMasterGain() {},
+        createNoiseBuffer(length, sampleRate) {
+          const data = new Float32Array(length);
+          return { length, sampleRate, getChannelData: () => data };
+        },
+        playOscillatorLayer() {},
+        playNoiseLayer() {},
+        sampleOutputPeak: () => 0,
+      };
+
+      const engine = new ProceduralSoundEngine<TestCueId>({
+        recipes: TEST_RECIPES,
+        storage: null,
+        isDocumentHidden: () => docHidden,
+        backendFactory: () => rejectingBackend,
+        attachVisibilityListener: true,
+      });
+
+      engine.unlock();
+      rejectState = 'running';
+      docHidden = true;
+      for (const fn of docListeners) fn();
+      rejectState = 'suspended';
+      docHidden = false;
+      for (const fn of docListeners) fn();
+      engine.dispose();
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      if (origAudioCtx !== undefined) {
+        Object.defineProperty(globalThis, 'AudioContext', origAudioCtx);
+      } else {
+        Reflect.deleteProperty(globalThis, 'AudioContext');
+      }
+      if (origDoc !== undefined) {
+        Object.defineProperty(globalThis, 'document', origDoc);
+      } else {
+        Reflect.deleteProperty(globalThis, 'document');
       }
     }
   });

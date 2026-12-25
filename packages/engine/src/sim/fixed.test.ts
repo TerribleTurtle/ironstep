@@ -171,6 +171,11 @@ describe('fixed.ts Q10 fixed-point math', () => {
     expect(clampInt(7, 0, 10)).toBe(7);
     expect(absInt(-42)).toBe(42);
     expect(absInt(0)).toBe(0);
+    expect(absInt(2147483647)).toBe(2147483647);
+    expect(absInt(-2147483647)).toBe(2147483647);
+    expect(absInt(-2147483648)).toBe(2147483647);
+    expect(absInt(-2147483648) | 0).toBe(2147483647);
+    expect(clampInt(absInt(-2147483648), 0, 1000)).toBe(1000);
     expect(signInt(-10)).toBe(-1);
     expect(signInt(0)).toBe(0);
     expect(signInt(10)).toBe(1);

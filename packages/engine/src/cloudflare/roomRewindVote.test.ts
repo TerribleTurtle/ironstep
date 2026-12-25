@@ -251,7 +251,17 @@ describe('RoomRewindVoteState', () => {
       connectedPlayerCount: 3,
       connectedPlayerMask: 0b1110,
     });
-    expect(reVoteSlot2.kind).toBe('updated');
+    expect(reVoteSlot2.kind).toBe('noop');
+    const voteSlot3 = woken3.recordVote({
+      voterSlot: 3,
+      branchId: 1,
+      currentBranchId: 1,
+      rawTargetTick: 40,
+      currentTick: 100,
+      connectedPlayerCount: 3,
+      connectedPlayerMask: 0b1110,
+    });
+    expect(voteSlot3.kind).toBe('commit');
 
     // 2. Competing targetTick from another player cannot overwrite/reset an active proposal
     const active4p = new RoomRewindVoteState(4);
@@ -287,5 +297,47 @@ describe('RoomRewindVoteState', () => {
     ).toThrow(RangeError);
     expect(active4p.active?.targetTick).toBe(50);
     expect(Array.from(active4p.active?.votedSlots ?? [])).toEqual([1, 2]);
+
+    // 3. Duplicate vote from an already-voted slot (and duplicate decline from an already-declined slot) returns noop
+    expect(
+      active4p.recordVote({
+        voterSlot: 2,
+        branchId: 0,
+        currentBranchId: 0,
+        rawTargetTick: 50,
+        currentTick: 100,
+        connectedPlayerCount: 4,
+        connectedPlayerMask: 0b1111,
+      }),
+    ).toEqual({ kind: 'noop' });
+    expect(
+      active4p.recordVote({
+        voterSlot: 1,
+        branchId: 0,
+        currentBranchId: 0,
+        rawTargetTick: 50,
+        currentTick: 100,
+        connectedPlayerCount: 4,
+        connectedPlayerMask: 0b1111,
+        pause: true,
+      }),
+    ).toEqual({ kind: 'noop' });
+
+    const firstDecline = active4p.recordCancelOrDecline({
+      actorSlot: 3,
+      branchId: 0,
+      currentBranchId: 0,
+      connectedPlayerCount: 4,
+      connectedPlayerMask: 0b1111,
+    });
+    expect(firstDecline.kind).toBe('updated');
+    const duplicateDecline = active4p.recordCancelOrDecline({
+      actorSlot: 3,
+      branchId: 0,
+      currentBranchId: 0,
+      connectedPlayerCount: 4,
+      connectedPlayerMask: 0b1111,
+    });
+    expect(duplicateDecline).toEqual({ kind: 'noop' });
   });
 });

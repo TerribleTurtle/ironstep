@@ -102,9 +102,15 @@ export function clampInt(value: number, min: number, max: number): number {
   return v;
 }
 
-/** Integer absolute value. */
+const INT32_MIN = -2147483648 as const;
+const INT32_MAX = 2147483647 as const;
+
+/** Saturating 32-bit signed integer absolute value (clamps INT32_MIN to INT32_MAX). */
 export function absInt(value: number): number {
   const v = value | 0;
+  if (v === INT32_MIN) {
+    return INT32_MAX;
+  }
   return v < 0 ? (-v) | 0 : v;
 }
 
