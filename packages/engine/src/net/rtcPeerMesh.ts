@@ -127,6 +127,9 @@ interface PeerLinkEntry {
   pc: RtcPeerConnectionLike | null;
   dc: RtcDataChannelLike | null;
   cancelConnectTimeout: (() => void) | null;
+  cancelReadyProbe: (() => void) | null;
+  awaitingReadyProbeAck: boolean;
+  pendingReadyWhileConnecting: boolean;
   readonly pendingIceCandidates: RtcIceCandidateLike[];
   hasRttSample: boolean;
   rttMs: number;
@@ -394,11 +397,26 @@ export class RtcPeerMesh<
       case 'ready': {
         const existing = this.peers.get(fromSlot);
         if (existing !== undefined && existing.phase === 'open') {
-          // Never tear down an already open DataChannel on an unsolicited or duplicate 'ready';
-          // reply with a 1-byte ack only to a lower-slot 0-byte 'ready' so silent WS supersede can send a real 'offer'.
-          if (fromSlot < this.localSlot && signal.payload.byteLength === 0) {
-            this.emitSignalSafe(fromSlot, 'ready', READY_ACK_BYTES);
+          // Never tear down a healthy open DataChannel on an unsolicited or duplicate 'ready':
+          // - Lower-slot 0-byte 'ready': echo a 1-byte ack so a reconnected lower slot can send a real 'offer'.
+          // - Higher-slot 0-byte 'ready': probe DataChannel liveness so a reloaded higher slot recovers P2P
+          //   when its old DataChannel is unresponsive, while healthy peers answer the ping and stay open.
+          if (signal.payload.byteLength === 0) {
+            if (fromSlot < this.localSlot) {
+              this.emitSignalSafe(fromSlot, 'ready', READY_ACK_BYTES);
+            } else {
+              this.probeOpenPeerOnReady(existing);
+            }
           }
+          return;
+        }
+        if (
+          existing !== undefined &&
+          existing.phase === 'connecting' &&
+          fromSlot > this.localSlot &&
+          signal.payload.byteLength === 0
+        ) {
+          existing.pendingReadyWhileConnecting = true;
           return;
         }
         if (existing !== undefined && existing.phase === 'fallback') {
@@ -648,6 +666,9 @@ export class RtcPeerMesh<
         pc: null,
         dc: null,
         cancelConnectTimeout: null,
+        cancelReadyProbe: null,
+        awaitingReadyProbeAck: false,
+        pendingReadyWhileConnecting: false,
         pendingIceCandidates: [],
         hasRttSample: false,
         rttMs: 0,
@@ -679,6 +700,8 @@ export class RtcPeerMesh<
     entry.generation += 1;
     entry.phase = nextPhase;
     entry.remoteDescriptionSet = false;
+    entry.awaitingReadyProbeAck = false;
+    entry.pendingReadyWhileConnecting = false;
     entry.pendingIceCandidates.length = 0;
     entry.hasRttSample = false;
     entry.rttMs = 0;
@@ -690,6 +713,12 @@ export class RtcPeerMesh<
       const cancel = entry.cancelConnectTimeout;
       entry.cancelConnectTimeout = null;
       cancel();
+    }
+
+    if (entry.cancelReadyProbe !== null) {
+      const cancelProbe = entry.cancelReadyProbe;
+      entry.cancelReadyProbe = null;
+      cancelProbe();
     }
 
     if (entry.dc !== null) {
@@ -725,12 +754,77 @@ export class RtcPeerMesh<
     if (this.disposed || entry.generation !== expectedGen) {
       return;
     }
+    const shouldRenegotiateHigherReady =
+      this.localSlot < entry.slot &&
+      (entry.awaitingReadyProbeAck || entry.pendingReadyWhileConnecting);
     const wasOpen = entry.phase === 'open';
     this.resetPeerResources(entry, 'fallback');
     if (wasOpen) {
       this.onPeerTransportChange?.(entry.slot, 'relay');
     }
     this.syncPingLoop();
+    if (shouldRenegotiateHigherReady) {
+      this.renegotiateAfterHigherSlotReady(entry);
+    }
+  }
+
+  private probeOpenPeerOnReady(entry: PeerLinkEntry): void {
+    if (
+      this.disposed ||
+      entry.phase !== 'open' ||
+      entry.awaitingReadyProbeAck ||
+      entry.cancelReadyProbe !== null
+    ) {
+      return;
+    }
+    const probeGen = entry.generation;
+    entry.awaitingReadyProbeAck = true;
+    const sent = this.sendPingToPeer(entry);
+    if (!sent) {
+      if (!this.disposed && entry.generation === probeGen) {
+        this.renegotiateAfterHigherSlotReady(entry);
+      }
+      return;
+    }
+    if (!entry.awaitingReadyProbeAck) {
+      return;
+    }
+    const baseProbeMs = Math.max(250, this.pingIntervalMs);
+    const rttBoundMs = entry.hasRttSample
+      ? Math.max(400, Math.ceil(entry.rttMs * 4))
+      : baseProbeMs;
+    const probeTimeoutMs = Math.min(
+      MAX_P2P_SAMPLE_RTT_MS,
+      Math.max(baseProbeMs, rttBoundMs),
+    );
+    entry.cancelReadyProbe = this.scheduleTimeoutFn(() => {
+      entry.cancelReadyProbe = null;
+      if (
+        this.disposed ||
+        entry.generation !== probeGen ||
+        entry.phase !== 'open' ||
+        !entry.awaitingReadyProbeAck
+      ) {
+        return;
+      }
+      this.renegotiateAfterHigherSlotReady(entry);
+    }, probeTimeoutMs);
+  }
+
+  private renegotiateAfterHigherSlotReady(entry: PeerLinkEntry): void {
+    if (this.disposed || this.localSlot >= entry.slot) {
+      return;
+    }
+    const wasOpen = entry.phase === 'open';
+    this.resetPeerResources(entry, 'waiting_ready');
+    if (wasOpen) {
+      this.onPeerTransportChange?.(entry.slot, 'relay');
+      this.syncPingLoop();
+    }
+    entry.remoteReady = true;
+    entry.sentReady = true;
+    this.emitSignalSafe(entry.slot, 'ready', READY_ACK_BYTES);
+    void this.beginOffer(entry);
   }
 
   private async resolveIceServersSafe(): Promise<readonly RtcIceServerConfig[]> {
@@ -979,6 +1073,7 @@ export class RtcPeerMesh<
     const gen = entry.generation;
     const pc = entry.pc;
     if (pc === null) return;
+    entry.pendingReadyWhileConnecting = false;
 
     try {
       await pc.setRemoteDescription({ type: 'answer', sdp });
@@ -1035,6 +1130,12 @@ export class RtcPeerMesh<
       return;
     }
     entry.lastActivityMs = this.nowFn();
+    entry.awaitingReadyProbeAck = false;
+    if (entry.cancelReadyProbe !== null) {
+      const cancelProbe = entry.cancelReadyProbe;
+      entry.cancelReadyProbe = null;
+      cancelProbe();
+    }
 
     switch (frame.type) {
       case 'inputBundle':
@@ -1142,8 +1243,8 @@ export class RtcPeerMesh<
     }
   }
 
-  private sendPingToPeer(entry: PeerLinkEntry): void {
-    if (this.disposed || entry.phase !== 'open') return;
+  private sendPingToPeer(entry: PeerLinkEntry): boolean {
+    if (this.disposed || entry.phase !== 'open') return false;
     const seq = this.nextPingSeq;
     this.nextPingSeq = ((this.nextPingSeq + 1) >>> 0) || 1;
     const clientSendMs = Math.trunc(this.nowFn()) >>> 0;
@@ -1153,7 +1254,7 @@ export class RtcPeerMesh<
       seq,
       clientSendMs,
     });
-    this.sendRawToPeer(entry, frame);
+    return this.sendRawToPeer(entry, frame);
   }
 
   private emitSignalSafe(

@@ -1217,12 +1217,7 @@ export class LockstepClient<
 
   /** Send an encoded game-specific binary frame strictly when connected as the room host (`slot === 1 && role === 'host'`). */
   public sendCustomHostFrame(bytes: Uint8Array): boolean {
-    if (
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot !== 1 ||
-      this.role !== 'host'
-    ) {
+    if (!this.hasActiveHostSocket() || this.socket === null) {
       return false;
     }
     this.socket.send(bytes);

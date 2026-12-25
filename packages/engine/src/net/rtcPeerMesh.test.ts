@@ -889,6 +889,9 @@ describe('RtcPeerMesh (2-4P glare-free unordered DataChannels, Trickle ICE & per
     });
     await flushMicrotasks();
 
+    timers.advanceBy(3000);
+    await flushMicrotasks();
+
     expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
     expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
     expect(transportEvents).toEqual([]);
@@ -899,6 +902,132 @@ describe('RtcPeerMesh (2-4P glare-free unordered DataChannels, Trickle ICE & per
 
     meshes.get(1)!.dispose(false);
     meshes.get(2)!.dispose(false);
+  });
+
+  it('recovers P2P when a higher slot silently reloads/supersedes its WebSocket without bye while the lower slot still appears open or connecting', async () => {
+    const fabric = new MockRtcFabric();
+    const timers = new FakeTimerHub();
+    const cfg: MeshConfig = { tickHz: 20 };
+    const meshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+    const receivedOnSlot1: RtcInputBundleEntry<MeshCmd>[] = [];
+
+    const makeMesh = (slot: 1 | 2): RtcPeerMesh<MeshConfig, MeshCmd> =>
+      new RtcPeerMesh<MeshConfig, MeshCmd>({
+        localSlot: slot,
+        branchId: 0,
+        pingIntervalMs: 500,
+        connectTimeoutMs: 4000,
+        createPeerConnection: fabric.createFactoryForSlot(slot),
+        protocol: MESH_PROTOCOL,
+        getConfig: () => cfg,
+        now: timers.now,
+        scheduleInterval: timers.scheduleInterval,
+        scheduleTimeout: timers.scheduleTimeout,
+        sendSignal: (toSlot, signalKind, payload) => {
+          meshes.get(toSlot)?.handleSignal({
+            branchId: 0,
+            fromSlot: slot,
+            signalKind,
+            payload,
+          });
+        },
+        ...(slot === 1
+          ? {
+              onInputBundle: (_sender, entries) => {
+                receivedOnSlot1.push(...entries);
+              },
+            }
+          : {}),
+      });
+
+    meshes.set(1, makeMesh(1));
+    meshes.set(2, makeMesh(2));
+    meshes.get(1)!.syncPeers(0b11);
+    meshes.get(2)!.syncPeers(0b11);
+    await flushMicrotasks();
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+
+    // Simulate Slot 2 reloading its tab abruptly without flushing 'bye':
+    // Slot 1's old DataChannel stays in zombie 'open' state while Slot 2's remote end disappears,
+    // and Slot 2's new tab boots a fresh RtcPeerMesh that announces a 0-byte 'ready'.
+    const slot1ZombieDc = fabric.createdBySlot.get(1)?.[0]?.localChannel ?? null;
+    expect(slot1ZombieDc).not.toBeNull();
+    slot1ZombieDc!.peer = null;
+
+    const reloadedSlot2 = makeMesh(2);
+    meshes.set(2, reloadedSlot2);
+    reloadedSlot2.syncPeers(0b11);
+    await flushMicrotasks();
+
+    // Advance past the liveness probe timeout so Slot 1 detects the unresponsive zombie DataChannel and renegotiates!
+    timers.advanceBy(1200);
+    await flushMicrotasks();
+
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(reloadedSlot2.getPeerTransport(1)).toBe('p2p');
+
+    reloadedSlot2.recordAndBroadcastLocalInput(10, [
+      { tick: 10, seq: 0, playerId: 2, kind: 1, value: 77 },
+    ]);
+    expect(receivedOnSlot1).toHaveLength(1);
+    expect(receivedOnSlot1[0]?.commands[0]?.value).toBe(77);
+
+    meshes.get(1)!.dispose(false);
+    reloadedSlot2.dispose(false);
+
+    // Sub-case B: Slot 2 reloads and sends 'ready' while Slot 1 is mid-'connecting' to Slot 2's vanished previous tab
+    let dropOfferToSlot2 = true;
+    const connectingMeshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+    const makeConnectingMesh = (slot: 1 | 2): RtcPeerMesh<MeshConfig, MeshCmd> =>
+      new RtcPeerMesh<MeshConfig, MeshCmd>({
+        localSlot: slot,
+        branchId: 0,
+        pingIntervalMs: 500,
+        connectTimeoutMs: 2000,
+        createPeerConnection: fabric.createFactoryForSlot(slot),
+        protocol: MESH_PROTOCOL,
+        getConfig: () => cfg,
+        now: timers.now,
+        scheduleInterval: timers.scheduleInterval,
+        scheduleTimeout: timers.scheduleTimeout,
+        sendSignal: (toSlot, signalKind, payload) => {
+          if (slot === 1 && toSlot === 2 && signalKind === 'offer' && dropOfferToSlot2) {
+            // Vanished Tab A never receives or answers the first offer
+            return;
+          }
+          connectingMeshes.get(toSlot)?.handleSignal({
+            branchId: 0,
+            fromSlot: slot,
+            signalKind,
+            payload,
+          });
+        },
+      });
+
+    connectingMeshes.set(1, makeConnectingMesh(1));
+    connectingMeshes.set(2, makeConnectingMesh(2));
+    connectingMeshes.get(1)!.syncPeers(0b11);
+    connectingMeshes.get(2)!.syncPeers(0b11);
+    await flushMicrotasks();
+    // Slot 1 is now stuck in 'connecting' waiting for vanished Tab A's answer
+    expect(connectingMeshes.get(1)!.getPeerTransport(2)).toBe('relay');
+
+    // Slot 2 reloads into Tab B and announces a fresh 0-byte 'ready' while Slot 1 is still 'connecting'
+    dropOfferToSlot2 = false;
+    const tabBSlot2 = makeConnectingMesh(2);
+    connectingMeshes.set(2, tabBSlot2);
+    tabBSlot2.syncPeers(0b11);
+    await flushMicrotasks();
+
+    // When Slot 1's stale offer to vanished Tab A hits connectTimeoutMs (2000ms), Slot 1 renegotiates with Tab B!
+    timers.advanceBy(2500);
+    await flushMicrotasks();
+    expect(connectingMeshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(tabBSlot2.getPeerTransport(1)).toBe('p2p');
+
+    connectingMeshes.get(1)!.dispose(false);
+    tabBSlot2.dispose(false);
   });
 });
 

@@ -4432,10 +4432,13 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
           targetTick: 2,
         }),
       );
-      // While rewind rehydration is in flight, sendCommands MUST be blocked (no stale-worker split-brain commands)
+      // While rewind rehydration is in flight, both player and host frame sends MUST be blocked
       expect(
         client.sendCommands([{ tick: 0, seq: 0, playerId: 1, kind: 1, dx: 1, dy: 0 }]),
       ).toBe(false);
+      expect(client.sendCustomHostFrame(new Uint8Array([CUSTOM_C2S_PING, 9]))).toBe(
+        false,
+      );
 
       // Buffer tick 3 on branch 1 while rewind catchup retry is in flight
       wsBox.handlers?.onMessage(
@@ -4449,6 +4452,9 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
 
       await new Promise((r) => setTimeout(r, 30));
       expect(client.getState().phase).toBe('connected');
+      expect(client.sendCustomHostFrame(new Uint8Array([CUSTOM_C2S_PING, 9]))).toBe(
+        true,
+      );
       expect(client.getBranchId()).toBe(1);
       expect(client.getAppliedTick()).toBe(3);
       expect(sim.getPosition().x).toBe(5);
