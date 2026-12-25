@@ -106,7 +106,7 @@ export class SimHostCore<
   private readonly pendingExports = new Map<number, PendingExportRequest<TCmd>>();
   private readonly pendingQueries = new Map<number, PendingQueryRequest<TQueryRes>>();
 
-  public constructor(
+  protected constructor(
     sender: HostMessageSender<TConfig, TCmd, TQueryReq>,
     hostLabel: string,
     options: WorkerHostOptions<TWorldDelta, THud, TCmd> = {},
@@ -505,7 +505,7 @@ export class SimHostCore<
     this.sender.dispose();
   }
 
-  public handleTransportError(message: string): void {
+  protected handleTransportError(message: string): void {
     if (this.disposed) {
       return;
     }
@@ -515,7 +515,7 @@ export class SimHostCore<
     this.onError?.(message);
   }
 
-  public handleRuntimeMessage(
+  protected handleRuntimeMessage(
     message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
   ): void {
     if (this.disposed) {

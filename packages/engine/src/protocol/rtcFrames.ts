@@ -239,18 +239,20 @@ export class RtcSlidingTickWindow<T> {
 
 // --- Stateless Unordered DataChannel Frame Encoders ---
 
-export function encodeRtcPingFrame(
-  payload: RtcPingPayload,
-  maxPlayers: number = MAX_SUPPORTED_PLAYERS,
+function encodeRtcPingPongFrame(
+  opcode: typeof RTC_P2P_PING | typeof RTC_P2P_PONG,
+  label: 'rtcPing' | 'rtcPong',
+  payload: RtcPingPayload | RtcPongPayload,
+  maxPlayers: number,
 ): Uint8Array {
-  assertU32(payload.branchId, 'rtcPing.branchId');
-  assertByteRange(payload.senderSlot, 1, maxPlayers, 'rtcPing.senderSlot');
-  assertU32(payload.seq, 'rtcPing.seq');
-  assertU32(payload.clientSendMs, 'rtcPing.clientSendMs');
+  assertU32(payload.branchId, `${label}.branchId`);
+  assertByteRange(payload.senderSlot, 1, maxPlayers, `${label}.senderSlot`);
+  assertU32(payload.seq, `${label}.seq`);
+  assertU32(payload.clientSendMs, `${label}.clientSendMs`);
 
   const out = new Uint8Array(16);
   const view = new DataView(out.buffer);
-  out[0] = RTC_P2P_PING;
+  out[0] = opcode;
   out[1] = payload.senderSlot & 0xff;
   out[2] = 0;
   out[3] = 0;
@@ -260,25 +262,40 @@ export function encodeRtcPingFrame(
   return out;
 }
 
+function decodeRtcPingPongPayload(
+  label: 'rtcPing' | 'rtcPong',
+  bytes: Uint8Array,
+  view: DataView,
+  maxPlayers: number,
+): RtcPingPayload {
+  if (bytes.byteLength !== 16) {
+    throw new RangeError(`Invalid ${label} frame length: ${bytes.byteLength}`);
+  }
+  const senderSlot = bytes[1] ?? 0;
+  assertByteRange(senderSlot, 1, maxPlayers, `${label}.senderSlot`);
+  if ((bytes[2] ?? 0) !== 0 || (bytes[3] ?? 0) !== 0) {
+    throw new RangeError(`Non-zero ${label} reserved bytes`);
+  }
+  return {
+    branchId: view.getUint32(4, true),
+    senderSlot,
+    seq: view.getUint32(8, true),
+    clientSendMs: view.getUint32(12, true),
+  };
+}
+
+export function encodeRtcPingFrame(
+  payload: RtcPingPayload,
+  maxPlayers: number = MAX_SUPPORTED_PLAYERS,
+): Uint8Array {
+  return encodeRtcPingPongFrame(RTC_P2P_PING, 'rtcPing', payload, maxPlayers);
+}
+
 export function encodeRtcPongFrame(
   payload: RtcPongPayload,
   maxPlayers: number = MAX_SUPPORTED_PLAYERS,
 ): Uint8Array {
-  assertU32(payload.branchId, 'rtcPong.branchId');
-  assertByteRange(payload.senderSlot, 1, maxPlayers, 'rtcPong.senderSlot');
-  assertU32(payload.seq, 'rtcPong.seq');
-  assertU32(payload.clientSendMs, 'rtcPong.clientSendMs');
-
-  const out = new Uint8Array(16);
-  const view = new DataView(out.buffer);
-  out[0] = RTC_P2P_PONG;
-  out[1] = payload.senderSlot & 0xff;
-  out[2] = 0;
-  out[3] = 0;
-  view.setUint32(4, payload.branchId >>> 0, true);
-  view.setUint32(8, payload.seq >>> 0, true);
-  view.setUint32(12, payload.clientSendMs >>> 0, true);
-  return out;
+  return encodeRtcPingPongFrame(RTC_P2P_PONG, 'rtcPong', payload, maxPlayers);
 }
 
 export function encodeRtcCustomFrame(
@@ -461,12 +478,9 @@ export function createRtcFrameCodecs<TConfig, TCmd extends BaseSimCommand>(
         }
       }
 
-      const body = writer.toUint8Array();
-      const checksum = fnv1aBytes(body);
-      const out = new Uint8Array(body.byteLength + 4);
-      out.set(body, 0);
-      new DataView(out.buffer).setUint32(body.byteLength, checksum, true);
-      return out;
+      const checksum = fnv1aBytes(writer.subarray());
+      writer.writeU32LE(checksum);
+      return writer.toUint8Array();
     },
 
     encodeRtcPingFrame(payload: RtcPingPayload): Uint8Array {
@@ -630,45 +644,17 @@ export function createRtcFrameCodecs<TConfig, TCmd extends BaseSimCommand>(
           };
         }
 
-        case RTC_P2P_PING: {
-          if (bytes.byteLength !== 16) {
-            throw new RangeError(
-              `Invalid rtcPing frame length: ${bytes.byteLength}`,
-            );
-          }
-          const senderSlot = bytes[1] ?? 0;
-          assertByteRange(senderSlot, 1, deps.maxPlayers, 'rtcPing.senderSlot');
-          if ((bytes[2] ?? 0) !== 0 || (bytes[3] ?? 0) !== 0) {
-            throw new RangeError('Non-zero rtcPing reserved bytes');
-          }
+        case RTC_P2P_PING:
           return {
             type: 'ping',
-            branchId: view.getUint32(4, true),
-            senderSlot,
-            seq: view.getUint32(8, true),
-            clientSendMs: view.getUint32(12, true),
+            ...decodeRtcPingPongPayload('rtcPing', bytes, view, deps.maxPlayers),
           };
-        }
 
-        case RTC_P2P_PONG: {
-          if (bytes.byteLength !== 16) {
-            throw new RangeError(
-              `Invalid rtcPong frame length: ${bytes.byteLength}`,
-            );
-          }
-          const senderSlot = bytes[1] ?? 0;
-          assertByteRange(senderSlot, 1, deps.maxPlayers, 'rtcPong.senderSlot');
-          if ((bytes[2] ?? 0) !== 0 || (bytes[3] ?? 0) !== 0) {
-            throw new RangeError('Non-zero rtcPong reserved bytes');
-          }
+        case RTC_P2P_PONG:
           return {
             type: 'pong',
-            branchId: view.getUint32(4, true),
-            senderSlot,
-            seq: view.getUint32(8, true),
-            clientSendMs: view.getUint32(12, true),
+            ...decodeRtcPingPongPayload('rtcPong', bytes, view, deps.maxPlayers),
           };
-        }
 
         case RTC_P2P_CUSTOM: {
           if (bytes.byteLength < 10) {

@@ -48,6 +48,7 @@ import type {
 import { ClientCheckpointCoordinator } from './clientCheckpointCoordinator.ts';
 import { buildDesyncBugBundle, buildFullReplay } from './clientDiagnostics.ts';
 import { ClientP2pController, byteArraysEqual } from './clientP2pController.ts';
+import { createClientSessionState } from './clientSessionState.ts';
 import {
   HydrationGate,
   deduplicateSafeSpots,
@@ -299,6 +300,30 @@ export class LockstepClient<
     this.config = adapter.createDefaultConfig();
     this.matchStatus = adapter.activeMatchStatus;
 
+    const session = createClientSessionState<TConfig, TMatchStatus>({
+      disposed: () => this.disposed,
+      connected: () => this.isConnected(),
+      hydrating: () => this.hydrating,
+      inLobby: () => this.lobbyInLobby,
+      paused: () => this.paused,
+      socket: () => this.socket,
+      activePlayerSocket: () => this.getActivePlayerSocket(),
+      roomId: () => this.roomId,
+      slot: () => this.slot,
+      spectator: () => this.role === 'spectator',
+      uploaderSlot: () => this.uploaderSlot,
+      spectatorCount: () => this.spectatorCount,
+      branchId: () => this.branchId,
+      appliedTick: () => this.appliedTick,
+      connectedMask: () => this.connectedMask,
+      effectivePlayerCount: () => this.getEffectivePlayerCount(),
+      config: () => this.config,
+      matchStatus: () => this.matchStatus,
+      hostClockMode: () => this.resolveHostClockMode(),
+      heartbeatIntervalTicks: () => this.getHeartbeatIntervalTicks(),
+      snapshotUploadIntervalTicks: () => this.getSnapshotUploadIntervalTicks(),
+    });
+
     this.p2p = new ClientP2pController<TConfig, TCmd>({
       p2pOption: options.p2p,
       protocol: adapter.protocol,
@@ -307,22 +332,7 @@ export class LockstepClient<
       nowFn: this.nowFn,
       scheduleIntervalFn: this.scheduleIntervalFn,
       scheduleTimeoutFn: options.scheduleTimeout,
-      isDisposed: () => this.disposed,
-      isConnected: () => this.isConnected(),
-      isHydrating: () => this.hydrating,
-      isInLobby: () => this.lobbyInLobby,
-      isPaused: () => this.paused,
-      hasActiveSocket: () => this.socket !== null,
-      getRoomId: () => this.roomId,
-      getSlot: () => this.slot,
-      isSpectator: () => this.role === 'spectator',
-      getSpectatorCount: () => this.spectatorCount,
-      getBranchId: () => this.branchId,
-      getAppliedTick: () => this.appliedTick,
-      getConnectedMask: () => this.connectedMask,
-      getEffectivePlayerCount: () => this.getEffectivePlayerCount(),
-      getConfig: () => this.config,
-      resolveHostClockMode: () => this.resolveHostClockMode(),
+      session,
       sendRtcSignal: (toSlot, signalKind, payload) => {
         const sock = this.getActivePlayerSocket();
         if (sock === null) return;
@@ -387,19 +397,7 @@ export class LockstepClient<
       autoUploadSnapshots: options.autoUploadSnapshots ?? true,
       autoFreezeDesyncBundle: options.autoFreezeDesyncBundle ?? true,
       onDesyncBundleFrozen: options.onDesyncBundleFrozen,
-      isDisposed: () => this.disposed,
-      getRoomId: () => this.roomId,
-      getSlot: () => this.slot,
-      isSpectator: () => this.role === 'spectator',
-      getUploaderSlot: () => this.uploaderSlot,
-      getBranchId: () => this.branchId,
-      getAppliedTick: () => this.appliedTick,
-      getMatchStatus: () => this.matchStatus,
-      getRawSocket: () => this.socket,
-      getActivePlayerSocket: () => this.getActivePlayerSocket(),
-      resolveHostClockMode: () => this.resolveHostClockMode(),
-      getHeartbeatIntervalTicks: () => this.getHeartbeatIntervalTicks(),
-      getSnapshotUploadIntervalTicks: () => this.getSnapshotUploadIntervalTicks(),
+      session,
       isAwaitingMismatchRehydration: () =>
         this.p2p.isAwaitingMismatchRehydration(),
       isTickUnverifiedByGossip: (tick, treatZeroAsUnverified) =>

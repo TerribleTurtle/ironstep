@@ -49,7 +49,6 @@ export type {
 export type { PeerLinkStatus } from '../sim/types.ts';
 
 export {
-  DEFAULT_IP_HASH_SALT_PREFIX,
   MAX_PENDING_COMMANDS_BLOB_BYTES,
   ROOM_ERR_TAG_CAPACITY_LIMITED,
   ROOM_ERR_TAG_FULL,

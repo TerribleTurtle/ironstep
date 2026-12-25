@@ -230,4 +230,59 @@ describe('pure engine ReplayCodec & CommandStreamCodec (/sim)', () => {
     new DataView(corruptedLen.buffer).setUint16(configLenOffset, 9999, true);
     expect(() => ARENA_REPLAY_CODEC.inspectHeader(corruptedLen)).toThrow(RangeError);
   });
+
+  it('roundtrips BinaryWriter/BinaryReader little-endian scalars via byte shifts and exposes zero-copy subarray()', () => {
+    const u16Values = [0, 1, 0x00ff, 0xff00, 0x1234, 0xffff];
+    const u32Values = [0, 1, 0x7fffffff, 0x80000000, 0xdeadbeef, 0xffffffff];
+    const i32Values = [0, 1, -1, -128, -32768, 0x7fffffff, -0x80000000];
+
+    // Small initial capacity forces multiple buffer growths
+    const writer = new BinaryWriter(16);
+    for (const v of u16Values) writer.writeU16LE(v);
+    for (const v of u32Values) writer.writeU32LE(v);
+    for (const v of i32Values) writer.writeI32LE(v);
+
+    const liveView = writer.subarray();
+    const detachedCopy = writer.toUint8Array();
+    expect(liveView).toEqual(detachedCopy);
+    expect(liveView.byteLength).toBe(writer.byteLength);
+
+    // Compare byte-for-byte against a DataView reference
+    const refView = new DataView(
+      detachedCopy.buffer,
+      detachedCopy.byteOffset,
+      detachedCopy.byteLength,
+    );
+    let offset = 0;
+    for (const v of u16Values) {
+      expect(refView.getUint16(offset, true)).toBe(v);
+      offset += 2;
+    }
+    for (const v of u32Values) {
+      expect(refView.getUint32(offset, true)).toBe(v);
+      offset += 4;
+    }
+    for (const v of i32Values) {
+      expect(refView.getInt32(offset, true)).toBe(v);
+      offset += 4;
+    }
+
+    // Read back from a slice with non-zero byteOffset via BinaryReader
+    const padded = new Uint8Array(detachedCopy.byteLength + 5);
+    padded.set(detachedCopy, 3);
+    const reader = new BinaryReader(padded.subarray(3, 3 + detachedCopy.byteLength));
+    for (const v of u16Values) expect(reader.readU16LE()).toBe(v);
+    for (const v of u32Values) expect(reader.readU32LE()).toBe(v);
+    for (const v of i32Values) expect(reader.readI32LE()).toBe(v);
+    expect(reader.remaining()).toBe(0);
+
+    // Mutating detachedCopy must not affect liveView; writing after copy extends live buffer
+    detachedCopy[0] = (detachedCopy[0] ?? 0) ^ 0xff;
+    expect(liveView[0]).not.toBe(detachedCopy[0]);
+
+    // Truncated stream checks
+    expect(() => new BinaryReader(new Uint8Array(1)).readU16LE()).toThrow(RangeError);
+    expect(() => new BinaryReader(new Uint8Array(3)).readU32LE()).toThrow(RangeError);
+    expect(() => new BinaryReader(new Uint8Array(3)).readI32LE()).toThrow(RangeError);
+  });
 });

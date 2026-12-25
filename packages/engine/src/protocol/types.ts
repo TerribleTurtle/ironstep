@@ -1,4 +1,5 @@
 import { firstDivergingDigestSlot } from '../sim/hash.ts';
+import { MAX_LENGTH_PREFIXED_CONFIG_BYTES } from '../sim/replayCodec.ts';
 import type { CommandPacket } from '../sim/replayCodec.ts';
 import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type { BaseSimCommand, StateDigest } from '../sim/types.ts';
@@ -14,7 +15,7 @@ export const MAX_SUPPORTED_PLAYERS = 8 as const;
 export const MAX_ROOM_ID_LEN = 32 as const;
 export const MAX_DISPLAY_NAME_LEN = 32 as const;
 export const MAX_DISPLAY_NAME_BYTES = 128 as const;
-export const MAX_CONFIG_WIRE_BYTES = 16384 as const;
+export const MAX_CONFIG_WIRE_BYTES = MAX_LENGTH_PREFIXED_CONFIG_BYTES;
 export const MAX_RTC_SIGNAL_BYTES = 8192 as const;
 
 export const HEX_TOKEN_RE = /^[0-9a-f]{32,128}$/;

@@ -1,5 +1,4 @@
 import {
-  CLOSE_REASON_SUPERSEDED,
   HEX_TOKEN_RE,
   WS_C2S_COMMANDS,
   WS_ERR_BAD_FRAME,
@@ -60,7 +59,6 @@ import {
   generateSeedU32,
   generateSessionTokenHex,
   isActivePlayerAttachment,
-  parseSocketAttachment,
   resolvePausedBySlot,
   sha256TokenBytes,
   timingSafeEqualBytes,
@@ -68,6 +66,7 @@ import {
 import type { SocketAttachment } from './roomHelpers.ts';
 import { RoomLobbyController } from './roomLobbyController.ts';
 import { RoomMetronome } from './roomMetronome.ts';
+import { RoomPeerRegistry, createRoomStateView } from './roomPeerRegistry.ts';
 import { RoomRewindVoteState } from './roomRewindVote.ts';
 import type { RewindVoteOutcome } from './roomRewindVote.ts';
 import { RoomSqlStore } from './roomStore.ts';
@@ -172,6 +171,7 @@ export class LockstepRoomCore<
   private readonly maxConnectedSpectators: number;
   private readonly nowMsOverride: (() => number) | undefined;
   private readonly store: RoomSqlStore;
+  private readonly peers: RoomPeerRegistry<TPeer>;
   private readonly quota: RoomQuotaPort | undefined;
   private readonly metronome: RoomMetronome;
   private readonly lobby: RoomLobbyController<TConfig, TPeer>;
@@ -200,8 +200,6 @@ export class LockstepRoomCore<
 
   private pendingRoomInit: Promise<void> | null = null;
 
-  private readonly peerAttachments = new Map<TPeer, SocketAttachment>();
-  private readonly supersededPeers = new WeakSet<TPeer>();
   private readonly lastClockPingByUid = new Map<string, number>();
   private readonly rtcSignalTimestampsByUid = new Map<string, number[]>();
 
@@ -266,6 +264,7 @@ export class LockstepRoomCore<
       : {};
 
     this.store = new RoomSqlStore(sql);
+    this.peers = new RoomPeerRegistry<TPeer>(host, adapter.protocol.maxPlayers);
     this.peerLinkTracker = new ServerPeerLinkTracker(adapter.peerLinkThresholds);
     this.quota = options.quota;
     this.metronome = new RoomMetronome({
@@ -299,47 +298,28 @@ export class LockstepRoomCore<
           }
         : {}),
     });
+    const roomState = createRoomStateView<TConfig>({
+      initialized: () => this.initialized,
+      branchId: () => this.branchId,
+      currentTick: () => this.currentTick,
+      seed: () => this.seed,
+      simVersion: () => this.simVersion,
+      roomConfig: () => this.roomConfig,
+      endedMatchContinueEnabled: () => this.endedMatchContinueEnabled,
+      nowMs: () => this.nowMs(),
+    });
+
     this.consensus = new RoomConsensusController<
       TConfig,
       TSlotLabel,
       TMatchStatus,
       TPeer
     >({
-      getBranchId: () => this.branchId,
-      getCurrentTick: () => this.currentTick,
-      getSeed: () => this.seed,
-      getSimVersion: () => this.simVersion,
-      getRoomConfig: () => this.roomConfig,
-      getPlayerCount: () => this.adapter.getPlayerCount(this.roomConfig),
-      getConnectedPlayerCount: () => this.getConnectedPlayerCount(),
-      getDesignatedUploaderSlot: () => this.getDesignatedUploaderSlot(),
-      getActiveMatchStatus: () => this.adapter.activeMatchStatus,
-      isEndedMatchContinueEnabled: () => this.endedMatchContinueEnabled,
+      state: roomState,
+      peers: this.peers,
+      adapter: this.adapter,
+      store: this.store,
       resolveRoomTickHz: () => this.resolveRoomTickHz(),
-      nowMs: () => this.nowMs(),
-      findOpenPeerBySlot: (slot) => this.findOpenPeerBySlot(slot),
-      sendErrorToPeer: (peer, code, message) => {
-        this.host.sendBinary(
-          peer,
-          this.adapter.protocol.encodeServerErrorFrame(code, message),
-          'reliable',
-        );
-      },
-      broadcastHashCheck: (branchId, tick) => {
-        this.broadcastBinary(
-          this.adapter.protocol.encodeServerHashCheckFrame(branchId, tick),
-        );
-      },
-      findFirstDivergingSubsystem: (a, b) =>
-        this.adapter.protocol.findFirstDivergingSubsystem(a, b),
-      inspectSnapshotHeader: (stateBlob, simVersion) =>
-        this.adapter.inspectSnapshotHeader(stateBlob, simVersion),
-      configsEqual: (a, b) => this.adapter.configsEqual(a, b),
-      readSnapshotVerification: (branchId, tick) =>
-        this.store.readSnapshotVerification(branchId, tick),
-      deleteSnapshotAtTick: (tick) => this.store.deleteSnapshotAtTick(tick),
-      updateSnapshotVerification: (tick, voterMask, verified) =>
-        this.store.updateSnapshotVerification(tick, voterMask, verified),
       commitSnapshotUpsert: (input) => {
         this.store.transactionSync(() => {
           this.store.upsertSnapshot(input);
@@ -397,10 +377,9 @@ export class LockstepRoomCore<
     });
     const validateLobby = adapter.validateLobbyConfig;
     this.lobby = new RoomLobbyController<TConfig, TPeer>({
-      isInitialized: () => this.initialized,
-      getBranchId: () => this.branchId,
-      getCurrentTick: () => this.currentTick,
-      getRoomConfig: () => this.roomConfig,
+      state: roomState,
+      peers: this.peers,
+      protocol: this.adapter.protocol,
       getPlayerCount: (cfg) => this.adapter.getPlayerCount(cfg),
       assertValidRoomPlayerCount: (cfg) => this.assertValidRoomPlayerCount(cfg),
       ...(validateLobby !== undefined
@@ -411,29 +390,11 @@ export class LockstepRoomCore<
         : {}),
       getLobbyPolicy: () => this.adapter.lobbyPolicy,
       getMaxClaimedPlayerSlot: () => this.store.getMaxClaimedPlayerSlot(),
-      getConnectedPlayerMask: (excludePeer) =>
-        this.getConnectedPlayerMask(excludePeer),
-      getConnectedPlayerCount: (excludePeer) =>
-        this.getConnectedPlayerCount(excludePeer),
-      getDesignatedUploaderSlot: () => this.getDesignatedUploaderSlot(),
-      nowMs: () => this.nowMs(),
       ...hostTimers,
       requirePlayerRole: (peer, attachment, msg) =>
         this.requirePlayerRole(peer, attachment, msg),
-      encodeConfig: (cfg) => this.adapter.protocol.encodeConfig(cfg),
-      encodeErrorFrame: (code, msg) =>
-        this.adapter.protocol.encodeServerErrorFrame(code, msg),
-      encodeLobbyStateFrame: (payload) =>
-        this.adapter.protocol.encodeServerLobbyStateFrame(payload),
-      encodeLobbyConfigFrame: (payload) =>
-        this.adapter.protocol.encodeServerLobbyConfigFrame(payload),
-      encodePeerRosterFrame: (payload) =>
-        this.adapter.protocol.encodeServerPeerRosterFrame(payload),
       encodePlayerDirectoryFrame: (connectedMask) =>
         this.encodePlayerDirectoryFrameSync(connectedMask),
-      sendBinary: (peer, bytes) => this.host.sendBinary(peer, bytes, 'reliable'),
-      broadcastBinary: (bytes, excludePeer) =>
-        this.broadcastBinary(bytes, excludePeer),
       persistLobbyColumns: (inLobby, readyMask, launchAtMs) =>
         this.store.updateLobbyColumns(inLobby, readyMask, launchAtMs),
       commitLobbyConfig: (nextSeed, validatedConfig, nextConfigBlob) => {
@@ -451,7 +412,7 @@ export class LockstepRoomCore<
           this.persistRoomMetaSync();
         });
         this.peerLinkTracker.reset(
-          this.getConnectedPlayerMask(),
+          this.peers.getConnectedPlayerMask(),
           this.adapter.protocol.maxPlayers,
           this.nowMs(),
           this.shouldRunMetronome(),
@@ -490,11 +451,11 @@ export class LockstepRoomCore<
   }
 
   public getOpenPeerCount(): number {
-    return this.host.getOpenPeers().length;
+    return this.peers.getOpenPeerCount();
   }
 
   public getConnectedPlayerCount(excludePeer?: TPeer): number {
-    return countMaskBits(this.getConnectedPlayerMask(excludePeer));
+    return this.peers.getConnectedPlayerCount(excludePeer);
   }
 
   public canAcceptAuthenticatedPeer(
@@ -502,26 +463,11 @@ export class LockstepRoomCore<
     maxSpectatorsOverride?: number,
     excludePeer?: TPeer,
   ): boolean {
-    if (identity.role !== 'spectator') {
-      return true;
-    }
-    const maxSpectators =
-      maxSpectatorsOverride ?? this.maxConnectedSpectators;
-    let connectedOtherSpectators = 0;
-    const peers = this.getOpenPeers(excludePeer);
-    for (let i = 0; i < peers.length; i++) {
-      const peer = peers[i];
-      if (peer === undefined) continue;
-      const att = this.readPeerAttachment(peer);
-      if (
-        att !== null &&
-        att.role === 'spectator' &&
-        att.playerUid !== identity.playerUid
-      ) {
-        connectedOtherSpectators++;
-      }
-    }
-    return connectedOtherSpectators < maxSpectators;
+    return this.peers.canAcceptSpectator(
+      identity,
+      maxSpectatorsOverride ?? this.maxConnectedSpectators,
+      excludePeer,
+    );
   }
 
   public dispose(): void {
@@ -545,28 +491,14 @@ export class LockstepRoomCore<
       }
     }
     this.quota?.flush();
-    this.peerAttachments.clear();
+    this.peers.clear();
     this.lastClockPingByUid.clear();
     this.rtcSignalTimestampsByUid.clear();
   }
 
   public rehydrateFromStorageSync(): void {
     const maxPlayers = this.adapter.protocol.maxPlayers;
-
-    this.peerAttachments.clear();
-    const peers = this.host.getOpenPeers();
-    for (let i = 0; i < peers.length; i++) {
-      const peer = peers[i];
-      if (peer === undefined) continue;
-      const parsed = parseSocketAttachment(
-        this.host.readPeerAttachment(peer),
-        maxPlayers,
-      );
-      if (parsed !== null) {
-        this.peerAttachments.set(peer, parsed);
-      }
-    }
-    const rehydratedMask = this.getConnectedPlayerMask();
+    const rehydratedMask = this.peers.rehydrateFromHost();
 
     if (this.store.hasRoomMetaTable()) {
       this.store.ensureMetaLobbyColumns();
@@ -876,7 +808,7 @@ export class LockstepRoomCore<
         paused: this.paused,
         matchStatus: this.matchStatus,
         activeTimer: this.metronome.isActive || this.lobby.hasActiveTimer,
-        connectedSockets: this.getOpenPeers().length,
+        connectedSockets: this.peers.getOpenPeerCount(),
       });
     }
 
@@ -889,9 +821,9 @@ export class LockstepRoomCore<
       paused: this.paused,
       matchStatus: this.matchStatus,
       activeTimer: this.metronome.isActive || this.lobby.hasActiveTimer,
-      connectedSockets: this.getOpenPeers().length,
-      connectedPlayerMask: this.getConnectedPlayerMask(),
-      uploaderSlot: this.getDesignatedUploaderSlot(),
+      connectedSockets: this.peers.getOpenPeerCount(),
+      connectedPlayerMask: this.peers.getConnectedPlayerMask(),
+      uploaderSlot: this.peers.getDesignatedUploaderSlot(),
       tickCommandRowCount: this.store.readTickCommandCount(),
       snapshotTicks: this.store.readVerifiedSnapshotTicks(),
       safeSpots: this.store.readSafeSpots(),
@@ -1030,17 +962,7 @@ export class LockstepRoomCore<
     playerUid: string,
     excludePeer?: TPeer,
   ): void {
-    const existingPeers = this.getOpenPeers(excludePeer);
-    for (let i = 0; i < existingPeers.length; i++) {
-      const prevPeer = existingPeers[i];
-      if (prevPeer === undefined) continue;
-      const prevAtt = this.readPeerAttachment(prevPeer);
-      if (prevAtt !== null && prevAtt.playerUid === playerUid) {
-        this.supersededPeers.add(prevPeer);
-        this.clearPeerAttachment(prevPeer);
-        this.host.closePeer(prevPeer, 1000, CLOSE_REASON_SUPERSEDED);
-      }
-    }
+    this.peers.supersedeExistingPeersForUid(playerUid, excludePeer);
   }
 
   /**
@@ -1056,12 +978,11 @@ export class LockstepRoomCore<
       this.host.closePeer(peer, 1008, 'Room spectator capacity reached');
       return;
     }
-    this.host.writePeerAttachment(peer, identity);
-    this.peerAttachments.set(peer, identity);
-    this.supersedeExistingPeersForUid(identity.playerUid, peer);
+    this.peers.attachPeer(peer, identity);
+    this.peers.supersedeExistingPeersForUid(identity.playerUid, peer);
 
-    const connectedMask = this.getConnectedPlayerMask();
-    const uploaderSlot = this.getDesignatedUploaderSlot();
+    const connectedMask = this.peers.getConnectedPlayerMask();
+    const uploaderSlot = this.peers.getDesignatedUploaderSlot();
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
 
     this.host.sendBinary(
@@ -1171,7 +1092,7 @@ export class LockstepRoomCore<
       return;
     }
 
-    const attachment = this.readPeerAttachment(peer);
+    const attachment = this.peers.readPeerAttachment(peer);
     if (attachment === null) {
       this.host.sendBinary(
         peer,
@@ -1669,7 +1590,7 @@ export class LockstepRoomCore<
         if (!this.consumeRtcSignalQuota(attachment.playerUid, this.nowMs())) {
           return;
         }
-        const targetPeer = this.findOpenPeerBySlot(decoded.toSlot);
+        const targetPeer = this.peers.findOpenPeerBySlot(decoded.toSlot);
         if (targetPeer === null) {
           return;
         }
@@ -1696,10 +1617,9 @@ export class LockstepRoomCore<
     if (this.disposed) {
       return;
     }
-    const attachment = this.readPeerAttachment(peer);
-    const wasSuperseded = this.supersededPeers.has(peer);
-    this.supersededPeers.delete(peer);
-    this.clearPeerAttachment(peer);
+    const attachment = this.peers.readPeerAttachment(peer);
+    const wasSuperseded = this.peers.consumeSuperseded(peer);
+    this.peers.clearPeerAttachment(peer);
 
     this.host.closePeer(peer, code, reason);
 
@@ -1725,8 +1645,8 @@ export class LockstepRoomCore<
       const rewindOutcome = this.rewindVote.onPlayerDisconnect({
         disconnectedSlot: attachment.slot,
         currentBranchId: this.branchId,
-        remainingPlayerCount: this.getConnectedPlayerCount(peer),
-        remainingPlayerMask: this.getConnectedPlayerMask(peer),
+        remainingPlayerCount: this.peers.getConnectedPlayerCount(peer),
+        remainingPlayerMask: this.peers.getConnectedPlayerMask(peer),
       });
       this.applyRewindVoteOutcomeSync(rewindOutcome, peer);
 
@@ -1763,12 +1683,12 @@ export class LockstepRoomCore<
       }
     }
 
-    const connectedMask = this.getConnectedPlayerMask(peer);
+    const connectedMask = this.peers.getConnectedPlayerMask(peer);
     const playerCount = this.adapter.getPlayerCount(this.roomConfig);
     if (playerCount <= 1 && countMaskBits(connectedMask) === 1) {
       this.store.promoteSoleSurvivorSnapshots(connectedMask);
     }
-    const uploaderSlot = this.getDesignatedUploaderSlot(peer);
+    const uploaderSlot = this.peers.getDesignatedUploaderSlot(peer);
     this.broadcastBinary(
       this.adapter.protocol.encodeServerPeerRosterFrame({
         connectedMask,
@@ -1882,7 +1802,7 @@ export class LockstepRoomCore<
     this.adapter.onRoomReset?.(input.config);
     const shouldRun = this.shouldRunMetronome();
     this.peerLinkTracker.reset(
-      this.getConnectedPlayerMask(),
+      this.peers.getConnectedPlayerMask(),
       this.adapter.protocol.maxPlayers,
       this.nowMs(),
       shouldRun,
@@ -1910,7 +1830,7 @@ export class LockstepRoomCore<
     bytes: Uint8Array,
     delivery: FrameDeliveryMode = 'reliable',
   ): void {
-    this.host.sendBinary(peer, bytes, delivery);
+    this.peers.sendBinary(peer, bytes, delivery);
   }
 
   public broadcastBinary(
@@ -1918,13 +1838,7 @@ export class LockstepRoomCore<
     excludePeer?: TPeer,
     delivery: FrameDeliveryMode = 'reliable',
   ): void {
-    const peers = this.getOpenPeers(excludePeer);
-    for (let i = 0; i < peers.length; i++) {
-      const peer = peers[i];
-      if (peer !== undefined) {
-        this.host.sendBinary(peer, bytes, delivery);
-      }
-    }
+    this.peers.broadcastBinary(bytes, excludePeer, delivery);
   }
 
   // --- Internal Synchronous Room Coordination Helpers ---
@@ -2023,54 +1937,6 @@ export class LockstepRoomCore<
     };
   }
 
-  private clearPeerAttachment(peer: TPeer): void {
-    this.peerAttachments.delete(peer);
-    this.host.writePeerAttachment(peer, null);
-  }
-
-  private readPeerAttachment(peer: TPeer): SocketAttachment | null {
-    const cached = this.peerAttachments.get(peer);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const parsed = parseSocketAttachment(
-      this.host.readPeerAttachment(peer),
-      this.adapter.protocol.maxPlayers,
-    );
-    if (parsed !== null) {
-      this.peerAttachments.set(peer, parsed);
-    }
-    return parsed;
-  }
-
-  private getOpenPeers(excludePeer?: TPeer): TPeer[] {
-    const all = this.host.getOpenPeers();
-    if (excludePeer === undefined) {
-      return [...all];
-    }
-    const open: TPeer[] = [];
-    for (let i = 0; i < all.length; i++) {
-      const peer = all[i];
-      if (peer !== undefined && peer !== excludePeer) {
-        open.push(peer);
-      }
-    }
-    return open;
-  }
-
-  private findOpenPeerBySlot(targetSlot: number): TPeer | null {
-    const peers = this.getOpenPeers();
-    for (let i = 0; i < peers.length; i++) {
-      const peer = peers[i];
-      if (peer === undefined) continue;
-      const att = this.readPeerAttachment(peer);
-      if (att !== null && att.slot === targetSlot && att.role !== 'spectator') {
-        return peer;
-      }
-    }
-    return null;
-  }
-
   private consumeRtcSignalQuota(playerUid: string, nowMs: number): boolean {
     const cutoff = nowMs - RTC_SIGNAL_RATE_LIMIT_WINDOW_MS;
     let timestamps = this.rtcSignalTimestampsByUid.get(playerUid);
@@ -2103,46 +1969,6 @@ export class LockstepRoomCore<
     return true;
   }
 
-  private getConnectedPlayerMask(excludePeer?: TPeer): number {
-    let mask = 0;
-    const maxPlayers = this.adapter.protocol.maxPlayers;
-    const peers = this.getOpenPeers(excludePeer);
-    for (let i = 0; i < peers.length; i++) {
-      const peer = peers[i];
-      if (peer === undefined) continue;
-      const att = this.readPeerAttachment(peer);
-      if (att !== null && att.slot >= 1 && att.slot <= maxPlayers) {
-        mask |= 1 << (att.slot - 1);
-      }
-    }
-    return mask;
-  }
-
-  private getDesignatedUploaderSlot(excludePeer?: TPeer): number {
-    const mask = this.getConnectedPlayerMask(excludePeer);
-    const maxPlayers = this.adapter.protocol.maxPlayers;
-    for (let slot = 1; slot <= maxPlayers; slot++) {
-      if ((mask & (1 << (slot - 1))) !== 0) {
-        return slot;
-      }
-    }
-    return 0;
-  }
-
-  private getConnectedSpectatorCount(excludePeer?: TPeer): number {
-    let count = 0;
-    const peers = this.getOpenPeers(excludePeer);
-    for (let i = 0; i < peers.length; i++) {
-      const peer = peers[i];
-      if (peer === undefined) continue;
-      const att = this.readPeerAttachment(peer);
-      if (att !== null && att.role === 'spectator') {
-        count++;
-      }
-    }
-    return count;
-  }
-
   private readPlayerProfilesSync(connectedMask: number): RoomPlayerProfile[] {
     return this.store.readPlayerProfiles(
       this.adapter.getPlayerCount(this.roomConfig),
@@ -2157,7 +1983,7 @@ export class LockstepRoomCore<
     return this.adapter.protocol.encodeServerPlayerDirectoryFrame({
       branchId: this.branchId,
       playerCount: this.adapter.getPlayerCount(this.roomConfig),
-      spectatorCount: Math.min(255, this.getConnectedSpectatorCount(excludePeer)),
+      spectatorCount: Math.min(255, this.peers.getConnectedSpectatorCount(excludePeer)),
       players: this.readPlayerProfilesSync(connectedMask),
     });
   }
@@ -2243,7 +2069,7 @@ export class LockstepRoomCore<
     if (this.isMatchInProgress() && !this.paused) {
       const transitions = this.peerLinkTracker.sweep(
         this.nowMs(),
-        this.getConnectedPlayerMask(),
+        this.peers.getConnectedPlayerMask(),
       );
       for (let i = 0; i < transitions.length; i++) {
         const transition = transitions[i];
@@ -2433,7 +2259,7 @@ export class LockstepRoomCore<
     pause?: boolean,
     reason?: RewindProposalReason,
   ): void {
-    const connectedMask = this.getConnectedPlayerMask();
+    const connectedMask = this.peers.getConnectedPlayerMask();
     const outcome = this.rewindVote.recordVote({
       voterSlot,
       branchId,
@@ -2453,8 +2279,8 @@ export class LockstepRoomCore<
       actorSlot,
       branchId,
       currentBranchId: this.branchId,
-      connectedPlayerCount: this.getConnectedPlayerCount(),
-      connectedPlayerMask: this.getConnectedPlayerMask(),
+      connectedPlayerCount: this.peers.getConnectedPlayerCount(),
+      connectedPlayerMask: this.peers.getConnectedPlayerMask(),
     });
     this.applyRewindVoteOutcomeSync(outcome);
   }
@@ -2543,7 +2369,7 @@ export class LockstepRoomCore<
       this.currentTick,
     );
 
-    const connectedMask = this.getConnectedPlayerMask();
+    const connectedMask = this.peers.getConnectedPlayerMask();
     const activePlayers = Math.max(1, countMaskBits(connectedMask));
     const rewindProposal = this.rewindVote.buildCatchupProposal(
       this.branchId,
@@ -2570,7 +2396,7 @@ export class LockstepRoomCore<
         ? this.getCanonicalPendingCommandsSync()
         : [],
       players: this.readPlayerProfilesSync(connectedMask),
-      spectatorCount: Math.min(255, this.getConnectedSpectatorCount()),
+      spectatorCount: Math.min(255, this.peers.getConnectedSpectatorCount()),
     };
   }
 }

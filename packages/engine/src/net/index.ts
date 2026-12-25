@@ -95,6 +95,12 @@ export type {
   SummarizeNetTransportOptions,
 } from './clientHelpers.ts';
 
+export type {
+  PeerLinkState,
+  PeerLinkStatus,
+  PeerLinkTransport,
+} from '../sim/types.ts';
+
 export {
   DEFAULT_TAB_MESSAGE_PREFIX,
   DEFAULT_TAB_PROBE_TIMEOUT_MS,

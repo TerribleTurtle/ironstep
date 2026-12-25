@@ -111,7 +111,15 @@ export type {
 } from './roomQuotaTracker.ts';
 
 export { RoomLobbyController } from './roomLobbyController.ts';
-export type { RoomLobbyControllerDeps } from './roomLobbyController.ts';
+export type {
+  RoomLobbyControllerDeps,
+  RoomLobbyPeerView,
+  RoomLobbyProtocolView,
+  RoomLobbyStateView,
+} from './roomLobbyController.ts';
+
+export { RoomPeerRegistry } from './roomPeerRegistry.ts';
+export type { RoomPeerView, RoomStateView } from './roomPeerRegistry.ts';
 
 export { RoomRewindVoteState } from './roomRewindVote.ts';
 export type {

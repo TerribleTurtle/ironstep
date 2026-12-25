@@ -192,29 +192,12 @@ export class WorkerHost<
   THud = undefined,
   TQueryReq = never,
   TQueryRes = never,
-> implements SimHost<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>
-{
-  private readonly core: SimHostCore<
-    TConfig,
-    TCmd,
-    TWorldDelta,
-    THud,
-    TQueryReq,
-    TQueryRes
-  >;
-
+> extends SimHostCore<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes> {
   public constructor(
     worker: WorkerLike<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
     options: WorkerHostOptions<TWorldDelta, THud, TCmd> = {},
   ) {
-    this.core = new SimHostCore<
-      TConfig,
-      TCmd,
-      TWorldDelta,
-      THud,
-      TQueryReq,
-      TQueryRes
-    >(
+    super(
       {
         postMessage(message, transfer) {
           if (transfer !== undefined) {
@@ -239,153 +222,11 @@ export class WorkerHost<
     );
 
     worker.onmessage = (event) => {
-      this.core.handleRuntimeMessage(event.data);
+      this.handleRuntimeMessage(event.data);
     };
     worker.onerror = (event) => {
       const msg = event.message || 'Worker runtime error';
-      this.core.handleTransportError(msg);
+      this.handleTransportError(msg);
     };
-  }
-
-  public isDisposed(): boolean {
-    return this.core.isDisposed();
-  }
-
-  public getFrontFrame(): RenderFrame<TWorldDelta, THud> | null {
-    return this.core.getFrontFrame();
-  }
-
-  public getLastFrameKind(): WorkerFrameKind | null {
-    return this.core.getLastFrameKind();
-  }
-
-  public getTelemetry(): WorkerTelemetry | null {
-    return this.core.getTelemetry();
-  }
-
-  public getConfirmedTick(): number {
-    return this.core.getConfirmedTick();
-  }
-
-  public getLastSyncTestReproBundle(): SyncTestReproBundle<TCmd> | null {
-    return this.core.getLastSyncTestReproBundle();
-  }
-
-  public drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] {
-    return this.core.drainConfirmedEvents();
-  }
-
-  /**
-   * Compute render interpolation factor alpha in [0, 1] since the latest frame arrived.
-   * Returns 1 while paused so units stay snapped to their authoritative tick positions.
-   */
-  public getInterpolationAlpha(nowMs?: number): number {
-    return this.core.getInterpolationAlpha(nowMs);
-  }
-
-  public init(
-    seed: number,
-    config: TConfig,
-    options?: InitSessionOptions,
-  ): number {
-    return this.core.init(seed, config, options);
-  }
-
-  public initFromSnapshot(
-    seed: number,
-    config: TConfig,
-    options: InitFromSnapshotOptions<TCmd>,
-  ): number {
-    return this.core.initFromSnapshot(seed, config, options);
-  }
-
-  public enqueue(command: TCmd, branchId?: number): void {
-    this.core.enqueue(command, branchId);
-  }
-
-  public enqueueBatch(commands: readonly TCmd[], branchId?: number): void {
-    this.core.enqueueBatch(commands, branchId);
-  }
-
-  public setPaused(paused: boolean): void {
-    this.core.setPaused(paused);
-  }
-
-  public setClockDilation(rateMultiplier: number): void {
-    this.core.setClockDilation(rateMultiplier);
-  }
-
-  public setInputDelay(inputDelayTicks: number): void {
-    this.core.setInputDelay(inputDelayTicks);
-  }
-
-  public stepOnce(): void {
-    this.core.stepOnce();
-  }
-
-  public pushRemoteTick(
-    branchId: number,
-    tick: number,
-    commands: readonly TCmd[],
-    options?: { readonly confirmed?: boolean },
-  ): void {
-    this.core.pushRemoteTick(branchId, tick, commands, options);
-  }
-
-  public pushRemoteCatchup(
-    branchId: number,
-    ticks: readonly RemoteTickEntry<TCmd>[],
-  ): void {
-    this.core.pushRemoteCatchup(branchId, ticks);
-  }
-
-  public pushRemoteBranch(
-    branchId: number,
-    targetTick: number,
-    pause?: boolean,
-  ): void {
-    this.core.pushRemoteBranch(branchId, targetTick, pause);
-  }
-
-  public pushPeerInputHints(
-    branchId: number,
-    senderSlot: number,
-    entries: readonly PeerInputHintEntry<TCmd>[],
-  ): void {
-    this.core.pushPeerInputHints(branchId, senderSlot, entries);
-  }
-
-  public clearPeerInputHints(branchId: number, senderSlot: number): void {
-    this.core.clearPeerInputHints(branchId, senderSlot);
-  }
-
-  public exportState(
-    options?: ExportStateOptions,
-  ): Promise<ExportedWorkerState<TCmd>> {
-    return this.core.exportState(options);
-  }
-
-  public query(request: TQueryReq): Promise<TQueryRes> {
-    return this.core.query(request);
-  }
-
-  public seek(targetTick: number, pause?: boolean): void {
-    this.core.seek(targetTick, pause);
-  }
-
-  public branch(targetTick: number, pause?: boolean): void {
-    this.core.branch(targetTick, pause);
-  }
-
-  /**
-   * Register clean worker termination on Vite HMR module disposal.
-   * Ensures live-reload never leaks orphan Web Workers.
-   */
-  public bindHmrDispose(hot: ViteHotLike | undefined): void {
-    this.core.bindHmrDispose(hot);
-  }
-
-  public dispose(): void {
-    this.core.dispose();
   }
 }

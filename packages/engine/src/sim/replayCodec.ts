@@ -111,25 +111,34 @@ export class BinaryWriter {
   public writeU16LE(value: number): void {
     assertU16(value, 'u16');
     this.ensureCapacity(2);
-    const view = new DataView(this.buf.buffer, this.buf.byteOffset + this.length, 2);
-    view.setUint16(0, value, true);
-    this.length += 2;
+    const off = this.length;
+    this.buf[off] = value & 0xff;
+    this.buf[off + 1] = (value >>> 8) & 0xff;
+    this.length = off + 2;
   }
 
   public writeU32LE(value: number): void {
     assertReplayU32(value, 'u32');
     this.ensureCapacity(4);
-    const view = new DataView(this.buf.buffer, this.buf.byteOffset + this.length, 4);
-    view.setUint32(0, value >>> 0, true);
-    this.length += 4;
+    const off = this.length;
+    const u = value >>> 0;
+    this.buf[off] = u & 0xff;
+    this.buf[off + 1] = (u >>> 8) & 0xff;
+    this.buf[off + 2] = (u >>> 16) & 0xff;
+    this.buf[off + 3] = (u >>> 24) & 0xff;
+    this.length = off + 4;
   }
 
   public writeI32LE(value: number): void {
     assertReplayI32(value, 'i32');
     this.ensureCapacity(4);
-    const view = new DataView(this.buf.buffer, this.buf.byteOffset + this.length, 4);
-    view.setInt32(0, value | 0, true);
-    this.length += 4;
+    const off = this.length;
+    const u = value >>> 0;
+    this.buf[off] = u & 0xff;
+    this.buf[off + 1] = (u >>> 8) & 0xff;
+    this.buf[off + 2] = (u >>> 16) & 0xff;
+    this.buf[off + 3] = (u >>> 24) & 0xff;
+    this.length = off + 4;
   }
 
   public writeBytes(bytes: Uint8Array): void {
@@ -153,6 +162,11 @@ export class BinaryWriter {
 
   public writeZigZagI32(value: number): void {
     this.writeVarintU32(zigzagEncodeI32(value));
+  }
+
+  /** Return a zero-copy live view of written bytes (invalidated if the writer grows). */
+  public subarray(): Uint8Array {
+    return this.buf.subarray(0, this.length);
   }
 
   public toUint8Array(): Uint8Array {
@@ -183,42 +197,41 @@ export class BinaryReader {
   }
 
   public readU16LE(): number {
-    if (this.offset + 2 > this.bytes.byteLength) {
+    const off = this.offset;
+    if (off + 2 > this.bytes.byteLength) {
       throw new RangeError('Unexpected end of binary stream reading u16');
     }
-    const view = new DataView(
-      this.bytes.buffer,
-      this.bytes.byteOffset + this.offset,
-      2,
-    );
-    this.offset += 2;
-    return view.getUint16(0, true);
+    this.offset = off + 2;
+    return (this.bytes[off] ?? 0) | ((this.bytes[off + 1] ?? 0) << 8);
   }
 
   public readU32LE(): number {
-    if (this.offset + 4 > this.bytes.byteLength) {
+    const off = this.offset;
+    if (off + 4 > this.bytes.byteLength) {
       throw new RangeError('Unexpected end of binary stream reading u32');
     }
-    const view = new DataView(
-      this.bytes.buffer,
-      this.bytes.byteOffset + this.offset,
-      4,
+    this.offset = off + 4;
+    return (
+      ((this.bytes[off] ?? 0) |
+        ((this.bytes[off + 1] ?? 0) << 8) |
+        ((this.bytes[off + 2] ?? 0) << 16) |
+        ((this.bytes[off + 3] ?? 0) << 24)) >>>
+      0
     );
-    this.offset += 4;
-    return view.getUint32(0, true);
   }
 
   public readI32LE(): number {
-    if (this.offset + 4 > this.bytes.byteLength) {
+    const off = this.offset;
+    if (off + 4 > this.bytes.byteLength) {
       throw new RangeError('Unexpected end of binary stream reading i32');
     }
-    const view = new DataView(
-      this.bytes.buffer,
-      this.bytes.byteOffset + this.offset,
-      4,
+    this.offset = off + 4;
+    return (
+      (this.bytes[off] ?? 0) |
+      ((this.bytes[off + 1] ?? 0) << 8) |
+      ((this.bytes[off + 2] ?? 0) << 16) |
+      ((this.bytes[off + 3] ?? 0) << 24)
     );
-    this.offset += 4;
-    return view.getInt32(0, true);
   }
 
   public readBytes(byteLength: number): Uint8Array {

@@ -26,6 +26,7 @@ import {
 import type {
   BaseSimCommand,
   BaseSimConfig,
+  DevBudgetWarning,
   PackedFrameMeta,
   SimModule,
   StateDigest,
@@ -1119,5 +1120,60 @@ describe('DirectSimHost & shared SimHost contract', () => {
     expect(resilientHost.getTelemetry()?.droppedFrameCount).toBe(0);
     resilientHost.dispose();
     expect(scheduler.activeTimerCount()).toBe(0);
+  });
+
+  it('destroys double-fire risk for budgetAdvisor/onBudgetWarning and reuses EMPTY_UNIT_BUFFER on 0-byte frames', () => {
+    // 1. DirectSimHost must fire onBudgetWarning exactly once per threshold breach (never double-firing
+    //    between WorkerRuntime and SimHostCore when budgetAdvisor + onBudgetWarning are both passed).
+    const warnings: DevBudgetWarning[] = [];
+    const slowSim = new QueryableGridSim();
+    const origSerialize = slowSim.serialize.bind(slowSim);
+    slowSim.serialize = () => {
+      const base = origSerialize();
+      const big = new Uint8Array(Math.max(base.byteLength, 2048));
+      big.set(base, 0);
+      return big;
+    };
+    const scheduler = new FakeScheduler();
+    const budgetHost = new DirectSimHost(slowSim, {
+      scheduler,
+      snapshotIntervalTicks: 1,
+      budgetAdvisor: {
+        maxSnapshotBytes: 1024,
+        stepWarningCooldownTicks: 100,
+      },
+      onBudgetWarning: (warning) => warnings.push(warning),
+    });
+    budgetHost.init(
+      11,
+      { width: 4, height: 4, maxUnits: 2 },
+      { clockMode: 'local', paused: false },
+    );
+    scheduler.advanceBy(DEFAULT_TICK_MS);
+    const snapWarnings = warnings.filter((w) => w.code === 'snapshot_oversized');
+    expect(snapWarnings).toHaveLength(1);
+    budgetHost.dispose();
+
+    // 2. Zero-byte render frames reuse the module-level EMPTY_UNIT_BUFFER instead of allocating per frame.
+    const zeroSim = new QueryableGridSim();
+    const seenBuffers: ArrayBuffer[] = [];
+    const zeroHost = new DirectSimHost(zeroSim, {
+      scheduler,
+      onFrame: (frame) => {
+        seenBuffers.push(frame.unitBuf);
+      },
+    });
+    zeroHost.init(
+      12,
+      { width: 4, height: 4, maxUnits: 0, zeroTransfer: true },
+      { clockMode: 'local', paused: false },
+    );
+    scheduler.advanceBy(3 * DEFAULT_TICK_MS);
+    expect(seenBuffers.length).toBeGreaterThanOrEqual(4);
+    for (const buf of seenBuffers) {
+      expect(buf.byteLength).toBe(0);
+      expect(buf).toBe(seenBuffers[0]);
+    }
+    zeroHost.dispose();
   });
 });

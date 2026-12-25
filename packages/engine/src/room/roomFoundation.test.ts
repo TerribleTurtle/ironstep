@@ -7,6 +7,7 @@ import {
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import {
   RoomLobbyController,
+  RoomPeerRegistry,
   RoomSqlStore,
   computeDailyBilledRequests,
   ensureRoomSchema,
@@ -275,24 +276,34 @@ describe('host-agnostic room foundation (packages/engine/src/room)', () => {
     const cfg = { tickHz: 20, playerCount: 2 };
 
     const lobby = new RoomLobbyController<typeof cfg, FakePeer>({
-      isInitialized: () => true,
-      getBranchId: () => 0,
-      getCurrentTick: () => 0,
-      getRoomConfig: () => cfg,
+      state: {
+        initialized: true,
+        branchId: 0,
+        currentTick: 0,
+        roomConfig: cfg,
+        nowMs: () => 1000,
+      },
+      peers: {
+        getConnectedPlayerMask: () => 0b01,
+        getConnectedPlayerCount: () => 1,
+        getDesignatedUploaderSlot: () => 1,
+        sendBinary: () => {},
+        broadcastBinary: (bytes) => broadcasts.push(bytes),
+      },
+      protocol: {
+        encodeConfig: () => new Uint8Array([20, 2]),
+        encodeServerErrorFrame: (code, msg) => encodeServerErrorFrame(code, msg),
+        encodeServerLobbyStateFrame: (payload) =>
+          encodeServerLobbyStateFrame(payload),
+        encodeServerLobbyConfigFrame: () => new Uint8Array([0x21]),
+        encodeServerPeerRosterFrame: (payload) =>
+          encodeServerPeerRosterFrame(payload),
+      },
       getPlayerCount: (c) => c.playerCount,
       assertValidRoomPlayerCount: (c) => c.playerCount,
       getLobbyPolicy: () => ({ kind: 'all_ready_auto', minPlayers: 1 }),
       getMaxClaimedPlayerSlot: () => 1,
-      getConnectedPlayerMask: () => 0b01,
-      getConnectedPlayerCount: () => 1,
-      getDesignatedUploaderSlot: () => 1,
-      nowMs: () => 1000,
       requirePlayerRole: () => true,
-      encodeConfig: () => new Uint8Array([20, 2]),
-      encodeErrorFrame: (code, msg) => encodeServerErrorFrame(code, msg),
-      encodeLobbyStateFrame: (payload) => encodeServerLobbyStateFrame(payload),
-      encodeLobbyConfigFrame: () => new Uint8Array([0x21]),
-      encodePeerRosterFrame: (payload) => encodeServerPeerRosterFrame(payload),
       encodePlayerDirectoryFrame: () =>
         encodeServerPlayerDirectoryFrame({
           branchId: 0,
@@ -300,8 +311,6 @@ describe('host-agnostic room foundation (packages/engine/src/room)', () => {
           players: [],
           spectatorCount: 0,
         }),
-      sendBinary: () => {},
-      broadcastBinary: (bytes) => broadcasts.push(bytes),
       persistLobbyColumns: () => {},
       commitLobbyConfig: () => {},
       onMatchLaunch: (actorSlot) => {
@@ -506,5 +515,74 @@ describe('host-agnostic room foundation (packages/engine/src/room)', () => {
     } finally {
       close();
     }
+  });
+
+  it('tracks peer attachments, superseding, masks, uploader selection, spectator caps, and broadcasts in RoomPeerRegistry', () => {
+    type FakePeer = { readonly id: string };
+    const peer1: FakePeer = { id: 'p1' };
+    const peer1Dup: FakePeer = { id: 'p1-dup' };
+    const peer2: FakePeer = { id: 'p2' };
+    const spec1: FakePeer = { id: 's1' };
+    const openPeers = new Set<FakePeer>([peer1, peer2, spec1]);
+    const hostAttachments = new Map<FakePeer, unknown>([
+      [peer1, { slot: 1, playerUid: 'u1', role: 'host' }],
+      [peer2, { slot: 2, playerUid: 'u2', role: 'guest' }],
+      [spec1, { slot: 0, playerUid: 'us1', role: 'spectator' }],
+    ]);
+    const closed: Array<{ peer: FakePeer; code: number; reason: string }> = [];
+    const sent: Array<{ peer: FakePeer; bytes: Uint8Array }> = [];
+
+    const registry = new RoomPeerRegistry<FakePeer>(
+      {
+        getOpenPeers: () => Array.from(openPeers),
+        readPeerAttachment: (p) => hostAttachments.get(p),
+        writePeerAttachment: (p, att) => {
+          if (att === null) hostAttachments.delete(p);
+          else hostAttachments.set(p, att);
+        },
+        sendBinary: (peer, bytes) => {
+          sent.push({ peer, bytes });
+        },
+        sendText: () => {},
+        closePeer: (peer, code, reason) => {
+          closed.push({ peer, code, reason });
+          openPeers.delete(peer);
+        },
+      },
+      4,
+    );
+
+    expect(registry.rehydrateFromHost()).toBe(0b11);
+    expect(registry.getConnectedPlayerCount()).toBe(2);
+    expect(registry.getDesignatedUploaderSlot()).toBe(1);
+    expect(registry.getDesignatedUploaderSlot(peer1)).toBe(2);
+    expect(registry.findOpenPeerBySlot(2)).toBe(peer2);
+    expect(registry.findOpenPeerBySlot(0)).toBeNull();
+    expect(registry.getConnectedSpectatorCount()).toBe(1);
+    expect(
+      registry.canAcceptSpectator(
+        { slot: 0, playerUid: 'us2', role: 'spectator' },
+        1,
+      ),
+    ).toBe(false);
+    expect(
+      registry.canAcceptSpectator(
+        { slot: 0, playerUid: 'us1', role: 'spectator' },
+        1,
+      ),
+    ).toBe(true);
+
+    // Superseding u1 closes peer1 and records one-shot consumeSuperseded
+    openPeers.add(peer1Dup);
+    registry.attachPeer(peer1Dup, { slot: 1, playerUid: 'u1', role: 'host' });
+    registry.supersedeExistingPeersForUid('u1', peer1Dup);
+    expect(closed).toHaveLength(1);
+    expect(closed[0]?.peer).toBe(peer1);
+    expect(registry.consumeSuperseded(peer1)).toBe(true);
+    expect(registry.consumeSuperseded(peer1)).toBe(false);
+
+    // Broadcast excludes specified peer
+    registry.broadcastBinary(new Uint8Array([0x11]), peer2);
+    expect(sent.map((entry) => entry.peer)).toEqual([spec1, peer1Dup]);
   });
 });

@@ -218,9 +218,6 @@ export interface RoomHostPort<TPeer = unknown> {
 
   /** Optional timer cancellation companion to `setTimer`. */
   clearTimer?(handle: unknown): void;
-
-  /** Optional background-task hook (e.g. Cloudflare `ctx.waitUntil`). */
-  waitUntil?(promise: Promise<unknown>): void;
 }
 
 /**

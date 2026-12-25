@@ -8,12 +8,12 @@ import { cloneStateDigest } from '../sim/hash.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
-  ClockMode,
   StateDigest,
 } from '../sim/types.ts';
-import type { RoomFetchFn, RoomSocketConnection } from './browserSocket.ts';
+import type { RoomFetchFn } from './browserSocket.ts';
 import { captureFrozenDesyncBugBundle } from './clientDiagnostics.ts';
 import { MAX_UNVERIFIED_GOSSIP_TICKS } from './clientP2pController.ts';
+import type { ClientSessionState } from './clientSessionState.ts';
 import type {
   ClientDiagnosticBugBundle,
   LockstepSimHost,
@@ -44,19 +44,7 @@ export interface ClientCheckpointCoordinatorDeps<
   readonly onDesyncBundleFrozen:
     | ((bundle: ClientDiagnosticBugBundle<TSlotLabel>) => void)
     | undefined;
-  readonly isDisposed: () => boolean;
-  readonly getRoomId: () => string | null;
-  readonly getSlot: () => number;
-  readonly isSpectator: () => boolean;
-  readonly getUploaderSlot: () => number;
-  readonly getBranchId: () => number;
-  readonly getAppliedTick: () => number;
-  readonly getMatchStatus: () => TMatchStatus;
-  readonly getRawSocket: () => RoomSocketConnection | null;
-  readonly getActivePlayerSocket: () => RoomSocketConnection | null;
-  readonly resolveHostClockMode: () => ClockMode;
-  readonly getHeartbeatIntervalTicks: () => number;
-  readonly getSnapshotUploadIntervalTicks: () => number;
+  readonly session: ClientSessionState<TConfig, TMatchStatus>;
   readonly isAwaitingMismatchRehydration: () => boolean;
   readonly isTickUnverifiedByGossip: (
     tick: number,
@@ -201,8 +189,9 @@ export class ClientCheckpointCoordinator<
     hashes: StateDigest,
     matchStatus: TMatchStatus,
   ): void {
+    const s = this.deps.session;
     const verifiedBranchId = branchId >>> 0;
-    if (verifiedBranchId !== this.deps.getBranchId()) {
+    if (verifiedBranchId !== s.branchId) {
       return;
     }
 
@@ -242,23 +231,23 @@ export class ClientCheckpointCoordinator<
     ) {
       if (
         verifiedTick === this.lastConfirmedProcessedTick &&
-        resolvedStatus !== this.deps.getMatchStatus() &&
+        resolvedStatus !== s.matchStatus &&
         resolvedStatus !== activeStatus
       ) {
         this.deps.onMatchStatusUpdate(resolvedStatus);
-        const rawSock = this.deps.getRawSocket();
+        const rawSock = s.socket;
         if (
           rawSock !== null &&
-          this.deps.getSlot() >= 1 &&
-          !this.deps.isSpectator() &&
+          s.slot >= 1 &&
+          !s.spectator &&
           resolvedStatus !== this.lastReportedMatchStatus
         ) {
-          const appliedTick = this.deps.getAppliedTick();
+          const appliedTick = s.appliedTick;
           this.lastHeartbeatTick = appliedTick;
           this.lastReportedMatchStatus = resolvedStatus;
           rawSock.send(
             this.deps.encodeClientHeartbeatFrame({
-              branchId: this.deps.getBranchId(),
+              branchId: s.branchId,
               tick: appliedTick,
               matchStatus: resolvedStatus,
               hashes,
@@ -279,14 +268,14 @@ export class ClientCheckpointCoordinator<
     this.recordConfirmedHash(verifiedBranchId, verifiedTick, hashes);
     this.deps.onConfirmedAppliedTick(verifiedTick, resolvedStatus);
 
-    const rawSock = this.deps.getRawSocket();
-    if (rawSock === null || this.deps.getSlot() < 1 || this.deps.isSpectator()) {
+    const rawSock = s.socket;
+    if (rawSock === null || s.slot < 1 || s.spectator) {
       return;
     }
 
-    const appliedTick = this.deps.getAppliedTick();
-    const heartbeatInterval = this.deps.getHeartbeatIntervalTicks();
-    const snapshotUploadInterval = this.deps.getSnapshotUploadIntervalTicks();
+    const appliedTick = s.appliedTick;
+    const heartbeatInterval = s.heartbeatIntervalTicks;
+    const snapshotUploadInterval = s.snapshotUploadIntervalTicks;
 
     const statusTransitioned =
       resolvedStatus !== this.lastReportedMatchStatus &&
@@ -302,7 +291,7 @@ export class ClientCheckpointCoordinator<
       this.lastReportedMatchStatus = resolvedStatus;
       rawSock.send(
         this.deps.encodeClientHeartbeatFrame({
-          branchId: this.deps.getBranchId(),
+          branchId: s.branchId,
           tick: appliedTick,
           matchStatus: resolvedStatus,
           hashes,
@@ -312,8 +301,8 @@ export class ClientCheckpointCoordinator<
       this.lastReportedMatchStatus = activeStatus;
     }
 
-    const slot = this.deps.getSlot();
-    const uploaderSlot = this.deps.getUploaderSlot();
+    const slot = s.slot;
+    const uploaderSlot = s.uploaderSlot;
     const dueForPeriodicSnapshot =
       this.deps.autoUploadSnapshots &&
       slot === uploaderSlot &&
@@ -328,7 +317,7 @@ export class ClientCheckpointCoordinator<
       appliedTick % snapshotUploadInterval === 0
     ) {
       void this.sendSnapshotCorroborationHeartbeat(
-        this.deps.getBranchId(),
+        s.branchId,
         appliedTick,
       );
     }
@@ -348,6 +337,7 @@ export class ClientCheckpointCoordinator<
   }
 
   public flushVerifiedPendingFrames(): void {
+    const s = this.deps.session;
     const highestVerified = this.deps.getHighestWsVerifiedTick();
     if (this.pendingUnverifiedFrames.size > 0) {
       const dueTicks: number[] = [];
@@ -374,8 +364,7 @@ export class ClientCheckpointCoordinator<
     }
     if (this.deferredSnapshotUploadRequested) {
       const isEligibleUploader =
-        this.deps.autoUploadSnapshots &&
-        this.deps.getSlot() === this.deps.getUploaderSlot();
+        this.deps.autoUploadSnapshots && s.slot === s.uploaderSlot;
       if (!isEligibleUploader) {
         this.deferredSnapshotUploadRequested = false;
       } else if (
@@ -390,11 +379,12 @@ export class ClientCheckpointCoordinator<
   }
 
   public handleHashCheck(branchId: number, tick: number): void {
-    const socket = this.deps.getActivePlayerSocket();
+    const s = this.deps.session;
+    const socket = s.activePlayerSocket;
     if (
       socket === null ||
       this.deps.isAwaitingMismatchRehydration() ||
-      branchId !== this.deps.getBranchId() ||
+      branchId !== s.branchId ||
       this.deps.isTickUnverifiedByGossip(tick)
     ) {
       return;
@@ -404,12 +394,12 @@ export class ClientCheckpointCoordinator<
       return;
     }
     if (
-      this.deps.resolveHostClockMode() !== 'rollback' &&
-      this.deps.getAppliedTick() < tick
+      s.hostClockMode !== 'rollback' &&
+      s.appliedTick < tick
     ) {
       return;
     }
-    const matchStatus = this.deps.getMatchStatus();
+    const matchStatus = s.matchStatus;
     this.lastHeartbeatTick = sample.tick;
     this.lastReportedMatchStatus = matchStatus;
     socket.send(
@@ -431,8 +421,9 @@ export class ClientCheckpointCoordinator<
   public async executeSnapshotUpload(
     fromPeriodicSchedule: boolean,
   ): Promise<boolean> {
+    const s = this.deps.session;
     if (
-      this.deps.getActivePlayerSocket() === null ||
+      s.activePlayerSocket === null ||
       this.uploadInFlight ||
       this.deps.isAwaitingMismatchRehydration()
     ) {
@@ -445,11 +436,11 @@ export class ClientCheckpointCoordinator<
     this.uploadInFlight = true;
     try {
       const exported = await this.deps.host.exportState();
-      const socket = this.deps.getActivePlayerSocket();
+      const socket = s.activePlayerSocket;
       if (
         socket === null ||
         this.deps.isAwaitingMismatchRehydration() ||
-        (exported.branchId >>> 0) !== this.deps.getBranchId()
+        (exported.branchId >>> 0) !== s.branchId
       ) {
         return false;
       }
@@ -475,7 +466,7 @@ export class ClientCheckpointCoordinator<
         this.deps.encodeClientHeartbeatFrame({
           branchId: exported.branchId,
           tick: exported.tick,
-          matchStatus: this.deps.getMatchStatus(),
+          matchStatus: s.matchStatus,
           hashes: exported.hashes,
           snapshotSha256,
         }),
@@ -500,8 +491,7 @@ export class ClientCheckpointCoordinator<
     } finally {
       this.uploadInFlight = false;
       const isEligibleUploader =
-        this.deps.autoUploadSnapshots &&
-        this.deps.getSlot() === this.deps.getUploaderSlot();
+        this.deps.autoUploadSnapshots && s.slot === s.uploaderSlot;
       if (!isEligibleUploader) {
         this.deferredSnapshotUploadRequested = false;
       }
@@ -516,7 +506,7 @@ export class ClientCheckpointCoordinator<
         highestVerified > 0 &&
         highestVerified > this.lastUploadedSnapshotTick &&
         !this.deps.isAwaitingMismatchRehydration() &&
-        this.deps.getActivePlayerSocket() !== null
+        s.activePlayerSocket !== null
       ) {
         this.deferredSnapshotUploadRequested = false;
         void this.executeSnapshotUpload(true);
@@ -528,10 +518,11 @@ export class ClientCheckpointCoordinator<
     targetBranchId: number,
     targetTick: number,
   ): Promise<void> {
+    const s = this.deps.session;
     if (
-      this.deps.getActivePlayerSocket() === null ||
+      s.activePlayerSocket === null ||
       this.deps.isAwaitingMismatchRehydration() ||
-      (targetBranchId >>> 0) !== this.deps.getBranchId()
+      (targetBranchId >>> 0) !== s.branchId
     ) {
       return;
     }
@@ -539,15 +530,15 @@ export class ClientCheckpointCoordinator<
     if (this.corroboratingTicks.has(uTick)) {
       return;
     }
-    const existingSample = this.findConfirmedHash(this.deps.getBranchId(), uTick);
+    const existingSample = this.findConfirmedHash(s.branchId, uTick);
     if (existingSample?.snapshotSha256 !== undefined) {
       return;
     }
     this.corroboratingTicks.add(uTick);
     try {
       const exported = await this.deps.host.exportState({ targetTick: uTick });
-      const socket = this.deps.getActivePlayerSocket();
-      const currentBranchId = this.deps.getBranchId();
+      const socket = s.activePlayerSocket;
+      const currentBranchId = s.branchId;
       if (
         socket === null ||
         this.deps.isAwaitingMismatchRehydration() ||
@@ -569,7 +560,7 @@ export class ClientCheckpointCoordinator<
         this.deps.encodeClientHeartbeatFrame({
           branchId: currentBranchId,
           tick: uTick,
-          matchStatus: this.deps.getMatchStatus(),
+          matchStatus: s.matchStatus,
           hashes: exported.hashes,
           snapshotSha256,
         }),
@@ -607,7 +598,8 @@ export class ClientCheckpointCoordinator<
   public triggerDesyncAutoFreeze(
     alert: ServerDesyncAlertPayload<TSlotLabel>,
   ): void {
-    const roomId = this.deps.getRoomId();
+    const s = this.deps.session;
+    const roomId = s.roomId;
     if (
       !this.deps.autoFreezeDesyncBundle ||
       this.hasTriggeredDesyncAutoFreeze ||
@@ -618,8 +610,8 @@ export class ClientCheckpointCoordinator<
     this.hasTriggeredDesyncAutoFreeze = true;
     const captureEpoch = ++this.desyncAutoFreezeEpoch;
 
-    const capturedSlot = this.deps.getSlot();
-    const currentBranchId = this.deps.getBranchId();
+    const capturedSlot = s.slot;
+    const currentBranchId = s.branchId;
     const matchedSample =
       this.findConfirmedHash(alert.branchId, alert.tick) ??
       (this.latestHashes !== null && this.latestHashes.branchId === currentBranchId
@@ -628,7 +620,7 @@ export class ClientCheckpointCoordinator<
     const capturedBranchId =
       matchedSample !== null ? matchedSample.branchId : currentBranchId;
     const capturedTick =
-      matchedSample !== null ? matchedSample.tick : this.deps.getAppliedTick();
+      matchedSample !== null ? matchedSample.tick : s.appliedTick;
     const capturedHashes =
       matchedSample !== null ? cloneStateDigest(matchedSample.hashes) : null;
 
@@ -650,7 +642,7 @@ export class ClientCheckpointCoordinator<
           this.frozenDesyncBundle === null
         ) {
           this.frozenDesyncBundle = bundle;
-          if (!this.deps.isDisposed()) {
+          if (!s.disposed) {
             this.deps.onDesyncBundleFrozen?.(bundle);
           }
           return bundle;
