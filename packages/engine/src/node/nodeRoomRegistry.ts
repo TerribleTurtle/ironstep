@@ -4,8 +4,12 @@ import type {
 } from '../protocol/index.ts';
 import type { RoomLockstepAdapter } from '../room/hostPort.ts';
 import { LockstepRoomCore } from '../room/lockstepRoomCore.ts';
-import { isSendableCloseCode } from '../room/roomHelpers.ts';
+import {
+  createRoomCapacityLimitedError,
+  isSendableCloseCode,
+} from '../room/roomHelpers.ts';
 import type { SocketAttachment } from '../room/roomHelpers.ts';
+import { EDGE_RATE_LIMIT_RETRY_AFTER_SEC } from '../room/roomHttpCore.ts';
 import type { RoomSqlPort } from '../room/sqlPort.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import { isManagedRoomSqlPort } from './sqlitePort.ts';
@@ -352,8 +356,16 @@ export class NodeRoomRegistry<
     if (this.rooms.size + this.pendingOpens.size >= this.options.maxRooms) {
       this.evictIdleRooms();
       if (this.rooms.size + this.pendingOpens.size >= this.options.maxRooms) {
-        throw new Error(
-          `[ROOM_CAPACITY_LIMITED] Server reached max active rooms (${this.options.maxRooms})`,
+        throw Object.assign(
+          createRoomCapacityLimitedError(
+            'Server reached maximum active room capacity; please try again shortly.',
+          ),
+          {
+            retryAfterSeconds: Number.parseInt(
+              EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+              10,
+            ),
+          },
         );
       }
     }

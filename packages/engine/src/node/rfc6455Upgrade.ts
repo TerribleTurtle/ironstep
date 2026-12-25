@@ -18,6 +18,10 @@ import {
   resolveNodeRequestScheme,
   sanitizeHostHeader,
 } from './nodeHttpUtil.ts';
+import {
+  armNextNodeWsUpgradePin,
+  releaseNodeWsUpgradePin,
+} from './nodeRoomServer.ts';
 import type { NodeRoomServer } from './nodeRoomServer.ts';
 import {
   NODE_WS_READY_STATE_CLOSED,
@@ -800,7 +804,9 @@ export function attachNodeHttpUpgrade<
 
     void (async () => {
       let upgraded = false;
+      let pinnedAuth: object | null = null;
       try {
+        armNextNodeWsUpgradePin(roomServer);
         const auth = await roomServer.authenticateWsUpgrade(parsed.roomId, {
           protocolHeader,
           authorizationHeader,
@@ -809,6 +815,7 @@ export function attachNodeHttpUpgrade<
           remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
           forwardedForHeader,
         });
+        pinnedAuth = auth;
         if (socketClosed || socket.destroyed || socket.writableEnded) {
           return;
         }
@@ -875,6 +882,8 @@ export function attachNodeHttpUpgrade<
         } else {
           rejectHttp('500 Internal Server Error');
         }
+      } finally {
+        releaseNodeWsUpgradePin(pinnedAuth);
       }
     })();
   };

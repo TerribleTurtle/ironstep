@@ -995,6 +995,7 @@ export function createReplayCodec<TConfig, TCmd extends BaseSimCommand>(
 
 export interface ReplaySteppableSim<TConfig, TCmd extends BaseSimCommand> {
   init(seed: number, config: TConfig): void;
+  setBranchId?(branchId: number): void;
   step(tick: number, commands: readonly TCmd[]): void;
 }
 
@@ -1016,6 +1017,7 @@ export function stepReplayTicks<TConfig, TCmd extends BaseSimCommand>(
   }
 
   sim.init(replay.seed, replay.config);
+  sim.setBranchId?.(replay.branchId >>> 0);
 
   const commands = replay.commands;
   const cmdLen = commands.length;

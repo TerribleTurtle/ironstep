@@ -54,10 +54,12 @@ export const DEFAULT_RTC_PING_INTERVAL_MS = 1000 as const;
 
 const MAX_PENDING_ICE_CANDIDATES = 64 as const;
 const MAX_P2P_SAMPLE_RTT_MS = 2000 as const;
+const DEFAULT_RTC_ICE_RESOLVE_TIMEOUT_MS = 2000 as const;
 const P2P_RTT_EMA_ALPHA = 0.2 as const;
 const P2P_JITTER_EMA_ALPHA = 0.2 as const;
 
 const EMPTY_BYTES = new Uint8Array(0);
+const READY_ACK_BYTES = new Uint8Array([1]);
 
 export const DEFAULT_RTC_STUN_SERVERS: readonly RtcIceServerConfig[] = Object.freeze([
   Object.freeze({ urls: 'stun:stun.cloudflare.com:3478' }),
@@ -391,26 +393,28 @@ export class RtcPeerMesh<
     switch (signal.signalKind) {
       case 'ready': {
         const existing = this.peers.get(fromSlot);
-        if (
-          existing !== undefined &&
-          (existing.phase === 'fallback' || existing.phase === 'open')
-        ) {
-          // Allow a peer that re-announced readiness after fallback, re-enable, or silent WS supersede to renegotiate cleanly.
-          const wasOpen = existing.phase === 'open';
+        if (existing !== undefined && existing.phase === 'open') {
+          // Never tear down an already open DataChannel on an unsolicited or duplicate 'ready';
+          // reply with a 1-byte ack only to a lower-slot 0-byte 'ready' so silent WS supersede can send a real 'offer'.
+          if (fromSlot < this.localSlot && signal.payload.byteLength === 0) {
+            this.emitSignalSafe(fromSlot, 'ready', READY_ACK_BYTES);
+          }
+          return;
+        }
+        if (existing !== undefined && existing.phase === 'fallback') {
+          // Allow a peer that re-announced readiness after fallback or re-enable to renegotiate cleanly.
           this.resetPeerResources(existing, 'waiting_ready');
           existing.sentReady = false;
           existing.remoteReady = false;
-          if (wasOpen) {
-            this.onPeerTransportChange?.(fromSlot, 'relay');
-            this.syncPingLoop();
-          }
         }
         const entry = this.getOrCreatePeer(fromSlot);
         const wasRemoteReady = entry.remoteReady;
         entry.remoteReady = true;
-        if (!entry.sentReady || !wasRemoteReady) {
+        if (!entry.sentReady) {
           entry.sentReady = true;
           this.emitSignalSafe(fromSlot, 'ready', EMPTY_BYTES);
+        } else if (!wasRemoteReady && signal.payload.byteLength === 0) {
+          this.emitSignalSafe(fromSlot, 'ready', READY_ACK_BYTES);
         }
         if (this.localSlot < fromSlot && entry.phase === 'waiting_ready') {
           void this.beginOffer(entry);
@@ -730,16 +734,50 @@ export class RtcPeerMesh<
   }
 
   private async resolveIceServersSafe(): Promise<readonly RtcIceServerConfig[]> {
-    if (this.resolveIceServersFn === undefined) {
+    const resolveFn = this.resolveIceServersFn;
+    if (resolveFn === undefined) {
       return this.staticIceServers;
     }
+    const timeoutMs = Math.min(
+      DEFAULT_RTC_ICE_RESOLVE_TIMEOUT_MS,
+      Math.max(250, Math.floor(this.connectTimeoutMs / 2)),
+    );
+    const timerBox: { cancel: (() => void) | null } = { cancel: null };
     try {
-      const resolved = await this.resolveIceServersFn();
-      if (resolved.length > 0) {
+      const resolved = await new Promise<readonly RtcIceServerConfig[] | null>(
+        (resolve) => {
+          let settled = false;
+          timerBox.cancel = this.scheduleTimeoutFn(() => {
+            if (settled) return;
+            settled = true;
+            timerBox.cancel = null;
+            resolve(null);
+          }, timeoutMs);
+          Promise.resolve()
+            .then(() => resolveFn())
+            .then(
+              (servers) => {
+                if (settled) return;
+                settled = true;
+                resolve(servers);
+              },
+              () => {
+                if (settled) return;
+                settled = true;
+                resolve(null);
+              },
+            );
+        },
+      );
+      if (resolved !== null && resolved.length > 0) {
         return resolved;
       }
-    } catch {
-      // Fall back to default public STUN servers if custom ICE credential resolver fails.
+    } finally {
+      if (timerBox.cancel !== null) {
+        const cancel = timerBox.cancel;
+        timerBox.cancel = null;
+        cancel();
+      }
     }
     return this.staticIceServers;
   }

@@ -77,6 +77,10 @@ export const RTC_SIGNAL_RATE_LIMIT_MAX = 64 as const;
 export const RTC_SIGNAL_RATE_LIMIT_WINDOW_MS = 5000 as const;
 export const DEFAULT_MAX_CONNECTED_SPECTATORS = 32 as const;
 
+const CONTROL_FRAME_RATE_LIMIT_MAX = 16 as const;
+const SAFE_SPOT_DISMISS_RATE_LIMIT_MAX = 32 as const;
+const CONTROL_FRAME_RATE_LIMIT_WINDOW_MS = 5000 as const;
+
 export function createUninitializedRoomInspection<
   TSlotLabel extends string = DefaultDigestSlotLabel,
   TMatchStatus extends number = number,
@@ -199,9 +203,11 @@ export class LockstepRoomCore<
   private endedMatchContinueEnabled = false;
 
   private pendingRoomInit: Promise<void> | null = null;
+  private hasUnpersistedQuietTick = false;
 
   private readonly lastClockPingByUid = new Map<string, number>();
   private readonly rtcSignalTimestampsByUid = new Map<string, number[]>();
+  private readonly controlFrameTimestampsByKey = new Map<string, number[]>();
 
   public constructor(
     options: LockstepRoomCoreOptions<
@@ -326,6 +332,7 @@ export class LockstepRoomCore<
           this.store.updateCurrentTick(this.currentTick);
           this.store.pruneSnapshots();
         });
+        this.hasUnpersistedQuietTick = false;
       },
       commitDesyncHalt: (desyncRecord, hashA, hashB) => {
         this.paused = true;
@@ -438,6 +445,13 @@ export class LockstepRoomCore<
           enterLobby: true,
         });
       },
+      consumeReadyQuota: (playerUid) =>
+        this.consumeControlFrameQuota(
+          'lobbyReady',
+          playerUid,
+          this.nowMs(),
+          CONTROL_FRAME_RATE_LIMIT_MAX,
+        ),
     });
     this.rewindVote = new RoomRewindVoteState(adapter.protocol.maxPlayers);
   }
@@ -494,6 +508,7 @@ export class LockstepRoomCore<
     this.peers.clear();
     this.lastClockPingByUid.clear();
     this.rtcSignalTimestampsByUid.clear();
+    this.controlFrameTimestampsByKey.clear();
   }
 
   public rehydrateFromStorageSync(): void {
@@ -578,9 +593,34 @@ export class LockstepRoomCore<
           }
         }
 
-        if (!committedRewindOnWake && maxPersistedTick !== meta.currentTick) {
+        if (!committedRewindOnWake && meta.tickDirty) {
+          const nextBranchId = (branchId + 1) >>> 0;
+          this.store.transactionSync(() => {
+            this.store.applyWakeTickRecovery(nextBranchId, maxPersistedTick);
+          });
+          this.branchId = nextBranchId;
+          this.currentTick = maxPersistedTick;
+          this.commandQueue.clear();
+          this.rewindVote.clear();
+          this.consensus.resetForNewBranch();
+          this.consensus.setActiveDesync(
+            this.store.readRoomDesync(
+              nextBranchId,
+              this.adapter.protocol.digestSlotLabels,
+            ),
+          );
+          this.broadcastBinary(
+            this.adapter.protocol.encodeServerRemoteBranchFrame({
+              paused: this.paused,
+              actorSlot: 0,
+              branchId: this.branchId,
+              targetTick: this.currentTick,
+            }),
+          );
+        } else if (!committedRewindOnWake && maxPersistedTick !== meta.currentTick) {
           this.store.updateCurrentTick(maxPersistedTick);
         }
+        this.hasUnpersistedQuietTick = false;
       }
     }
 
@@ -596,6 +636,7 @@ export class LockstepRoomCore<
       this.shouldRunMetronome(),
       this.initialized && !this.lobby.inLobby && this.currentTick > 0,
     );
+    this.syncMetronome(undefined, false);
   }
 
   public async createOrJoinRoom(
@@ -907,6 +948,10 @@ export class LockstepRoomCore<
     const steps = Math.max(0, Math.min(2048, Math.trunc(count)));
     for (let i = 0; i < steps; i++) {
       this.closeNextTickSync();
+    }
+    if (this.hasUnpersistedQuietTick) {
+      this.store.updateCurrentTick(this.currentTick);
+      this.hasUnpersistedQuietTick = false;
     }
     return this.currentTick;
   }
@@ -1401,6 +1446,19 @@ export class LockstepRoomCore<
           );
           return;
         }
+        if (decoded.paused === this.paused) {
+          return;
+        }
+        if (
+          !this.consumeControlFrameQuota(
+            'pause',
+            attachment.playerUid,
+            this.nowMs(),
+            CONTROL_FRAME_RATE_LIMIT_MAX,
+          )
+        ) {
+          return;
+        }
         this.setPausedStateSync(decoded.paused, attachment.slot);
         return;
       }
@@ -1427,6 +1485,32 @@ export class LockstepRoomCore<
           return;
         }
         if (decoded.branchId !== this.branchId) {
+          return;
+        }
+        const connectedMask = this.peers.getConnectedPlayerMask();
+        if (
+          this.rewindVote.isDuplicateVote({
+            voterSlot: attachment.slot,
+            branchId: decoded.branchId,
+            currentBranchId: this.branchId,
+            rawTargetTick: decoded.targetTick,
+            currentTick: this.currentTick,
+            connectedPlayerCount: countMaskBits(connectedMask),
+            connectedPlayerMask: connectedMask,
+            ...(decoded.pause !== undefined ? { pause: decoded.pause } : {}),
+            ...(decoded.reason !== undefined ? { reason: decoded.reason } : {}),
+          })
+        ) {
+          return;
+        }
+        if (
+          !this.consumeControlFrameQuota(
+            'rewindVote',
+            attachment.playerUid,
+            this.nowMs(),
+            CONTROL_FRAME_RATE_LIMIT_MAX,
+          )
+        ) {
           return;
         }
         try {
@@ -1479,6 +1563,16 @@ export class LockstepRoomCore<
           return;
         }
         if (decoded.branchId !== this.branchId) {
+          return;
+        }
+        if (
+          !this.consumeControlFrameQuota(
+            'dismissSafeSpot',
+            attachment.playerUid,
+            this.nowMs(),
+            SAFE_SPOT_DISMISS_RATE_LIMIT_MAX,
+          )
+        ) {
           return;
         }
         this.dismissSafeSpotSync(decoded.safeSpotId);
@@ -1791,6 +1885,7 @@ export class LockstepRoomCore<
     this.roomConfig = input.config;
     this.branchId = nextBranchId;
     this.currentTick = 0;
+    this.hasUnpersistedQuietTick = false;
     this.paused = nextPaused;
     this.pausedBySlot = nextPausedBySlot;
     this.matchStatus = activeStatus;
@@ -1876,7 +1971,9 @@ export class LockstepRoomCore<
 
   private assertNotDisposed(): void {
     if (this.disposed) {
-      throw createRoomCapacityLimitedError('Room unavailable');
+      throw Object.assign(createRoomCapacityLimitedError('Room unavailable'), {
+        retryAfterSeconds: 60,
+      });
     }
   }
 
@@ -1969,6 +2066,44 @@ export class LockstepRoomCore<
     return true;
   }
 
+  private consumeControlFrameQuota(
+    actionKey: string,
+    playerUid: string,
+    nowMs: number,
+    maxPerWindow: number,
+  ): boolean {
+    const cutoff = nowMs - CONTROL_FRAME_RATE_LIMIT_WINDOW_MS;
+    const compositeKey = `${actionKey}:${playerUid}`;
+    let timestamps = this.controlFrameTimestampsByKey.get(compositeKey);
+    if (timestamps === undefined) {
+      if (this.controlFrameTimestampsByKey.size >= 128) {
+        for (const [key, list] of this.controlFrameTimestampsByKey) {
+          const newest = list[list.length - 1];
+          if (newest === undefined || newest <= cutoff) {
+            this.controlFrameTimestampsByKey.delete(key);
+          }
+        }
+      }
+      timestamps = [];
+      this.controlFrameTimestampsByKey.set(compositeKey, timestamps);
+    }
+    let dropCount = 0;
+    while (
+      dropCount < timestamps.length &&
+      (timestamps[dropCount] ?? 0) <= cutoff
+    ) {
+      dropCount++;
+    }
+    if (dropCount > 0) {
+      timestamps.splice(0, dropCount);
+    }
+    if (timestamps.length >= maxPerWindow) {
+      return false;
+    }
+    timestamps.push(nowMs);
+    return true;
+  }
+
   private readPlayerProfilesSync(connectedMask: number): RoomPlayerProfile[] {
     return this.store.readPlayerProfiles(
       this.adapter.getPlayerCount(this.roomConfig),
@@ -2051,15 +2186,17 @@ export class LockstepRoomCore<
 
     const metaInterval = this.resolveMetaPersistIntervalTicks();
     const shouldPersistMetaTick = closedTick % metaInterval === 0;
-    if (commandsForTick.length > 0 || shouldPersistMetaTick) {
+    if (commandsForTick.length > 0) {
       this.store.transactionSync(() => {
-        if (commandsForTick.length > 0) {
-          this.store.insertTickCommandsAndClearPending(closedTick, commandsBlob);
-        }
-        if (shouldPersistMetaTick) {
-          this.store.updateCurrentTick(closedTick);
-        }
+        this.store.insertTickCommandsAndClearPending(closedTick, commandsBlob);
       });
+      this.hasUnpersistedQuietTick = false;
+    } else if (shouldPersistMetaTick) {
+      this.store.updateCurrentTick(closedTick);
+      this.hasUnpersistedQuietTick = false;
+    } else if (!this.hasUnpersistedQuietTick) {
+      this.store.markTickDirty();
+      this.hasUnpersistedQuietTick = true;
     }
 
     this.currentTick = closedTick;
@@ -2202,6 +2339,7 @@ export class LockstepRoomCore<
       lobbyReadyMask: this.lobby.readyMask,
       lobbyLaunchAtMs: this.lobby.launchAtMs,
     });
+    this.hasUnpersistedQuietTick = false;
   }
 
   private persistRewindProposalSync(): void {
@@ -2287,7 +2425,9 @@ export class LockstepRoomCore<
 
   private dismissSafeSpotSync(safeSpotId: number): void {
     const cleanId = safeSpotId >>> 0;
-    this.store.deleteSafeSpot(cleanId);
+    if (!this.store.deleteSafeSpot(cleanId)) {
+      return;
+    }
     this.broadcastBinary(
       this.adapter.protocol.encodeServerSafeSpotDismissedFrame({
         branchId: this.branchId,
@@ -2322,6 +2462,7 @@ export class LockstepRoomCore<
 
     this.branchId = nextBranchId;
     this.currentTick = targetTick;
+    this.hasUnpersistedQuietTick = false;
     this.paused = nextPaused;
     this.pausedBySlot = nextPausedBySlot;
     this.matchStatus = activeStatus;

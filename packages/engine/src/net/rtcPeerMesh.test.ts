@@ -817,6 +817,89 @@ describe('RtcPeerMesh (2-4P glare-free unordered DataChannels, Trickle ICE & per
       }
     }
   });
+
+  it('bounds hanging resolveIceServers() with a timeout fallback to STUN and ignores unsolicited ready on already open peers', async () => {
+    const fabric = new MockRtcFabric();
+    const timers = new FakeTimerHub();
+    const cfg: MeshConfig = { tickHz: 20 };
+    const meshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+    const transportEvents: { viewer: number; peer: number; transport: PeerLinkTransport }[] = [];
+
+    // Slot 1 has a hanging resolveIceServers() that never settles
+    for (const slot of [1, 2] as const) {
+      meshes.set(
+        slot,
+        new RtcPeerMesh<MeshConfig, MeshCmd>({
+          localSlot: slot,
+          branchId: 0,
+          connectTimeoutMs: 4000,
+          ...(slot === 1
+            ? { resolveIceServers: () => new Promise<readonly RtcIceServerConfig[]>(() => {}) }
+            : {}),
+          createPeerConnection: fabric.createFactoryForSlot(slot),
+          protocol: MESH_PROTOCOL,
+          getConfig: () => cfg,
+          now: timers.now,
+          scheduleInterval: timers.scheduleInterval,
+          scheduleTimeout: timers.scheduleTimeout,
+          sendSignal: (toSlot, signalKind, payload) => {
+            meshes.get(toSlot)?.handleSignal({
+              branchId: 0,
+              fromSlot: slot,
+              signalKind,
+              payload,
+            });
+          },
+          onPeerTransportChange: (peer, transport) => {
+            transportEvents.push({ viewer: slot, peer, transport });
+          },
+        }),
+      );
+    }
+
+    meshes.get(1)!.syncPeers(0b11);
+    meshes.get(2)!.syncPeers(0b11);
+    await flushMicrotasks();
+    // Still waiting on resolveIceServers timeout at t=0
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('relay');
+
+    // Advancing past the ICE resolver timeout falls back to DEFAULT_RTC_STUN_SERVERS and opens P2P!
+    timers.advanceBy(2500);
+    await flushMicrotasks();
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+    expect(fabric.createdBySlot.get(1)?.[0]?.iceServers).toEqual(DEFAULT_RTC_STUN_SERVERS);
+
+    // Unsolicited 'ready' sent to already 'open' peers (in either direction) MUST NOT tear down the live DataChannel
+    const pcCountSlot1Before = fabric.createdBySlot.get(1)?.length ?? 0;
+    const pcCountSlot2Before = fabric.createdBySlot.get(2)?.length ?? 0;
+    transportEvents.length = 0;
+
+    meshes.get(1)!.handleSignal({
+      branchId: 0,
+      fromSlot: 2,
+      signalKind: 'ready',
+      payload: new Uint8Array(0),
+    });
+    meshes.get(2)!.handleSignal({
+      branchId: 0,
+      fromSlot: 1,
+      signalKind: 'ready',
+      payload: new Uint8Array(0),
+    });
+    await flushMicrotasks();
+
+    expect(meshes.get(1)!.getPeerTransport(2)).toBe('p2p');
+    expect(meshes.get(2)!.getPeerTransport(1)).toBe('p2p');
+    expect(transportEvents).toEqual([]);
+    expect(fabric.createdBySlot.get(1)?.length).toBe(pcCountSlot1Before);
+    expect(fabric.createdBySlot.get(2)?.length).toBe(pcCountSlot2Before);
+    expect(fabric.createdBySlot.get(1)?.[0]?.closed).toBe(false);
+    expect(fabric.createdBySlot.get(2)?.[0]?.closed).toBe(false);
+
+    meshes.get(1)!.dispose(false);
+    meshes.get(2)!.dispose(false);
+  });
 });
 
 // Keep BinaryReader/BinaryWriter referenced strictly via MESH_CMD_CODEC sanity check

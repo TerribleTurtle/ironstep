@@ -624,10 +624,12 @@ export class ClientCheckpointCoordinator<
     const capturedHashes =
       matchedSample !== null ? cloneStateDigest(matchedSample.hashes) : null;
 
+    const sessionToken = s.sessionToken;
     const capturePromise = captureFrozenDesyncBugBundle({
       roomId,
       baseOrigin: this.deps.baseOrigin,
       fetchFn: this.deps.fetchFn,
+      sessionToken,
       parseRoomBugBundle: (raw) => this.deps.parseRoomBugBundle(raw),
       capturedSlot,
       capturedTick,

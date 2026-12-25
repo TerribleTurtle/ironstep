@@ -156,4 +156,75 @@ describe('RoomQuotaTracker', () => {
       errSpy.mockRestore();
     }
   });
+
+  it('restores unreported counters on QuotaDO flush rejection and survives synchronous getByName / waitUntil throws', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let failFlush = true;
+      let throwWaitUntil = true;
+      const recorded: Array<{ ws: number; direct: number }> = [];
+      const pendingPromises: Promise<unknown>[] = [];
+
+      const tracker = new RoomQuotaTracker({
+        getQuotaBinding: () =>
+          createFakeQuotaBinding({
+            recordRoomUsage: async (ws, direct = 0) => {
+              if (failFlush) {
+                throw new Error('QuotaDO transient wake failure');
+              }
+              recorded.push({ ws, direct });
+            },
+          }),
+        getRoomIdLabel: () => 'room-retry',
+        waitUntil: (p) => {
+          pendingPromises.push(p);
+          if (throwWaitUntil) {
+            throw new Error('waitUntil outside request context');
+          }
+        },
+        wsFlushThreshold: 100,
+        directFlushThreshold: 100,
+      });
+
+      tracker.recordWsMessage();
+      tracker.recordWsMessage();
+      tracker.recordDirectRequest();
+
+      // 1. Synchronous waitUntil throw + async QuotaDO rejection MUST NOT throw out of flush(),
+      //    and MUST restore unreportedWsMessages=2, unreportedDirectRequests=1 for retry!
+      expect(() => tracker.flush()).not.toThrow();
+      await Promise.allSettled(pendingPromises);
+      expect(tracker.pendingWsMessages).toBe(2);
+      expect(tracker.pendingDirectRequests).toBe(1);
+      expect(recorded).toEqual([]);
+
+      // 2. Next flush succeeds and reports the accumulated (2 + 1) WS messages and 1 direct request
+      failFlush = false;
+      throwWaitUntil = false;
+      pendingPromises.length = 0;
+      tracker.recordWsMessage();
+      tracker.flush();
+      await Promise.all(pendingPromises);
+      expect(tracker.pendingWsMessages).toBe(0);
+      expect(tracker.pendingDirectRequests).toBe(0);
+      expect(recorded).toEqual([{ ws: 3, direct: 1 }]);
+
+      // 3. Synchronous getByName throw also restores counters without throwing out of flush()
+      const syncThrowTracker = new RoomQuotaTracker({
+        getQuotaBinding: () => ({
+          getByName() {
+            throw new Error('binding stub failure');
+          },
+        }),
+        getRoomIdLabel: () => 'room-sync-throw',
+        waitUntil: () => {},
+      });
+      syncThrowTracker.recordDirectRequest();
+      expect(() => syncThrowTracker.flush()).not.toThrow();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(syncThrowTracker.pendingDirectRequests).toBe(1);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
 });

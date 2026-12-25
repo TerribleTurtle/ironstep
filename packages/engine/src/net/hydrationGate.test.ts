@@ -177,16 +177,16 @@ describe('HydrationGate & catch-up hydration helpers', () => {
     });
   });
 
-  it('builds /catchup query params and surfaces HTTP error status', async () => {
-    const seenUrls: string[] = [];
+  it('builds /catchup query params, forwards optional Bearer sessionToken, and surfaces HTTP error status', async () => {
+    const seenCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
     const expected = makeBundle({ currentTick: 15 });
     const fetched = await fetchCatchupBundle({
       baseOrigin: 'https://example.test',
       roomId: 'room_1',
       ignoreSnapshots: true,
       fromTick: 10,
-      fetchFn: async (url) => {
-        seenUrls.push(url);
+      fetchFn: async (url, init) => {
+        seenCalls.push({ url, init });
         return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
       },
       decodeCatchupBundle: (bytes) => {
@@ -195,8 +195,34 @@ describe('HydrationGate & catch-up hydration helpers', () => {
       },
     });
     expect(fetched).toBe(expected);
-    expect(seenUrls).toEqual([
-      'https://example.test/api/rooms/room_1/catchup?ignoreSnapshots=1&fromTick=10',
+    expect(seenCalls).toEqual([
+      {
+        url: 'https://example.test/api/rooms/room_1/catchup?ignoreSnapshots=1&fromTick=10',
+        init: undefined,
+      },
+    ]);
+
+    const authedCalls: Array<{ url: string; authHeader: string | null }> = [];
+    const token = 'a'.repeat(64);
+    await fetchCatchupBundle({
+      baseOrigin: 'https://example.test',
+      roomId: 'room_1',
+      ignoreSnapshots: false,
+      sessionToken: token,
+      fetchFn: async (url, init) => {
+        authedCalls.push({
+          url,
+          authHeader: new Headers(init?.headers).get('Authorization'),
+        });
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      },
+      decodeCatchupBundle: () => expected,
+    });
+    expect(authedCalls).toEqual([
+      {
+        url: 'https://example.test/api/rooms/room_1/catchup',
+        authHeader: `Bearer ${token}`,
+      },
     ]);
 
     await expect(

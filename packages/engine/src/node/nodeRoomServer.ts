@@ -56,6 +56,30 @@ const DEFAULT_RETRY_AFTER_SECONDS = Number.parseInt(
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
   10,
 );
+const PINNED_UPGRADE_ARMED = new WeakSet<object>();
+const PINNED_AUTH_LEASES = new WeakMap<object, () => void>();
+
+/**
+ * Internal package-only hook arming a 1-shot `activeJoins` pin for the immediate next
+ * `authenticateWsUpgrade()` call on a `NodeRoomServer` instance.
+ */
+export function armNextNodeWsUpgradePin(roomServer: object): void {
+  PINNED_UPGRADE_ARMED.add(roomServer);
+}
+
+/**
+ * Release any `activeJoins` pin attached to an authenticated `NodeWsUpgradeAuthResult`.
+ */
+export function releaseNodeWsUpgradePin(auth: object | null | undefined): void {
+  if (auth === null || auth === undefined) {
+    return;
+  }
+  const release = PINNED_AUTH_LEASES.get(auth);
+  if (release !== undefined) {
+    PINNED_AUTH_LEASES.delete(auth);
+    release();
+  }
+}
 
 function resolveRateLimitRetryAfterSeconds(
   retryAfterSeconds: number | undefined,
@@ -362,11 +386,42 @@ export class NodeRoomServer<
       TCustomC2S
     >
   > {
+    const holdPinOnSuccess = PINNED_UPGRADE_ARMED.delete(this);
+    const { auth, releasePin } = await this.authenticateWsUpgradeInternal(
+      roomId,
+      headers,
+      holdPinOnSuccess,
+    );
+    if (holdPinOnSuccess && auth.ok) {
+      PINNED_AUTH_LEASES.set(auth, releasePin);
+    }
+    return auth;
+  }
+
+  private async authenticateWsUpgradeInternal(
+    roomId: string,
+    headers: NodeWsUpgradeHeaders,
+    holdPinOnSuccess: boolean,
+  ): Promise<{
+    readonly auth: NodeWsUpgradeAuthResult<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    >;
+    readonly releasePin: () => void;
+  }> {
+    const noopRelease = (): void => {};
     if (!isValidRoomId(roomId)) {
       return {
-        ok: false,
-        status: 400,
-        error: 'Invalid roomId (expected 3..32 [A-Za-z0-9_-] chars)',
+        auth: {
+          ok: false,
+          status: 400,
+          error: 'Invalid roomId (expected 3..32 [A-Za-z0-9_-] chars)',
+        },
+        releasePin: noopRelease,
       };
     }
 
@@ -379,9 +434,12 @@ export class NodeRoomServer<
       )
     ) {
       return {
-        ok: false,
-        status: 403,
-        error: 'Cross-origin WebSocket upgrade rejected',
+        auth: {
+          ok: false,
+          status: 403,
+          error: 'Cross-origin WebSocket upgrade rejected',
+        },
+        releasePin: noopRelease,
       };
     }
 
@@ -391,9 +449,12 @@ export class NodeRoomServer<
     );
     if (token === null) {
       return {
-        ok: false,
-        status: 401,
-        error: 'Missing or malformed session token',
+        auth: {
+          ok: false,
+          status: 401,
+          error: 'Missing or malformed session token',
+        },
+        releasePin: noopRelease,
       };
     }
 
@@ -410,12 +471,15 @@ export class NodeRoomServer<
       });
       if (!decision.allowed) {
         return {
-          ok: false,
-          status: decision.status ?? 429,
-          error: decision.message ?? 'Rate limit exceeded',
-          retryAfterSeconds: resolveRateLimitRetryAfterSeconds(
-            decision.retryAfterSeconds,
-          ),
+          auth: {
+            ok: false,
+            status: decision.status ?? 429,
+            error: decision.message ?? 'Rate limit exceeded',
+            retryAfterSeconds: resolveRateLimitRetryAfterSeconds(
+              decision.retryAfterSeconds,
+            ),
+          },
+          releasePin: noopRelease,
         };
       }
     }
@@ -437,57 +501,77 @@ export class NodeRoomServer<
         rpcErr.code === 'ROOM_RATE_LIMITED'
       ) {
         return {
-          ok: false,
-          status: rpcErr.status === 429 ? 429 : 503,
-          error: rpcErr.message,
-          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+          auth: {
+            ok: false,
+            status: rpcErr.status === 429 ? 429 : 503,
+            error: rpcErr.message,
+            retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+          },
+          releasePin: noopRelease,
         };
       }
       if (rpcErr.code === 'ROOM_NOT_INITIALIZED') {
         return {
-          ok: false,
-          status: 404,
-          error: rpcErr.message,
+          auth: {
+            ok: false,
+            status: 404,
+            error: rpcErr.message,
+          },
+          releasePin: noopRelease,
         };
       }
       throw err;
     }
     if (entry === null) {
       return {
-        ok: false,
-        status: 404,
-        error: 'Room has not been initialized yet; POST /join first',
+        auth: {
+          ok: false,
+          status: 404,
+          error: 'Room has not been initialized yet; POST /join first',
+        },
+        releasePin: noopRelease,
       };
     }
 
+    const pinnedEntry = entry;
+    let transferredPin = false;
     try {
-      const identity = await entry.core.authenticateSessionToken(token);
-      if (entry.disposed) {
+      const identity = await pinnedEntry.core.authenticateSessionToken(token);
+      if (pinnedEntry.disposed) {
         return {
-          ok: false,
-          status: 503,
-          error: 'Room unavailable',
-          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+          auth: {
+            ok: false,
+            status: 503,
+            error: 'Room unavailable',
+            retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+          },
+          releasePin: noopRelease,
         };
       }
       if (identity === null) {
         return {
-          ok: false,
-          status: 401,
-          error: 'Invalid room session token',
+          auth: {
+            ok: false,
+            status: 401,
+            error: 'Invalid room session token',
+          },
+          releasePin: noopRelease,
         };
       }
       if (
-        !entry.core.canAcceptAuthenticatedPeer(
+        !pinnedEntry.core.canAcceptAuthenticatedPeer(
           identity,
           this.maxConnectedSpectators,
         )
       ) {
         return {
-          ok: false,
-          status: 503,
-          error: 'Room spectator capacity reached',
-          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+          auth: {
+            ok: false,
+            status: 503,
+            error: 'Room spectator capacity reached',
+            retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+          },
+          releasePin: noopRelease,
         };
       }
 
@@ -496,15 +580,40 @@ export class NodeRoomServer<
         this.options.adapter.protocol.wsSubprotocol,
       );
 
+      if (!holdPinOnSuccess) {
+        return {
+          auth: {
+            ok: true,
+            roomId,
+            core: pinnedEntry.core,
+            identity,
+            selectedProtocol,
+          },
+          releasePin: noopRelease,
+        };
+      }
+
+      transferredPin = true;
+      let released = false;
+      const releasePin = (): void => {
+        if (released) return;
+        released = true;
+        pinnedEntry.activeJoins = Math.max(0, pinnedEntry.activeJoins - 1);
+      };
       return {
-        ok: true,
-        roomId,
-        core: entry.core,
-        identity,
-        selectedProtocol,
+        auth: {
+          ok: true,
+          roomId,
+          core: pinnedEntry.core,
+          identity,
+          selectedProtocol,
+        },
+        releasePin,
       };
     } finally {
-      entry.activeJoins = Math.max(0, entry.activeJoins - 1);
+      if (!transferredPin) {
+        pinnedEntry.activeJoins = Math.max(0, pinnedEntry.activeJoins - 1);
+      }
     }
   }
 
@@ -525,8 +634,15 @@ export class NodeRoomServer<
       TMatchStatus,
       TCustomC2S
     >;
+    let releasePin: () => void;
     try {
-      auth = await this.authenticateWsUpgrade(roomId, headers);
+      const lease = await this.authenticateWsUpgradeInternal(
+        roomId,
+        headers,
+        true,
+      );
+      auth = lease.auth;
+      releasePin = lease.releasePin;
     } catch (err: unknown) {
       try {
         socket.close(1011, 'Internal Server Error');
@@ -536,20 +652,24 @@ export class NodeRoomServer<
       throw err;
     }
 
-    if (!auth.ok) {
-      try {
-        socket.close(1008, auth.error.slice(0, 120));
-      } catch {
-        // Ignore already-closed socket
+    try {
+      if (!auth.ok) {
+        try {
+          socket.close(1008, auth.error.slice(0, 120));
+        } catch {
+          // Ignore already-closed socket
+        }
+        return {
+          accepted: false,
+          status: auth.status,
+          error: auth.error,
+        };
       }
-      return {
-        accepted: false,
-        status: auth.status,
-        error: auth.error,
-      };
-    }
 
-    return this.attachAuthenticatedWebSocket(socket, auth);
+      return this.attachAuthenticatedWebSocket(socket, auth);
+    } finally {
+      releasePin();
+    }
   }
 
   /**
@@ -648,6 +768,7 @@ export class NodeRoomServer<
     });
 
     entry.core.attachAuthenticatedPeer(socket, auth.identity);
+    releaseNodeWsUpgradePin(auth);
     return {
       accepted: true,
       identity: auth.identity,
@@ -928,6 +1049,15 @@ export class NodeRoomServer<
       return jsonNoStoreResponse({ error: 'Not Found' }, 404);
     } catch (err: unknown) {
       const rpcErr = formatRoomRpcHttpError(err);
+      if (rpcErr.status >= 500) {
+        console.error({
+          event: 'node_room_rpc_error',
+          roomId: parsed.roomId,
+          action: parsed.action,
+          code: rpcErr.code,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
       return jsonNoStoreResponse(
         { error: rpcErr.message },
         rpcErr.status,
@@ -950,10 +1080,28 @@ export class NodeRoomServer<
     if (joinBytes.byteLength > 0) {
       const text = new TextDecoder().decode(joinBytes);
       if (text.trim().length > 0) {
-        body = JSON.parse(text);
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return jsonNoStoreResponse(
+            { error: 'Invalid JSON in join request body' },
+            400,
+          );
+        }
       }
     }
-    const joinReq = this.options.parseJoinRequest(body);
+    let joinReq: TJoinReq;
+    try {
+      joinReq = this.options.parseJoinRequest(body);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof RangeError ||
+        err instanceof TypeError ||
+        err instanceof SyntaxError
+          ? err.message
+          : 'Invalid join request payload';
+      return jsonNoStoreResponse({ error: msg }, 400);
+    }
     if (joinReq.spectator === true) {
       const existingEntry = await this.registry.getExistingEntry(roomId, true);
       if (existingEntry === null) {

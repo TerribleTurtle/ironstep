@@ -2346,4 +2346,210 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('works end-to-end with LockstepClient under requireAuthOnRead: true, emits Retry-After: 60 without leaking maxRooms on HTTP capacity errors, and sanitizes unknown HTTP errors to 500', async () => {
+    let throwInternalOnOpen = false;
+    const server = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      openRoomSql: async (roomId) => {
+        if (throwInternalOnOpen && roomId === 'boom-sql-room') {
+          throw new Error('SQLITE_CANTOPEN: /var/private/rooms/boom-sql-room.sqlite');
+        }
+        return openNodeSqliteRoomPort(':memory:');
+      },
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      requireAuthOnRead: true,
+      maxRooms: 1,
+    });
+
+    const makeAuthedClient = () => {
+      const sim = new CounterSim();
+      let latestHud = 0;
+      let clientRef: LockstepClient<
+        CounterConfig,
+        CounterCmd,
+        BaseJoinRoomRequest,
+        'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+        0 | 1
+      > | null = null;
+      const host = new DirectSimHost(sim, {
+        snapshotIntervalTicks: 2,
+        onFrame(frame, telemetry) {
+          latestHud = frame.meta.hud ?? 0;
+          clientRef?.notifySimFrame(
+            telemetry.sessionId,
+            frame.meta.tick,
+            frame.meta.branchId,
+            frame.meta.hashes,
+            0,
+          );
+        },
+        onError(msg) {
+          clientRef?.notifySimError(msg);
+        },
+      });
+      const clientAdapter: LockstepClientAdapter<
+        CounterConfig,
+        CounterCmd,
+        'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+        0 | 1
+      > = {
+        protocol: COUNTER_PROTOCOL,
+        activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+        simVersion: '0.1.0-node-e2e',
+        defaultTickHz: 20,
+        tabChannelName: 'counter.tabs.v1',
+        tabMessagePrefix: 'ct',
+        replayCodec: COUNTER_REPLAY_CODEC,
+        createDefaultConfig: () => ({ tickHz: 20, playerCount: 3 }),
+      };
+      const client = new LockstepClient(host, clientAdapter, {
+        baseOrigin: 'http://node.local',
+        jitterBufferTicks: 0,
+        heartbeatIntervalTicks: 2,
+        snapshotUploadIntervalTicks: 4,
+        autoUploadSnapshots: true,
+        fetchFn: (input, init) => server.handleFetch(new Request(input, init), '127.0.0.1'),
+        openSocketFn: async (wsUrl, protocols, handlers) => {
+          const url = new URL(wsUrl.replace(/^ws:/, 'http:'));
+          const roomId = url.pathname.split('/')[3] ?? '';
+          const pair = createInMemoryPeerPair();
+          const conn = pair.connectClient(handlers);
+          const attached = await server.attachWebSocket(roomId, pair.serverSocket, {
+            protocolHeader: protocols.join(', '),
+            originHeader: 'http://node.local',
+            expectedOrigin: 'http://node.local',
+          });
+          if (!attached.accepted) {
+            throw new Error(`WS attach failed (${attached.status}): ${attached.error}`);
+          }
+          return conn;
+        },
+      });
+      clientRef = client;
+      return {
+        client,
+        host,
+        getHud: () => latestHud,
+        dispose: () => {
+          client.dispose();
+          host.dispose();
+        },
+      };
+    };
+
+    const p1 = makeAuthedClient();
+    const p2 = makeAuthedClient();
+    const p3 = makeAuthedClient();
+    try {
+      // 1. Unauthenticated read probe returns 401
+      const unauthCatchup = await server.handleFetch(
+        new Request('http://node.local/api/rooms/authed-e2e/catchup'),
+      );
+      expect(unauthCatchup.status).toBe(401);
+
+      // 2. LockstepClient connects, late-joins from verified snapshot, rewinds below minReplayableTick,
+      //    exports full replay, and exports desync bug bundle seamlessly under requireAuthOnRead: true
+      await p1.client.connect('authed-e2e', { playerCount: 3, seed: 5150 });
+      await p2.client.connect('authed-e2e');
+      await flushMicrotasks(12);
+
+      p1.client.sendCommands([{ tick: 1, seq: 0, playerId: 1, kind: 1, delta: 11 }]);
+      await flushMicrotasks();
+      const core = server.getRoomCore('authed-e2e');
+      await core?.stepAuthoritativeTicks(4);
+      await new Promise((r) => setTimeout(r, 25));
+      await core?.stepAuthoritativeTicks(2);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(p1.getHud()).toBe(11);
+      expect(p2.getHud()).toBe(11);
+
+      // p3 late-joins at tick 6 and hydrates from the verified tick-4 snapshot (minReplayableTick === 4 > 0)
+      await p3.client.connect('authed-e2e');
+      await flushMicrotasks(12);
+      expect(p3.getHud()).toBe(11);
+      expect(p3.host.getTelemetry()?.minReplayableTick).toBe(4);
+
+      // exportFullReplay() when minReplayableTick > 0 fetches /catchup?ignoreSnapshots=1 WITH Bearer auth
+      const replay = await p3.client.exportFullReplay();
+      expect(replay.usedCatchupHistory).toBe(true);
+      expect(replay.tick).toBeGreaterThanOrEqual(6);
+
+      // Non-local rewind to tick 1 (< minReplayableTick 100) fetches /catchup WITH Bearer auth on p3
+      p3.client.requestRewind(1, false, 'manual');
+      await flushMicrotasks(12);
+      p1.client.approvePendingRewind();
+      p2.client.approvePendingRewind();
+      await new Promise((r) => setTimeout(r, 25));
+      expect(p1.client.getBranchId()).toBe(1);
+      expect(p2.client.getBranchId()).toBe(1);
+      expect(p3.client.getBranchId()).toBe(1);
+
+      const exportedDiag = await p3.client.exportDesyncBugBundle();
+      expect(exportedDiag.serverBundle.roomId).toBe('authed-e2e');
+
+      // 3. maxRooms=1 capacity rejection over HTTP POST /join returns 503 with Retry-After: '60' (not secondsUntilNextUtcDay) and hides maxRooms integer
+      const capRes = await server.handleFetch(
+        new Request('http://node.local/api/rooms/second-room/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playerCount: 2 }),
+        }),
+      );
+      expect(capRes.status).toBe(503);
+      expect(capRes.headers.get('Retry-After')).toBe('60');
+      const capJson: unknown = await capRes.json();
+      const capError =
+        typeof capJson === 'object' &&
+        capJson !== null &&
+        'error' in capJson &&
+        typeof capJson.error === 'string'
+          ? capJson.error
+          : '';
+      expect(capError.length).toBeGreaterThan(0);
+      expect(capError).not.toContain('(1)');
+
+      // 4. Malformed JSON returns 400; unexpected storage error returns sanitized 500 Internal Server Error
+      p1.dispose();
+      p2.dispose();
+      p3.dispose();
+      await server.close();
+
+      const errServer = new NodeRoomServer({
+        adapter: createServerAdapter(),
+        openRoomSql: async () => {
+          throw new Error('SQLITE_CANTOPEN: /var/private/rooms/secret.sqlite');
+        },
+        parseJoinRequest: parseBaseJoinRoomRequest,
+      });
+      try {
+        const badJson = await errServer.handleFetch(
+          new Request('http://node.local/api/rooms/boom-sql-room/join', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{bad',
+          }),
+        );
+        expect(badJson.status).toBe(400);
+
+        throwInternalOnOpen = true;
+        const internal500 = await errServer.handleFetch(
+          new Request('http://node.local/api/rooms/boom-sql-room/join', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          }),
+        );
+        expect(internal500.status).toBe(500);
+        expect(await internal500.json()).toEqual({ error: 'Internal Server Error' });
+      } finally {
+        await errServer.close();
+      }
+    } finally {
+      p1.dispose();
+      p2.dispose();
+      p3.dispose();
+      await server.close();
+    }
+  });
 });

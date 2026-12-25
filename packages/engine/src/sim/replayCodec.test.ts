@@ -159,11 +159,16 @@ describe('pure engine ReplayCodec & CommandStreamCodec (/sim)', () => {
       let accX = 0;
       let accY = 0;
       let steppedTicks = 0;
+      let appliedBranchId = 0;
       const miniSim = {
         init(seed: number, initCfg: ArenaTestConfig): void {
           accX = seed & 0xff;
           accY = initCfg.arenaRadius;
           steppedTicks = 0;
+          appliedBranchId = 0;
+        },
+        setBranchId(branchId: number): void {
+          appliedBranchId = branchId >>> 0;
         },
         step(_tick: number, commands: readonly ArenaTestCommand[]): void {
           steppedTicks++;
@@ -174,13 +179,14 @@ describe('pure engine ReplayCodec & CommandStreamCodec (/sim)', () => {
         },
         hash(): StateDigest {
           return {
-            root: ((accX & 0xffff) ^ ((accY & 0xffff) << 16)) >>> 0,
-            slots: [accX >>> 0, accY >>> 0, steppedTicks >>> 0, 0, 0],
+            root: (((accX & 0xffff) ^ ((accY & 0xffff) << 16)) ^ appliedBranchId) >>> 0,
+            slots: [accX >>> 0, accY >>> 0, steppedTicks >>> 0, appliedBranchId, 0],
           };
         },
       };
 
       stepReplayTicks(miniSim, decoded);
+      expect(appliedBranchId).toBe(2);
       expect(steppedTicks).toBe(20);
       expect(accX).toBe((0x78 + 4 * 1 + 10 * 2 + -15 * 2) | 0);
       expect(accY).toBe((cfg.arenaRadius + 8 * 2 + -5 * 1 + 40 * 1) | 0);

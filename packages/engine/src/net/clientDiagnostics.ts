@@ -51,6 +51,7 @@ export interface LockstepBugBundleExportContext<
   readonly roomId: string | null;
   readonly baseOrigin: string;
   readonly fetchFn: RoomFetchFn;
+  readonly sessionToken?: string | null | undefined;
   readonly host: Pick<LockstepSimHost<TConfig, TCmd>, 'exportState'>;
   readonly parseRoomBugBundle: (raw: unknown) => RoomBugBundle<TSlotLabel>;
   readonly getLiveDiagnostics: () => {
@@ -173,6 +174,7 @@ export interface FrozenDesyncBugBundleCaptureContext<
   readonly roomId: string;
   readonly baseOrigin: string;
   readonly fetchFn: RoomFetchFn;
+  readonly sessionToken?: string | null | undefined;
   readonly parseRoomBugBundle: (raw: unknown) => RoomBugBundle<TSlotLabel>;
   readonly capturedSlot: number;
   readonly capturedTick: number;
@@ -182,13 +184,32 @@ export interface FrozenDesyncBugBundleCaptureContext<
   readonly nowIso?: () => string;
 }
 
+function fetchRoomBugBundleResponse(
+  fetchFn: RoomFetchFn,
+  url: string,
+  sessionToken: string | null | undefined,
+): Promise<Response> {
+  if (
+    sessionToken !== undefined &&
+    sessionToken !== null &&
+    sessionToken.length > 0
+  ) {
+    return fetchFn(url, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+  }
+  return fetchFn(url);
+}
+
 export async function captureFrozenDesyncBugBundle<
   TSlotLabel extends string = DefaultDigestSlotLabel,
 >(
   ctx: FrozenDesyncBugBundleCaptureContext<TSlotLabel>,
 ): Promise<ClientDiagnosticBugBundle<TSlotLabel>> {
-  const res = await ctx.fetchFn(
+  const res = await fetchRoomBugBundleResponse(
+    ctx.fetchFn,
     `${ctx.baseOrigin}/api/rooms/${encodeURIComponent(ctx.roomId)}/bug-bundle`,
+    ctx.sessionToken,
   );
   if (!res.ok) {
     throw new Error(`Failed to fetch room bug bundle (${res.status})`);
@@ -217,8 +238,10 @@ export async function buildDesyncBugBundle<
   if (ctx.roomId === null) {
     throw new Error('Not connected to a room');
   }
-  const res = await ctx.fetchFn(
+  const res = await fetchRoomBugBundleResponse(
+    ctx.fetchFn,
     `${ctx.baseOrigin}/api/rooms/${encodeURIComponent(ctx.roomId)}/bug-bundle`,
+    ctx.sessionToken,
   );
   if (!res.ok) {
     throw new Error(`Failed to fetch room bug bundle (${res.status})`);

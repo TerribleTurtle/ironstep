@@ -849,4 +849,133 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       await backingServer.close();
     }
   });
+
+  it('keeps activeJoins pinned across the authenticateWsUpgrade -> 101 -> attachAuthenticatedWebSocket microtask gap and releases pin if socket closes mid-upgrade', async () => {
+    let nowMs = 10_000;
+    const httpServer = createServer();
+    const baseProtocol = createLockstepProtocolCodec<BaseSimConfig, BaseSimCommand>({
+      maxPlayers: 2,
+      isValidMatchStatus: (raw): raw is number => raw === 0,
+      encodeConfig: () => new Uint8Array([20]),
+      decodeConfig: () => ({ tickHz: 20 }),
+      encodeCommandPacket: () => new Uint8Array(0),
+      decodeCommandPacket: () => ({ branchId: 0, tick: 0, commands: [] }),
+      encodeTickCommands: () => new Uint8Array([0]),
+      decodeTickCommands: () => [],
+    });
+    const baseAdapter: RoomLockstepAdapter<
+      BaseSimConfig,
+      BaseSimCommand,
+      BaseJoinRoomRequest,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      number,
+      never,
+      NodeWebSocketLike
+    > = {
+      simVersion: '0.1.0',
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      protocol: baseProtocol,
+      createDefaultConfig: () => ({ tickHz: 20 }),
+      createRoomConfig: () => ({ tickHz: 20 }),
+      configsEqual: () => true,
+      getPlayerCount: () => 2,
+      stampIngressCommand: (cmd) => cmd,
+      inspectSnapshotHeader: () => ({ seed: 1, tick: 0, config: { tickHz: 20 } }),
+      encodeReplayCommandStream: () => new Uint8Array(0),
+    };
+
+    const roomServer = new NodeRoomServer({
+      adapter: baseAdapter,
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      idleEvictMs: 1_000,
+      nowMs: () => nowMs,
+    });
+    const detach = attachNodeHttpUpgrade(httpServer, roomServer);
+
+    try {
+      const joinRes = await roomServer.handleFetch(
+        new Request('http://127.0.0.1:8080/api/rooms/toctou-room/join', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playerCount: 2 }),
+        }),
+      );
+      const joined = baseProtocol.parseJoinRoomResponse(await joinRes.json());
+
+      // Advance past idleEvictMs so room is idle-evictable whenever activeJoins === 0 && connectedPlayers === 0
+      nowMs += 5_000;
+
+      // Wrap attachAuthenticatedWebSocket to prove evictIdleRooms() CANNOT evict the room immediately prior to attach!
+      const origAttach = roomServer.attachAuthenticatedWebSocket.bind(roomServer);
+      let evictedRightBeforeAttach = -1;
+      roomServer.attachAuthenticatedWebSocket = (sock, auth) => {
+        evictedRightBeforeAttach = roomServer.evictIdleRooms(nowMs);
+        return origAttach(sock, auth);
+      };
+
+      const { sock, written } = createMockDuplex();
+      httpServer.emit(
+        'upgrade',
+        {
+          method: 'GET',
+          url: '/api/rooms/toctou-room/ws',
+          headers: {
+            host: '127.0.0.1:8080',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': Buffer.alloc(16, 7).toString('base64'),
+            'sec-websocket-protocol': baseProtocol
+              .buildClientWsProtocols(joined.sessionToken)
+              .join(', '),
+            origin: 'http://127.0.0.1:8080',
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+        },
+        sock,
+        Buffer.alloc(0),
+      );
+
+      await new Promise((r) => globalThis.setTimeout(r, 30));
+      const wire = Buffer.concat(written).toString('utf8');
+      expect(wire).toContain('HTTP/1.1 101 Switching Protocols\r\n');
+      expect(evictedRightBeforeAttach).toBe(0);
+      expect(roomServer.getRoomCore('toctou-room')?.getConnectedPlayerCount()).toBe(1);
+      sock.destroy();
+      await new Promise((r) => globalThis.setTimeout(r, 10));
+
+      // Now test socket closing mid-upgrade (while token hashing is in flight) -> pin MUST still release so evictIdleRooms succeeds!
+      nowMs += 5_000;
+      const { sock: abortedSock } = createMockDuplex();
+      httpServer.emit(
+        'upgrade',
+        {
+          method: 'GET',
+          url: '/api/rooms/toctou-room/ws',
+          headers: {
+            host: '127.0.0.1:8080',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': Buffer.alloc(16, 8).toString('base64'),
+            'sec-websocket-protocol': baseProtocol
+              .buildClientWsProtocols(joined.sessionToken)
+              .join(', '),
+            origin: 'http://127.0.0.1:8080',
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+        },
+        abortedSock,
+        Buffer.alloc(0),
+      );
+      abortedSock.destroy();
+      await new Promise((r) => globalThis.setTimeout(r, 30));
+      expect(roomServer.evictIdleRooms(nowMs)).toBe(1);
+      expect(roomServer.activeRoomCount).toBe(0);
+    } finally {
+      detach();
+      await roomServer.close();
+    }
+  });
 });

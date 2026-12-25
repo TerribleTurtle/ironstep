@@ -1548,4 +1548,404 @@ describe('host-agnostic LockstepRoomCore', () => {
       sqlH.close();
     }
   });
+
+  it('restarts metronome on unpaused DO wake and bumps branchId after unpersisted quiet-tick eviction so live peers never drop commands', async () => {
+    const sqlH = createSqliteHarness();
+    const peers = new Set<MemoryPeer>();
+    let nowMs = 1_000;
+    let nextTimerId = 1;
+    const timers = new Map<number, { dueMs: number; cb: () => void }>();
+
+    const host: RoomHostPort<MemoryPeer> = {
+      getOpenPeers: () => [...peers].filter((p) => p.open),
+      readPeerAttachment: (p) => p.attachment,
+      writePeerAttachment: (p, att) => {
+        p.attachment = att;
+      },
+      sendBinary: (p, bytes, delivery = 'reliable') => {
+        if (p.open) p.sentBinary.push({ bytes: bytes.slice(), delivery });
+      },
+      sendText: () => {},
+      closePeer: (p) => {
+        p.open = false;
+        peers.delete(p);
+      },
+      setTimer: (cb, delayMs) => {
+        const id = nextTimerId++;
+        timers.set(id, { dueMs: nowMs + Math.max(1, delayMs), cb });
+        return id;
+      },
+      clearTimer: (handle) => {
+        if (typeof handle === 'number') {
+          timers.delete(handle);
+        }
+      },
+    };
+
+    const advanceTimersBy = (deltaMs: number): void => {
+      const target = nowMs + deltaMs;
+      while (true) {
+        let earliestId = -1;
+        let earliestDue = Infinity;
+        for (const [id, entry] of timers) {
+          if (entry.dueMs <= target && entry.dueMs < earliestDue) {
+            earliestDue = entry.dueMs;
+            earliestId = id;
+          }
+        }
+        if (earliestId === -1) break;
+        nowMs = earliestDue;
+        const entry = timers.get(earliestId);
+        timers.delete(earliestId);
+        entry?.cb();
+      }
+      nowMs = target;
+    };
+
+    const makeAdapter = (): RoomLockstepAdapter<
+      TestConfig,
+      TestCmd,
+      TestJoinReq,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      0 | 1,
+      CustomC2S,
+      MemoryPeer
+    > => ({
+      simVersion: '0.1.0-core',
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      protocol: TEST_PROTOCOL,
+      nowMs: () => nowMs,
+      createDefaultConfig: () => ({ tickHz: 20, playerCount: 2 }),
+      createRoomConfig: (req) => ({ tickHz: 20, playerCount: req.playerCount ?? 2 }),
+      configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+      getPlayerCount: (cfg) => cfg.playerCount,
+      stampIngressCommand: (cmd, tick, seq, slot) => ({
+        ...cmd,
+        tick,
+        seq,
+        playerId: slot,
+      }),
+      inspectSnapshotHeader: () => ({
+        seed: 1,
+        tick: 0,
+        config: { tickHz: 20, playerCount: 2 },
+      }),
+      encodeReplayCommandStream: TEST_CMD_CODEC.encodeReplayCommandStream,
+    });
+
+    const core1 = new LockstepRoomCore({
+      adapter: makeAdapter(),
+      sql: sqlH.sql,
+      host,
+      nowMs: () => nowMs,
+      roomIdLabel: 'wake-quiet-room',
+    });
+
+    let wokenCore: LockstepRoomCore<
+      TestConfig,
+      TestCmd,
+      TestJoinReq,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      0 | 1,
+      CustomC2S,
+      MemoryPeer
+    > | null = null;
+
+    try {
+      const j1 = await core1.createOrJoinRoom('wake-quiet-room', { playerCount: 2 });
+      const j2 = await core1.createOrJoinRoom('wake-quiet-room', {});
+      const auth1 = await core1.authenticateSessionToken(j1.sessionToken);
+      const auth2 = await core1.authenticateSessionToken(j2.sessionToken);
+      expect(auth1).not.toBeNull();
+      expect(auth2).not.toBeNull();
+
+      const p1 = new MemoryPeer();
+      const p2 = new MemoryPeer();
+      peers.add(p1);
+      peers.add(p2);
+      core1.attachAuthenticatedPeer(p1, auth1!);
+      core1.attachAuthenticatedPeer(p2, auth2!);
+
+      // Step 1 command tick (persisted at tick 1) followed by 5 quiet metronome ticks (ticks 2..6 unpersisted!)
+      core1.handlePeerMessage(
+        p1,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 0,
+          tick: 0,
+          commands: [{ tick: 0, seq: 0, playerId: 1, kind: 1, value: 42 }],
+        }),
+      );
+      advanceTimersBy(300); // 6 ticks @ 20 Hz (50 ms/tick)
+      expect((await core1.getRoomInspection()).currentTick).toBe(6);
+
+      // Simulate abrupt DO isolate eviction WITHOUT calling core1.dispose() (clearing abandoned isolate's in-memory timers)
+      timers.clear();
+      p1.sentBinary.length = 0;
+      p2.sentBinary.length = 0;
+
+      wokenCore = new LockstepRoomCore({
+        adapter: makeAdapter(),
+        sql: sqlH.sql,
+        host,
+        nowMs: () => nowMs,
+        roomIdLabel: 'wake-quiet-room',
+      });
+      wokenCore.rehydrateFromStorageSync();
+
+      const wokenInfo = await wokenCore.getRoomInspection();
+      // 1. Metronome restarted immediately on wake because shouldRunMetronome() === true
+      expect(wokenInfo.activeTimer).toBe(true);
+      // 2. Because quiet ticks 2..6 had been broadcast on branch 0 before eviction, wake bumped branchId -> 1 at maxPersistedTick (1)
+      expect(wokenInfo.branchId).toBe(1);
+      expect(wokenInfo.currentTick).toBe(1);
+
+      // Both rehydrated live peers received WS_S2C_REMOTE_BRANCH(branchId: 1, targetTick: 1, paused: false)
+      const p1RemoteBranch = p1.sentBinary
+        .map((f) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes))
+        .find((f) => f.type === 'remoteBranch');
+      const p2RemoteBranch = p2.sentBinary
+        .map((f) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes))
+        .find((f) => f.type === 'remoteBranch');
+      expect(p1RemoteBranch).toEqual({
+        type: 'remoteBranch',
+        paused: false,
+        actorSlot: 0,
+        branchId: 1,
+        targetTick: 1,
+      });
+      expect(p2RemoteBranch).toEqual(p1RemoteBranch);
+
+      // Advancing virtual timers steps the woken metronome on branch 1 from tick 2 onward with new commands intact
+      wokenCore.handlePeerMessage(
+        p2,
+        TEST_PROTOCOL.encodeClientCommandsFrame({
+          branchId: 1,
+          tick: 0,
+          commands: [{ tick: 0, seq: 0, playerId: 2, kind: 1, value: 99 }],
+        }),
+      );
+      p1.sentBinary.length = 0;
+      advanceTimersBy(60);
+      const tick2Frame = p1.sentBinary
+        .map((f) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes))
+        .find((f) => f.type === 'tick');
+      expect(tick2Frame).toEqual({
+        type: 'tick',
+        branchId: 1,
+        tick: 2,
+        commands: [{ tick: 2, seq: 0, playerId: 2, kind: 1, value: 99 }],
+      });
+    } finally {
+      wokenCore?.dispose();
+      timers.clear();
+      sqlH.close();
+    }
+  });
+
+  it('enforces idempotency guards and per-peer rate limits on pause, rewindVote, dismissSafeSpot, and lobbyReady', async () => {
+    const sqlH = createSqliteHarness();
+    let sqlWriteCount = 0;
+    const tracedSql: RoomSqlPort = {
+      query: (q, ...b) => {
+        if (q.trim().toUpperCase().startsWith('DELETE ')) {
+          sqlWriteCount += 1;
+        }
+        return sqlH.sql.query(q, ...b);
+      },
+      queryOne: (q, ...b) => sqlH.sql.queryOne(q, ...b),
+      run: (q, ...b) => {
+        sqlWriteCount += 1;
+        sqlH.sql.run(q, ...b);
+      },
+      execScript: (q) => sqlH.sql.execScript(q),
+      transactionSync: (fn) => sqlH.sql.transactionSync(fn),
+    };
+
+    const peers = new Set<MemoryPeer>();
+    let nowMs = 10_000;
+    const host: RoomHostPort<MemoryPeer> = {
+      getOpenPeers: () => [...peers].filter((p) => p.open),
+      readPeerAttachment: (p) => p.attachment,
+      writePeerAttachment: (p, att) => {
+        p.attachment = att;
+      },
+      sendBinary: (p, bytes, delivery = 'reliable') => {
+        if (p.open) p.sentBinary.push({ bytes: bytes.slice(), delivery });
+      },
+      sendText: () => {},
+      closePeer: (p) => {
+        p.open = false;
+        peers.delete(p);
+      },
+      setTimer: () => 1,
+      clearTimer: () => {},
+    };
+
+    const adapter: RoomLockstepAdapter<
+      TestConfig,
+      TestCmd,
+      TestJoinReq,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      0 | 1,
+      CustomC2S,
+      MemoryPeer
+    > = {
+      simVersion: '0.1.0-core',
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      protocol: TEST_PROTOCOL,
+      lobbyPolicy: {
+        kind: 'countdown',
+        firstReadyCountdownMs: 60_000,
+        allReadyCountdownMs: 5_000,
+        minPlayersForFastCountdown: 2,
+      },
+      nowMs: () => nowMs,
+      createDefaultConfig: () => ({ tickHz: 20, playerCount: 3 }),
+      createRoomConfig: (req) => ({ tickHz: 20, playerCount: req.playerCount ?? 3 }),
+      configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
+      getPlayerCount: (cfg) => cfg.playerCount,
+      stampIngressCommand: (cmd, tick, seq, slot) => ({
+        ...cmd,
+        tick,
+        seq,
+        playerId: slot,
+      }),
+      inspectSnapshotHeader: () => ({
+        seed: 1,
+        tick: 0,
+        config: { tickHz: 20, playerCount: 3 },
+      }),
+      encodeReplayCommandStream: TEST_CMD_CODEC.encodeReplayCommandStream,
+    };
+
+    const core = new LockstepRoomCore({
+      adapter,
+      sql: tracedSql,
+      host,
+      nowMs: () => nowMs,
+      roomIdLabel: 'ctrl-rate-room',
+    });
+
+    try {
+      const j1 = await core.createOrJoinRoom('ctrl-rate-room', {
+        playerCount: 3,
+        waitingRoom: true,
+      });
+      const j2 = await core.createOrJoinRoom('ctrl-rate-room', {});
+      const j3 = await core.createOrJoinRoom('ctrl-rate-room', {});
+      const connect = async (token: string): Promise<MemoryPeer> => {
+        const auth = await core.authenticateSessionToken(token);
+        const p = new MemoryPeer();
+        peers.add(p);
+        core.attachAuthenticatedPeer(p, auth!);
+        return p;
+      };
+      const p1 = await connect(j1.sessionToken);
+      const p2 = await connect(j2.sessionToken);
+      const p3 = await connect(j3.sessionToken);
+
+      // 1. lobbyReady idempotency (neither writes SQLite, broadcasts, nor resets countdown!) + rate limit
+      core.handlePeerMessage(p1, encodeClientLobbyReadyFrame(0, true));
+      nowMs += 10_000; // 50_000 ms left on 60_000 ms countdown
+      p2.sentBinary.length = 0;
+      sqlWriteCount = 0;
+      core.handlePeerMessage(p1, encodeClientLobbyReadyFrame(0, true));
+      expect(p2.sentBinary).toHaveLength(0);
+      expect(sqlWriteCount).toBe(0);
+      expect((await core.getRoomInspection()).lobbyCountdownMs).toBe(50_000);
+
+      // Rapid lobbyReady toggle flood from p1 is rate-limited within 5s window
+      p2.sentBinary.length = 0;
+      for (let i = 0; i < 40; i += 1) {
+        core.handlePeerMessage(p1, encodeClientLobbyReadyFrame(0, i % 2 === 0));
+      }
+      expect(p2.sentBinary.length).toBeLessThanOrEqual(16);
+
+      // Launch match by advancing window and readying all 3 players
+      nowMs += 6_000;
+      core.handlePeerMessage(p1, encodeClientLobbyReadyFrame(0, true));
+      core.handlePeerMessage(p2, encodeClientLobbyReadyFrame(0, true));
+      core.handlePeerMessage(p3, encodeClientLobbyReadyFrame(0, true));
+      core.handlePeerMessage(p1, TEST_PROTOCOL.encodeClientLobbyStartFrame(0));
+      await core.stepAuthoritativeTicks(20);
+
+      // 2. pause idempotency + rate limit
+      core.handlePeerMessage(p1, encodeClientPauseFrame(0, true));
+      expect((await core.getRoomInspection()).paused).toBe(true);
+      p2.sentBinary.length = 0;
+      sqlWriteCount = 0;
+      // Redundant pause(true) from p1 or p2 is a 0-write, 0-broadcast no-op (and preserves pausedBySlot=1)
+      core.handlePeerMessage(p1, encodeClientPauseFrame(0, true));
+      core.handlePeerMessage(p2, encodeClientPauseFrame(0, true));
+      expect(p2.sentBinary).toHaveLength(0);
+      expect(sqlWriteCount).toBe(0);
+
+      // Rapid pause toggle flood is rate-limited
+      p2.sentBinary.length = 0;
+      for (let i = 0; i < 40; i += 1) {
+        core.handlePeerMessage(p1, encodeClientPauseFrame(0, i % 2 === 0));
+      }
+      expect(p2.sentBinary.length).toBeLessThanOrEqual(16);
+
+      // 3. rewindVote idempotency + rate limit
+      nowMs += 6_000;
+      core.handlePeerMessage(p1, encodeClientRewindVoteFrame(0, 10, true, 'manual'));
+      p2.sentBinary.length = 0;
+      sqlWriteCount = 0;
+      // Duplicate identical rewindVote from proposer p1 produces 0 writes and 0 broadcasts
+      core.handlePeerMessage(p1, encodeClientRewindVoteFrame(0, 10, true, 'manual'));
+      expect(p2.sentBinary).toHaveLength(0);
+      expect(sqlWriteCount).toBe(0);
+
+      // Proposer spamming changing targetTick values is capped by per-peer rate limit
+      p2.sentBinary.length = 0;
+      for (let i = 0; i < 40; i += 1) {
+        core.handlePeerMessage(
+          p1,
+          encodeClientRewindVoteFrame(0, (i % 15) + 1, true, 'manual'),
+        );
+      }
+      expect(p2.sentBinary.length).toBeLessThanOrEqual(16);
+
+      // 4. dismissSafeSpot idempotency (unknown/already-deleted ID emits 0 broadcasts) + rate limit
+      core.handlePeerClose(p3, 1000, 'disconnect');
+      const spots = (await core.getRoomInspection()).safeSpots;
+      expect(spots).toHaveLength(1);
+      const spotId = spots[0]!.id;
+
+      p1.sentBinary.length = 0;
+      p2.sentBinary.length = 0;
+      // Unknown ID -> 0 broadcasts
+      core.handlePeerMessage(
+        p1,
+        TEST_PROTOCOL.encodeClientDismissSafeSpotFrame(0, 999_999),
+      );
+      expect(p2.sentBinary).toHaveLength(0);
+
+      // Valid ID -> 1 broadcast; second dismiss of same ID -> 0 broadcasts
+      core.handlePeerMessage(
+        p1,
+        TEST_PROTOCOL.encodeClientDismissSafeSpotFrame(0, spotId),
+      );
+      expect(p2.sentBinary).toHaveLength(1);
+      core.handlePeerMessage(
+        p1,
+        TEST_PROTOCOL.encodeClientDismissSafeSpotFrame(0, spotId),
+      );
+      expect(p2.sentBinary).toHaveLength(1);
+
+      // Random-ID dismiss flood is bounded by per-peer rate limit (<= 32 SQLite deletes per 5s window)
+      sqlWriteCount = 0;
+      for (let i = 0; i < 80; i += 1) {
+        core.handlePeerMessage(
+          p1,
+          TEST_PROTOCOL.encodeClientDismissSafeSpotFrame(0, 10_000 + i),
+        );
+      }
+      expect(sqlWriteCount).toBeLessThanOrEqual(32);
+    } finally {
+      core.dispose();
+      sqlH.close();
+    }
+  });
 });

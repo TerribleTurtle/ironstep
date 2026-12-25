@@ -244,6 +244,50 @@ export class RoomRewindVoteState {
     };
   }
 
+  public isDuplicateVote(input: RecordRewindVoteInput): boolean {
+    const prop = this.proposal;
+    if (
+      prop === null ||
+      (input.branchId >>> 0) !== input.currentBranchId ||
+      prop.branchId !== input.currentBranchId ||
+      !Number.isInteger(input.rawTargetTick) ||
+      input.rawTargetTick < 0 ||
+      input.rawTargetTick > input.currentTick
+    ) {
+      return false;
+    }
+    const targetTick = input.rawTargetTick >>> 0;
+    if (prop.targetTick !== targetTick) {
+      return false;
+    }
+    if (
+      input.connectedPlayerMask !== undefined &&
+      (input.connectedPlayerMask & (1 << (input.voterSlot - 1))) === 0
+    ) {
+      return false;
+    }
+    if (!prop.votedSlots.has(input.voterSlot)) {
+      return false;
+    }
+    const nextPause = input.pause !== undefined ? input.pause : prop.pause;
+    const nextReason = prop.reason ?? input.reason;
+    if (nextPause !== prop.pause || nextReason !== prop.reason) {
+      return false;
+    }
+    let activeVotedCount = 0;
+    for (const slot of prop.votedSlots) {
+      if (
+        input.connectedPlayerMask === undefined ||
+        (input.connectedPlayerMask & (1 << (slot - 1))) !== 0
+      ) {
+        activeVotedCount += 1;
+      }
+    }
+    const activePlayers = Math.max(1, input.connectedPlayerCount);
+    const votesRequired = computeMajorityVotesRequired(activePlayers);
+    return activeVotedCount < votesRequired;
+  }
+
   public recordVote(input: RecordRewindVoteInput): RewindVoteOutcome {
     if ((input.branchId >>> 0) !== input.currentBranchId) {
       return { kind: 'noop' };
@@ -288,6 +332,9 @@ export class RoomRewindVoteState {
         `Active rewind proposal for tick ${this.proposal.targetTick} is already pending; cancel or decline it first`,
       );
     } else {
+      const wasAlreadyVoted = this.proposal.votedSlots.has(input.voterSlot);
+      const prevPause = this.proposal.pause;
+      const prevReason = this.proposal.reason;
       this.proposal.declinedSlots.delete(input.voterSlot);
       this.proposal.votedSlots.add(input.voterSlot);
       if (input.pause !== undefined) {
@@ -295,6 +342,14 @@ export class RoomRewindVoteState {
       }
       if (input.reason !== undefined && this.proposal.reason === undefined) {
         this.proposal.reason = input.reason;
+      }
+      if (
+        wasAlreadyVoted &&
+        this.proposal.pause === prevPause &&
+        this.proposal.reason === prevReason &&
+        this.proposal.votedSlots.size < votesRequired
+      ) {
+        return { kind: 'noop' };
       }
     }
 
@@ -345,6 +400,12 @@ export class RoomRewindVoteState {
       };
     }
 
+    if (
+      !prop.votedSlots.has(input.actorSlot) &&
+      prop.declinedSlots.has(input.actorSlot)
+    ) {
+      return { kind: 'noop' };
+    }
     prop.votedSlots.delete(input.actorSlot);
     prop.declinedSlots.add(input.actorSlot);
     return this.evaluateQuorumAfterChange(

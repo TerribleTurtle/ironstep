@@ -50,7 +50,7 @@ export interface RoomHttpRejection {
 }
 
 export interface FormattedRoomRpcHttpError {
-  readonly code: RoomRpcErrorCode;
+  readonly code: RoomRpcErrorCode | 'INTERNAL_ERROR';
   readonly status: number;
   readonly message: string;
   readonly extraHeaders: Record<string, string> | undefined;
@@ -234,18 +234,81 @@ export function selectWsSubprotocol(
     : null;
 }
 
+function readOptionalRetryAfterSeconds(err: unknown): number | null {
+  if (typeof err !== 'object' || err === null || !('retryAfterSeconds' in err)) {
+    return null;
+  }
+  const raw = err.retryAfterSeconds;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) {
+    return Math.max(1, Math.trunc(raw));
+  }
+  return null;
+}
+
+function isRetryableHostWakeError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  if ('retryable' in err && err.retryable === true) {
+    return true;
+  }
+  if ('overloaded' in err && err.overloaded === true) {
+    return true;
+  }
+  return false;
+}
+
+function isRangeValidationError(err: unknown): boolean {
+  if (err instanceof RangeError) {
+    return true;
+  }
+  return err instanceof Error && err.name === 'RangeError';
+}
+
 /** Parse a room RPC error into HTTP status, sanitized message, and optional `Retry-After` header. */
 export function formatRoomRpcHttpError(err: unknown): FormattedRoomRpcHttpError {
   const rpcErr = parseRoomRpcError(err);
-  const extraHeaders =
-    rpcErr.status === 429 || rpcErr.status === 503
-      ? { 'Retry-After': String(secondsUntilNextUtcDay()) }
-      : undefined;
+  if (rpcErr.code !== 'BAD_REQUEST') {
+    const explicitRetry = readOptionalRetryAfterSeconds(err);
+    const extraHeaders =
+      rpcErr.status === 429 || rpcErr.status === 503
+        ? {
+            'Retry-After': String(
+              explicitRetry ?? secondsUntilNextUtcDay(),
+            ),
+          }
+        : undefined;
+    return {
+      code: rpcErr.code,
+      status: rpcErr.status,
+      message: rpcErr.message,
+      extraHeaders,
+    };
+  }
+
+  if (isRetryableHostWakeError(err)) {
+    return {
+      code: 'ROOM_CAPACITY_LIMITED',
+      status: 503,
+      message: 'Room temporarily unavailable; please retry shortly.',
+      extraHeaders: { 'Retry-After': EDGE_RATE_LIMIT_RETRY_AFTER_SEC },
+    };
+  }
+
+  if (isRangeValidationError(err)) {
+    return {
+      code: 'BAD_REQUEST',
+      status: 400,
+      message: rpcErr.message,
+      extraHeaders: undefined,
+    };
+  }
+
   return {
-    code: rpcErr.code,
-    status: rpcErr.status,
-    message: rpcErr.message,
-    extraHeaders,
+    code: 'INTERNAL_ERROR',
+    status: 500,
+    message: 'Internal Server Error',
+    extraHeaders: undefined,
   };
 }
 

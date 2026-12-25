@@ -4220,4 +4220,292 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
       }
     }
   });
+
+  it('forwards Authorization: Bearer sessionToken across connect, snapshot fallback, rewind, replay export, and desync bug bundles, and prevents split-brain on rewind /catchup failures', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 500,
+      maxPlayers: 2,
+      turbo: false,
+    };
+    const cfgHex = bytesToHex(encodeArenaConfig(arenaCfg));
+    const sessionToken = 'f'.repeat(64);
+    const expectedBearer = `Bearer ${sessionToken}`;
+    const readAuthLog: string[] = [];
+
+    const sim = new ArenaSim();
+    const bridge = createLockstepHostBridge<0 | 1>({ defaultMatchStatus: 0 });
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      Record<string, unknown>,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > | null = null;
+    const host = new DirectSimHost(sim, {
+      maxSnapshots: 2,
+      snapshotIntervalTicks: 2,
+      onFrame: (f, t) => bridge.onFrame(f, t),
+      onConfirmedTick: (e, t) => bridge.onConfirmedTick(e, t),
+      onError: (msg) => {
+        clientRef?.notifySimError(msg);
+      },
+    });
+
+    const wsBox: { handlers: RoomSocketHandlers | null; closed: boolean } = {
+      handlers: null,
+      closed: false,
+    };
+    let catchupMode: 'corrupt_snap' | 'ok' | 'fail_once' | 'fail_always' = 'corrupt_snap';
+    let catchupBranchId = 0;
+    let catchupCurrentTick = 2;
+
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > = {
+      clientName: 'ArenaClient',
+      simVersion: '1.0.0',
+      activeMatchStatus: 0,
+      protocol: ARENA_PROTOCOL,
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+
+    const client = new LockstepClient(host, adapter, {
+      baseOrigin: 'https://auth.arena.test',
+      jitterBufferTicks: 0,
+      fetchFn: async (input, init) => {
+        if (input.endsWith('/join')) {
+          return Response.json({
+            roomId: 'auth-rewind-room',
+            slot: 1,
+            playerUid: 'uid-auth-1',
+            sessionToken,
+            role: 'host',
+            simVersion: '1.0.0',
+            seed: 4242,
+            configHex: cfgHex,
+            branchId: catchupBranchId,
+            currentTick: catchupCurrentTick,
+            paused: false,
+            matchStatus: 0,
+          });
+        }
+
+        const authHeader = new Headers(init?.headers).get('Authorization');
+        readAuthLog.push(`${new URL(input).pathname}:${authHeader ?? 'none'}`);
+        if (authHeader !== expectedBearer) {
+          return Response.json({ error: 'Missing or invalid Bearer token' }, { status: 401 });
+        }
+
+        if (input.includes('/bug-bundle')) {
+          const bugBundle: RoomBugBundle<ArenaSlotLabel> = {
+            roomId: 'auth-rewind-room',
+            simVersion: '1.0.0',
+            seed: 4242,
+            configHex: cfgHex,
+            branchId: catchupBranchId,
+            currentTick: catchupCurrentTick,
+            replayStreamHex: '',
+            desync: {
+              branchId: catchupBranchId,
+              tick: catchupCurrentTick,
+              slotA: 1,
+              slotB: 2,
+              subsystem: 'motion',
+              hashesA: createStateDigest(1, 2, 3, 4, 5),
+              hashesB: createStateDigest(9, 2, 3, 4, 5),
+            },
+            safeSpots: [],
+          };
+          return Response.json(bugBundle);
+        }
+
+        if (catchupMode === 'fail_once') {
+          catchupMode = 'ok';
+          return new Response('transient wake 503', { status: 503 });
+        }
+        if (catchupMode === 'fail_always') {
+          return new Response('persistent 503', { status: 503 });
+        }
+
+        const ignoreSnapshots = new URL(input).searchParams.get('ignoreSnapshots') === '1';
+        const useCorruptSnap = catchupMode === 'corrupt_snap' && !ignoreSnapshots;
+        if (catchupMode === 'corrupt_snap' && ignoreSnapshots) {
+          catchupMode = 'ok';
+        }
+        const snapSim = new ArenaSim();
+        snapSim.init(4242, arenaCfg);
+        snapSim.setBranchId(catchupBranchId);
+        for (let t = 1; t <= catchupCurrentTick; t += 1) {
+          snapSim.step(t, []);
+        }
+        const validSnap = snapSim.serialize();
+
+        return new Response(
+          new Uint8Array(
+            ARENA_PROTOCOL.encodeCatchupBundle({
+              simVersion: '1.0.0',
+              seed: 4242,
+              config: arenaCfg,
+              branchId: catchupBranchId,
+              currentTick: catchupCurrentTick,
+              paused: false,
+              matchStatus: 0,
+              snapshot: ignoreSnapshots
+                ? null
+                : {
+                    branchId: catchupBranchId,
+                    tick: catchupCurrentTick,
+                    rootHash: useCorruptSnap ? 0xdeadbeef : snapSim.hash().root,
+                    stateBlob: validSnap,
+                  },
+              tickCommands: [],
+              safeSpots: [],
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        wsBox.handlers = handlers;
+        wsBox.closed = false;
+        handlers.onOpen();
+        return {
+          send() {},
+          close() {
+            wsBox.closed = true;
+          },
+        };
+      },
+    });
+    clientRef = client;
+    bridge.attach(client);
+
+    try {
+      // 1. connect() + snapshot-fallback /catchup both carry Authorization: Bearer <sessionToken>
+      await client.connect('auth-rewind-room');
+      expect(client.getState().usedSnapshotFallback).toBe(true);
+      expect(readAuthLog).toEqual([
+        `/api/rooms/auth-rewind-room/catchup:${expectedBearer}`,
+        `/api/rooms/auth-rewind-room/catchup:${expectedBearer}`,
+      ]);
+
+      // Re-connect at tick 10 with a valid snapshot so initFromSnapshot sets minReplayableTick === 10 (> 2)
+      client.disconnect();
+      catchupMode = 'ok';
+      catchupBranchId = 0;
+      catchupCurrentTick = 10;
+      await client.connect('auth-rewind-room');
+      expect(client.getState().usedSnapshotFallback).toBe(false);
+      expect(host.getTelemetry()?.minReplayableTick).toBe(10);
+
+      for (let t = 11; t <= 12; t += 1) {
+        wsBox.handlers?.onMessage(
+          ARENA_PROTOCOL.encodeServerTickFrame(0, t, [], arenaCfg).frame,
+        );
+      }
+
+      // 2. exportFullReplay() when minReplayableTick > 0 fetches /catchup?ignoreSnapshots=1 WITH Bearer token
+      catchupBranchId = 0;
+      catchupCurrentTick = 12;
+      const replay = await client.exportFullReplay();
+      expect(replay.usedCatchupHistory).toBe(true);
+      expect(replay.tick).toBe(12);
+
+      // 3. Rewind below minReplayableTick with transient single /catchup 503:
+      //    - blocks sendCommands() while hydrating
+      //    - retries /catchup WITH Bearer token and recovers cleanly onto branch 1!
+      catchupMode = 'fail_once';
+      catchupBranchId = 1;
+      catchupCurrentTick = 2;
+      wsBox.handlers?.onMessage(
+        ARENA_PROTOCOL.encodeServerRemoteBranchFrame({
+          paused: false,
+          actorSlot: 1,
+          branchId: 1,
+          targetTick: 2,
+        }),
+      );
+      // While rewind rehydration is in flight, sendCommands MUST be blocked (no stale-worker split-brain commands)
+      expect(
+        client.sendCommands([{ tick: 0, seq: 0, playerId: 1, kind: 1, dx: 1, dy: 0 }]),
+      ).toBe(false);
+
+      // Buffer tick 3 on branch 1 while rewind catchup retry is in flight
+      wsBox.handlers?.onMessage(
+        ARENA_PROTOCOL.encodeServerTickFrame(
+          1,
+          3,
+          [{ tick: 3, seq: 0, playerId: 1, kind: 1, dx: 5, dy: 0 }],
+          arenaCfg,
+        ).frame,
+      );
+
+      await new Promise((r) => setTimeout(r, 30));
+      expect(client.getState().phase).toBe('connected');
+      expect(client.getBranchId()).toBe(1);
+      expect(client.getAppliedTick()).toBe(3);
+      expect(sim.getPosition().x).toBe(5);
+
+      // 4. Desync auto-freeze AND manual exportDesyncBugBundle() both carry Authorization: Bearer <sessionToken>
+      wsBox.handlers?.onMessage(
+        ARENA_PROTOCOL.encodeServerDesyncAlertFrame({
+          slotA: 1,
+          slotB: 2,
+          subsystem: 'motion',
+          branchId: 1,
+          tick: 3,
+          hashA: 1,
+          hashB: 9,
+        }),
+      );
+      const frozen = await client.waitForFrozenDesyncBugBundle();
+      expect(frozen?.serverBundle.roomId).toBe('auth-rewind-room');
+      const manualDiag = await client.exportDesyncBugBundle();
+      expect(manualDiag.serverBundle.roomId).toBe('auth-rewind-room');
+
+      // Advance again so minReplayableTick > 1, then trigger persistent /catchup failure on branch 2 ->
+      // MUST close socket and transition phase -> 'error' (never left in split-brain 'connected' on branch 2!)
+      wsBox.handlers?.onMessage(
+        ARENA_PROTOCOL.encodeServerPauseStateFrame({
+          paused: false,
+          matchStatus: 0,
+          actorSlot: 1,
+          branchId: 1,
+          currentTick: 3,
+        }),
+      );
+      for (let t = 4; t <= 12; t += 1) {
+        wsBox.handlers?.onMessage(
+          ARENA_PROTOCOL.encodeServerTickFrame(1, t, [], arenaCfg).frame,
+        );
+      }
+      catchupMode = 'fail_always';
+      catchupBranchId = 2;
+      catchupCurrentTick = 1;
+      wsBox.handlers?.onMessage(
+        ARENA_PROTOCOL.encodeServerRemoteBranchFrame({
+          paused: false,
+          actorSlot: 1,
+          branchId: 2,
+          targetTick: 1,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      expect(wsBox.closed).toBe(true);
+      expect(client.getState().phase).toBe('error');
+      expect(client.getState().lastError).toContain('Rewind re-hydration failed');
+      expect(readAuthLog.every((entry) => entry.endsWith(`:${expectedBearer}`))).toBe(true);
+    } finally {
+      bridge.detach();
+      client.dispose();
+      host.dispose();
+    }
+  });
 });

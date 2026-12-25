@@ -201,6 +201,7 @@ export interface FetchCatchupBundleOptions<
   readonly roomId: string;
   readonly ignoreSnapshots: boolean;
   readonly fromTick?: number | undefined;
+  readonly sessionToken?: string | null | undefined;
 }
 
 export async function fetchCatchupBundle<
@@ -219,7 +220,15 @@ export async function fetchCatchupBundle<
   if (options.fromTick !== undefined) {
     url.searchParams.set('fromTick', String(options.fromTick));
   }
-  const res = await options.fetchFn(url.toString());
+  const hasToken =
+    options.sessionToken !== undefined &&
+    options.sessionToken !== null &&
+    options.sessionToken.length > 0;
+  const res = hasToken
+    ? await options.fetchFn(url.toString(), {
+        headers: { Authorization: `Bearer ${options.sessionToken}` },
+      })
+    : await options.fetchFn(url.toString());
   if (!res.ok) {
     throw new Error(`Failed to fetch catch-up bundle (${res.status})`);
   }
