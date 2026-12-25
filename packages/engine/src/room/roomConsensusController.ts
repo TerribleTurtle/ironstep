@@ -19,6 +19,7 @@ import {
   createSyntheticRootHashes,
   timingSafeEqualBytes,
 } from './roomHelpers.ts';
+import type { RoomPeerView, RoomStateView } from './roomPeerRegistry.ts';
 import type {
   SnapshotVerificationRecord,
   UpsertSnapshotInput,
@@ -44,50 +45,56 @@ const HEARTBEAT_REFILL_PER_TICK = 0.05;
 const SNAPSHOT_UPLOAD_BUCKET_CAPACITY = 4 as const;
 const SNAPSHOT_UPLOAD_REFILL_PER_MS = 1 / 1000;
 
+export interface RoomConsensusAdapterView<
+  TConfig extends BaseSimConfig,
+  TSlotLabel extends string = DefaultDigestSlotLabel,
+  TMatchStatus extends number = number,
+> {
+  readonly activeMatchStatus: TMatchStatus;
+  readonly protocol: {
+    encodeServerErrorFrame(errorCode: number, message: string): Uint8Array;
+    encodeServerHashCheckFrame(branchId: number, tick: number): Uint8Array;
+    findFirstDivergingSubsystem(
+      a: StateDigest,
+      b: StateDigest,
+    ): {
+      readonly name: DigestSubsystemName<TSlotLabel>;
+      readonly hashA: number;
+      readonly hashB: number;
+    } | null;
+  };
+  getPlayerCount(config: TConfig): number;
+  inspectSnapshotHeader(
+    stateBlob: Uint8Array,
+    simVersion: string,
+  ): LockstepSnapshotHeaderView<TConfig>;
+  configsEqual(a: TConfig, b: TConfig): boolean;
+}
+
+export interface RoomConsensusStoreView {
+  readSnapshotVerification(
+    branchId: number,
+    tick: number,
+  ): SnapshotVerificationRecord | null;
+  deleteSnapshotAtTick(tick: number): void;
+  updateSnapshotVerification(
+    tick: number,
+    voterMask: number,
+    verified: number,
+  ): void;
+}
+
 export interface RoomConsensusControllerDeps<
   TConfig extends BaseSimConfig,
   TSlotLabel extends string = DefaultDigestSlotLabel,
   TMatchStatus extends number = number,
   TPeer extends object = object,
 > {
-  readonly getBranchId: () => number;
-  readonly getCurrentTick: () => number;
-  readonly getSeed: () => number;
-  readonly getSimVersion: () => string;
-  readonly getRoomConfig: () => TConfig;
-  readonly getPlayerCount: () => number;
-  readonly getConnectedPlayerCount: () => number;
-  readonly getDesignatedUploaderSlot: () => number;
-  readonly getActiveMatchStatus: () => TMatchStatus;
-  readonly isEndedMatchContinueEnabled: () => boolean;
+  readonly state: RoomStateView<TConfig>;
+  readonly peers: RoomPeerView<TPeer>;
+  readonly adapter: RoomConsensusAdapterView<TConfig, TSlotLabel, TMatchStatus>;
+  readonly store: RoomConsensusStoreView;
   readonly resolveRoomTickHz: () => number;
-  readonly nowMs: () => number;
-  readonly findOpenPeerBySlot: (slot: number) => TPeer | null;
-  readonly sendErrorToPeer: (peer: TPeer, code: number, message: string) => void;
-  readonly broadcastHashCheck: (branchId: number, tick: number) => void;
-  readonly findFirstDivergingSubsystem: (
-    a: StateDigest,
-    b: StateDigest,
-  ) => {
-    readonly name: DigestSubsystemName<TSlotLabel>;
-    readonly hashA: number;
-    readonly hashB: number;
-  } | null;
-  readonly inspectSnapshotHeader: (
-    stateBlob: Uint8Array,
-    simVersion: string,
-  ) => LockstepSnapshotHeaderView<TConfig>;
-  readonly configsEqual: (a: TConfig, b: TConfig) => boolean;
-  readonly readSnapshotVerification: (
-    branchId: number,
-    tick: number,
-  ) => SnapshotVerificationRecord | null;
-  readonly deleteSnapshotAtTick: (tick: number) => void;
-  readonly updateSnapshotVerification: (
-    tick: number,
-    voterMask: number,
-    verified: number,
-  ) => void;
   readonly commitSnapshotUpsert: (input: UpsertSnapshotInput) => void;
   readonly commitDesyncHalt: (
     desyncRecord: RoomDesyncRecord<TSlotLabel>,
@@ -160,8 +167,8 @@ export class RoomConsensusController<
   }
 
   public consumeHeartbeatQuota(slot: number): boolean {
-    const now = this.deps.nowMs();
-    const tick = this.deps.getCurrentTick();
+    const now = this.deps.state.nowMs();
+    const tick = this.deps.state.currentTick;
     let bucket = this.heartbeatBucketsBySlot.get(slot);
     if (bucket === undefined) {
       bucket = {
@@ -191,8 +198,8 @@ export class RoomConsensusController<
   }
 
   public consumeSnapshotUploadQuota(): boolean {
-    const now = this.deps.nowMs();
-    const tick = this.deps.getCurrentTick();
+    const now = this.deps.state.nowMs();
+    const tick = this.deps.state.currentTick;
     const tickRefillRate = 1 / Math.max(1, this.deps.resolveRoomTickHz());
     const bucket = this.snapshotUploadBucket;
     if (bucket === null) {
@@ -231,7 +238,8 @@ export class RoomConsensusController<
     reportedStatus: TMatchStatus,
     snapshotSha256?: Uint8Array,
   ): void {
-    const branchId = this.deps.getBranchId();
+    const { state, peers, adapter, store } = this.deps;
+    const branchId = state.branchId;
     let slotTicks = this.heartbeatTicksBySlot.get(slot);
     if (slotTicks === undefined) {
       slotTicks = [];
@@ -239,7 +247,7 @@ export class RoomConsensusController<
     }
 
     let reportsAtTick = this.tickHeartbeats.get(tick);
-    const snapRow = this.deps.readSnapshotVerification(branchId, tick);
+    const snapRow = store.readSnapshotVerification(branchId, tick);
     let canPersistSlotReport = slotTicks.includes(tick);
 
     if (!canPersistSlotReport) {
@@ -312,8 +320,10 @@ export class RoomConsensusController<
     const existingForSlot = reportsAtTick?.get(slot);
     if (existingForSlot !== undefined) {
       if (
-        this.deps.findFirstDivergingSubsystem(existingForSlot.hashes, hashes) !==
-        null
+        adapter.protocol.findFirstDivergingSubsystem(
+          existingForSlot.hashes,
+          hashes,
+        ) !== null
       ) {
         return;
       }
@@ -329,7 +339,7 @@ export class RoomConsensusController<
     if (reportsAtTick !== undefined) {
       for (const [otherSlot, otherReport] of reportsAtTick.entries()) {
         if (otherSlot === slot) continue;
-        const diff = this.deps.findFirstDivergingSubsystem(
+        const diff = adapter.protocol.findFirstDivergingSubsystem(
           otherReport.hashes,
           hashes,
         );
@@ -374,7 +384,7 @@ export class RoomConsensusController<
       if (snapRoot !== peerRoot) {
         const uploaderRep = reportsAtTick?.get(snapRow.uploaderSlot);
         if (uploaderRep !== undefined) {
-          const diff = this.deps.findFirstDivergingSubsystem(
+          const diff = adapter.protocol.findFirstDivergingSubsystem(
             uploaderRep.hashes,
             hashes,
           );
@@ -408,15 +418,16 @@ export class RoomConsensusController<
       if (resolvedSnapSha !== undefined) {
         if (!timingSafeEqualBytes(snapRow.blobSha256, resolvedSnapSha)) {
           if (snapRow.verified === 0) {
-            this.deps.deleteSnapshotAtTick(tick);
-            const uploaderPeer = this.deps.findOpenPeerBySlot(
-              snapRow.uploaderSlot,
-            );
+            store.deleteSnapshotAtTick(tick);
+            const uploaderPeer = peers.findOpenPeerBySlot(snapRow.uploaderSlot);
             if (uploaderPeer !== null) {
-              this.deps.sendErrorToPeer(
+              peers.sendBinary(
                 uploaderPeer,
-                WS_ERR_INVALID_SNAPSHOT,
-                `Snapshot stateBlob SHA-256 rejected by peer slot ${slot}`,
+                adapter.protocol.encodeServerErrorFrame(
+                  WS_ERR_INVALID_SNAPSHOT,
+                  `Snapshot stateBlob SHA-256 rejected by peer slot ${slot}`,
+                ),
+                'reliable',
               );
             }
           }
@@ -437,7 +448,7 @@ export class RoomConsensusController<
             ? 1
             : 0;
         if (nextMask !== snapRow.voterMask || nextVerified !== snapRow.verified) {
-          this.deps.updateSnapshotVerification(tick, nextMask, nextVerified);
+          store.updateSnapshotVerification(tick, nextMask, nextVerified);
         }
       }
     }
@@ -457,13 +468,11 @@ export class RoomConsensusController<
     }
 
     if (
-      reportedStatus !== this.deps.getActiveMatchStatus() &&
-      !this.deps.isEndedMatchContinueEnabled() &&
+      reportedStatus !== adapter.activeMatchStatus &&
+      !state.endedMatchContinueEnabled &&
       this.activeDesync === null
     ) {
-      const needed = computePeerConsensusTarget(
-        this.deps.getConnectedPlayerCount(),
-      );
+      const needed = computePeerConsensusTarget(peers.getConnectedPlayerCount());
       let agreeing = 0;
       for (const [, rep] of reportsAtTick.entries()) {
         if (
@@ -486,14 +495,15 @@ export class RoomConsensusController<
     rootHash: number,
     stateBlob: Uint8Array,
   ): UploadSnapshotRpcResult {
-    const roomBranchId = this.deps.getBranchId();
+    const { state, peers, adapter, store } = this.deps;
+    const roomBranchId = state.branchId;
     if ((branchId >>> 0) !== roomBranchId) {
       return { accepted: false, reason: 'stale_branch' };
     }
     if (this.activeDesync !== null) {
       return { accepted: false, reason: 'Room is halted due to active desync' };
     }
-    const designated = this.deps.getDesignatedUploaderSlot();
+    const designated = peers.getDesignatedUploaderSlot();
     if (designated !== 0 && uploaderSlot !== designated) {
       return {
         accepted: false,
@@ -501,7 +511,7 @@ export class RoomConsensusController<
       };
     }
     const targetTick = tick >>> 0;
-    const currentTick = this.deps.getCurrentTick();
+    const currentTick = state.currentTick;
     if (targetTick > currentTick) {
       return {
         accepted: false,
@@ -524,16 +534,13 @@ export class RoomConsensusController<
 
     let header: LockstepSnapshotHeaderView<TConfig>;
     try {
-      header = this.deps.inspectSnapshotHeader(
-        stateBlob,
-        this.deps.getSimVersion(),
-      );
+      header = adapter.inspectSnapshotHeader(stateBlob, state.simVersion);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return { accepted: false, reason: `Snapshot header rejected: ${msg}` };
     }
 
-    const roomSeed = this.deps.getSeed();
+    const roomSeed = state.seed;
     if ((header.seed >>> 0) !== roomSeed) {
       return {
         accepted: false,
@@ -546,14 +553,14 @@ export class RoomConsensusController<
         reason: `Snapshot header tick (${header.tick}) does not match upload tick (${targetTick})`,
       };
     }
-    if (!this.deps.configsEqual(header.config, this.deps.getRoomConfig())) {
+    if (!adapter.configsEqual(header.config, state.roomConfig)) {
       return {
         accepted: false,
         reason: 'Snapshot config does not match room_meta config_blob',
       };
     }
 
-    const existingSnap = this.deps.readSnapshotVerification(
+    const existingSnap = store.readSnapshotVerification(
       roomBranchId,
       targetTick,
     );
@@ -566,7 +573,7 @@ export class RoomConsensusController<
       }
       if (
         existingSnap.uploaderSlot === uploaderSlot ||
-        this.deps.findOpenPeerBySlot(existingSnap.uploaderSlot) !== null
+        peers.findOpenPeerBySlot(existingSnap.uploaderSlot) !== null
       ) {
         return {
           accepted: false,
@@ -600,7 +607,7 @@ export class RoomConsensusController<
         }
         if (rep.snapshotSha256 !== undefined) {
           if (!timingSafeEqualBytes(rep.snapshotSha256, blobSha256)) {
-            this.deps.deleteSnapshotAtTick(targetTick);
+            store.deleteSnapshotAtTick(targetTick);
             return {
               accepted: false,
               reason: `Snapshot stateBlob SHA-256 conflicts with peer slot ${peerSlot} heartbeat`,
@@ -630,13 +637,17 @@ export class RoomConsensusController<
     });
 
     if (verified === 0) {
-      this.deps.broadcastHashCheck(roomBranchId, targetTick);
+      peers.broadcastBinary(
+        adapter.protocol.encodeServerHashCheckFrame(roomBranchId, targetTick),
+      );
     }
     return { accepted: true };
   }
 
   private getSnapshotConsensusTarget(): number {
-    return this.deps.getPlayerCount() <= 1 ? 1 : 2;
+    return this.deps.adapter.getPlayerCount(this.deps.state.roomConfig) <= 1
+      ? 1
+      : 2;
   }
 
   private recordDesyncAndHaltSync(
@@ -650,7 +661,7 @@ export class RoomConsensusController<
     hashB: number,
   ): void {
     const desyncRecord: RoomDesyncRecord<TSlotLabel> = {
-      branchId: this.deps.getBranchId(),
+      branchId: this.deps.state.branchId,
       tick,
       slotA,
       slotB,

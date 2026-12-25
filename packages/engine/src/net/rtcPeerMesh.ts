@@ -13,6 +13,7 @@ import type {
   RtcTickBundleEntry,
   ServerRtcSignalPayload,
 } from '../protocol/index.ts';
+import { DEFAULT_BUDGET_P2P_MAX_PLAYERS } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
@@ -46,7 +47,7 @@ export type {
   RtcSessionDescriptionLike,
 };
 
-export const DEFAULT_RTC_MAX_PLAYERS = 4 as const;
+export const DEFAULT_RTC_MAX_PLAYERS = DEFAULT_BUDGET_P2P_MAX_PLAYERS;
 export const DEFAULT_RTC_DATA_CHANNEL_LABEL = 'ironstep.p2p' as const;
 export const DEFAULT_RTC_CONNECT_TIMEOUT_MS = 8000 as const;
 export const DEFAULT_RTC_PING_INTERVAL_MS = 1000 as const;

@@ -1,30 +1,15 @@
 import type {
   BaseSimCommand,
   BaseSimConfig,
-  RenderFrame,
   SimModule,
-  SyncTestReproBundle,
 } from '../sim/types.ts';
 import { SimHostCore } from './hostCore.ts';
+import type { WorkerHostOptions } from './workerHost.ts';
 import type {
-  ExportStateOptions,
-  InitFromSnapshotOptions,
-  InitSessionOptions,
-  SimHost,
-  ViteHotLike,
-  WorkerHostOptions,
-} from './workerHost.ts';
-import type {
-  ConfirmedTickEvent,
-  ExportedWorkerState,
   HostToWorkerMessage,
-  PeerInputHintEntry,
-  RemoteTickEntry,
-  WorkerFrameKind,
-  WorkerTelemetry,
   WorkerToHostMessage,
 } from './workerProtocol.ts';
-import { WorkerRuntime } from './workerRuntime.ts';
+import { WorkerRuntime, createDefaultScheduler } from './workerRuntime.ts';
 import type { RuntimeScheduler, WorkerRuntimeOptions } from './workerRuntime.ts';
 
 export interface DirectSimHostOptions<
@@ -48,17 +33,7 @@ export class DirectSimHost<
   THud = undefined,
   TQueryReq = never,
   TQueryRes = never,
-> implements SimHost<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>
-{
-  private readonly core: SimHostCore<
-    TConfig,
-    TCmd,
-    TWorldDelta,
-    THud,
-    TQueryReq,
-    TQueryRes
-  >;
-
+> extends SimHostCore<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes> {
   public constructor(
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
     options: DirectSimHostOptions<TWorldDelta, THud, TCmd, TConfig> = {},
@@ -69,17 +44,29 @@ export class DirectSimHost<
     let runtimeDepth = 0;
     let draining = false;
     let closed = false;
+    let onRuntimeMessage:
+      | ((msg: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>) => void)
+      | null = null;
 
-    const baseScheduler: RuntimeScheduler = options.scheduler ?? {
-      now: () => performance.now(),
-      setTimeout: (callback, delayMs) => {
-        const id = Number(globalThis.setTimeout(callback, delayMs));
-        return { id };
-      },
-      clearTimeout: (handle) => {
-        globalThis.clearTimeout(handle.id);
-      },
-    };
+    // Explicitly destructure host-only callbacks and shared SimHostCore/WorkerRuntime
+    // callbacks (`onSyncTestMismatch`, `onBudgetWarning`, `budgetAdvisor`) so
+    // WorkerRuntime and SimHostCore never double-fire on the same event.
+    const {
+      now,
+      maxConfirmedEvents,
+      onFrame,
+      onLiveTick,
+      onConfirmedTick,
+      onStatus,
+      onError,
+      onSyncTestMismatch,
+      onBudgetWarning,
+      budgetAdvisor,
+      scheduler,
+      ...runtimeRest
+    } = options;
+
+    const baseScheduler: RuntimeScheduler = scheduler ?? createDefaultScheduler();
 
     const wrappedScheduler: RuntimeScheduler = {
       now: () => baseScheduler.now(),
@@ -102,65 +89,24 @@ export class DirectSimHost<
     };
 
     const runtimeOptions: WorkerRuntimeOptions<TCmd, TConfig> = {
-      ...(options.bufferPoolSize !== undefined
-        ? { bufferPoolSize: options.bufferPoolSize }
-        : {}),
-      ...(options.snapshotIntervalTicks !== undefined
-        ? { snapshotIntervalTicks: options.snapshotIntervalTicks }
-        : {}),
-      ...(options.maxSnapshots !== undefined
-        ? { maxSnapshots: options.maxSnapshots }
-        : {}),
-      ...(options.maxTotalSnapshotBytes !== undefined
-        ? { maxTotalSnapshotBytes: options.maxTotalSnapshotBytes }
-        : {}),
-      ...(options.maxStepsPerPump !== undefined
-        ? { maxStepsPerPump: options.maxStepsPerPump }
-        : {}),
-      ...(options.tickHz !== undefined ? { tickHz: options.tickHz } : {}),
-      ...(options.inputPredictor !== undefined
-        ? { inputPredictor: options.inputPredictor }
-        : {}),
-      ...(options.commandComparator !== undefined
-        ? { commandComparator: options.commandComparator }
-        : {}),
-      ...(options.maxConfirmedEventsPerFlush !== undefined
-        ? { maxConfirmedEventsPerFlush: options.maxConfirmedEventsPerFlush }
-        : {}),
-      ...(options.encodeConfig !== undefined
-        ? { encodeConfig: options.encodeConfig }
-        : {}),
-      ...(options.encodeReplayCommandStream !== undefined
-        ? { encodeReplayCommandStream: options.encodeReplayCommandStream }
-        : {}),
+      ...runtimeRest,
       scheduler: wrappedScheduler,
     };
 
-    const scheduler = options.scheduler;
     const resolvedNow =
-      options.now ?? (scheduler !== undefined ? () => scheduler.now() : undefined);
+      now ?? (scheduler !== undefined ? () => scheduler.now() : undefined);
     const hostOptions: WorkerHostOptions<TWorldDelta, THud, TCmd> = {
       ...(options.tickHz !== undefined ? { tickHz: options.tickHz } : {}),
       ...(resolvedNow !== undefined ? { now: resolvedNow } : {}),
-      ...(options.maxConfirmedEvents !== undefined
-        ? { maxConfirmedEvents: options.maxConfirmedEvents }
-        : {}),
-      ...(options.onFrame !== undefined ? { onFrame: options.onFrame } : {}),
-      ...(options.onLiveTick !== undefined ? { onLiveTick: options.onLiveTick } : {}),
-      ...(options.onConfirmedTick !== undefined
-        ? { onConfirmedTick: options.onConfirmedTick }
-        : {}),
-      ...(options.onStatus !== undefined ? { onStatus: options.onStatus } : {}),
-      ...(options.onError !== undefined ? { onError: options.onError } : {}),
-      ...(options.onSyncTestMismatch !== undefined
-        ? { onSyncTestMismatch: options.onSyncTestMismatch }
-        : {}),
-      ...(options.onBudgetWarning !== undefined
-        ? { onBudgetWarning: options.onBudgetWarning }
-        : {}),
-      ...(options.budgetAdvisor !== undefined
-        ? { budgetAdvisor: options.budgetAdvisor }
-        : {}),
+      ...(maxConfirmedEvents !== undefined ? { maxConfirmedEvents } : {}),
+      ...(onFrame !== undefined ? { onFrame } : {}),
+      ...(onLiveTick !== undefined ? { onLiveTick } : {}),
+      ...(onConfirmedTick !== undefined ? { onConfirmedTick } : {}),
+      ...(onStatus !== undefined ? { onStatus } : {}),
+      ...(onError !== undefined ? { onError } : {}),
+      ...(onSyncTestMismatch !== undefined ? { onSyncTestMismatch } : {}),
+      ...(onBudgetWarning !== undefined ? { onBudgetWarning } : {}),
+      ...(budgetAdvisor !== undefined ? { budgetAdvisor } : {}),
     };
 
     const flushPendingRecycles = (): void => {
@@ -192,7 +138,7 @@ export class DirectSimHost<
     };
 
     const drain = (): void => {
-      if (draining || runtimeDepth > 0 || closed) {
+      if (draining || runtimeDepth > 0 || closed || onRuntimeMessage === null) {
         return;
       }
       draining = true;
@@ -211,7 +157,7 @@ export class DirectSimHost<
           const outMsg = outboundQueue.shift();
           if (outMsg !== undefined) {
             try {
-              core.handleRuntimeMessage(outMsg);
+              onRuntimeMessage(outMsg);
             } catch (err: unknown) {
               flushPendingRecycles();
               throw err;
@@ -248,14 +194,7 @@ export class DirectSimHost<
       runtimeOptions,
     );
 
-    const core = new SimHostCore<
-      TConfig,
-      TCmd,
-      TWorldDelta,
-      THud,
-      TQueryReq,
-      TQueryRes
-    >(
+    super(
       {
         postMessage(message) {
           if (closed) {
@@ -275,144 +214,11 @@ export class DirectSimHost<
       hostOptions,
     );
 
-    this.core = core;
-  }
-
-  public isDisposed(): boolean {
-    return this.core.isDisposed();
-  }
-
-  public getFrontFrame(): RenderFrame<TWorldDelta, THud> | null {
-    return this.core.getFrontFrame();
-  }
-
-  public getLastFrameKind(): WorkerFrameKind | null {
-    return this.core.getLastFrameKind();
-  }
-
-  public getTelemetry(): WorkerTelemetry | null {
-    return this.core.getTelemetry();
-  }
-
-  public getConfirmedTick(): number {
-    return this.core.getConfirmedTick();
-  }
-
-  public getLastSyncTestReproBundle(): SyncTestReproBundle<TCmd> | null {
-    return this.core.getLastSyncTestReproBundle();
-  }
-
-  public drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] {
-    return this.core.drainConfirmedEvents();
-  }
-
-  /**
-   * Compute render interpolation factor alpha in [0, 1] since the latest frame arrived.
-   * Returns 1 while paused so units stay snapped to their authoritative tick positions.
-   */
-  public getInterpolationAlpha(nowMs?: number): number {
-    return this.core.getInterpolationAlpha(nowMs);
-  }
-
-  public init(
-    seed: number,
-    config: TConfig,
-    options?: InitSessionOptions,
-  ): number {
-    return this.core.init(seed, config, options);
-  }
-
-  public initFromSnapshot(
-    seed: number,
-    config: TConfig,
-    options: InitFromSnapshotOptions<TCmd>,
-  ): number {
-    return this.core.initFromSnapshot(seed, config, options);
-  }
-
-  public enqueue(command: TCmd, branchId?: number): void {
-    this.core.enqueue(command, branchId);
-  }
-
-  public enqueueBatch(commands: readonly TCmd[], branchId?: number): void {
-    this.core.enqueueBatch(commands, branchId);
-  }
-
-  public setPaused(paused: boolean): void {
-    this.core.setPaused(paused);
-  }
-
-  public setClockDilation(rateMultiplier: number): void {
-    this.core.setClockDilation(rateMultiplier);
-  }
-
-  public setInputDelay(inputDelayTicks: number): void {
-    this.core.setInputDelay(inputDelayTicks);
-  }
-
-  public stepOnce(): void {
-    this.core.stepOnce();
-  }
-
-  public pushRemoteTick(
-    branchId: number,
-    tick: number,
-    commands: readonly TCmd[],
-    options?: { readonly confirmed?: boolean },
-  ): void {
-    this.core.pushRemoteTick(branchId, tick, commands, options);
-  }
-
-  public pushRemoteCatchup(
-    branchId: number,
-    ticks: readonly RemoteTickEntry<TCmd>[],
-  ): void {
-    this.core.pushRemoteCatchup(branchId, ticks);
-  }
-
-  public pushRemoteBranch(
-    branchId: number,
-    targetTick: number,
-    pause?: boolean,
-  ): void {
-    this.core.pushRemoteBranch(branchId, targetTick, pause);
-  }
-
-  public pushPeerInputHints(
-    branchId: number,
-    senderSlot: number,
-    entries: readonly PeerInputHintEntry<TCmd>[],
-  ): void {
-    this.core.pushPeerInputHints(branchId, senderSlot, entries);
-  }
-
-  public clearPeerInputHints(branchId: number, senderSlot: number): void {
-    this.core.clearPeerInputHints(branchId, senderSlot);
-  }
-
-  public exportState(
-    options?: ExportStateOptions,
-  ): Promise<ExportedWorkerState<TCmd>> {
-    return this.core.exportState(options);
-  }
-
-  public query(request: TQueryReq): Promise<TQueryRes> {
-    return this.core.query(request);
-  }
-
-  public seek(targetTick: number, pause?: boolean): void {
-    this.core.seek(targetTick, pause);
-  }
-
-  public branch(targetTick: number, pause?: boolean): void {
-    this.core.branch(targetTick, pause);
-  }
-
-  public bindHmrDispose(hot: ViteHotLike | undefined): void {
-    this.core.bindHmrDispose(hot);
-  }
-
-  public dispose(): void {
-    this.core.dispose();
+    onRuntimeMessage = (msg) => {
+      this.handleRuntimeMessage(msg);
+    };
+    if (outboundQueue.length > 0) {
+      drain();
+    }
   }
 }

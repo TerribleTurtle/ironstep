@@ -1,13 +1,13 @@
-import {
-  countMaskBits,
-  decodeRewindReasonCode,
-  encodeRewindReasonCode,
-} from '../protocol/index.ts';
+import { countMaskBits } from '../protocol/index.ts';
 import type {
   RewindProposalReason,
   RoomCatchupRewindProposal,
   ServerRewindProposalPayload,
 } from '../protocol/index.ts';
+import {
+  decodeRewindReasonCode,
+  encodeRewindReasonCode,
+} from '../protocol/types.ts';
 import {
   computeMajorityVotesRequired,
   decodeStoredPauseCode,

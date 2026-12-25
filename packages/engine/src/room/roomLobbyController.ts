@@ -21,19 +21,43 @@ import type {
 import { generateSeedU32 } from './roomHelpers.ts';
 import type { SocketAttachment } from './roomHelpers.ts';
 import type { RoomCancelTimerFn } from './roomMetronome.ts';
+import type { RoomPeerView, RoomStateView } from './roomPeerRegistry.ts';
 
 const MAX_LOBBY_COUNTDOWN_MS = 3_600_000 as const;
 const LOBBY_COUNTDOWN_EARLY_WAKE_TOLERANCE_MS = 25 as const;
+
+export type RoomLobbyStateView<TConfig extends BaseSimConfig> = Pick<
+  RoomStateView<TConfig>,
+  'initialized' | 'branchId' | 'currentTick' | 'roomConfig' | 'nowMs'
+>;
+
+export type RoomLobbyPeerView<TPeer = unknown> = Pick<
+  RoomPeerView<TPeer>,
+  | 'getConnectedPlayerMask'
+  | 'getConnectedPlayerCount'
+  | 'getDesignatedUploaderSlot'
+  | 'sendBinary'
+  | 'broadcastBinary'
+>;
+
+export interface RoomLobbyProtocolView<TConfig extends BaseSimConfig> {
+  encodeConfig(config: TConfig): Uint8Array;
+  encodeServerErrorFrame(errorCode: number, message: string): Uint8Array;
+  encodeServerLobbyStateFrame(payload: ServerLobbyStatePayload): Uint8Array;
+  encodeServerLobbyConfigFrame(
+    payload: ServerLobbyConfigPayload<TConfig>,
+  ): Uint8Array;
+  encodeServerPeerRosterFrame(payload: ServerPeerRosterPayload): Uint8Array;
+}
 
 export interface RoomLobbyControllerDeps<
   TConfig extends BaseSimConfig,
   TPeer = unknown,
   TTimer = unknown,
 > {
-  readonly isInitialized: () => boolean;
-  readonly getBranchId: () => number;
-  readonly getCurrentTick: () => number;
-  readonly getRoomConfig: () => TConfig;
+  readonly state: RoomLobbyStateView<TConfig>;
+  readonly peers: RoomLobbyPeerView<TPeer>;
+  readonly protocol: RoomLobbyProtocolView<TConfig>;
   readonly getPlayerCount: (config: TConfig) => number;
   readonly assertValidRoomPlayerCount: (config: TConfig) => number;
   readonly validateLobbyConfig?: (
@@ -42,29 +66,12 @@ export interface RoomLobbyControllerDeps<
   ) => TConfig;
   readonly getLobbyPolicy: () => LobbyLaunchPolicy<TConfig> | undefined;
   readonly getMaxClaimedPlayerSlot: () => number;
-  readonly getConnectedPlayerMask: (excludePeer?: TPeer) => number;
-  readonly getConnectedPlayerCount: (excludePeer?: TPeer) => number;
-  readonly getDesignatedUploaderSlot: () => number;
-  readonly nowMs: () => number;
   readonly requirePlayerRole: (
     peer: TPeer,
     attachment: SocketAttachment,
     unauthorizedMessage: string,
   ) => boolean;
-  readonly encodeConfig: (config: TConfig) => Uint8Array;
-  readonly encodeErrorFrame: (errorCode: number, message: string) => Uint8Array;
-  readonly encodeLobbyStateFrame: (
-    payload: ServerLobbyStatePayload,
-  ) => Uint8Array;
-  readonly encodeLobbyConfigFrame: (
-    payload: ServerLobbyConfigPayload<TConfig>,
-  ) => Uint8Array;
-  readonly encodePeerRosterFrame: (
-    payload: ServerPeerRosterPayload,
-  ) => Uint8Array;
   readonly encodePlayerDirectoryFrame: (connectedMask: number) => Uint8Array;
-  readonly sendBinary: (peer: TPeer, bytes: Uint8Array) => void;
-  readonly broadcastBinary: (bytes: Uint8Array, excludePeer?: TPeer) => void;
   readonly persistLobbyColumns: (
     inLobby: boolean,
     readyMask: number,
@@ -153,7 +160,7 @@ export class RoomLobbyController<
     if (!this._inLobby || this._launchAtMs <= 0) {
       return 0;
     }
-    return Math.max(0, Math.ceil(this._launchAtMs - this.deps.nowMs())) >>> 0;
+    return Math.max(0, Math.ceil(this._launchAtMs - this.deps.state.nowMs())) >>> 0;
   }
 
   public clearCountdownTimer(): void {
@@ -165,8 +172,8 @@ export class RoomLobbyController<
   }
 
   public encodeStateFrame(): Uint8Array {
-    return this.deps.encodeLobbyStateFrame({
-      branchId: this.deps.getBranchId(),
+    return this.deps.protocol.encodeServerLobbyStateFrame({
+      branchId: this.deps.state.branchId,
       inLobby: this._inLobby,
       readyMask: this._readyMask & 0xff,
       countdownMs: this.getCountdownMs(),
@@ -174,10 +181,11 @@ export class RoomLobbyController<
   }
 
   public reconcileAfterRehydrate(): void {
-    if (!this.deps.isInitialized() || !this._inLobby) {
+    const { state, peers } = this.deps;
+    if (!state.initialized || !this._inLobby) {
       return;
     }
-    const connectedMask = this.deps.getConnectedPlayerMask();
+    const connectedMask = peers.getConnectedPlayerMask();
     const connectedCount = countMaskBits(connectedMask);
     const maskedReady = this._readyMask & connectedMask;
     if (connectedCount === 0) {
@@ -196,7 +204,7 @@ export class RoomLobbyController<
       this.persistLobbyColumnsSync();
     }
     if (this._launchAtMs > 0) {
-      const remainingMs = this._launchAtMs - this.deps.nowMs();
+      const remainingMs = this._launchAtMs - state.nowMs();
       if (remainingMs <= 0) {
         this.launchMatchSync(0);
       } else {
@@ -210,10 +218,10 @@ export class RoomLobbyController<
       if (slot >= 1) {
         this.applyPolicy('join', slot);
       } else {
-        this.deps.sendBinary(peer, this.encodeStateFrame());
+        this.deps.peers.sendBinary(peer, this.encodeStateFrame(), 'reliable');
       }
     } else {
-      this.deps.sendBinary(peer, this.encodeStateFrame());
+      this.deps.peers.sendBinary(peer, this.encodeStateFrame(), 'reliable');
     }
   }
 
@@ -242,16 +250,17 @@ export class RoomLobbyController<
       return;
     }
     if (!this._inLobby) {
-      this.deps.sendBinary(
+      this.deps.peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(
+        this.deps.protocol.encodeServerErrorFrame(
           WS_ERR_INVALID_LOBBY,
           'Room is not in waiting room',
         ),
+        'reliable',
       );
       return;
     }
-    if (branchId !== this.deps.getBranchId()) {
+    if (branchId !== this.deps.state.branchId) {
       return;
     }
     const slotBit = 1 << (attachment.slot - 1);
@@ -269,26 +278,28 @@ export class RoomLobbyController<
     incomingConfig: TConfig,
   ): void {
     if (attachment.slot !== 1 || attachment.role !== 'host') {
-      this.deps.sendBinary(
+      this.deps.peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(
+        this.deps.protocol.encodeServerErrorFrame(
           WS_ERR_UNAUTHORIZED,
           'Only the room host can update waiting-room settings',
         ),
+        'reliable',
       );
       return;
     }
     if (!this._inLobby) {
-      this.deps.sendBinary(
+      this.deps.peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(
+        this.deps.protocol.encodeServerErrorFrame(
           WS_ERR_INVALID_LOBBY,
           'Waiting-room settings can only be edited before launch',
         ),
+        'reliable',
       );
       return;
     }
-    if (branchId !== this.deps.getBranchId()) {
+    if (branchId !== this.deps.state.branchId) {
       return;
     }
     this.updateConfigSync(peer, attachment.slot, rawSeed, incomingConfig);
@@ -300,36 +311,39 @@ export class RoomLobbyController<
     branchId: number,
   ): void {
     if (attachment.slot !== 1 || attachment.role !== 'host') {
-      this.deps.sendBinary(
+      this.deps.peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(
+        this.deps.protocol.encodeServerErrorFrame(
           WS_ERR_UNAUTHORIZED,
           'Only the room host can launch the match',
         ),
+        'reliable',
       );
       return;
     }
     if (!this._inLobby) {
-      this.deps.sendBinary(
+      this.deps.peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(
+        this.deps.protocol.encodeServerErrorFrame(
           WS_ERR_INVALID_LOBBY,
           'Room is not in waiting room',
         ),
+        'reliable',
       );
       return;
     }
-    if (branchId !== this.deps.getBranchId()) {
+    if (branchId !== this.deps.state.branchId) {
       return;
     }
     const launched = this.applyPolicy('host_start', attachment.slot);
     if (!launched) {
-      this.deps.sendBinary(
+      this.deps.peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(
+        this.deps.protocol.encodeServerErrorFrame(
           WS_ERR_INVALID_LOBBY,
           'Waiting for players to ready up before launching',
         ),
+        'reliable',
       );
     }
   }
@@ -340,19 +354,20 @@ export class RoomLobbyController<
     branchId: number,
   ): void {
     if (attachment.slot !== 1 || attachment.role !== 'host') {
-      this.deps.sendBinary(
+      this.deps.peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(
+        this.deps.protocol.encodeServerErrorFrame(
           WS_ERR_UNAUTHORIZED,
           'Only the room host can return to the waiting room',
         ),
+        'reliable',
       );
       return;
     }
     if (this._inLobby) {
       return;
     }
-    if (branchId !== this.deps.getBranchId()) {
+    if (branchId !== this.deps.state.branchId) {
       return;
     }
     this.deps.onReturnToLobby(attachment.slot);
@@ -370,7 +385,8 @@ export class RoomLobbyController<
     if (!this._inLobby) {
       return false;
     }
-    const connectedMask = this.deps.getConnectedPlayerMask(excludePeer);
+    const { state, peers } = this.deps;
+    const connectedMask = peers.getConnectedPlayerMask(excludePeer);
     const connectedCount = countMaskBits(connectedMask);
     this._readyMask = this._readyMask & connectedMask & 0xff;
 
@@ -382,7 +398,7 @@ export class RoomLobbyController<
       return false;
     }
 
-    const roomConfig = this.deps.getRoomConfig();
+    const roomConfig = state.roomConfig;
     const playerCount = this.deps.getPlayerCount(roomConfig);
     const readyCount = countMaskBits(this._readyMask);
     const allConnectedReady =
@@ -416,17 +432,17 @@ export class RoomLobbyController<
         1,
         Math.min(MAX_LOBBY_COUNTDOWN_MS, Math.trunc(decision.countdownMs ?? 1)),
       );
-      this._launchAtMs = this.deps.nowMs() + nextCountdownMs;
+      this._launchAtMs = state.nowMs() + nextCountdownMs;
       this.scheduleCountdownTimer(nextCountdownMs);
       this.persistLobbyColumnsSync();
-      this.deps.broadcastBinary(this.encodeStateFrame(), excludePeer);
+      peers.broadcastBinary(this.encodeStateFrame(), excludePeer);
       return event !== 'host_start';
     }
 
     this.clearCountdownTimer();
     this._launchAtMs = 0;
     this.persistLobbyColumnsSync();
-    this.deps.broadcastBinary(this.encodeStateFrame(), excludePeer);
+    peers.broadcastBinary(this.encodeStateFrame(), excludePeer);
     return event !== 'host_start';
   }
 
@@ -438,16 +454,17 @@ export class RoomLobbyController<
     );
     this.cancelCountdownTimer = this.scheduleTimer(() => {
       this.cancelCountdownTimer = null;
-      if (!this.deps.isInitialized() || !this._inLobby || this._launchAtMs <= 0) {
+      const { state, peers } = this.deps;
+      if (!state.initialized || !this._inLobby || this._launchAtMs <= 0) {
         return;
       }
-      if (this.deps.getConnectedPlayerCount() === 0) {
+      if (peers.getConnectedPlayerCount() === 0) {
         this._readyMask = 0;
         this._launchAtMs = 0;
         this.persistLobbyColumnsSync();
         return;
       }
-      const remaining = this._launchAtMs - this.deps.nowMs();
+      const remaining = this._launchAtMs - state.nowMs();
       if (remaining > LOBBY_COUNTDOWN_EARLY_WAKE_TOLERANCE_MS) {
         this.scheduleCountdownTimer(remaining);
         return;
@@ -457,7 +474,7 @@ export class RoomLobbyController<
   }
 
   private persistLobbyColumnsSync(): void {
-    if (!this.deps.isInitialized()) {
+    if (!this.deps.state.initialized) {
       return;
     }
     this.deps.persistLobbyColumns(
@@ -473,9 +490,10 @@ export class RoomLobbyController<
     rawSeed: number,
     incomingConfig: TConfig,
   ): void {
-    const currentConfig = this.deps.getRoomConfig();
+    const { state, peers, protocol } = this.deps;
+    const currentConfig = state.roomConfig;
     const maxClaimedSlot = this.deps.getMaxClaimedPlayerSlot();
-    const connectedMask = this.deps.getConnectedPlayerMask();
+    const connectedMask = peers.getConnectedPlayerMask();
     let validatedConfig: TConfig;
     try {
       validatedConfig =
@@ -495,9 +513,10 @@ export class RoomLobbyController<
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.deps.sendBinary(
+      peers.sendBinary(
         peer,
-        this.deps.encodeErrorFrame(WS_ERR_INVALID_LOBBY, msg),
+        protocol.encodeServerErrorFrame(WS_ERR_INVALID_LOBBY, msg),
+        'reliable',
       );
       return;
     }
@@ -505,16 +524,16 @@ export class RoomLobbyController<
     const prevPlayerCount = this.deps.getPlayerCount(currentConfig);
     const nextPlayerCount = this.deps.getPlayerCount(validatedConfig);
     const nextSeed = (rawSeed >>> 0) !== 0 ? rawSeed >>> 0 : generateSeedU32();
-    const nextConfigBlob = this.deps.encodeConfig(validatedConfig);
+    const nextConfigBlob = protocol.encodeConfig(validatedConfig);
 
     this.clearCountdownTimer();
     this.deps.commitLobbyConfig(nextSeed, validatedConfig, nextConfigBlob);
     this._readyMask = 0;
     this._launchAtMs = 0;
 
-    const branchId = this.deps.getBranchId();
-    this.deps.broadcastBinary(
-      this.deps.encodeLobbyConfigFrame({
+    const branchId = state.branchId;
+    peers.broadcastBinary(
+      protocol.encodeServerLobbyConfigFrame({
         actorSlot,
         branchId,
         seed: nextSeed,
@@ -524,17 +543,17 @@ export class RoomLobbyController<
     this.applyPolicy('config', actorSlot);
 
     if (nextPlayerCount !== prevPlayerCount) {
-      const uploaderSlot = this.deps.getDesignatedUploaderSlot();
-      this.deps.broadcastBinary(
-        this.deps.encodePeerRosterFrame({
+      const uploaderSlot = peers.getDesignatedUploaderSlot();
+      peers.broadcastBinary(
+        protocol.encodeServerPeerRosterFrame({
           connectedMask,
           uploaderSlot,
           playerCount: nextPlayerCount,
           branchId,
-          currentTick: this.deps.getCurrentTick(),
+          currentTick: state.currentTick,
         }),
       );
-      this.deps.broadcastBinary(
+      peers.broadcastBinary(
         this.deps.encodePlayerDirectoryFrame(connectedMask),
       );
     }

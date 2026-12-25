@@ -2233,6 +2233,7 @@ describe('engine public API surface & genre-agnostic terminology guardrails', ()
       'encodeBoundedPendingCommandsBlob',
       'parseSocketAttachment',
       'sha256TokenBytes',
+      'DEFAULT_IP_HASH_SALT_PREFIX',
     ]) {
       expect(
         new RegExp(`\\b${removedCfExport}\\b`).test(cfSurface),
@@ -2240,6 +2241,21 @@ describe('engine public API surface & genre-agnostic terminology guardrails', ()
       ).toBe(false);
     }
     expect(cfSurface).toContain('interface RoomLockstepAdapter<');
+    expect(cfSurface).toContain('const ROOM_ERR_TAG_FULL:');
+
+    const nodeSurface = collectSubpathApiLines(nodeProgram, './node').join('\n');
+    expect(nodeSurface).not.toMatch(/\bDEFAULT_IP_HASH_SALT_PREFIX\b/);
+    expect(nodeSurface).toContain('const ROOM_ERR_TAG_FULL:');
+
+    const protocolSurface = collectSubpathApiLines(clientProgram, './protocol').join('\n');
+    expect(protocolSurface).not.toMatch(/\bencodeRewindReasonCode\b/);
+    expect(protocolSurface).not.toMatch(/\bdecodeRewindReasonCode\b/);
+    expect(protocolSurface).toContain('const HEX_TOKEN_RE:');
+
+    const netSurface = collectSubpathApiLines(clientProgram, './net').join('\n');
+    expect(netSurface).toContain('interface PeerLinkState:');
+    expect(netSurface).toContain('type PeerLinkStatus =');
+    expect(netSurface).toContain('type PeerLinkTransport =');
   });
 
   it('locks the 7-subpath @terribleturtles/ironstep public API surface against packages/engine/api-surface.txt', () => {

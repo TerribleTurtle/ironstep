@@ -12,10 +12,10 @@ import type {
 import type {
   BaseSimCommand,
   BaseSimConfig,
-  ClockMode,
   DevBudgetAdvisorCallback,
   RollbackConfig,
 } from '../sim/types.ts';
+import type { ClientSessionState } from './clientSessionState.ts';
 import { DEFAULT_RTC_MAX_PLAYERS, RtcPeerMesh } from './rtcPeerMesh.ts';
 import type { RtcPeerMetrics } from './rtcPeerMesh.ts';
 import type { LockstepP2pOptions, RollbackSimHost } from './types.ts';
@@ -62,22 +62,7 @@ export interface ClientP2pControllerDeps<
   readonly scheduleTimeoutFn:
     | ((cb: () => void, delayMs: number) => () => void)
     | undefined;
-  readonly isDisposed: () => boolean;
-  readonly isConnected: () => boolean;
-  readonly isHydrating: () => boolean;
-  readonly isInLobby: () => boolean;
-  readonly isPaused: () => boolean;
-  readonly hasActiveSocket: () => boolean;
-  readonly getRoomId: () => string | null;
-  readonly getSlot: () => number;
-  readonly isSpectator: () => boolean;
-  readonly getSpectatorCount: () => number;
-  readonly getBranchId: () => number;
-  readonly getAppliedTick: () => number;
-  readonly getConnectedMask: () => number;
-  readonly getEffectivePlayerCount: () => number;
-  readonly getConfig: () => TConfig;
-  readonly resolveHostClockMode: () => ClockMode;
+  readonly session: ClientSessionState<TConfig>;
   readonly sendRtcSignal: (
     toSlot: number,
     signalKind: RtcSignalKind,
@@ -241,27 +226,28 @@ export class ClientP2pController<
   }
 
   public hasFullCoverage(): boolean {
+    const s = this.deps.session;
     if (
-      this.deps.isDisposed() ||
+      s.disposed ||
       !this.p2pEnabled ||
-      !this.deps.isConnected() ||
-      this.deps.isHydrating() ||
-      this.deps.getSlot() < 1 ||
-      this.deps.isSpectator() ||
-      this.deps.getSpectatorCount() > 0 ||
+      !s.connected ||
+      s.hydrating ||
+      s.slot < 1 ||
+      s.spectator ||
+      s.spectatorCount > 0 ||
       this.p2pMesh === null
     ) {
       return false;
     }
-    if (this.deps.getEffectivePlayerCount() > this.p2pMaxPlayers) {
+    if (s.effectivePlayerCount > this.p2pMaxPlayers) {
       return false;
     }
-    const localSlot = this.deps.getSlot();
-    const connectedMask = this.deps.getConnectedMask();
+    const localSlot = s.slot;
+    const connectedMask = s.connectedMask;
     const remoteSlots: number[] = [];
-    for (let s = 1; s <= this.deps.protocol.maxPlayers; s += 1) {
-      if (s !== localSlot && hasSlotInMask(connectedMask, s)) {
-        remoteSlots.push(s);
+    for (let slot = 1; slot <= this.deps.protocol.maxPlayers; slot += 1) {
+      if (slot !== localSlot && hasSlotInMask(connectedMask, slot)) {
+        remoteSlots.push(slot);
       }
     }
     return this.p2pMesh.hasFullCoverage(remoteSlots);
@@ -272,11 +258,12 @@ export class ClientP2pController<
     payload: Uint8Array,
     targetSlot?: number,
   ): boolean {
+    const s = this.deps.session;
     if (
-      this.deps.isDisposed() ||
-      !this.deps.isConnected() ||
-      this.deps.getSlot() < 1 ||
-      this.deps.isSpectator() ||
+      s.disposed ||
+      !s.connected ||
+      s.slot < 1 ||
+      s.spectator ||
       this.p2pMesh === null
     ) {
       return false;
@@ -285,7 +272,7 @@ export class ClientP2pController<
   }
 
   public broadcastLocalInput(tick: number, commands: readonly TCmd[]): void {
-    if (this.p2pMesh !== null && !this.deps.isPaused()) {
+    if (this.p2pMesh !== null && !this.deps.session.paused) {
       this.p2pMesh.recordAndBroadcastLocalInput(tick, commands);
     }
   }
@@ -361,7 +348,7 @@ export class ClientP2pController<
       this.p2pGossipPendingBlobs.delete(tick);
       const canonicalBlob = this.encodeTickCommandsBlob(commands);
       if (!byteArraysEqual(canonicalBlob, pendingGossip.blob)) {
-        if (this.deps.resolveHostClockMode() === 'rollback') {
+        if (this.deps.session.hostClockMode === 'rollback') {
           const badSender = pendingGossip.senderSlot;
           for (const [gTick, gEntry] of this.p2pGossipPendingBlobs.entries()) {
             if (gEntry.senderSlot === badSender) {
@@ -391,7 +378,7 @@ export class ClientP2pController<
         if (tick > this.highestWsVerifiedTick) {
           this.highestWsVerifiedTick = tick;
         }
-        if (this.deps.resolveHostClockMode() === 'rollback') {
+        if (this.deps.session.hostClockMode === 'rollback') {
           if (tick > this.highestDispatchedTick) {
             this.highestDispatchedTick = tick;
             this.deps.dispatchAuthoritativeTick(tick, commands);
@@ -426,28 +413,30 @@ export class ClientP2pController<
   }
 
   public syncMeshState(): void {
-    const effectivePlayers = this.deps.getEffectivePlayerCount();
+    const s = this.deps.session;
+    const effectivePlayers = s.effectivePlayerCount;
+    const hasSocket = s.socket !== null;
     const eligible =
-      !this.deps.isDisposed() &&
+      !s.disposed &&
       this.p2pEnabled &&
-      this.deps.isConnected() &&
-      !this.deps.isHydrating() &&
-      this.deps.hasActiveSocket() &&
-      this.deps.getSlot() >= 1 &&
-      !this.deps.isSpectator() &&
+      s.connected &&
+      !s.hydrating &&
+      hasSocket &&
+      s.slot >= 1 &&
+      !s.spectator &&
       effectivePlayers <= this.p2pMaxPlayers;
 
     if (effectivePlayers <= this.p2pMaxPlayers) {
       this.lastWarnedP2pRoomKey = null;
     } else if (
       this.deps.onBudgetWarning !== undefined &&
-      !this.deps.isDisposed() &&
+      !s.disposed &&
       this.p2pEnabled &&
-      this.deps.isConnected() &&
-      !this.deps.isHydrating() &&
-      !this.deps.isSpectator()
+      s.connected &&
+      !s.hydrating &&
+      !s.spectator
     ) {
-      const warnKey = `${this.deps.getRoomId() ?? ''}:${effectivePlayers}`;
+      const warnKey = `${s.roomId ?? ''}:${effectivePlayers}`;
       if (this.lastWarnedP2pRoomKey !== warnKey) {
         this.lastWarnedP2pRoomKey = warnKey;
         this.deps.onBudgetWarning({
@@ -456,14 +445,14 @@ export class ClientP2pController<
           message: `Room has ${effectivePlayers} players (> ${this.p2pMaxPlayers} full-mesh P2P limit); auto-clamping to WS relay.`,
           measured: effectivePlayers,
           threshold: this.p2pMaxPlayers,
-          tick: this.deps.getAppliedTick(),
+          tick: s.appliedTick,
         });
       }
     }
 
     if (!eligible) {
       if (this.p2pMesh !== null) {
-        this.teardownMesh(this.deps.hasActiveSocket());
+        this.teardownMesh(hasSocket);
         this.deps.onRefreshPeerLinkStates();
       }
       return;
@@ -471,8 +460,8 @@ export class ClientP2pController<
 
     if (this.p2pMesh === null) {
       this.p2pMesh = new RtcPeerMesh<TConfig, TCmd>({
-        localSlot: this.deps.getSlot(),
-        branchId: this.deps.getBranchId(),
+        localSlot: s.slot,
+        branchId: s.branchId,
         maxPlayers: this.p2pMaxPlayers,
         ...(this.p2pOptions.redundancyK !== undefined
           ? { redundancyK: this.p2pOptions.redundancyK }
@@ -503,7 +492,7 @@ export class ClientP2pController<
             }
           : {}),
         protocol: this.deps.protocol,
-        getConfig: () => this.deps.getConfig(),
+        getConfig: () => s.config,
         sendSignal: (toSlot, signalKind, payload) => {
           this.deps.sendRtcSignal(toSlot, signalKind, payload);
         },
@@ -522,7 +511,7 @@ export class ClientP2pController<
           this.handleP2pTickBundle(senderSlot, entries);
         },
         onCustomFrame: (senderSlot, customOpcode, payload) => {
-          if (!this.deps.isDisposed()) {
+          if (!s.disposed) {
             this.deps.onCustomPeerFrame?.(senderSlot, customOpcode, payload);
           }
         },
@@ -533,7 +522,7 @@ export class ClientP2pController<
   }
 
   private getEligibleConnectedMask(): number {
-    const connectedMask = this.deps.getConnectedMask();
+    const connectedMask = this.deps.session.connectedMask;
     if (this.p2pDemotedPeers.size === 0) {
       return connectedMask;
     }
@@ -550,11 +539,11 @@ export class ClientP2pController<
     if (commands.length === 0) {
       return EMPTY_TICK_COMMANDS_BLOB;
     }
-    return this.deps.protocol.encodeTickCommands(commands, this.deps.getConfig());
+    return this.deps.protocol.encodeTickCommands(commands, this.deps.session.config);
   }
 
   private resolveMaxPeerHintLeadTicks(): number {
-    if (this.deps.resolveHostClockMode() === 'rollback') {
+    if (this.deps.session.hostClockMode === 'rollback') {
       const configuredWindow = this.deps.rollbackConfig?.maxRollbackFrames ?? 16;
       const cleanWindow = Number.isFinite(configuredWindow)
         ? Math.max(1, Math.trunc(configuredWindow))
@@ -611,15 +600,16 @@ export class ClientP2pController<
   }
 
   private demoteAbusiveP2pPeerToRelay(senderSlot: number): void {
+    const s = this.deps.session;
     this.p2pDemotedPeers.add(senderSlot);
     this.seenPeerHints.delete(senderSlot);
     this.p2pInputBuckets.delete(senderSlot);
     if (
-      this.deps.resolveHostClockMode() === 'rollback' &&
+      s.hostClockMode === 'rollback' &&
       this.deps.rollbackHost !== null
     ) {
       this.deps.rollbackHost.clearPeerInputHints?.(
-        this.deps.getBranchId(),
+        s.branchId,
         senderSlot,
       );
     }
@@ -637,12 +627,13 @@ export class ClientP2pController<
     senderSlot: number,
     entries: readonly RtcInputBundleEntry<TCmd>[],
   ): void {
+    const s = this.deps.session;
     if (
-      this.deps.isDisposed() ||
-      !this.deps.isConnected() ||
-      this.deps.isHydrating() ||
+      s.disposed ||
+      !s.connected ||
+      s.hydrating ||
       senderSlot < 1 ||
-      senderSlot === this.deps.getSlot() ||
+      senderSlot === s.slot ||
       this.p2pDemotedPeers.has(senderSlot) ||
       entries.length === 0
     ) {
@@ -659,7 +650,7 @@ export class ClientP2pController<
       return;
     }
 
-    if (this.deps.isInLobby() || this.deps.isPaused()) {
+    if (s.inLobby || s.paused) {
       return;
     }
 
@@ -669,7 +660,7 @@ export class ClientP2pController<
       this.seenPeerHints.set(senderSlot, slotMap);
     }
 
-    const appliedTick = this.deps.getAppliedTick();
+    const appliedTick = s.appliedTick;
     const maxHintLeadTicks = this.resolveMaxPeerHintLeadTicks();
     const freshEntries: RtcInputBundleEntry<TCmd>[] = [];
     for (let i = 0; i < entries.length; i += 1) {
@@ -714,11 +705,11 @@ export class ClientP2pController<
 
     if (
       freshEntries.length > 0 &&
-      this.deps.resolveHostClockMode() === 'rollback' &&
+      s.hostClockMode === 'rollback' &&
       this.deps.rollbackHost !== null
     ) {
       this.deps.rollbackHost.pushPeerInputHints?.(
-        this.deps.getBranchId(),
+        s.branchId,
         senderSlot,
         freshEntries,
       );
@@ -739,15 +730,16 @@ export class ClientP2pController<
     senderSlot: number,
     entries: readonly RtcTickBundleEntry<TCmd>[],
   ): void {
+    const s = this.deps.session;
     if (
-      this.deps.isDisposed() ||
+      s.disposed ||
       !this.p2pEnableTickGossip ||
-      !this.deps.isConnected() ||
-      this.deps.isHydrating() ||
-      this.deps.isInLobby() ||
-      this.deps.isPaused() ||
+      !s.connected ||
+      s.hydrating ||
+      s.inLobby ||
+      s.paused ||
       senderSlot < 1 ||
-      senderSlot === this.deps.getSlot() ||
+      senderSlot === s.slot ||
       this.p2pDemotedPeers.has(senderSlot) ||
       entries.length === 0
     ) {
@@ -764,7 +756,7 @@ export class ClientP2pController<
       return;
     }
 
-    const isRollback = this.deps.resolveHostClockMode() === 'rollback';
+    const isRollback = s.hostClockMode === 'rollback';
     let gossipFrontier = isRollback
       ? Math.max(this.highestWsVerifiedTick, this.getHighestPendingGossipTick())
       : this.highestDispatchedTick;
@@ -795,14 +787,14 @@ export class ClientP2pController<
       if (isRollback) {
         if (
           this.deps.rollbackHost?.pushPeerInputHints !== undefined &&
-          hasSlotInMask(this.deps.getConnectedMask(), senderSlot)
+          hasSlotInMask(s.connectedMask, senderSlot)
         ) {
           const senderCmds = entry.commands.filter(
             (cmd) => (cmd.playerId >>> 0) === senderSlot,
           );
           if (senderCmds.length > 0) {
             this.deps.rollbackHost.pushPeerInputHints(
-              this.deps.getBranchId(),
+              s.branchId,
               senderSlot,
               [{ tick: uTick, commands: senderCmds }],
             );

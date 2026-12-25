@@ -43,38 +43,54 @@ function makeLobbyHarness(policy?: LobbyLaunchPolicy<TestLobbyConfig>) {
   const committedConfigs: Array<{ seed: number; playerCount: number }> = [];
 
   const controller = new RoomLobbyController<TestLobbyConfig, WebSocket>({
-    isInitialized: () => true,
-    getBranchId: () => 0,
-    getCurrentTick: () => 0,
-    getRoomConfig: () => config,
+    state: {
+      get initialized() {
+        return true;
+      },
+      get branchId() {
+        return 0;
+      },
+      get currentTick() {
+        return 0;
+      },
+      get roomConfig() {
+        return config;
+      },
+      nowMs: () => now,
+    },
+    peers: {
+      getConnectedPlayerMask: () => connectedMask,
+      getConnectedPlayerCount: () => {
+        let n = 0;
+        for (let i = 0; i < 8; i++) {
+          if ((connectedMask & (1 << i)) !== 0) n++;
+        }
+        return n;
+      },
+      getDesignatedUploaderSlot: () => 1,
+      sendBinary: () => {},
+      broadcastBinary: (bytes) => {
+        broadcasts.push(bytes);
+      },
+    },
+    protocol: {
+      encodeConfig: (cfg) => new Uint8Array([cfg.tickHz, cfg.playerCount]),
+      encodeServerErrorFrame: (code, msg) => {
+        sentErrors.push({ code, msg });
+        return encodeServerErrorFrame(code, msg);
+      },
+      encodeServerLobbyStateFrame: (payload) =>
+        encodeServerLobbyStateFrame(payload),
+      encodeServerLobbyConfigFrame: () => new Uint8Array([0x21]),
+      encodeServerPeerRosterFrame: (payload) =>
+        encodeServerPeerRosterFrame(payload),
+    },
     getPlayerCount: (cfg) => cfg.playerCount,
     assertValidRoomPlayerCount: (cfg) => cfg.playerCount,
     getLobbyPolicy: () => policy,
     getMaxClaimedPlayerSlot: () => maxClaimedSlot,
-    getConnectedPlayerMask: () => connectedMask,
-    getConnectedPlayerCount: () => {
-      let n = 0;
-      for (let i = 0; i < 8; i++) {
-        if ((connectedMask & (1 << i)) !== 0) n++;
-      }
-      return n;
-    },
-    getDesignatedUploaderSlot: () => 1,
-    nowMs: () => now,
     requirePlayerRole: (_ws, att) => att.slot >= 1 && att.role !== 'spectator',
-    encodeConfig: (cfg) => new Uint8Array([cfg.tickHz, cfg.playerCount]),
-    encodeErrorFrame: (code, msg) => {
-      sentErrors.push({ code, msg });
-      return encodeServerErrorFrame(code, msg);
-    },
-    encodeLobbyStateFrame: (payload) => encodeServerLobbyStateFrame(payload),
-    encodeLobbyConfigFrame: () => new Uint8Array([0x21]),
-    encodePeerRosterFrame: (payload) => encodeServerPeerRosterFrame(payload),
     encodePlayerDirectoryFrame: () => new Uint8Array([0x1b]),
-    sendBinary: () => {},
-    broadcastBinary: (bytes) => {
-      broadcasts.push(bytes);
-    },
     persistLobbyColumns: (inLobby, readyMask, launchAtMs) => {
       persisted.push({ inLobby, readyMask, launchAtMs });
     },

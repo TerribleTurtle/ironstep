@@ -1,7 +1,10 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
-import { parseSocketAttachment } from '../room/roomHelpers.ts';
+import {
+  DEFAULT_IP_HASH_SALT_PREFIX,
+  parseSocketAttachment,
+} from '../room/roomHelpers.ts';
 import {
   ensureRoomMetaLobbyColumnsSync,
   ensureRoomSchema,
@@ -9,10 +12,7 @@ import {
   upsertRoomDesyncSync,
 } from '../room/roomSchema.ts';
 import { createCloudflareSqlPort } from './cloudflareSqlPort.ts';
-import {
-  DEFAULT_IP_HASH_SALT_PREFIX,
-  hashClientIp,
-} from './index.ts';
+import { hashClientIp } from './index.ts';
 
 const CUSTOM_LABELS = ['alpha', 'beta', 'gamma', 'delta', 'omega'] as const;
 

@@ -175,7 +175,6 @@ export class LockstepRoomDO<
             // Socket may already be closed on abnormal 1006 disconnect
           }
         },
-        waitUntil: (promise) => this.ctx.waitUntil(promise),
       },
     });
     coreRef = core;

@@ -96,7 +96,9 @@ export interface WorkerRuntimeOptions<
   readonly budgetAdvisor?: DevBudgetAdvisorConfig;
 }
 
-function createDefaultScheduler(): RuntimeScheduler {
+const EMPTY_UNIT_BUFFER = new ArrayBuffer(0);
+
+export function createDefaultScheduler(): RuntimeScheduler {
   return {
     now: () => performance.now(),
     setTimeout: (callback, delayMs) => {
@@ -1866,7 +1868,7 @@ export class WorkerRuntime<
 
     if (this.unitBufferBytes === 0) {
       // No-transfer mode: 0-byte frames skip the recycle pool so WorkerHost cannot deadlock it.
-      unitBuf = new ArrayBuffer(0);
+      unitBuf = EMPTY_UNIT_BUFFER;
       transfer = undefined;
     } else {
       const pooled = this.popFreeBuffer();

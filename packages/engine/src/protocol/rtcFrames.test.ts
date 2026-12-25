@@ -421,4 +421,67 @@ describe('RTC DataChannel codecs (0xd1..0xd5) & RtcSlidingTickWindow', () => {
     ).toThrow(RangeError);
     expect(() => codecs.decodeRtcPeerFrame(new Uint8Array(0))).toThrow(RangeError);
   });
+
+  it('computes single-pass RTC_P2P_TICK_BUNDLE checksum across writer growth and preserves ping/pong validation errors', () => {
+    const cfg: PeerTestConfig = { tickHz: 20, playerCount: 4 };
+    // Build a multi-entry bundle > 96 B so BinaryWriter grows before checksum trailer append
+    const entries = Array.from({ length: 12 }, (_, idx) => {
+      const commands: PeerTestCmd[] = [
+        { tick: 500 + idx, seq: 0, playerId: 1, kind: 1, dx: idx + 1, dy: -idx },
+        { tick: 500 + idx, seq: 1, playerId: 2, kind: 2, dx: -3, dy: 5 },
+      ];
+      return { tick: 500 + idx, commands };
+    });
+
+    const frame = PEER_PROTOCOL.encodeRtcTickBundleFrame(
+      { branchId: 11, senderSlot: 2, entries },
+      cfg,
+    );
+    expect(frame.byteLength).toBeGreaterThan(96);
+    const bodyLen = frame.byteLength - 4;
+    const expectedChecksum = fnv1aBytes(frame, 0, bodyLen);
+    const actualChecksum = new DataView(
+      frame.buffer,
+      frame.byteOffset,
+      frame.byteLength,
+    ).getUint32(bodyLen, true);
+    expect(actualChecksum).toBe(expectedChecksum);
+
+    const decoded = PEER_PROTOCOL.decodeRtcPeerFrame(frame, cfg);
+    expect(decoded.type).toBe('tickBundle');
+    if (decoded.type === 'tickBundle') {
+      expect(decoded.entries).toHaveLength(12);
+      expect(decoded.entries[11]?.tick).toBe(511);
+    }
+
+    // Deduplicated ping/pong helpers preserve distinct rtcPing / rtcPong error labels
+    const ping = PEER_PROTOCOL.encodeRtcPingFrame({
+      branchId: 1,
+      senderSlot: 1,
+      seq: 2,
+      clientSendMs: 3,
+    });
+    const pong = PEER_PROTOCOL.encodeRtcPongFrame({
+      branchId: 1,
+      senderSlot: 2,
+      seq: 2,
+      clientSendMs: 3,
+    });
+    expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(ping.subarray(0, 15), cfg)).toThrow(
+      /Invalid rtcPing frame length/,
+    );
+    expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(pong.subarray(0, 15), cfg)).toThrow(
+      /Invalid rtcPong frame length/,
+    );
+    const badPingReserved = ping.slice();
+    badPingReserved[2] = 1;
+    expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(badPingReserved, cfg)).toThrow(
+      /Non-zero rtcPing reserved bytes/,
+    );
+    const badPongReserved = pong.slice();
+    badPongReserved[3] = 1;
+    expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(badPongReserved, cfg)).toThrow(
+      /Non-zero rtcPong reserved bytes/,
+    );
+  });
 });
