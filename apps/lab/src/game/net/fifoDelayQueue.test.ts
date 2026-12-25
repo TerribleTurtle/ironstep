@@ -5,7 +5,6 @@ import {
   createLockstepHostBridge,
 } from '@terribleturtles/ironstep/net';
 import { DirectSimHost } from '@terribleturtles/ironstep/runtime';
-import { RepeatLastCommandPredictor } from '@terribleturtles/ironstep/sim';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_LAB_CONFIG,
@@ -98,7 +97,6 @@ describe('FifoDelayQueue strict TCP/WS ordering under high jitter', () => {
       const bridge = createLockstepHostBridge<LabHud>();
       const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(sim, {
         tickHz: LAB_TICK_HZ,
-        inputPredictor: new RepeatLastCommandPredictor<LabCommand>(),
         onFrame: (f, t) => bridge.onFrame(f, t),
         onConfirmedTick: (e, t) => bridge.onConfirmedTick(e, t),
       });
@@ -154,12 +152,20 @@ describe('FifoDelayQueue strict TCP/WS ordering under high jitter', () => {
         await vi.advanceTimersByTimeAsync(100);
       }
 
+      // Now hold steady with zero input changes for 2 seconds (~60 ticks):
+      // EmptyInputPredictor must cause 0 false rollbacks once in-flight commands confirm.
+      await vi.advanceTimersByTimeAsync(400);
+      const rbBeforeSteady = p1.client.getRollbackNetMetrics()?.rollbackCount ?? 0;
+      await vi.advanceTimersByTimeAsync(2000);
+      const rbAfterSteady = p1.client.getRollbackNetMetrics()?.rollbackCount ?? 0;
+
       const t1 = p1.client.getRollbackNetMetrics()?.confirmedTick ?? 0;
       const t2 = p2.client.getRollbackNetMetrics()?.confirmedTick ?? 0;
       expect(t1).toBeGreaterThanOrEqual(450);
       expect(t2).toBeGreaterThanOrEqual(450);
       expect(packetEvents.length).toBeGreaterThan(100);
       expect(desyncAlerts).toEqual([]);
+      expect(rbAfterSteady).toBe(rbBeforeSteady);
     } finally {
       p1.client.dispose();
       p1.host.dispose();

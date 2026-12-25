@@ -21,7 +21,7 @@ import {
   replayBugBundle,
 } from '@terribleturtles/ironstep/runtime';
 import type { ReplayBugBundleResult } from '@terribleturtles/ironstep/runtime';
-import { Q10_SCALE, RepeatLastCommandPredictor } from '@terribleturtles/ironstep/sim';
+import { Q10_SCALE } from '@terribleturtles/ironstep/sim';
 import type {
   DevBudgetWarning,
   PackedFrameMeta,
@@ -744,7 +744,8 @@ function createPeerRig(
 
   const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(proxy, {
     tickHz: LAB_TICK_HZ,
-    inputPredictor: new RepeatLastCommandPredictor<LabCommand>(),
+    // LabSim uses sticky change-only held inputs, so the default EmptyInputPredictor
+    // naturally predicts "peer keeps holding current direction" with zero false rollbacks.
     ...(isPrimary
       ? {
           onBudgetWarning: pushBudgetWarning,
@@ -929,7 +930,8 @@ async function startSession(): Promise<boolean> {
       const slot = primaryPeer.client.getState().slot || 1;
       const p1Hud = primaryPeer.host.getFrontFrame()?.meta.hud;
       if (autopilot) {
-        if (tickCounter % 3 === 0) {
+        // Deliberate human-paced steering cadence (~230 ms) so bots glide cleanly instead of twitching
+        if (tickCounter % 7 === 0) {
           const mask = computeSmartBotMask(p1Hud, slot, tickCounter);
           if (mask !== primaryPeer.lastMask) {
             primaryPeer.lastMask = mask;
@@ -940,7 +942,7 @@ async function startSession(): Promise<boolean> {
         flushLocalManualInput();
       }
     }
-    if (tickCounter % 3 === 0 && botPeer !== null && botPeer.client.getState().phase === 'connected') {
+    if (tickCounter % 7 === 0 && botPeer !== null && botPeer.client.getState().phase === 'connected') {
       const p2Hud = botPeer.host.getFrontFrame()?.meta.hud;
       const mask2 = computeSmartBotMask(p2Hud, 2, tickCounter + 17);
       if (mask2 !== botPeer.lastMask) {
@@ -974,6 +976,22 @@ function readKeyboardMask(): number {
   return mask;
 }
 
+function angleTo8WayMask(dx: number, dy: number): number {
+  const sector = Math.round(Math.atan2(dy, dx) / (Math.PI / 4));
+  const normalized = ((sector % 8) + 8) % 8;
+  switch (normalized) {
+    case 0: return INPUT_RIGHT;
+    case 1: return INPUT_RIGHT | INPUT_DOWN;
+    case 2: return INPUT_DOWN;
+    case 3: return INPUT_LEFT | INPUT_DOWN;
+    case 4: return INPUT_LEFT;
+    case 5: return INPUT_LEFT | INPUT_UP;
+    case 6: return INPUT_UP;
+    case 7: return INPUT_RIGHT | INPUT_UP;
+    default: return 0;
+  }
+}
+
 /**
  * Smooth 8-sector cone steering toward pointer target (outside LabSim).
  * Eliminates independent X/Y deadzone zig-zagging while snapping cleanly to P1's 8-way input.
@@ -997,26 +1015,12 @@ function readManualMask(hud: LabHud | undefined, slot: number): number {
     }
     return 0;
   }
-  // Divide 360° into 8 clean 45° cones centered on E, SE, S, SW, W, NW, N, NE
-  const sector = Math.round(Math.atan2(dy, dx) / (Math.PI / 4));
-  const normalized = ((sector % 8) + 8) % 8;
-  switch (normalized) {
-    case 0: return INPUT_RIGHT;
-    case 1: return INPUT_RIGHT | INPUT_DOWN;
-    case 2: return INPUT_DOWN;
-    case 3: return INPUT_LEFT | INPUT_DOWN;
-    case 4: return INPUT_LEFT;
-    case 5: return INPUT_LEFT | INPUT_UP;
-    case 6: return INPUT_UP;
-    case 7: return INPUT_RIGHT | INPUT_UP;
-    default: return 0;
-  }
+  return angleTo8WayMask(dx, dy);
 }
 
 /**
  * Coordinated orb-chasing steering (pure UI bot outside LabSim so simulation determinism is untouched).
- * Assigns Player 1 and Player 2 to *distinct* orbs whenever multiple orbs exist and gently routes
- * Player 2 around Player 1 when close so they stay visually clean and rarely stack on top of each other.
+ * Uses smooth 8-sector angle steering and assigns distinct orbs so P1 and P2 move naturally without jitter.
  */
 function computeSmartBotMask(
   hud: LabHud | undefined,
@@ -1062,28 +1066,10 @@ function computeSmartBotMask(
   }
   if (bestOrb === undefined) return INPUT_RIGHT;
 
-  let dx = bestOrb.xQ10 - me.xQ10;
-  let dy = bestOrb.yQ10 - me.yQ10;
-
-  // Gentle separation when P2 passes very close to P1 so circles stay cleanly readable
-  if (slot === 2 && p1 !== undefined) {
-    const sepX = me.xQ10 - p1.xQ10;
-    const sepY = me.yQ10 - p1.yQ10;
-    const sepDist = Math.hypot(sepX, sepY);
-    if (sepDist > 0 && sepDist < Q10_SCALE * 3.5) {
-      const push = (Q10_SCALE * 3.5 - sepDist) * 1.4;
-      dx += (sepX / sepDist) * push;
-      dy += (sepY / sepDist) * push;
-    }
-  }
-
-  const deadzone = Q10_SCALE * 0.45;
-  let mask = 0;
-  if (dx > deadzone) mask |= INPUT_RIGHT;
-  else if (dx < -deadzone) mask |= INPUT_LEFT;
-  if (dy > deadzone) mask |= INPUT_DOWN;
-  else if (dy < -deadzone) mask |= INPUT_UP;
-  return mask === 0 ? INPUT_RIGHT : mask;
+  const dx = (bestOrb.xQ10 - me.xQ10) / Q10_SCALE;
+  const dy = (bestOrb.yQ10 - me.yQ10) / Q10_SCALE;
+  if (Math.hypot(dx, dy) < 0.3) return INPUT_RIGHT;
+  return angleTo8WayMask(dx, dy);
 }
 
 function renderArenaAndTelemetry(): void {
@@ -1095,6 +1081,9 @@ function renderArenaAndTelemetry(): void {
 
   let rttMs = topology === 'sandbox' ? profile.rttMs : 0;
   let lead = 0;
+  let p1RollbackCount = 0;
+  let p1LocalSlot = 1;
+  const p2RollbackCount = botPeer?.client.getRollbackNetMetrics()?.rollbackCount ?? 0;
 
   if (primaryPeer !== null) {
     const state = primaryPeer.client.getState();
@@ -1109,12 +1098,13 @@ function renderArenaAndTelemetry(): void {
 
     rttMs = metrics?.rttMs ?? rttMs;
     const rbDepth = metrics?.lastRollbackDepth ?? 0;
-    const rbCount = metrics?.rollbackCount ?? 0;
+    p1RollbackCount = metrics?.rollbackCount ?? 0;
+    p1LocalSlot = state.slot || 1;
     lead = metrics?.predictionFrames ?? 0;
     const simMs = tel?.simEmaMs ?? 0;
 
-    if (rbCount > lastSeenRollbackCount) {
-      lastSeenRollbackCount = rbCount;
+    if (p1RollbackCount > lastSeenRollbackCount) {
+      lastSeenRollbackCount = p1RollbackCount;
       const p2InP1 = p1Hud?.players[1] ?? p1Hud?.players[0];
       if (p2InP1 !== undefined && rbDepth > 0) {
         arenaRenderer.triggerRollbackPulse(p2InP1.xQ10, p2InP1.yQ10, rbDepth, nowMs);
@@ -1127,7 +1117,7 @@ function renderArenaAndTelemetry(): void {
     elValSim.textContent = `${simMs.toFixed(2)} ms`;
     elKpiConfirmed.textContent = String(metrics?.confirmedTick ?? state.appliedTick);
     elKpiDelay.textContent = `${metrics?.inputDelayTicks ?? 0} f`;
-    elKpiRollbacks.textContent = String(rbCount);
+    elKpiRollbacks.textContent = String(p1RollbackCount);
     elKpiMispreds.textContent = String(metrics?.mispredictionCount ?? 0);
     elKpiDilation.textContent = `${(metrics?.clockDilationPct ?? 0).toFixed(1)}%`;
     if (p1Hud !== undefined) {
@@ -1150,8 +1140,13 @@ function renderArenaAndTelemetry(): void {
     splitView: splitView && topology === 'sandbox',
     xrayEnabled,
     p1Hud,
+    p1Tick: p1Frame?.meta.tick ?? 0,
+    p1RollbackCount,
+    p1LocalSlot,
     p1ConfirmedHud: lastConfirmedHud,
     p2Hud,
+    p2Tick: p2Frame?.meta.tick ?? 0,
+    p2RollbackCount,
     pointerTarget,
     predictionLead: lead,
     rttMs,

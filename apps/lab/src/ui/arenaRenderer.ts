@@ -1,7 +1,8 @@
 import type { LockstepSyncMode } from '@terribleturtles/ironstep/net';
+import { VisualErrorSmoother } from '@terribleturtles/ironstep/runtime';
 import { Q10_SCALE } from '@terribleturtles/ironstep/sim';
 import type { VirtualPacketEvent } from '../game/net/virtualRelay.ts';
-import { LAB_ARENA_H, LAB_ARENA_W } from '../game/sim/labSim.ts';
+import { LAB_ARENA_H, LAB_ARENA_W, LAB_MAX_PLAYERS, LAB_TICK_HZ } from '../game/sim/labSim.ts';
 import type { LabHud } from '../game/sim/labSim.ts';
 
 interface TrailSample {
@@ -46,6 +47,126 @@ interface PaneLayout {
   readonly cellSize: number;
 }
 
+/** Per-pane smooth render interpolation + VisualErrorSmoother state (pure presentation, zero sim mutation). */
+class PaneVisualTrack {
+  public readonly smoother = new VisualErrorSmoother({
+    capacity: LAB_MAX_PLAYERS,
+    halfLifeMs: 65,
+    maxSnapDistance: 10,
+    epsilon: 0.01,
+  });
+  public readonly prevX = new Float32Array(LAB_MAX_PLAYERS);
+  public readonly prevY = new Float32Array(LAB_MAX_PLAYERS);
+  public readonly currX = new Float32Array(LAB_MAX_PLAYERS);
+  public readonly currY = new Float32Array(LAB_MAX_PLAYERS);
+  public readonly lastRenderX = new Float32Array(LAB_MAX_PLAYERS);
+  public readonly lastRenderY = new Float32Array(LAB_MAX_PLAYERS);
+  public readonly initialized = new Uint8Array(LAB_MAX_PLAYERS);
+  public lastTick = -1;
+  public lastRollbackCount = 0;
+  public tickStartedAtMs = 0;
+
+  public reset(): void {
+    this.smoother.clear();
+    this.prevX.fill(0);
+    this.prevY.fill(0);
+    this.currX.fill(0);
+    this.currY.fill(0);
+    this.lastRenderX.fill(0);
+    this.lastRenderY.fill(0);
+    this.initialized.fill(0);
+    this.lastTick = -1;
+    this.lastRollbackCount = 0;
+    this.tickStartedAtMs = 0;
+  }
+
+  public sync(
+    hud: LabHud | undefined,
+    simTick: number,
+    rollbackCount: number,
+    localSlot: number,
+    nowMs: number,
+    dtMs: number,
+  ): void {
+    this.smoother.decay(dtMs);
+    if (hud === undefined) return;
+
+    const didRollback = rollbackCount > this.lastRollbackCount;
+    const tickChanged = simTick !== this.lastTick;
+    this.lastRollbackCount = rollbackCount;
+
+    if (tickChanged || didRollback) {
+      this.lastTick = simTick;
+      this.tickStartedAtMs = nowMs;
+      for (let i = 0; i < hud.players.length; i += 1) {
+        const p = hud.players[i];
+        if (p === undefined || i >= LAB_MAX_PLAYERS) continue;
+        const nx = p.xQ10 / Q10_SCALE;
+        const ny = p.yQ10 / Q10_SCALE;
+
+        if (this.initialized[i] === 0) {
+          this.prevX[i] = nx;
+          this.prevY[i] = ny;
+          this.currX[i] = nx;
+          this.currY[i] = ny;
+          this.lastRenderX[i] = nx;
+          this.lastRenderY[i] = ny;
+          this.initialized[i] = 1;
+          continue;
+        }
+
+        if (didRollback) {
+          // Smooth rollback corrections on non-local players with exact C0 continuity
+          if (p.slot !== localSlot) {
+            const oldVisX = this.lastRenderX[i] ?? nx;
+            const oldVisY = this.lastRenderY[i] ?? ny;
+            this.smoother.clearSlot(i);
+            this.smoother.recordCorrection(i, oldVisX - nx, oldVisY - ny);
+          }
+          this.prevX[i] = nx;
+          this.prevY[i] = ny;
+          this.currX[i] = nx;
+          this.currY[i] = ny;
+        } else {
+          // Normal tick advance: check for large non-rollback jump on remote peer (e.g. catchup burst)
+          const oldCurrX = this.currX[i] ?? nx;
+          const oldCurrY = this.currY[i] ?? ny;
+          const jumpDist = Math.hypot(nx - oldCurrX, ny - oldCurrY);
+          if (p.slot !== localSlot && jumpDist > 0.75) {
+            const oldVisX = this.lastRenderX[i] ?? nx;
+            const oldVisY = this.lastRenderY[i] ?? ny;
+            this.smoother.clearSlot(i);
+            this.smoother.recordCorrection(i, oldVisX - nx, oldVisY - ny);
+            this.prevX[i] = nx;
+            this.prevY[i] = ny;
+          } else {
+            this.prevX[i] = oldCurrX;
+            this.prevY[i] = oldCurrY;
+          }
+          this.currX[i] = nx;
+          this.currY[i] = ny;
+        }
+      }
+    }
+  }
+
+  public getRenderPos(idx: number, nowMs: number): { readonly x: number; readonly y: number } {
+    const tickPeriodMs = 1000 / LAB_TICK_HZ;
+    const alpha = Math.max(0, Math.min(1, (nowMs - this.tickStartedAtMs) / tickPeriodMs));
+    const px = this.prevX[idx] ?? 0;
+    const py = this.prevY[idx] ?? 0;
+    const cx = this.currX[idx] ?? 0;
+    const cy = this.currY[idx] ?? 0;
+    const baseX = px + (cx - px) * alpha;
+    const baseY = py + (cy - py) * alpha;
+    const x = baseX + this.smoother.getOffsetX(idx);
+    const y = baseY + this.smoother.getOffsetY(idx);
+    this.lastRenderX[idx] = x;
+    this.lastRenderY[idx] = y;
+    return { x, y };
+  }
+}
+
 export interface PointerTargetView {
   readonly xTile: number;
   readonly yTile: number;
@@ -59,8 +180,13 @@ export interface ArenaRenderInput {
   readonly splitView: boolean;
   readonly xrayEnabled: boolean;
   readonly p1Hud: LabHud | undefined;
+  readonly p1Tick: number;
+  readonly p1RollbackCount: number;
+  readonly p1LocalSlot: number;
   readonly p1ConfirmedHud: LabHud | null;
   readonly p2Hud: LabHud | undefined;
+  readonly p2Tick: number;
+  readonly p2RollbackCount: number;
   readonly pointerTarget: PointerTargetView | null;
   readonly predictionLead: number;
   readonly rttMs: number;
@@ -80,7 +206,6 @@ const MIN_VISIBLE_REWIND_FRAMES = 3;
 function computePaneLayout(x0: number, y0: number, w: number, h: number): PaneLayout {
   const availW = Math.max(64, w - PANE_PAD_PX * 2);
   const availH = Math.max(64, h - PANE_HEADER_H - PANE_PAD_PX * 2);
-  // Strictly uniform square tile size so horizontal, vertical, and diagonal movement look identical
   const cellSize = Math.min(availW / LAB_ARENA_W, availH / LAB_ARENA_H);
   const playW = cellSize * LAB_ARENA_W;
   const playH = cellSize * LAB_ARENA_H;
@@ -92,6 +217,8 @@ function computePaneLayout(x0: number, y0: number, w: number, h: number): PaneLa
 export class ArenaRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
+  private readonly trackP1 = new PaneVisualTrack();
+  private readonly trackP2 = new PaneVisualTrack();
   private readonly trailsP1: TrailSample[][] = [[], [], [], []];
   private readonly trailsP2: TrailSample[][] = [[], [], [], []];
   private readonly prevOrbsP1: Array<{ x: number; y: number }> = [];
@@ -103,6 +230,7 @@ export class ArenaRenderer {
   private tickVisualCounter = 0;
   private lastScoreP1 = 0;
   private lastScoreP2 = 0;
+  private lastDrawMs = 0;
   private lastRewindBadgeMs = -1000;
   private lastRenderedSplit = false;
 
@@ -112,6 +240,8 @@ export class ArenaRenderer {
   }
 
   public clear(): void {
+    this.trackP1.reset();
+    this.trackP2.reset();
     for (const t of this.trailsP1) t.length = 0;
     for (const t of this.trailsP2) t.length = 0;
     this.prevOrbsP1.length = 0;
@@ -121,6 +251,7 @@ export class ArenaRenderer {
     this.byteSamples.length = 0;
     this.lastScoreP1 = 0;
     this.lastScoreP2 = 0;
+    this.lastDrawMs = 0;
     this.lastRewindBadgeMs = -1000;
   }
 
@@ -165,7 +296,6 @@ export class ArenaRenderer {
       this.byteSamples.shift();
     }
 
-    // Background 30 Hz server ticks pulse gently every 5th tick so input-change bursts stay visually clear
     if (ev.kind === 'tick') {
       this.tickVisualCounter += 1;
       if (this.tickVisualCounter % 5 !== 0) {
@@ -214,7 +344,6 @@ export class ArenaRenderer {
     depthFrames: number,
     nowMs: number,
   ): void {
-    // Ignore tiny 1-2 frame micro-corrections so smooth Wi-Fi stays calm and honest
     if (depthFrames < MIN_VISIBLE_REWIND_FRAMES) {
       return;
     }
@@ -259,9 +388,13 @@ export class ArenaRenderer {
     const ctx = this.ctx;
     if (ctx === null) return;
 
+    const dtMs =
+      this.lastDrawMs > 0 ? Math.max(0, Math.min(100, input.nowMs - this.lastDrawMs)) : 16.67;
+    this.lastDrawMs = input.nowMs;
+
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const w = this.canvas.clientWidth || 720;
-    const h = this.canvas.clientHeight || 460;
+    const h = this.canvas.clientHeight || 400;
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
     if (this.canvas.width !== pw || this.canvas.height !== ph) {
@@ -272,15 +405,34 @@ export class ArenaRenderer {
     this.pruneBursts(input.nowMs);
     this.prunePackets(input.nowMs);
     this.pruneByteSamples(input.nowMs);
-    this.trackStateChanges('p1', input.p1Hud, this.trailsP1, this.prevOrbsP1, input.nowMs);
+
+    this.trackP1.sync(
+      input.p1Hud,
+      input.p1Tick,
+      input.p1RollbackCount,
+      input.p1LocalSlot,
+      input.nowMs,
+      dtMs,
+    );
     if (input.p2Hud !== undefined) {
-      this.trackStateChanges('p2', input.p2Hud, this.trailsP2, this.prevOrbsP2, input.nowMs);
+      this.trackP2.sync(
+        input.p2Hud,
+        input.p2Tick,
+        input.p2RollbackCount,
+        2,
+        input.nowMs,
+        dtMs,
+      );
+    }
+
+    this.trackStateChanges('p1', input.p1Hud, this.trackP1, this.trailsP1, this.prevOrbsP1, input.nowMs);
+    if (input.p2Hud !== undefined) {
+      this.trackStateChanges('p2', input.p2Hud, this.trackP2, this.trailsP2, this.prevOrbsP2, input.nowMs);
     }
 
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    // Calm observatory canvas surface
     ctx.fillStyle = '#080d14';
     ctx.fillRect(0, 0, w, h);
 
@@ -298,11 +450,12 @@ export class ArenaRenderer {
         title: 'PEER 1 · YOUR SCREEN',
         subtitle: input.xrayEnabled
           ? input.syncMode === 'rollback'
-            ? `Instant response (+${input.predictionLead}f ahead of server)`
+            ? `Instant response (+${input.predictionLead}f ahead · smoothed)`
             : 'Waits for server confirmation'
           : 'Player View (what a real player sees)',
         accent: '#38bdf8',
         hud: input.p1Hud,
+        track: this.trackP1,
         confirmedHud:
           input.xrayEnabled && input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
         pointerTarget: input.pointerTarget,
@@ -324,6 +477,7 @@ export class ArenaRenderer {
           : 'Player View (friend screen)',
         accent: '#f59e0b',
         hud: input.p2Hud,
+        track: this.trackP2,
         confirmedHud: null,
         pointerTarget: null,
         trails: this.trailsP2,
@@ -332,7 +486,6 @@ export class ArenaRenderer {
         xrayEnabled: input.xrayEnabled,
       });
 
-      // Clean center gutter between Pane 1 and Pane 2
       const gutterX = paneW;
       const midX = paneW + SPLIT_GAP_PX / 2;
       ctx.fillStyle = '#05080d';
@@ -368,11 +521,12 @@ export class ArenaRenderer {
         title: 'LIVE MULTIPLAYER ARENA',
         subtitle: input.xrayEnabled
           ? input.syncMode === 'rollback'
-            ? `X-Ray · Predicting +${input.predictionLead}f ahead of server`
+            ? `X-Ray · Predicting +${input.predictionLead}f ahead · VisualErrorSmoother active`
             : 'X-Ray · Waiting for confirmed server ticks'
           : 'Player View (exact clean screen a real player sees)',
         accent: '#38bdf8',
         hud: input.p1Hud,
+        track: this.trackP1,
         confirmedHud:
           input.xrayEnabled && input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
         pointerTarget: input.pointerTarget,
@@ -383,7 +537,6 @@ export class ArenaRenderer {
       });
     }
 
-    // Budget spike edge alert
     if (input.nowMs < input.budgetFlashUntilMs) {
       const ratio = (input.budgetFlashUntilMs - input.nowMs) / 1400;
       ctx.strokeStyle = `rgba(245, 158, 11, ${Math.min(0.9, ratio).toFixed(2)})`;
@@ -414,7 +567,6 @@ export class ArenaRenderer {
     const kbSec = this.computeRecentKbPerSec();
 
     ctx.save();
-    // Labeled network bridge pill + live KB/s rate
     ctx.fillStyle = 'rgba(8, 13, 20, 0.9)';
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
     ctx.lineWidth = 1;
@@ -433,7 +585,6 @@ export class ArenaRenderer {
     ctx.font = '600 10px ui-monospace, monospace';
     ctx.fillText(`${kbSec.toFixed(1)} KB/s`, midX, centerY - 40);
 
-    // Top lane = Key Changes (press/release), bottom lane = 30 Hz Server Tick / Sync Check
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
@@ -487,7 +638,6 @@ export class ArenaRenderer {
       const px = startX + (endX - startX) * progress;
 
       if (pkt.kind === 'tick' || pkt.kind === 'heartbeat') {
-        // Quiet small pulse for continuous background server ticks & sync hashes
         const color = pkt.kind === 'heartbeat' ? '#34d399' : '#64748b';
         ctx.fillStyle = hexWithAlpha(color, pkt.kind === 'heartbeat' ? 0.72 : 0.48);
         ctx.beginPath();
@@ -496,7 +646,6 @@ export class ArenaRenderer {
         continue;
       }
 
-      // Bright prominent capsule for actual player input-change packets (sent only on press/release)
       const baseColor =
         pkt.transport === 'p2p'
           ? '#c084fc'
@@ -533,6 +682,7 @@ export class ArenaRenderer {
       readonly subtitle: string;
       readonly accent: string;
       readonly hud: LabHud | undefined;
+      readonly track: PaneVisualTrack;
       readonly confirmedHud: LabHud | null;
       readonly pointerTarget: PointerTargetView | null;
       readonly trails: readonly TrailSample[][];
@@ -541,7 +691,7 @@ export class ArenaRenderer {
       readonly xrayEnabled: boolean;
     },
   ): void {
-    const { x0, y0, w, h, hud, confirmedHud, pointerTarget, trails, nowMs } = cfg;
+    const { x0, y0, w, h, hud, track, confirmedHud, pointerTarget, trails, nowMs } = cfg;
     const layout = computePaneLayout(x0, y0, w, h);
     const { playX, playY, playW, playH, cellSize } = layout;
     const playerRadius = Math.max(13, Math.min(18, cellSize * 0.92));
@@ -551,7 +701,6 @@ export class ArenaRenderer {
     ctx.rect(x0, y0, w, h);
     ctx.clip();
 
-    // Subtle square playfield backdrop + crisp wall border
     ctx.fillStyle = '#0a1019';
     ctx.fillRect(playX, playY, playW, playH);
 
@@ -568,14 +717,12 @@ export class ArenaRenderer {
     }
     ctx.stroke();
 
-    // Crisp arena wall boundary
     ctx.strokeStyle = cfg.hasDrift
       ? 'rgba(248, 113, 113, 0.65)'
       : 'rgba(148, 163, 184, 0.25)';
     ctx.lineWidth = 1.5;
     ctx.strokeRect(playX, playY, playW, playH);
 
-    // Click / drag steering target marker + subtle leash to P1
     if (pointerTarget !== null) {
       const tx = playX + pointerTarget.xTile * cellSize;
       const ty = playY + pointerTarget.yTile * cellSize;
@@ -588,20 +735,18 @@ export class ArenaRenderer {
         ctx.arc(tx, ty, 6 + t * 24, 0, Math.PI * 2);
         ctx.stroke();
       }
-      if (pointerTarget.active) {
-        const p1 = hud?.players[0];
-        if (p1 !== undefined) {
-          const px = playX + (p1.xQ10 / Q10_SCALE) * cellSize;
-          const py = playY + (p1.yQ10 / Q10_SCALE) * cellSize;
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-          ctx.lineWidth = 1.6;
-          ctx.setLineDash([4, 4]);
-          ctx.beginPath();
-          ctx.moveTo(px, py);
-          ctx.lineTo(tx, ty);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
+      if (pointerTarget.active && hud !== undefined && hud.players[0] !== undefined) {
+        const p1Pos = track.getRenderPos(0, nowMs);
+        const px = playX + p1Pos.x * cellSize;
+        const py = playY + p1Pos.y * cellSize;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.setLineDash([]);
 
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
         ctx.lineWidth = 2;
@@ -620,7 +765,6 @@ export class ArenaRenderer {
     }
 
     if (hud !== undefined) {
-      // Clean emerald target orbs
       const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.005);
       const orbR = Math.max(6, Math.min(8, cellSize * 0.45));
       for (let i = 0; i < hud.orbs.length; i += 1) {
@@ -646,7 +790,7 @@ export class ArenaRenderer {
         ctx.fill();
       }
 
-      // Smooth fading motion trails
+      // Smooth fading motion trails (recorded from smoothed visual positions -> zero jagged snaps)
       for (let i = 0; i < hud.players.length; i += 1) {
         const trail = trails[i];
         if (trail === undefined || trail.length < 2) continue;
@@ -669,12 +813,12 @@ export class ArenaRenderer {
       // X-Ray only: Confirmed "Server Truth" ghost ring (only when visibly separated > 14px)
       if (cfg.xrayEnabled && confirmedHud !== null) {
         const cp = confirmedHud.players[0];
-        const pp = hud.players[0];
-        if (cp !== undefined && pp !== undefined) {
+        if (cp !== undefined && hud.players[0] !== undefined) {
+          const p1Vis = track.getRenderPos(0, nowMs);
           const cx = playX + (cp.xQ10 / Q10_SCALE) * cellSize;
           const cy = playY + (cp.yQ10 / Q10_SCALE) * cellSize;
-          const px = playX + (pp.xQ10 / Q10_SCALE) * cellSize;
-          const py = playY + (pp.yQ10 / Q10_SCALE) * cellSize;
+          const px = playX + p1Vis.x * cellSize;
+          const py = playY + p1Vis.y * cellSize;
           const dist = Math.hypot(px - cx, py - cy);
 
           if (dist > 14) {
@@ -707,12 +851,13 @@ export class ArenaRenderer {
         }
       }
 
-      // Clean high-contrast player discs
+      // Smoothly interpolated + VisualErrorSmoother-glided player discs
       for (let i = 0; i < hud.players.length; i += 1) {
         const p = hud.players[i];
         if (p === undefined) continue;
-        const px = playX + (p.xQ10 / Q10_SCALE) * cellSize;
-        const py = playY + (p.yQ10 / Q10_SCALE) * cellSize;
+        const vis = track.getRenderPos(i, nowMs);
+        const px = playX + vis.x * cellSize;
+        const py = playY + vis.y * cellSize;
         const color = PLAYER_COLORS[i] ?? '#e6edf7';
 
         if (i === 0 && cfg.hasDrift) {
@@ -813,6 +958,7 @@ export class ArenaRenderer {
   private trackStateChanges(
     pane: 'p1' | 'p2',
     hud: LabHud | undefined,
+    track: PaneVisualTrack,
     trails: TrailSample[][],
     prevOrbs: Array<{ x: number; y: number }>,
     nowMs: number,
@@ -822,11 +968,10 @@ export class ArenaRenderer {
       const p = hud.players[i];
       const trail = trails[i];
       if (p === undefined || trail === undefined) continue;
-      const x = p.xQ10 / Q10_SCALE;
-      const y = p.yQ10 / Q10_SCALE;
+      const vis = track.getRenderPos(i, nowMs);
       const last = trail[trail.length - 1];
-      if (last === undefined || Math.hypot(x - last.x, y - last.y) > 0.1) {
-        trail.push({ x, y });
+      if (last === undefined || Math.hypot(vis.x - last.x, vis.y - last.y) > 0.12) {
+        trail.push({ x: vis.x, y: vis.y });
         if (trail.length > MAX_TRAIL_LEN) trail.shift();
       }
     }
