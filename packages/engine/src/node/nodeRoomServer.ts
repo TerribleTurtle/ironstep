@@ -429,7 +429,7 @@ export class NodeRoomServer<
       TCustomC2S
     > | null;
     try {
-      entry = await this.registry.getExistingEntry(roomId);
+      entry = await this.registry.getExistingEntry(roomId, true);
     } catch (err: unknown) {
       const rpcErr = parseRoomRpcError(err);
       if (
@@ -460,40 +460,52 @@ export class NodeRoomServer<
       };
     }
 
-    const identity = await entry.core.authenticateSessionToken(token);
-    if (identity === null) {
+    try {
+      const identity = await entry.core.authenticateSessionToken(token);
+      if (entry.disposed) {
+        return {
+          ok: false,
+          status: 503,
+          error: 'Room unavailable',
+          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+        };
+      }
+      if (identity === null) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Invalid room session token',
+        };
+      }
+      if (
+        !entry.core.canAcceptAuthenticatedPeer(
+          identity,
+          this.maxConnectedSpectators,
+        )
+      ) {
+        return {
+          ok: false,
+          status: 503,
+          error: 'Room spectator capacity reached',
+          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+        };
+      }
+
+      const selectedProtocol = selectWsSubprotocol(
+        headers.protocolHeader,
+        this.options.adapter.protocol.wsSubprotocol,
+      );
+
       return {
-        ok: false,
-        status: 401,
-        error: 'Invalid room session token',
-      };
-    }
-    if (
-      !entry.core.canAcceptAuthenticatedPeer(
+        ok: true,
+        roomId,
+        core: entry.core,
         identity,
-        this.maxConnectedSpectators,
-      )
-    ) {
-      return {
-        ok: false,
-        status: 503,
-        error: 'Room spectator capacity reached',
-        retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+        selectedProtocol,
       };
+    } finally {
+      entry.activeJoins = Math.max(0, entry.activeJoins - 1);
     }
-
-    const selectedProtocol = selectWsSubprotocol(
-      headers.protocolHeader,
-      this.options.adapter.protocol.wsSubprotocol,
-    );
-
-    return {
-      ok: true,
-      roomId,
-      core: entry.core,
-      identity,
-      selectedProtocol,
-    };
   }
 
   /**

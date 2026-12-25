@@ -2265,4 +2265,85 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('pins activeJoins during authenticateWsUpgrade to prevent idle eviction from closing SQLite mid-login, and survives concurrent server.close()', async () => {
+    let nowMs = 50_000;
+    const tempDir = mkdtempSync(join(tmpdir(), 'ironstep-node-ws-pin-'));
+    const storage = createDirectorySqliteRoomStorage(tempDir);
+
+    const server = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      roomExists: storage.roomExists,
+      openRoomSql: storage.openRoomSql,
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      maxRooms: 1,
+      idleEvictMs: 1_000,
+      nowMs: () => nowMs,
+    });
+
+    try {
+      const origin = 'http://node.local';
+      const joinARes = await server.handleFetch(
+        new Request(`${origin}/api/rooms/idle-room-a/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playerCount: 2, seed: 111 }),
+        }),
+        '127.0.0.1',
+      );
+      expect(joinARes.status).toBe(200);
+      const joinA = COUNTER_PROTOCOL.parseJoinRoomResponse(await joinARes.json());
+
+      // Advance past idleEvictMs with 0 connected sockets so idle-room-a is eligible for eviction
+      nowMs += 2_000;
+
+      // Start WS upgrade auth on idle-room-a (suspends on WebCrypto sha256TokenBytes)
+      // while synchronously invoking getOrOpenRoom('contender-room-b') at maxRooms=1 (which runs evictIdleRooms() BEFORE any await!)
+      const wsAuthPromise = server.authenticateWsUpgrade('idle-room-a', {
+        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinA.sessionToken).join(', '),
+        originHeader: origin,
+        expectedOrigin: origin,
+      });
+      await expect(
+        server.getOrOpenRoom('contender-room-b'),
+      ).rejects.toThrow('[ROOM_CAPACITY_LIMITED]');
+
+      const wsAuth = await wsAuthPromise;
+
+      // In-flight WS login on idle-room-a MUST succeed instead of crashing on a closed DatabaseSync!
+      expect(wsAuth.ok).toBe(true);
+      if (wsAuth.ok) {
+        expect(wsAuth.identity.slot).toBe(1);
+        expect(wsAuth.identity.role).toBe('host');
+      }
+
+      // Once authenticateWsUpgrade finished (and no socket attached), activeJoins returned to 0 so idle eviction now works
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      expect(server.activeRoomCount).toBe(0);
+
+      // Re-open idle-room-a from disk, start another authenticateWsUpgrade, and concurrently shut down server.close()
+      // while token hashing is suspended -> must NOT throw ERR_INVALID_STATE: database is not open!
+      const reopenStatus = await server.handleFetch(
+        new Request(`${origin}/api/rooms/idle-room-a/status`),
+        '127.0.0.1',
+      );
+      expect(reopenStatus.status).toBe(200);
+      expect(server.activeRoomCount).toBe(1);
+
+      const closingWsAuthPromise = server.authenticateWsUpgrade('idle-room-a', {
+        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinA.sessionToken).join(', '),
+        originHeader: origin,
+        expectedOrigin: origin,
+      });
+      await server.close();
+      const closingWsAuth = await closingWsAuthPromise;
+      expect(closingWsAuth.ok).toBe(false);
+      if (!closingWsAuth.ok) {
+        expect(closingWsAuth.status).toBe(503);
+      }
+    } finally {
+      await server.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

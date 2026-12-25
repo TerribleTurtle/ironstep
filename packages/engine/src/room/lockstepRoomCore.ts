@@ -54,6 +54,7 @@ import type {
 import { RoomCommandQueue } from './roomCommandQueue.ts';
 import { RoomConsensusController } from './roomConsensusController.ts';
 import {
+  createRoomCapacityLimitedError,
   createRoomFullError,
   createRoomNotInitializedError,
   generateSeedU32,
@@ -670,6 +671,7 @@ export class LockstepRoomCore<
     request?: TJoinReq,
     options: CreateOrJoinRoomOptions = {},
   ): Promise<JoinRoomResponse<TMatchStatus>> {
+    this.assertNotDisposed();
     this.roomIdLabel = roomId;
     const req = request;
 
@@ -679,6 +681,7 @@ export class LockstepRoomCore<
       } catch {
         // Prior creator failed; re-check pendingRoomInit before attempting initialization.
       }
+      this.assertNotDisposed();
     }
 
     if (
@@ -687,6 +690,7 @@ export class LockstepRoomCore<
       req.sessionToken.length > 0
     ) {
       const existing = await this.authenticateSessionToken(req.sessionToken);
+      this.assertNotDisposed();
       const wantsSpectator = req.spectator === true;
       if (
         existing !== null &&
@@ -744,6 +748,7 @@ export class LockstepRoomCore<
       const initPromise = (async () => {
         const creatorTokenHash = await sha256TokenBytes(creatorSessionToken);
         await this.quota?.assertAndConsumeNewRoom(options.creatorIpHash);
+        this.assertNotDisposed();
         if (this.initialized) {
           return;
         }
@@ -808,6 +813,7 @@ export class LockstepRoomCore<
 
     const sessionToken = generateSessionTokenHex();
     const tokenHash = await sha256TokenBytes(sessionToken);
+    this.assertNotDisposed();
     const playerUid = crypto.randomUUID();
 
     if (req?.spectator === true) {
@@ -976,7 +982,7 @@ export class LockstepRoomCore<
   public async authenticateSessionToken(
     sessionToken: string,
   ): Promise<SocketAttachment | null> {
-    if (!this.initialized) {
+    if (this.disposed || !this.initialized) {
       return null;
     }
     const normalized = sessionToken.trim().toLowerCase();
@@ -984,6 +990,9 @@ export class LockstepRoomCore<
       return null;
     }
     const candidateHash = await sha256TokenBytes(normalized);
+    if (this.disposed || !this.initialized) {
+      return null;
+    }
 
     const playerRows = this.store.readPlayerAuthRows();
     for (let i = 0; i < playerRows.length; i++) {
@@ -1949,6 +1958,12 @@ export class LockstepRoomCore<
     return this.adapter.protocol.isValidMatchStatus(raw)
       ? raw
       : this.adapter.activeMatchStatus;
+  }
+
+  private assertNotDisposed(): void {
+    if (this.disposed) {
+      throw createRoomCapacityLimitedError('Room unavailable');
+    }
   }
 
   private assertInitialized(): void {
