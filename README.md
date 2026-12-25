@@ -17,19 +17,19 @@ packages/
 │       │                     # InputPredictor, SyncTestReproBundle, DevBudgetWarning types, Timeline & ReplayCodec
 │       ├── spatial/          # Optional deterministic octile FlowField & 0-GC SpatialGrid (/sim only)
 │       ├── protocol/         # Headless binary WS, Catchup v3 & WebRTC signaling/DataChannel K-tick bundle codecs (0 DOM RTC*)
-│       ├── runtime/          # Shared SimHost (pushPeerInputHints), WorkerHost/WorkerRuntime (query() RPC, opt-in Dev Budget Advisor),
+│       ├── runtime/          # Shared SimHost (pushPeerInputHints), WorkerHost/WorkerRuntime (query() RPC, RuntimeBudgetAdvisor, startSimWorker),
 │       │                     # DirectSimHost, PresentationDriver, RollbackDriver (early peer hints) + VisualErrorSmoother,
 │       │                     # ProceduralSoundEngine, desync repro/determinism kit (replayBugBundle, runDeterminismCheck),
 │       │                     # 3-buffer Transferable bridge & mobile input (/sim only)
-│       ├── net/              # Browser LockstepClient (lobby, live config sync, opt-in 2–4P P2P + WS fallback, auto-frozen desync bundles,
-│       │                     # opt-in P2P budget warning), RtcPeerMesh, RollbackClockController, createLockstepHostBridge,
-│       │                     # createLockstepClientAdapter, resolveP2pPreference, summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
-│       ├── room/             # Internal runtime-free LockstepRoomCore (RoomSqlPort, RoomHostPort, FrameDeliveryMode,
-│       │                     # LobbyLaunchPolicy, PeerLinkTracker, authenticated slot-unicast RTC signaling; 0 cloudflare:* / 0 node:*)
+│       ├── net/              # Browser LockstepClient (ClientP2pController, ClientCheckpointCoordinator, lobby, live config sync, opt-in 2–4P P2P +
+│       │                     # WS fallback, auto-frozen desync bundles, opt-in P2P budget warning), RtcPeerMesh (browserRtcAdapter), RollbackClockController,
+│       │                     # createLockstepHostBridge, createLockstepClientAdapter, resolveP2pPreference, summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
+│       ├── room/             # Internal runtime-free LockstepRoomCore (RoomConsensusController, RoomCommandQueue, RoomSqlPort, RoomHostPort,
+│       │                     # roomHttpCore structural HTTP/WS ingress checks, FrameDeliveryMode, LobbyLaunchPolicy, PeerLinkTracker, RTC signaling; 0 cloudflare:* / 0 node:*)
 │       ├── cloudflare/       # Hibernating SQLite LockstepRoomDO (over LockstepRoomCore, RoomLockstepAdapter),
 │       │                     # QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
-│       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, attachNodeHttpUpgrade, createRfc6455WebSocketAdapter,
-│                             # createDirectorySqliteRoomStorage, createSqliteRoomPort, openNodeSqliteRoomPort, NodeWebSocketLike; 0 runtime deps)
+│       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, NodeRoomRegistry, nodeHttpUtil strict Host whitelist, attachNodeHttpUpgrade,
+│                             # createRfc6455WebSocketAdapter, createDirectorySqliteRoomStorage, createSqliteRoomPort, openNodeSqliteRoomPort, NodeWebSocketLike; 0 runtime deps)
 └── eslint-config-determinism/ # @terribleturtles/eslint-config-determinism (0-dep flat-config ESLint determinism preset, dogfooded by root eslint.config.js)
 examples/
 └── minimal-2p/               # Standalone ~440-line 2P starter consuming compiled @terribleturtles/ironstep/* over /node (rollback/lockstep + replay + runDeterminismCheck)
