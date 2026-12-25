@@ -1,4 +1,7 @@
-import { LockstepClient } from '@terribleturtles/ironstep/net';
+import {
+  LockstepClient,
+  createLockstepClientAdapter,
+} from '@terribleturtles/ironstep/net';
 import type {
   ClientDiagnosticBugBundle as EngineClientDiagnosticBugBundle,
   CreateTabChannelFn,
@@ -51,116 +54,6 @@ export const NULLSWARM_P2P_STORAGE_KEY = 'nullswarm.net.p2p' as const;
 export const NULLSWARM_P2P_PRIVACY_NOTICE =
   'Optional 2–4P direct link; shares your IP with squad peers. Auto-falls back to Relay.' as const;
 
-export type NullSwarmNetTransportMode = 'relay' | 'p2p' | 'mixed';
-
-export interface NullSwarmNetTransportSummary {
-  readonly mode: NullSwarmNetTransportMode;
-  readonly label: string;
-  readonly title: string;
-  readonly p2pPeerCount: number;
-  readonly remotePeerCount: number;
-  readonly maxRttMs: number;
-}
-
-/**
- * Resolves Null Swarm's opt-in P2P preference (off by default):
- * `?p2p=1` / `?p2p=true` forces on for the session, `?p2p=0` / `?p2p=false` forces off,
- * otherwise falls back to persisted `localStorage` `'nullswarm.net.p2p' === '1'`.
- */
-export function resolveNullSwarmP2pPreference(
-  search: string,
-  storedValue: string | null,
-): boolean {
-  try {
-    const raw = new URLSearchParams(search).get('p2p');
-    if (raw !== null) {
-      const norm = raw.trim().toLowerCase();
-      if (norm === '1' || norm === 'true') return true;
-      if (norm === '0' || norm === 'false') return false;
-    }
-  } catch {
-    // Ignore malformed query string
-  }
-  return storedValue === '1';
-}
-
-export function summarizeNullSwarmNetTransport(
-  roomState: NullSwarmRoomState | null,
-  peerLinks: readonly PeerLinkState[],
-  p2pEnabled: boolean,
-): NullSwarmNetTransportSummary {
-  if (roomState === null || roomState.phase !== 'connected') {
-    return {
-      mode: 'relay',
-      label: 'RELAY',
-      title: 'Co-op WebSocket Relay',
-      p2pPeerCount: 0,
-      remotePeerCount: 0,
-      maxRttMs: 0,
-    };
-  }
-  if (roomState.role === 'spectator') {
-    return {
-      mode: 'relay',
-      label: 'RELAY',
-      title: 'Spectators always use WS Relay',
-      p2pPeerCount: 0,
-      remotePeerCount: 0,
-      maxRttMs: 0,
-    };
-  }
-
-  let remotePeerCount = 0;
-  let p2pPeerCount = 0;
-  let maxRttMs = 0;
-  for (let i = 0; i < peerLinks.length; i++) {
-    const link = peerLinks[i];
-    if (link === undefined || link.slot === roomState.slot || !link.connected) {
-      continue;
-    }
-    remotePeerCount++;
-    if (link.transport === 'p2p') {
-      p2pPeerCount++;
-      if (Number.isFinite(link.rttMs) && link.rttMs > maxRttMs) {
-        maxRttMs = link.rttMs;
-      }
-    }
-  }
-
-  if (p2pEnabled && p2pPeerCount > 0) {
-    const rttSuffix = maxRttMs > 0 ? ` · ${Math.round(maxRttMs)} ms RTT` : '';
-    if (p2pPeerCount >= remotePeerCount) {
-      return {
-        mode: 'p2p',
-        label: 'P2P',
-        title: `Direct P2P DataChannel active${rttSuffix} (WS authoritative)`,
-        p2pPeerCount,
-        remotePeerCount,
-        maxRttMs,
-      };
-    }
-    return {
-      mode: 'mixed',
-      label: 'P2P · MIX',
-      title: `Direct P2P (${p2pPeerCount}/${remotePeerCount} peers${rttSuffix}; others on WS Relay)`,
-      p2pPeerCount,
-      remotePeerCount,
-      maxRttMs,
-    };
-  }
-
-  return {
-    mode: 'relay',
-    label: 'RELAY',
-    title: p2pEnabled
-      ? 'WS Relay active (waiting for mutual P2P or NAT fallback)'
-      : 'WS Relay active (Direct P2P disabled)',
-    p2pPeerCount: 0,
-    remotePeerCount,
-    maxRttMs: 0,
-  };
-}
-
 /**
  * Default 30 Hz rollback tuning for Null Swarm co-op:
  * - `maxRollbackFrames: 12` (`400 ms` rewind window at 30 Hz, comfortably covering cross-ocean RTT + jitter)
@@ -172,24 +65,6 @@ export const NULLSWARM_DEFAULT_ROLLBACK_CONFIG: RollbackConfig = Object.freeze({
   inputDelayTicks: 0,
 });
 export const NULLSWARM_CLOCK_PING_INTERVAL_MS = 400 as const;
-
-/**
- * Computes the target adaptive input delay frames at 30 Hz (`33.33 ms/tick`) for a given RTT & jitter.
- * Local/regional links (`< 130 ms`) stay at `0` delay; cross-ocean (`180–250 ms` RTT + jitter) blends `1–3` frames.
- */
-export function computeNullSwarmAutoDelayTicks(
-  rttMs: number,
-  jitterMs: number,
-): number {
-  const safeRtt = Number.isFinite(rttMs) && rttMs > 0 ? rttMs : 0;
-  const safeJitter = Number.isFinite(jitterMs) && jitterMs > 0 ? jitterMs : 0;
-  const oneWayMs = safeRtt * 0.5;
-  const tickMs = 1000 / SIM_TICK_HZ;
-  const raw = Math.floor((oneWayMs + safeJitter) / (tickMs * 2));
-  if (raw < 0) return 0;
-  if (raw > 3) return 3;
-  return raw;
-}
 
 export type {
   CreateTabChannelFn,
@@ -255,7 +130,13 @@ const NULLSWARM_CLIENT_ADAPTER: LockstepClientAdapter<
   NullSwarmCommand,
   NullSwarmDigestSlotLabel,
   MatchStatus
-> = {
+> = createLockstepClientAdapter<
+  NullSwarmConfig,
+  NullSwarmCommand,
+  NullSwarmDigestSlotLabel,
+  MatchStatus,
+  never
+>({
   protocol: NULLSWARM_PROTOCOL_CODEC,
   activeMatchStatus: MATCH_STATUS_ACTIVE,
   clientName: 'NullSwarmRoomClient',
@@ -266,7 +147,7 @@ const NULLSWARM_CLIENT_ADAPTER: LockstepClientAdapter<
   replayCodec: NSWM_REPLAY_CODEC,
   createDefaultConfig: () => createDefaultNullSwarmConfig({ playerCount: 2 }),
   exportReplayFromLocalState: (exported) => exportNswmReplayFromState(exported),
-};
+});
 
 /**
  * Null Swarm multiplayer room facade binding `@terribleturtles/ironstep/net` `LockstepClient`

@@ -1,7 +1,5 @@
-import {
-  NULLSWARM_P2P_PRIVACY_NOTICE,
-  summarizeNullSwarmNetTransport,
-} from '../game/net/roomClient.ts';
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
+import { NULLSWARM_P2P_PRIVACY_NOTICE } from '../game/net/roomClient.ts';
 import type {
   NullSwarmRoomState,
   PeerLinkState,
@@ -708,7 +706,9 @@ export class StageLobbyDialog {
     this.lobbyP2pNoteEl.textContent = isSpectator
       ? 'Spectators always use WS Relay.'
       : NULLSWARM_P2P_PRIVACY_NOTICE;
-    const transport = summarizeNullSwarmNetTransport(roomState, peerLinks, p2pEnabled);
+    const transport = summarizeNetTransport(roomState, peerLinks, {
+      p2pEnabled,
+    });
     this.lobbyP2pPillEl.setAttribute('data-transport', transport.mode);
     this.lobbyP2pPillEl.textContent = transport.label;
     this.lobbyP2pPillEl.title = transport.title;

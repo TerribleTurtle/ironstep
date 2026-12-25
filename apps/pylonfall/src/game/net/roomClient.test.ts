@@ -2811,6 +2811,93 @@ describe('RoomClient extracted helpers (TabTokenLease, TickJitterBuffer, browser
 
     overlays.clearAll();
   });
+
+  it('isolates and caps RoomOverlays P2P hints so remote peers never overwrite local or other teammates pending blueprints', () => {
+    const overlays = new RoomOverlays({
+      cursorThrottleMs: 0,
+      resolvePlayerName: (slot) => `Player ${slot}`,
+      dispatchCursorFrame: () => true,
+    });
+
+    // 1. Local player (slot 1) records both a live blueprint at (10, 10) and a paused blueprint at (11, 11)
+    overlays.recordLocalTileAction('place', 10, 10, BUILDING_PYLON, 1, false, 20);
+    overlays.recordLocalTileAction('place', 11, 11, BUILDING_PYLON, 1, true, 20);
+
+    // Remote peer (slot 2) sends P2P hints targeting (10, 10) and (11, 11) -> MUST NOT overwrite local blueprints!
+    overlays.applyPeerInputHints(
+      2,
+      22,
+      [
+        createPlaceBuildingCmd(22, 0, 2, 10, 10, BUILDING_WALL),
+        createPlaceBuildingCmd(22, 1, 2, 11, 11, BUILDING_WALL),
+      ],
+      1,
+      20,
+    );
+    expect(
+      overlays.getPendingBlueprints().find((bp) => bp.tileX === 10 && bp.tileY === 10),
+    ).toMatchObject({ playerId: 1, buildingId: BUILDING_PYLON, paused: false });
+    expect(
+      overlays.getPendingBlueprints().find((bp) => bp.tileX === 11 && bp.tileY === 11),
+    ).toMatchObject({ playerId: 1, buildingId: BUILDING_PYLON, paused: true });
+
+    // 2. Slot 2 hints (14, 14); Slot 3 attempts to overwrite (14, 14) -> isolated per peer (Slot 2 retained),
+    //    while Slot 2 CAN update its own (14, 14) hint!
+    overlays.applyPeerInputHints(
+      2,
+      22,
+      [createPlaceBuildingCmd(22, 0, 2, 14, 14, BUILDING_WALL)],
+      1,
+      20,
+    );
+    overlays.applyPeerInputHints(
+      3,
+      22,
+      [createPlaceBuildingCmd(22, 0, 3, 14, 14, BUILDING_PYLON)],
+      1,
+      20,
+    );
+    expect(
+      overlays.getPendingBlueprints().find((bp) => bp.tileX === 14 && bp.tileY === 14),
+    ).toMatchObject({ playerId: 2, buildingId: BUILDING_WALL });
+
+    // 3. Out-of-window hints (stale <= appliedTick or far-future > appliedTick + lead window) MUST be rejected
+    overlays.applyPeerInputHints(
+      2,
+      20,
+      [createPlaceBuildingCmd(20, 0, 2, 40, 40, BUILDING_WALL)],
+      1,
+      20,
+    );
+    overlays.applyPeerInputHints(
+      2,
+      50000,
+      [createPlaceBuildingCmd(50000, 0, 2, 41, 41, BUILDING_WALL)],
+      1,
+      20,
+    );
+    expect(
+      overlays
+        .getPendingBlueprints()
+        .some((bp) => (bp.tileX === 40 && bp.tileY === 40) || (bp.tileX === 41 && bp.tileY === 41)),
+    ).toBe(false);
+
+    // 4. Flooding 100 distinct tiles from Slot 2 caps Slot 2's blueprints without evicting Slot 1's blueprints!
+    const floodCmds = Array.from({ length: 100 }, (_, idx) =>
+      createPlaceBuildingCmd(22, idx, 2, 50 + (idx % 20), 50 + Math.floor(idx / 20), BUILDING_WALL),
+    );
+    overlays.applyPeerInputHints(2, 22, floodCmds, 1, 20);
+    const slot2Blueprints = overlays
+      .getPendingBlueprints()
+      .filter((bp) => bp.playerId === 2);
+    expect(slot2Blueprints.length).toBeGreaterThan(0);
+    expect(slot2Blueprints.length).toBeLessThanOrEqual(32);
+    expect(
+      overlays.getPendingBlueprints().filter((bp) => bp.playerId === 1),
+    ).toHaveLength(2);
+
+    overlays.clearAll();
+  });
 });
 
 describe('RoomClient Wave 3B Lockstep+P2P (custom CURSOR, early ghosts, spectator/5-8P clamp, .swmr replay)', () => {
@@ -3229,5 +3316,29 @@ describe('RoomClient Wave 3B Lockstep+P2P (custom CURSOR, early ghosts, spectato
 
     c1.dispose();
     w1.host.dispose();
+
+    // RoomOverlays.clearPeerPendingBlueprints purges only the demoted peer's live hint ghosts
+    const overlays = new RoomOverlays({
+      resolvePlayerName: (s) => `P${s}`,
+      dispatchCursorFrame: () => false,
+    });
+    overlays.recordLocalTileAction('place', 10, 10, BUILDING_PYLON, 1, false, 5);
+    overlays.applyPeerInputHints(
+      2,
+      7,
+      [createPlaceBuildingCmd(7, 0, 2, 12, 12, BUILDING_WALL)],
+      1,
+      5,
+    );
+    overlays.applyPeerInputHints(
+      3,
+      7,
+      [createPlaceBuildingCmd(7, 0, 3, 14, 14, BUILDING_WALL)],
+      1,
+      5,
+    );
+    expect(overlays.getPendingBlueprints()).toHaveLength(3);
+    overlays.clearPeerPendingBlueprints(3);
+    expect(overlays.getPendingBlueprints().map((bp) => bp.playerId)).toEqual([1, 2]);
   });
 });

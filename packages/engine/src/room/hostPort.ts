@@ -137,6 +137,8 @@ export interface RoomLockstepAdapter<
   readonly lobbyPolicy?: LobbyLaunchPolicy<TConfig>;
   readonly peerLinkPolicy?: PeerLinkRoomPolicy;
   readonly peerLinkThresholds?: Partial<PeerLinkThresholds>;
+  /** Maximum concurrent connected spectator sockets per room (defaults to `32`). */
+  readonly maxConnectedSpectators?: number;
   readonly nowMs?: () => number;
   readonly protocol: LockstepProtocolCodec<
     TConfig,
@@ -219,4 +221,15 @@ export interface RoomHostPort<TPeer = unknown> {
 
   /** Optional background-task hook (e.g. Cloudflare `ctx.waitUntil`). */
   waitUntil?(promise: Promise<unknown>): void;
+}
+
+/**
+ * Optional host-agnostic room creation and usage quota port consumed by `LockstepRoomCore`.
+ * Implemented by Cloudflare `RoomQuotaTracker` (and pluggable for Redis/SQLite quotas on `/node`).
+ */
+export interface RoomQuotaPort {
+  assertAndConsumeNewRoom(creatorIpHash: string | undefined): Promise<void>;
+  recordWsMessage(): void;
+  recordDirectRequest(): void;
+  flush(): void;
 }

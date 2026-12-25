@@ -6,10 +6,20 @@ import {
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import {
-  hasRoomMetaTable,
+  WS_MESSAGES_PER_BILLED_REQUEST,
   hashClientIp,
 } from '@terribleturtles/ironstep/cloudflare';
 import { hexToBytes } from '@terribleturtles/ironstep/protocol';
+
+function hasRoomMetaTable(sql: SqlStorage): boolean {
+  return (
+    sql
+      .exec(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_meta' LIMIT 1",
+      )
+      .toArray().length > 0
+  );
+}
 import {
   NULLSWARM_PROTOCOL_CODEC,
   WS_ERR_BAD_FRAME,
@@ -37,7 +47,6 @@ import {
   createLagShieldCmd,
 } from '../src/game/sim/config.ts';
 import { createNullSwarmSim } from '../src/game/sim/nullSwarmSim.ts';
-import { WS_MESSAGES_PER_BILLED_REQUEST } from './quotaDO.ts';
 import { NULLSWARM_IP_HASH_SALT_PREFIX } from './roomDO.ts';
 
 const BASE_ORIGIN = 'http://relay.nullswarm.test';

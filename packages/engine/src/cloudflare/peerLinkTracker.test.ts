@@ -4,7 +4,7 @@ import {
   DEFAULT_PEER_LINK_THRESHOLDS,
   ServerPeerLinkTracker,
   normalizePeerLinkThresholds,
-} from './peerLinkTracker.ts';
+} from '../room/peerLinkTracker.ts';
 
 describe('PeerLinkTracker pure state machine', () => {
   it('normalizes thresholds safely and enforces monotonic bounds', () => {

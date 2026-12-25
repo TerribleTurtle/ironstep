@@ -3,12 +3,15 @@ import {
   MAX_SUPPORTED_PLAYERS,
   NET_TUNING,
   bytesToHex,
-  isPlainRecord,
 } from '../protocol/index.ts';
 import type { RoomRole } from '../protocol/index.ts';
 import type { BaseSimCommand, StateDigest } from '../sim/types.ts';
 
 const UTF8_ENCODER = new TextEncoder();
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 export const DEFAULT_IP_HASH_SALT_PREFIX = 'lockstep-ip:' as const;
 
@@ -97,6 +100,39 @@ export function parseRoomRpcError(err: unknown): ParsedRoomRpcError {
 
 export const MAX_PENDING_COMMANDS_BLOB_BYTES =
   NET_TUNING.maxCommandPacketBytes - 16;
+
+/**
+ * Canonicalize concurrent same-tick commands by `(tick, playerId, perPlayerSeq)`,
+ * preserving per-player FIFO arrival order (and an optional chronological paused-merge prefix)
+ * and stamping dense wire `seq = 0..N-1`.
+ */
+export function canonicalizeTickCommandsByPlayer<TCmd extends BaseSimCommand>(
+  commands: readonly TCmd[],
+  targetTick: number,
+  preservePrefixCount = 0,
+): TCmd[] {
+  if (commands.length === 0) {
+    return [];
+  }
+  const uTick = targetTick >>> 0;
+  const clampedPrefix = Math.max(
+    0,
+    Math.min(commands.length, Math.trunc(preservePrefixCount)),
+  );
+  const prefix = clampedPrefix > 0 ? commands.slice(0, clampedPrefix) : [];
+  const tail = commands.slice(clampedPrefix);
+  tail.sort((a, b) => {
+    const ap = a.playerId >>> 0;
+    const bp = b.playerId >>> 0;
+    return ap < bp ? -1 : ap > bp ? 1 : 0;
+  });
+  const combined = clampedPrefix > 0 ? [...prefix, ...tail] : tail;
+  return combined.map((cmd, idx) => ({
+    ...cmd,
+    tick: uTick,
+    seq: idx >>> 0,
+  }));
+}
 
 export function encodeBoundedPendingCommandsBlob<
   TConfig,
@@ -348,6 +384,30 @@ export function extractBearerToken(authHeader: string | null): string | null {
   }
   const token = trimmed.slice(7).trim().toLowerCase();
   return HEX_TOKEN_RE.test(token) ? token : null;
+}
+
+/**
+ * Exact comma-separated RFC 6455 `Sec-WebSocket-Protocol` token match so substring
+ * subprotocols (e.g. `super-game.v1-beta`) never falsely select `game.v1`.
+ */
+export function hasWsSubprotocol(
+  protocolHeader: string | null | undefined,
+  expectedSubprotocol: string,
+): boolean {
+  if (
+    protocolHeader === null ||
+    protocolHeader === undefined ||
+    expectedSubprotocol.length === 0
+  ) {
+    return false;
+  }
+  const parts = protocolHeader.split(',');
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i]?.trim() === expectedSubprotocol) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isSendableCloseCode(code: number): boolean {

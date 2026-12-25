@@ -16,12 +16,15 @@ import type {
   HostToWorkerMessage,
   PeerInputHintEntry,
   RemoteTickEntry,
+  WorkerErrorEventLike,
   WorkerFrameKind,
+  WorkerMessageEventLike,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
 } from './workerProtocol.ts';
 
-/** Minimal Worker interface satisfied by native Web Worker and test harnesses. */
+/** Minimal Worker interface satisfied by native Web Worker and headless test harnesses. */
 export interface WorkerLike<
   TConfig extends BaseSimConfig,
   TCmd extends BaseSimCommand,
@@ -30,18 +33,26 @@ export interface WorkerLike<
   TQueryReq = never,
   TQueryRes = never,
 > {
+  postMessage(message: HostToWorkerMessage<TConfig, TCmd, TQueryReq>): void;
   postMessage(
     message: HostToWorkerMessage<TConfig, TCmd, TQueryReq>,
-    transfer?: Transferable[],
+    transfer: WorkerTransferableLike[],
   ): void;
   onmessage:
-    | ((
-        event: MessageEvent<
-          WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>
-        >,
-      ) => void)
+    | {
+        bivarianceHack(
+          this: unknown,
+          event: WorkerMessageEventLike<
+            WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>
+          >,
+        ): unknown;
+      }['bivarianceHack']
     | null;
-  onerror: ((event: ErrorEvent) => void) | null;
+  onerror:
+    | {
+        bivarianceHack(this: unknown, event: WorkerErrorEventLike): unknown;
+      }['bivarianceHack']
+    | null;
   terminate(): void;
 }
 
@@ -60,7 +71,7 @@ export interface WorkerHostCallbacks<
     telemetry: WorkerTelemetry,
   ) => void;
   readonly onConfirmedTick?: (
-    event: ConfirmedTickEvent,
+    event: ConfirmedTickEvent<THud>,
     telemetry: WorkerTelemetry,
   ) => void;
   readonly onStatus?: (telemetry: WorkerTelemetry) => void;
@@ -102,6 +113,8 @@ export interface InitFromSnapshotOptions<TCmd extends BaseSimCommand> {
 
 export interface ExportStateOptions {
   readonly includeCommands?: boolean;
+  /** Optional historical confirmed tick to serialize (`minReplayableTick <= targetTick <= confirmedTick`). */
+  readonly targetTick?: number;
 }
 
 export interface ViteHotLike {
@@ -127,7 +140,7 @@ export interface SimHost<
   getTelemetry(): WorkerTelemetry | null;
   getConfirmedTick(): number;
   getLastSyncTestReproBundle?(): SyncTestReproBundle<TCmd> | null;
-  drainConfirmedEvents(): readonly ConfirmedTickEvent[];
+  drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[];
   getInterpolationAlpha(nowMs?: number): number;
   init(seed: number, config: TConfig, options?: InitSessionOptions): number;
   initFromSnapshot(
@@ -145,6 +158,7 @@ export interface SimHost<
     branchId: number,
     tick: number,
     commands: readonly TCmd[],
+    options?: { readonly confirmed?: boolean },
   ): void;
   pushRemoteCatchup(
     branchId: number,
@@ -156,6 +170,7 @@ export interface SimHost<
     senderSlot: number,
     entries: readonly PeerInputHintEntry<TCmd>[],
   ): void;
+  clearPeerInputHints(branchId: number, senderSlot: number): void;
   exportState(options?: ExportStateOptions): Promise<ExportedWorkerState<TCmd>>;
   query(request: TQueryReq): Promise<TQueryRes>;
   seek(targetTick: number, pause?: boolean): void;
@@ -256,7 +271,7 @@ export class WorkerHost<
     return this.core.getLastSyncTestReproBundle();
   }
 
-  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] {
     return this.core.drainConfirmedEvents();
   }
 
@@ -312,8 +327,9 @@ export class WorkerHost<
     branchId: number,
     tick: number,
     commands: readonly TCmd[],
+    options?: { readonly confirmed?: boolean },
   ): void {
-    this.core.pushRemoteTick(branchId, tick, commands);
+    this.core.pushRemoteTick(branchId, tick, commands, options);
   }
 
   public pushRemoteCatchup(
@@ -337,6 +353,10 @@ export class WorkerHost<
     entries: readonly PeerInputHintEntry<TCmd>[],
   ): void {
     this.core.pushPeerInputHints(branchId, senderSlot, entries);
+  }
+
+  public clearPeerInputHints(branchId: number, senderSlot: number): void {
+    this.core.clearPeerInputHints(branchId, senderSlot);
   }
 
   public exportState(

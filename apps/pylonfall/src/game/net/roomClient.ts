@@ -1,4 +1,7 @@
-import { LockstepClient } from '@terribleturtles/ironstep/net';
+import {
+  LockstepClient,
+  createLockstepClientAdapter,
+} from '@terribleturtles/ironstep/net';
 import type {
   ClientDiagnosticBugBundle as EngineClientDiagnosticBugBundle,
   CreateTabChannelFn,
@@ -72,134 +75,6 @@ export const PYLONFALL_P2P_STORAGE_KEY = 'pylonfall.net.p2p' as const;
 export const PYLONFALL_P2P_MAX_PLAYERS = 4 as const;
 export const PYLONFALL_P2P_PRIVACY_NOTICE =
   'Optional 2–4P direct link; shares your IP with squad peers. Auto-falls back to Relay.' as const;
-
-export type PylonNetTransportMode = 'relay' | 'p2p' | 'mixed';
-export type PylonP2pClampReason = 'spectator' | 'team_size' | null;
-
-export interface PylonNetTransportSummary {
-  readonly mode: PylonNetTransportMode;
-  readonly label: string;
-  readonly title: string;
-  readonly clampedReason: PylonP2pClampReason;
-  readonly p2pPeerCount: number;
-  readonly remotePeerCount: number;
-  readonly maxRttMs: number;
-}
-
-/**
- * Resolves Pylon Fall's opt-in P2P preference (off by default):
- * `?p2p=1` / `?p2p=true` forces on for the session, `?p2p=0` / `?p2p=false` forces off,
- * otherwise reads persisted `localStorage` `'pylonfall.net.p2p' === '1'`.
- */
-export function resolvePylonP2pPreference(
-  search: string,
-  storedValue: string | null,
-): boolean {
-  try {
-    const raw = new URLSearchParams(search).get('p2p');
-    if (raw !== null) {
-      const norm = raw.trim().toLowerCase();
-      if (norm === '1' || norm === 'true') return true;
-      if (norm === '0' || norm === 'false') return false;
-    }
-  } catch {
-    // Ignore malformed query string
-  }
-  return storedValue === '1';
-}
-
-export function summarizePylonNetTransport(
-  coopState: RoomClientState | undefined,
-  peerLinks: readonly PeerLinkState[],
-  p2pEnabled: boolean,
-): PylonNetTransportSummary {
-  if (coopState === undefined || coopState.phase !== 'connected') {
-    return {
-      mode: 'relay',
-      label: 'RELAY',
-      title: 'Co-op WebSocket Relay',
-      clampedReason: null,
-      p2pPeerCount: 0,
-      remotePeerCount: 0,
-      maxRttMs: 0,
-    };
-  }
-  if (coopState.role === 'spectator') {
-    return {
-      mode: 'relay',
-      label: 'RELAY',
-      title: 'Spectators always use WS Relay',
-      clampedReason: 'spectator',
-      p2pPeerCount: 0,
-      remotePeerCount: 0,
-      maxRttMs: 0,
-    };
-  }
-  if (coopState.config.playerCount > PYLONFALL_P2P_MAX_PLAYERS) {
-    return {
-      mode: 'relay',
-      label: 'RELAY',
-      title: 'Auto-Relay for 5–8P rooms (Direct P2P supports 2–4P)',
-      clampedReason: 'team_size',
-      p2pPeerCount: 0,
-      remotePeerCount: 0,
-      maxRttMs: 0,
-    };
-  }
-
-  let remotePeerCount = 0;
-  let p2pPeerCount = 0;
-  let maxRttMs = 0;
-  for (let i = 0; i < peerLinks.length; i++) {
-    const link = peerLinks[i];
-    if (link === undefined || link.slot === coopState.slot || !link.connected) {
-      continue;
-    }
-    remotePeerCount++;
-    if (link.transport === 'p2p') {
-      p2pPeerCount++;
-      if (Number.isFinite(link.rttMs) && link.rttMs > maxRttMs) {
-        maxRttMs = link.rttMs;
-      }
-    }
-  }
-
-  if (p2pEnabled && p2pPeerCount > 0) {
-    const rttSuffix = maxRttMs > 0 ? ` · ${Math.round(maxRttMs)} ms RTT` : '';
-    if (p2pPeerCount >= remotePeerCount) {
-      return {
-        mode: 'p2p',
-        label: 'P2P',
-        title: `Direct P2P DataChannel active${rttSuffix} (WS authoritative)`,
-        clampedReason: null,
-        p2pPeerCount,
-        remotePeerCount,
-        maxRttMs,
-      };
-    }
-    return {
-      mode: 'mixed',
-      label: 'P2P · MIX',
-      title: `Direct P2P (${p2pPeerCount}/${remotePeerCount} peers${rttSuffix}; others on WS Relay)`,
-      clampedReason: null,
-      p2pPeerCount,
-      remotePeerCount,
-      maxRttMs,
-    };
-  }
-
-  return {
-    mode: 'relay',
-    label: 'RELAY',
-    title: p2pEnabled
-      ? 'WS Relay active (waiting for mutual P2P or NAT fallback)'
-      : 'WS Relay active (Direct P2P disabled)',
-    clampedReason: null,
-    p2pPeerCount: 0,
-    remotePeerCount,
-    maxRttMs: 0,
-  };
-}
 
 export type {
   BlueprintToolMode,
@@ -276,7 +151,13 @@ const PYLON_CLIENT_ADAPTER: LockstepClientAdapter<
   SwarmDigestSlotLabel,
   MatchStatus,
   PylonCustomServerWsFrame
-> = {
+> = createLockstepClientAdapter<
+  SwarmSimConfig,
+  SwarmCommand,
+  SwarmDigestSlotLabel,
+  MatchStatus,
+  PylonCustomServerWsFrame
+>({
   protocol: PYLON_PROTOCOL_CODEC,
   activeMatchStatus: MATCH_STATUS_ACTIVE,
   clientName: 'RoomClient',
@@ -287,7 +168,7 @@ const PYLON_CLIENT_ADAPTER: LockstepClientAdapter<
   replayCodec: SWMR_REPLAY_CODEC,
   createDefaultConfig: () => getPresetConfig(PRESET_STANDARD),
   exportReplayFromLocalState: (exported) => exportSwmrReplayFromState(exported),
-};
+});
 
 /**
  * Pylon Fall multiplayer room facade binding generic `LockstepClient` (`@terribleturtles/ironstep/net`)
@@ -395,6 +276,9 @@ export class RoomClient {
           this.client.getAppliedTick(),
         );
       },
+      onPeerDemoted: (senderSlot) => {
+        this.overlays.clearPeerPendingBlueprints(senderSlot);
+      },
       onCustomPeerFrame: (senderSlot, customOpcode, payload, state) => {
         if (customOpcode !== WS_C2S_CURSOR) {
           return;
@@ -492,6 +376,16 @@ export class RoomClient {
     matchStatus: MatchStatus,
   ): void {
     this.client.notifySimFrame(sessionId, tick, branchId, hashes, matchStatus);
+  }
+
+  public notifyConfirmedTick(
+    sessionId: number,
+    tick: number,
+    branchId: number,
+    hashes: StateDigest,
+    matchStatus: MatchStatus,
+  ): void {
+    this.client.notifyConfirmedTick(sessionId, tick, branchId, hashes, matchStatus);
   }
 
   public notifySimError(message: string): boolean {

@@ -7,11 +7,6 @@ import {
   WS_S2C_SAFE_SPOT,
   WS_S2C_TICK,
   createLockstepProtocolCodec,
-  encodeClientClockPingFrame,
-  encodeClientHeartbeatFrame,
-  encodeClientLobbyReadyFrame,
-  encodeClientLobbyStartFrame,
-  encodeClientPauseFrame,
 } from '../protocol/index.ts';
 import { createStateDigest } from '../sim/hash.ts';
 import {
@@ -23,10 +18,10 @@ import {
 import type { BaseSimCommand, BaseSimConfig, PeerLinkStatus } from '../sim/types.ts';
 import { LockstepRoomDO } from './index.ts';
 import type {
-  GameLockstepAdapter,
   LockstepRoomEnv,
   PeerLinkRoomPolicy,
   PeerLinkThresholds,
+  RoomLockstepAdapter,
 } from './index.ts';
 
 interface LinkTestConfig extends BaseSimConfig {
@@ -103,6 +98,14 @@ const LINK_PROTOCOL = createLockstepProtocolCodec<
   decodeTickCommands: CMD_CODEC.decodeTickCommands,
 });
 
+const {
+  encodeClientClockPingFrame,
+  encodeClientHeartbeatFrame,
+  encodeClientLobbyReadyFrame,
+  encodeClientLobbyStartFrame,
+  encodeClientPauseFrame,
+} = LINK_PROTOCOL;
+
 class CapturingRoomDO extends LockstepRoomDO<
   LockstepRoomEnv,
   LinkTestConfig,
@@ -149,12 +152,14 @@ function createTestAdapter(options: {
     tick: number,
     config: LinkTestConfig,
   ) => readonly LinkTestCmd[] | null;
-}): GameLockstepAdapter<
+}): RoomLockstepAdapter<
   LinkTestConfig,
   LinkTestCmd,
   LinkJoinReq,
   'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
-  0 | 1
+  0 | 1,
+  never,
+  WebSocket
 > {
   return {
     activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,

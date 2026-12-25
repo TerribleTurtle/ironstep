@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RoomMetronome } from './roomMetronome.ts';
+import { RoomMetronome } from '../room/roomMetronome.ts';
 
 interface ScheduledTimer {
   readonly id: number;

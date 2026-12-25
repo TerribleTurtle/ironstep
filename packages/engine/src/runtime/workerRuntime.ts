@@ -3,25 +3,21 @@ import type {
   InputPredictor,
 } from '../sim/inputPredictor.ts';
 import { Timeline } from '../sim/timeline.ts';
-import {
-  DEFAULT_BUDGET_SNAPSHOT_BYTES,
-  DEFAULT_BUDGET_STEP_RATIO,
-  DEFAULT_TICK_HZ,
-  validateTickHz,
-} from '../sim/types.ts';
+import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
   DevBudgetAdvisorCallback,
   DevBudgetAdvisorConfig,
-  DevBudgetWarning,
   PackedFrameMeta,
   RollbackConfig,
   SimModule,
   SyncTestReproBundle,
 } from '../sim/types.ts';
 import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
+import { RuntimeBudgetAdvisor } from './runtimeBudgetAdvisor.ts';
+import { bytesToLowerHex } from './runtimeHex.ts';
 import type {
   ConfirmedTickEvent,
   HostToWorkerMessage,
@@ -30,6 +26,7 @@ import type {
   WorkerFrameKind,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
   WorkerTransport,
 } from './workerProtocol.ts';
 
@@ -39,9 +36,12 @@ export type {
   HostToWorkerMessage,
   PeerInputHintEntry,
   RemoteTickEntry,
+  WorkerErrorEventLike,
   WorkerFrameKind,
+  WorkerMessageEventLike,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
   WorkerTransport,
 } from './workerProtocol.ts';
 
@@ -96,14 +96,6 @@ export interface WorkerRuntimeOptions<
   readonly budgetAdvisor?: DevBudgetAdvisorConfig;
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
 function createDefaultScheduler(): RuntimeScheduler {
   return {
     now: () => performance.now(),
@@ -150,17 +142,7 @@ export class WorkerRuntime<
   private readonly onSyncTestMismatch:
     | ((bundle: SyncTestReproBundle<TCmd>) => void)
     | undefined;
-  private readonly onBudgetWarning: DevBudgetAdvisorCallback | undefined;
-  private readonly runtimeBudgetAdvisorConfig: DevBudgetAdvisorConfig | undefined;
-
-  private budgetAdvisorActive = false;
-  private hostBudgetAdvisorActive = false;
-  private budgetStepRatio: number = DEFAULT_BUDGET_STEP_RATIO;
-  private budgetMaxSnapshotBytes: number = DEFAULT_BUDGET_SNAPSHOT_BYTES;
-  private budgetStepCooldownTicks: number = DEFAULT_TICK_HZ;
-  private lastStepBudgetWarnTick = -1;
-  private warnedMissingSerializeInto = false;
-  private lastWarnedSnapshotBytes = 0;
+  private readonly budgetAdvisor: RuntimeBudgetAdvisor;
 
   private rollbackDriver: RollbackDriver<
     TConfig,
@@ -170,8 +152,18 @@ export class WorkerRuntime<
     TQueryReq,
     TQueryRes
   > | null = null;
-  private readonly pendingConfirmedEvents: ConfirmedTickEvent[] = [];
+  private readonly pendingConfirmedEvents: ConfirmedTickEvent<THud>[] = [];
   private lastEmittedConfirmedTick = -1;
+  private readonly speculativeHudRing: (
+    | {
+        readonly branchId: number;
+        readonly tick: number;
+        readonly rootHash: number;
+        readonly hud: THud | undefined;
+      }
+    | null
+  )[] = new Array(64).fill(null);
+  private scratchHudBuffer: ArrayBuffer | null = null;
 
   private sessionId = 0;
   private initialized = false;
@@ -185,6 +177,17 @@ export class WorkerRuntime<
   private paused = false;
   private currentTick = 0;
   private maxRecordedTick = 0;
+  private confirmedRemoteTick = 0;
+  private readonly unconfirmedRemoteStates = new Map<
+    number,
+    {
+      readonly hashes: ReturnType<
+        SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+      >;
+      readonly snapshot: Uint8Array;
+      readonly hud: THud | undefined;
+    }
+  >();
   private activeUnits = 0;
   private nextLocalSeq = 0;
 
@@ -268,15 +271,26 @@ export class WorkerRuntime<
     this.encodeConfig = options.encodeConfig;
     this.encodeReplayCommandStream = options.encodeReplayCommandStream;
     this.onSyncTestMismatch = options.onSyncTestMismatch;
-    this.onBudgetWarning = options.onBudgetWarning;
-    this.runtimeBudgetAdvisorConfig = options.budgetAdvisor;
+    this.budgetAdvisor = new RuntimeBudgetAdvisor({
+      runtimeConfig: options.budgetAdvisor,
+      onBudgetWarning: options.onBudgetWarning,
+      postWarningToHost: (warning) => {
+        this.transport.postMessage({
+          type: 'budgetWarning',
+          sessionId: this.sessionId,
+          warning,
+        });
+      },
+    });
   }
 
   public getTelemetry(): WorkerTelemetry {
     const confirmedTick =
       this.clockMode === 'rollback' && this.rollbackDriver !== null
         ? this.rollbackDriver.getConfirmedTick()
-        : this.currentTick;
+        : this.clockMode === 'remote'
+          ? this.confirmedRemoteTick
+          : this.currentTick;
     const rollback =
       this.rollbackDriver !== null ? this.rollbackDriver.getTelemetry() : undefined;
 
@@ -350,12 +364,13 @@ export class WorkerRuntime<
             message.branchId,
             [{ tick: message.tick, commands: message.commands }],
             'live',
+            message.confirmed !== false,
           );
           return;
 
         case 'remoteCatchup':
           if (!this.isActiveSession(message.sessionId)) return;
-          this.handleRemoteTicks(message.branchId, message.ticks, 'catchup');
+          this.handleRemoteTicks(message.branchId, message.ticks, 'catchup', true);
           return;
 
         case 'remoteBranch':
@@ -366,6 +381,11 @@ export class WorkerRuntime<
         case 'peerInputHints':
           if (!this.isActiveSession(message.sessionId)) return;
           this.handlePeerInputHints(message.branchId, message.senderSlot, message.entries);
+          return;
+
+        case 'clearPeerInputHints':
+          if (!this.isActiveSession(message.sessionId)) return;
+          this.handleClearPeerInputHints(message.branchId, message.senderSlot);
           return;
 
         case 'seek':
@@ -383,6 +403,7 @@ export class WorkerRuntime<
             message.sessionId,
             message.requestId,
             message.includeCommands ?? false,
+            message.targetTick,
           );
           return;
 
@@ -433,6 +454,8 @@ export class WorkerRuntime<
     this.timeline.clear(0);
     this.rollbackDriver = null;
     this.pendingConfirmedEvents.length = 0;
+    this.speculativeHudRing.fill(null);
+    this.unconfirmedRemoteStates.clear();
     this.initialized = false;
   }
 
@@ -454,7 +477,7 @@ export class WorkerRuntime<
       let configHex = '';
       if (this.encodeConfig !== undefined && activeConfig !== null) {
         try {
-          configHex = bytesToHex(this.encodeConfig(activeConfig));
+          configHex = bytesToLowerHex(this.encodeConfig(activeConfig));
         } catch {
           configHex = '';
         }
@@ -532,7 +555,7 @@ export class WorkerRuntime<
     this.clockMode = clockMode;
     this.paused = paused;
     this.resetSessionCounters(0);
-    this.configureBudgetAdvisor(hostBudgetAdvisor);
+    this.budgetAdvisor.configure(hostBudgetAdvisor, this.tickHz);
 
     this.sim.init(this.seed, this.config);
     this.sim.setBranchId?.(0);
@@ -544,7 +567,12 @@ export class WorkerRuntime<
     this.allocateBufferPool();
 
     this.initialized = true;
-    this.checkSessionBudgetOnInit(initSnapshot.byteLength);
+    this.budgetAdvisor.checkSessionOnInit({
+      hasSerializeInto: this.sim.serializeInto !== undefined,
+      declaredMaxSnapshotBytes: this.sim.getMaxSnapshotByteLength?.(),
+      initialSnapshotBytes: initSnapshot.byteLength,
+      tick: this.currentTick,
+    });
     this.emitFrame('seek');
     this.syncLocalLoop();
   }
@@ -604,7 +632,7 @@ export class WorkerRuntime<
     this.clockMode = message.clockMode ?? 'remote';
     this.paused = message.paused ?? false;
     this.resetSessionCounters(snapshotTick);
-    this.configureBudgetAdvisor(message.budgetAdvisor);
+    this.budgetAdvisor.configure(message.budgetAdvisor, this.tickHz);
 
     this.timeline.hydrateFromSnapshot(
       snapshotTick,
@@ -613,12 +641,17 @@ export class WorkerRuntime<
       nextBranchId,
     );
     this.allocateBufferPool();
-    this.checkSessionBudgetOnInit(message.snapshot.byteLength);
+    this.budgetAdvisor.checkSessionOnInit({
+      hasSerializeInto: this.sim.serializeInto !== undefined,
+      declaredMaxSnapshotBytes: this.sim.getMaxSnapshotByteLength?.(),
+      initialSnapshotBytes: message.snapshot.byteLength,
+      tick: this.currentTick,
+    });
 
     const catchupTicks = message.catchupTicks;
     if (catchupTicks !== undefined && catchupTicks.length > 0) {
       const t0 = this.scheduler.now();
-      const advanced = this.advanceRemoteTickEntries(nextBranchId, catchupTicks);
+      const advanced = this.advanceRemoteTickEntries(nextBranchId, catchupTicks, true);
       const elapsed = Math.max(0, this.scheduler.now() - t0);
       this.lastSeekTicks = advanced;
       this.lastSeekMs = elapsed;
@@ -626,6 +659,8 @@ export class WorkerRuntime<
         this.recordSimTiming(elapsed / advanced);
       }
     }
+    this.confirmedRemoteTick = this.currentTick;
+    this.lastEmittedConfirmedTick = this.currentTick;
 
     const hydratedHashes = this.currentTick === snapshotTick ? hashes : this.sim.hash();
     this.setupRollbackDriver(
@@ -643,10 +678,13 @@ export class WorkerRuntime<
   private resetSessionCounters(tick: number): void {
     this.currentTick = tick;
     this.maxRecordedTick = tick;
+    this.confirmedRemoteTick = tick;
+    this.unconfirmedRemoteStates.clear();
     this.activeUnits = 0;
     this.nextLocalSeq = 0;
     this.clockRateMultiplier = 1;
     this.pendingConfirmedEvents.length = 0;
+    this.speculativeHudRing.fill(null);
     this.lastEmittedConfirmedTick = tick;
     this.lastSimMs = 0;
     this.simEmaMs = 0;
@@ -888,10 +926,92 @@ export class WorkerRuntime<
     }
   }
 
+  private handleClearPeerInputHints(branchId: number, senderSlot: number): void {
+    if (
+      !this.timeline.isCurrentBranch(branchId) ||
+      this.clockMode !== 'rollback' ||
+      this.rollbackDriver === null
+    ) {
+      return;
+    }
+    const t0 = this.scheduler.now();
+    const result = this.rollbackDriver.clearPeerHintsForSlot(
+      senderSlot,
+      this.sim,
+      () => this.scheduler.now(),
+    );
+    if (result.didRollback) {
+      this.lastPackedWorldVersion = -1;
+      this.lastPackedTerrainVersion = -1;
+      const elapsed = Math.max(0, this.scheduler.now() - t0);
+      this.recordSimTiming(elapsed);
+      this.emitFrame('live');
+    }
+  }
+
+  private sampleCurrentHudSnapshot(): THud | undefined {
+    if (
+      this.scratchHudBuffer === null ||
+      this.scratchHudBuffer.byteLength !== this.unitBufferBytes
+    ) {
+      this.scratchHudBuffer = new ArrayBuffer(this.unitBufferBytes);
+    }
+    return this.sim.packRenderFrame(
+      this.scratchHudBuffer,
+      this.lastPackedWorldVersion,
+      this.lastPackedTerrainVersion,
+    ).hud;
+  }
+
+  private lookupCachedHud(
+    tick: number,
+    hashes: ReturnType<
+      SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+    >,
+  ): { readonly found: true; readonly hud: THud | undefined } | { readonly found: false } {
+    const uTick = tick >>> 0;
+    const cached = this.speculativeHudRing[uTick % 64];
+    if (
+      cached !== null &&
+      cached !== undefined &&
+      cached.branchId === this.timeline.branchId &&
+      cached.tick === uTick &&
+      cached.rootHash === (hashes.root >>> 0)
+    ) {
+      return { found: true, hud: cached.hud };
+    }
+    return { found: false };
+  }
+
+  private resolveConfirmedHud(
+    tick: number,
+    hashes: ReturnType<
+      SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+    >,
+    simIsAtConfirmedTick = true,
+  ): THud | undefined {
+    const hit = this.lookupCachedHud(tick, hashes);
+    if (hit.found) {
+      return hit.hud;
+    }
+    if (simIsAtConfirmedTick) {
+      return this.sampleCurrentHudSnapshot();
+    }
+    if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      return this.rollbackDriver.withRestoredRingTick(
+        tick >>> 0,
+        this.sim,
+        () => this.sampleCurrentHudSnapshot(),
+      );
+    }
+    return undefined;
+  }
+
   private handleRemoteTicks(
     branchId: number,
     entries: readonly RemoteTickEntry<TCmd>[],
     requestedKind: WorkerFrameKind,
+    isConfirmed = true,
   ): void {
     if (!this.timeline.isCurrentBranch(branchId)) {
       return;
@@ -901,6 +1021,9 @@ export class WorkerRuntime<
     }
 
     if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      if (!isConfirmed) {
+        return;
+      }
       const t0 = this.scheduler.now();
       const emitConfirmed = requestedKind === 'live';
       const result = this.rollbackDriver.applyAuthoritativeTicks(
@@ -910,9 +1033,17 @@ export class WorkerRuntime<
         this.timeline,
         this.snapshotIntervalTicks,
         () => this.scheduler.now(),
-        (confirmedTick, hashes) => {
+        (confirmedTick, hashes, simIsAtConfirmedTick) => {
           if (emitConfirmed) {
-            this.pushConfirmedEvent(confirmedTick, hashes);
+            this.pushConfirmedEvent(
+              confirmedTick,
+              hashes,
+              this.resolveConfirmedHud(
+                confirmedTick,
+                hashes,
+                simIsAtConfirmedTick ?? true,
+              ),
+            );
           }
         },
         (targetTick) => {
@@ -936,8 +1067,8 @@ export class WorkerRuntime<
         this.lastPackedTerrainVersion = -1;
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed);
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(
             this.rollbackDriver.getLastSnapshotBytes(),
             this.currentTick,
           );
@@ -946,8 +1077,8 @@ export class WorkerRuntime<
       } else if (this.currentTick !== prevCurrentTick) {
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed / Math.max(1, this.currentTick - prevCurrentTick));
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(
             this.rollbackDriver.getLastSnapshotBytes(),
             this.currentTick,
           );
@@ -959,8 +1090,8 @@ export class WorkerRuntime<
         this.emitFrame(resolvedKind);
       } else {
         // Speculative prediction matched: flush confirmed events + telemetry without repacking a redundant frame.
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(
             this.rollbackDriver.getLastSnapshotBytes(),
             this.currentTick,
           );
@@ -971,8 +1102,60 @@ export class WorkerRuntime<
     }
 
     const wasPreviewing = this.currentTick < this.maxRecordedTick;
+    const prevConfirmedRemoteTick = this.confirmedRemoteTick;
     const t0 = this.scheduler.now();
-    const advanced = this.advanceRemoteTickEntries(branchId, entries);
+    const advanced = this.advanceRemoteTickEntries(branchId, entries, isConfirmed);
+
+    let maxIncomingTick = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry !== undefined && entry.tick > maxIncomingTick) {
+        maxIncomingTick = entry.tick >>> 0;
+      }
+    }
+
+    if (isConfirmed) {
+      const confirmedTarget = Math.min(this.currentTick, maxIncomingTick);
+      if (confirmedTarget > this.confirmedRemoteTick) {
+        this.confirmedRemoteTick = confirmedTarget;
+      }
+      if (requestedKind === 'live' && this.confirmedRemoteTick > prevConfirmedRemoteTick) {
+        const deferCurrentToEmitFrame =
+          advanced === 1 &&
+          !wasPreviewing &&
+          this.confirmedRemoteTick === this.currentTick &&
+          !this.unconfirmedRemoteStates.has(this.currentTick);
+        const flushEnd = deferCurrentToEmitFrame
+          ? this.confirmedRemoteTick - 1
+          : this.confirmedRemoteTick;
+        for (let t = prevConfirmedRemoteTick + 1; t <= flushEnd; t += 1) {
+          const saved = this.unconfirmedRemoteStates.get(t);
+          const savedHash =
+            saved?.hashes ?? (t === this.currentTick ? this.sim.hash() : undefined);
+          if (savedHash !== undefined) {
+            const savedHud =
+              saved !== undefined
+                ? saved.hud
+                : this.resolveConfirmedHud(t, savedHash, t === this.currentTick);
+            this.pushConfirmedEvent(t, savedHash, savedHud);
+          }
+        }
+      } else if (
+        this.confirmedRemoteTick > prevConfirmedRemoteTick &&
+        this.confirmedRemoteTick > this.lastEmittedConfirmedTick
+      ) {
+        this.lastEmittedConfirmedTick = this.confirmedRemoteTick;
+      }
+      if (this.confirmedRemoteTick >= this.currentTick) {
+        this.unconfirmedRemoteStates.clear();
+      } else {
+        for (const tick of this.unconfirmedRemoteStates.keys()) {
+          if (tick < this.confirmedRemoteTick) {
+            this.unconfirmedRemoteStates.delete(tick);
+          }
+        }
+      }
+    }
 
     if (advanced > 0) {
       const elapsed = Math.max(0, this.scheduler.now() - t0);
@@ -980,12 +1163,15 @@ export class WorkerRuntime<
       const resolvedKind: WorkerFrameKind =
         requestedKind === 'live' && advanced === 1 && !wasPreviewing ? 'live' : 'catchup';
       this.emitFrame(resolvedKind);
+    } else if (isConfirmed && this.confirmedRemoteTick > prevConfirmedRemoteTick) {
+      this.emitStatus();
     }
   }
 
   private advanceRemoteTickEntries(
     branchId: number,
     entries: readonly RemoteTickEntry<TCmd>[],
+    isConfirmed = true,
   ): number {
     let advanced = 0;
     for (let i = 0; i < entries.length; i++) {
@@ -1018,6 +1204,13 @@ export class WorkerRuntime<
 
       // Catch up linearly if the remote packet skipped empty ticks.
       while (this.currentTick < entry.tick) {
+        if (
+          !isConfirmed &&
+          this.currentTick === this.confirmedRemoteTick &&
+          !this.unconfirmedRemoteStates.has(this.confirmedRemoteTick)
+        ) {
+          this.recordUnconfirmedRemoteState(this.confirmedRemoteTick);
+        }
         const nextTick = this.currentTick + 1;
         const cmds = this.timeline.getCommandsForTick(nextTick);
         this.sim.step(nextTick, cmds);
@@ -1026,10 +1219,31 @@ export class WorkerRuntime<
           this.maxRecordedTick = this.currentTick;
         }
         this.maybeSaveSnapshot(nextTick);
+        if (isConfirmed) {
+          this.confirmedRemoteTick = nextTick;
+        } else {
+          this.recordUnconfirmedRemoteState(nextTick);
+        }
         advanced++;
       }
     }
     return advanced;
+  }
+
+  private recordUnconfirmedRemoteState(tick: number): void {
+    if (this.unconfirmedRemoteStates.size >= 32) {
+      for (const existingTick of this.unconfirmedRemoteStates.keys()) {
+        if (existingTick !== this.confirmedRemoteTick) {
+          this.unconfirmedRemoteStates.delete(existingTick);
+          break;
+        }
+      }
+    }
+    this.unconfirmedRemoteStates.set(tick, {
+      hashes: this.sim.hash(),
+      snapshot: this.sim.serialize().slice(),
+      hud: this.sampleCurrentHudSnapshot(),
+    });
   }
 
   private handleRemoteBranch(
@@ -1084,7 +1298,7 @@ export class WorkerRuntime<
 
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
-    this.lastStepBudgetWarnTick = -1;
+    this.budgetAdvisor.resetStepCooldown();
     if (pause) {
       this.paused = true;
     }
@@ -1117,13 +1331,16 @@ export class WorkerRuntime<
     this.sim.setBranchId?.(plan.branchId);
 
     this.maxRecordedTick = targetTick;
+    this.confirmedRemoteTick = targetTick;
+    this.unconfirmedRemoteStates.clear();
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
-    this.lastStepBudgetWarnTick = -1;
+    this.budgetAdvisor.resetStepCooldown();
     if (this.rollbackDriver !== null) {
       this.rollbackDriver.resetOnBranch(targetTick, this.sim, this.sim.hash());
     }
     this.pendingConfirmedEvents.length = 0;
+    this.speculativeHudRing.fill(null);
     this.lastEmittedConfirmedTick = targetTick;
     if (pause !== undefined) {
       this.paused = pause;
@@ -1137,6 +1354,7 @@ export class WorkerRuntime<
     sessionId: number,
     requestId: number,
     includeCommands: boolean,
+    targetTick?: number,
   ): void {
     if ((sessionId >>> 0) !== this.sessionId) {
       return;
@@ -1146,6 +1364,103 @@ export class WorkerRuntime<
     }
     if (!this.initialized) {
       throw new Error('WorkerRuntime session is not initialized');
+    }
+
+    if (targetTick !== undefined) {
+      const confirmedUpper =
+        this.clockMode === 'rollback' && this.rollbackDriver !== null
+          ? this.rollbackDriver.getConfirmedTick()
+          : this.clockMode === 'remote'
+            ? this.confirmedRemoteTick
+            : this.currentTick;
+      if (
+        Number.isInteger(targetTick) &&
+        targetTick >= this.timeline.minReplayableTick &&
+        targetTick <= confirmedUpper
+      ) {
+        const uTarget = targetTick >>> 0;
+        const postHistorical = (
+          snapshot: Uint8Array,
+          hashes: ReturnType<
+            SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+          >,
+        ): void => {
+          const owned =
+            snapshot.byteOffset === 0 &&
+            snapshot.byteLength === snapshot.buffer.byteLength
+              ? snapshot
+              : snapshot.slice();
+          this.transport.postMessage(
+            {
+              type: 'exportedState',
+              sessionId: this.sessionId,
+              requestId,
+              tick: uTarget,
+              branchId: this.timeline.branchId,
+              minReplayableTick: this.timeline.minReplayableTick,
+              maxRecordedTick: this.maxRecordedTick,
+              hashes,
+              snapshot: owned,
+              ...(includeCommands
+                ? {
+                    commands: this.timeline
+                      .getAllCommands()
+                      .filter((c) => (c.tick >>> 0) <= uTarget),
+                  }
+                : {}),
+            },
+            owned.buffer instanceof ArrayBuffer ? [owned.buffer] : undefined,
+          );
+        };
+
+        if (this.rollbackDriver !== null) {
+          const fromRing = this.rollbackDriver.exportConfirmedStateAtTick(uTarget);
+          if (fromRing !== null) {
+            postHistorical(fromRing.snapshot, fromRing.hashes);
+            return;
+          }
+          if (uTarget === this.rollbackDriver.getConfirmedTick()) {
+            const confirmedNow = this.rollbackDriver.exportConfirmedState(this.sim);
+            postHistorical(confirmedNow.snapshot, confirmedNow.hashes);
+            return;
+          }
+        } else if (uTarget === this.currentTick) {
+          this.sim.setBranchId?.(this.timeline.branchId);
+          postHistorical(this.sim.serialize().slice(), this.sim.hash());
+          return;
+        }
+
+        const unconfirmedEntry = this.unconfirmedRemoteStates.get(uTarget);
+        if (unconfirmedEntry !== undefined) {
+          postHistorical(
+            unconfirmedEntry.snapshot.slice(),
+            unconfirmedEntry.hashes,
+          );
+          return;
+        }
+
+        const nearest = this.timeline.findNearestSnapshot(uTarget);
+        if (nearest !== null) {
+          if (nearest.tick === uTarget) {
+            postHistorical(nearest.bytes.slice(), nearest.hashes);
+            return;
+          }
+          const savedSimBytes = this.sim.serialize().slice();
+          const savedTick = this.currentTick;
+          this.sim.deserialize(nearest.bytes);
+          this.sim.setBranchId?.(this.timeline.branchId);
+          for (let t = nearest.tick + 1; t <= uTarget; t += 1) {
+            this.sim.step(t, this.timeline.getCommandsForTick(t));
+          }
+          const targetSnap = this.sim.serialize().slice();
+          const targetHashes = this.sim.hash();
+          this.sim.deserialize(savedSimBytes);
+          this.sim.setBranchId?.(this.timeline.branchId);
+          this.currentTick = savedTick;
+          postHistorical(targetSnap, targetHashes);
+          return;
+        }
+      }
     }
 
     if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
@@ -1163,9 +1478,44 @@ export class WorkerRuntime<
           snapshot: confirmed.snapshot,
           ...(includeCommands ? { commands: this.timeline.getAllCommands() } : {}),
         },
-        [confirmed.snapshot.buffer],
+        confirmed.snapshot.buffer instanceof ArrayBuffer
+          ? [confirmed.snapshot.buffer]
+          : undefined,
       );
       return;
+    }
+
+    if (this.clockMode === 'remote' && this.confirmedRemoteTick !== this.currentTick) {
+      const confirmedState = this.unconfirmedRemoteStates.get(
+        this.confirmedRemoteTick,
+      );
+      if (confirmedState !== undefined) {
+        const snapshotCopy = confirmedState.snapshot.slice();
+        this.transport.postMessage(
+          {
+            type: 'exportedState',
+            sessionId: this.sessionId,
+            requestId,
+            tick: this.confirmedRemoteTick,
+            branchId: this.timeline.branchId,
+            minReplayableTick: this.timeline.minReplayableTick,
+            maxRecordedTick: this.confirmedRemoteTick,
+            hashes: confirmedState.hashes,
+            snapshot: snapshotCopy,
+            ...(includeCommands
+              ? {
+                  commands: this.timeline
+                    .getAllCommands()
+                    .filter((c) => (c.tick >>> 0) <= this.confirmedRemoteTick),
+                }
+              : {}),
+          },
+          snapshotCopy.buffer instanceof ArrayBuffer
+            ? [snapshotCopy.buffer]
+            : undefined,
+        );
+        return;
+      }
     }
 
     this.sim.setBranchId?.(this.timeline.branchId);
@@ -1189,7 +1539,7 @@ export class WorkerRuntime<
         snapshot: ownedBytes,
         ...(includeCommands ? { commands: this.timeline.getAllCommands() } : {}),
       },
-      [ownedBytes.buffer],
+      ownedBytes.buffer instanceof ArrayBuffer ? [ownedBytes.buffer] : undefined,
     );
   }
 
@@ -1331,8 +1681,8 @@ export class WorkerRuntime<
       if (nextTick > 0 && nextTick % this.snapshotIntervalTicks === 0) {
         const snap = this.sim.serialize();
         this.timeline.saveSnapshot(nextTick, snap, hashes);
-        if (this.budgetAdvisorActive) {
-          this.checkSnapshotSizeBudget(snap.byteLength, nextTick);
+        if (this.budgetAdvisor.isActive()) {
+          this.budgetAdvisor.checkSnapshotSize(snap.byteLength, nextTick);
         }
       }
     } else {
@@ -1361,8 +1711,8 @@ export class WorkerRuntime<
       this.lastPackedTerrainVersion = -1;
     }
     this.recordSimTiming(elapsed);
-    if (this.budgetAdvisorActive) {
-      this.checkSnapshotSizeBudget(
+    if (this.budgetAdvisor.isActive()) {
+      this.budgetAdvisor.checkSnapshotSize(
         this.rollbackDriver.getLastSnapshotBytes(),
         this.currentTick,
       );
@@ -1378,8 +1728,8 @@ export class WorkerRuntime<
     if (tick > 0 && tick % this.snapshotIntervalTicks === 0) {
       const snap = this.sim.serialize();
       this.timeline.saveSnapshot(tick, snap, this.sim.hash());
-      if (this.budgetAdvisorActive) {
-        this.checkSnapshotSizeBudget(snap.byteLength, tick);
+      if (this.budgetAdvisor.isActive()) {
+        this.budgetAdvisor.checkSnapshotSize(snap.byteLength, tick);
       }
     }
   }
@@ -1388,122 +1738,9 @@ export class WorkerRuntime<
     this.lastSimMs = elapsedMs;
     this.simEmaMs =
       this.simEmaMs === 0 ? elapsedMs : this.simEmaMs * 0.85 + elapsedMs * 0.15;
-    if (this.budgetAdvisorActive) {
-      this.checkStepBudget(elapsedMs);
+    if (this.budgetAdvisor.isActive()) {
+      this.budgetAdvisor.checkStepBudget(elapsedMs, this.tickHz, this.currentTick);
     }
-  }
-
-  private configureBudgetAdvisor(
-    hostConfig: DevBudgetAdvisorConfig | true | undefined,
-  ): void {
-    this.hostBudgetAdvisorActive = hostConfig !== undefined;
-    this.budgetAdvisorActive =
-      this.hostBudgetAdvisorActive || this.onBudgetWarning !== undefined;
-    this.lastStepBudgetWarnTick = -1;
-    this.warnedMissingSerializeInto = false;
-    this.lastWarnedSnapshotBytes = 0;
-    if (!this.budgetAdvisorActive) {
-      return;
-    }
-    const merged: DevBudgetAdvisorConfig = {
-      ...(this.runtimeBudgetAdvisorConfig ?? {}),
-      ...(hostConfig !== undefined && hostConfig !== true ? hostConfig : {}),
-    };
-    const rawRatio = merged.stepBudgetRatio;
-    this.budgetStepRatio =
-      rawRatio !== undefined && Number.isFinite(rawRatio) && rawRatio > 0 && rawRatio <= 1
-        ? rawRatio
-        : DEFAULT_BUDGET_STEP_RATIO;
-    const rawMaxBytes = merged.maxSnapshotBytes;
-    this.budgetMaxSnapshotBytes =
-      rawMaxBytes !== undefined && Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1
-        ? Math.trunc(rawMaxBytes)
-        : DEFAULT_BUDGET_SNAPSHOT_BYTES;
-    const rawCooldown = merged.stepWarningCooldownTicks;
-    this.budgetStepCooldownTicks =
-      rawCooldown !== undefined && Number.isFinite(rawCooldown) && rawCooldown >= 0
-        ? Math.trunc(rawCooldown)
-        : this.tickHz;
-  }
-
-  private emitBudgetWarning(warning: DevBudgetWarning): void {
-    if (this.hostBudgetAdvisorActive) {
-      this.transport.postMessage({
-        type: 'budgetWarning',
-        sessionId: this.sessionId,
-        warning,
-      });
-    }
-    this.onBudgetWarning?.(warning);
-  }
-
-  private checkSessionBudgetOnInit(initialSnapshotBytes: number): void {
-    if (!this.budgetAdvisorActive) {
-      return;
-    }
-    if (!this.warnedMissingSerializeInto && this.sim.serializeInto === undefined) {
-      this.warnedMissingSerializeInto = true;
-      this.emitBudgetWarning({
-        code: 'missing_serialize_into',
-        severity: 'warn',
-        message:
-          'SimModule does not implement serializeInto(); rollback and timeline snapshots will allocate per tick.',
-        measured: 0,
-        threshold: 1,
-        tick: this.currentTick,
-      });
-    }
-    const declaredMax = this.sim.getMaxSnapshotByteLength?.();
-    const observedBytes =
-      declaredMax !== undefined && Number.isFinite(declaredMax)
-        ? Math.max(initialSnapshotBytes, Math.trunc(declaredMax))
-        : initialSnapshotBytes;
-    this.checkSnapshotSizeBudget(observedBytes, this.currentTick);
-  }
-
-  private checkSnapshotSizeBudget(byteLength: number, tick: number): void {
-    if (byteLength <= this.budgetMaxSnapshotBytes) {
-      return;
-    }
-    if (
-      this.lastWarnedSnapshotBytes > 0 &&
-      byteLength < Math.ceil(this.lastWarnedSnapshotBytes * 1.25)
-    ) {
-      return;
-    }
-    this.lastWarnedSnapshotBytes = byteLength;
-    this.emitBudgetWarning({
-      code: 'snapshot_oversized',
-      severity: 'warn',
-      message: `Snapshot size ${byteLength} B exceeds ${this.budgetMaxSnapshotBytes} B budget; consider compacting SoA state or enabling compression.`,
-      measured: byteLength,
-      threshold: this.budgetMaxSnapshotBytes,
-      tick,
-    });
-  }
-
-  private checkStepBudget(elapsedMs: number): void {
-    const tickPeriodMs = 1000 / this.tickHz;
-    const thresholdMs = tickPeriodMs * this.budgetStepRatio;
-    if (elapsedMs <= thresholdMs) {
-      return;
-    }
-    if (
-      this.lastStepBudgetWarnTick >= 0 &&
-      this.currentTick >= this.lastStepBudgetWarnTick &&
-      this.currentTick - this.lastStepBudgetWarnTick < this.budgetStepCooldownTicks
-    ) {
-      return;
-    }
-    this.lastStepBudgetWarnTick = this.currentTick;
-    this.emitBudgetWarning({
-      code: 'step_budget_exceeded',
-      severity: 'warn',
-      message: `Sim step took ${elapsedMs.toFixed(2)} ms (> ${Math.round(this.budgetStepRatio * 100)}% of ${tickPeriodMs.toFixed(1)} ms tick budget at ${this.tickHz} Hz).`,
-      measured: elapsedMs,
-      threshold: thresholdMs,
-      tick: this.currentTick,
-    });
   }
 
   private syncLocalLoop(): void {
@@ -1625,7 +1862,7 @@ export class WorkerRuntime<
 
   private emitFrame(frameKind: WorkerFrameKind): boolean {
     let unitBuf: ArrayBuffer;
-    let transfer: Transferable[] | undefined;
+    let transfer: WorkerTransferableLike[] | undefined;
 
     if (this.unitBufferBytes === 0) {
       // No-transfer mode: 0-byte frames skip the recycle pool so WorkerHost cannot deadlock it.
@@ -1637,6 +1874,20 @@ export class WorkerRuntime<
         this.droppedFrameCount = (this.droppedFrameCount + 1) >>> 0;
         this.pendingFrameFlush = true;
         this.pendingFrameKind = frameKind;
+        if (
+          this.clockMode !== 'rollback' &&
+          frameKind === 'live' &&
+          this.currentTick > this.lastEmittedConfirmedTick &&
+          (this.clockMode !== 'remote' || this.currentTick <= this.confirmedRemoteTick)
+        ) {
+          const dropHashes = this.sim.hash();
+          const cachedHud = this.lookupCachedHud(this.currentTick, dropHashes);
+          this.pushConfirmedEvent(
+            this.currentTick,
+            dropHashes,
+            cachedHud.found ? cachedHud.hud : undefined,
+          );
+        }
         this.emitStatus();
         return false;
       }
@@ -1662,12 +1913,21 @@ export class WorkerRuntime<
         ? packed
         : { ...packed, branchId: activeBranch };
 
+    const uFrameTick = meta.tick >>> 0;
+    this.speculativeHudRing[uFrameTick % 64] = {
+      branchId: activeBranch,
+      tick: uFrameTick,
+      rootHash: meta.hashes.root >>> 0,
+      hud: meta.hud,
+    };
+
     if (
       this.clockMode !== 'rollback' &&
       frameKind === 'live' &&
-      meta.tick > this.lastEmittedConfirmedTick
+      meta.tick > this.lastEmittedConfirmedTick &&
+      (this.clockMode !== 'remote' || meta.tick <= this.confirmedRemoteTick)
     ) {
-      this.pushConfirmedEvent(meta.tick, meta.hashes);
+      this.pushConfirmedEvent(meta.tick, meta.hashes, meta.hud);
     }
 
     const confirmedEvents = this.drainPendingConfirmedEvents();
@@ -1702,6 +1962,7 @@ export class WorkerRuntime<
   private pushConfirmedEvent(
     tick: number,
     hashes: ReturnType<SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']>,
+    hud?: THud,
   ): void {
     const uTick = tick >>> 0;
     if (uTick <= this.lastEmittedConfirmedTick) {
@@ -1716,10 +1977,11 @@ export class WorkerRuntime<
       branchId: this.timeline.branchId,
       tick: uTick,
       hashes,
+      ...(hud !== undefined ? { hud } : {}),
     });
   }
 
-  private drainPendingConfirmedEvents(): readonly ConfirmedTickEvent[] | undefined {
+  private drainPendingConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] | undefined {
     if (this.pendingConfirmedEvents.length === 0) {
       return undefined;
     }
@@ -1739,111 +2001,4 @@ export class WorkerRuntime<
     }
     return floored > this.maxRecordedTick ? this.maxRecordedTick : floored;
   }
-}
-
-/** Minimal dedicated-worker global scope contract for startSimWorker(). */
-export interface DedicatedWorkerScopeLike<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TWorldDelta,
-  THud = undefined,
-  TQueryReq = never,
-  TQueryRes = never,
-> {
-  postMessage(
-    message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
-    transfer?: Transferable[],
-  ): void;
-  addEventListener(
-    type: 'message',
-    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>) => void,
-  ): void;
-  removeEventListener(
-    type: 'message',
-    listener: (event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>) => void,
-  ): void;
-}
-
-/**
- * Bootstrap a SimModule inside a Web Worker global scope.
- * Called by an app worker entrypoint (e.g. `src/game/worker.ts`) so `@terribleturtles/ironstep/runtime` stays game-agnostic.
- */
-export function startSimWorker<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TWorldDelta,
-  THud = undefined,
-  TQueryReq = never,
-  TQueryRes = never,
->(
-  sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
-  options?: WorkerRuntimeOptions<TCmd, TConfig>,
-  scope?: DedicatedWorkerScopeLike<
-    TConfig,
-    TCmd,
-    TWorldDelta,
-    THud,
-    TQueryReq,
-    TQueryRes
-  >,
-): WorkerRuntime<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes> {
-  const resolvedScope =
-    scope ??
-    resolveDedicatedWorkerScope<
-      TConfig,
-      TCmd,
-      TWorldDelta,
-      THud,
-      TQueryReq,
-      TQueryRes
-    >();
-  const runtime = new WorkerRuntime(sim, resolvedScope, options);
-
-  const onMessage = (
-    event: MessageEvent<HostToWorkerMessage<TConfig, TCmd, TQueryReq>>,
-  ): void => {
-    runtime.handleMessage(event.data);
-  };
-  resolvedScope.addEventListener('message', onMessage);
-
-  return runtime;
-}
-
-function resolveDedicatedWorkerScope<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TWorldDelta,
-  THud = undefined,
-  TQueryReq = never,
-  TQueryRes = never,
->(): DedicatedWorkerScopeLike<
-  TConfig,
-  TCmd,
-  TWorldDelta,
-  THud,
-  TQueryReq,
-  TQueryRes
-> {
-  if (
-    typeof DedicatedWorkerGlobalScope !== 'undefined' &&
-    globalThis instanceof DedicatedWorkerGlobalScope
-  ) {
-    const workerGlobal = globalThis;
-    return {
-      postMessage(message, transfer) {
-        if (transfer !== undefined) {
-          workerGlobal.postMessage(message, transfer);
-        } else {
-          workerGlobal.postMessage(message);
-        }
-      },
-      addEventListener(type, listener) {
-        workerGlobal.addEventListener(type, listener);
-      },
-      removeEventListener(type, listener) {
-        workerGlobal.removeEventListener(type, listener);
-      },
-    };
-  }
-  throw new Error('startSimWorker must run inside a DedicatedWorkerGlobalScope');
 }

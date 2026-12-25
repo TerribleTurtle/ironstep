@@ -56,6 +56,81 @@ const PYLONFALL_SRC_ROOT = join(PYLONFALL_ROOT, 'src');
 const PYLONFALL_SERVER_ROOT = join(PYLONFALL_ROOT, 'server');
 
 const ENGINE_SIM_ROOT = join(ENGINE_SRC_ROOT, 'sim');
+
+function verifyCompiledDistBoundaries(
+  distDir: string,
+  ciEnv: string | undefined,
+): void {
+  const hasDistDir = existsSync(distDir) && statSync(distDir).isDirectory();
+  if (ciEnv === 'true') {
+    expect(
+      hasDistDir,
+      `compiled dist/ directory must exist at ${distDir} when CI=true`,
+    ).toBe(true);
+  }
+  if (!hasDistDir) {
+    return;
+  }
+
+  const allDistFiles = globSync('**/*', { cwd: distDir })
+    .map((p) => p.replace(/\\/g, '/'))
+    .filter((relPath) => statSync(join(distDir, relPath)).isFile());
+  expect(allDistFiles.length).toBeGreaterThan(0);
+
+  const leakedDistFiles = allDistFiles.filter(
+    (relPath) =>
+      relPath.endsWith('.map') ||
+      relPath.includes('.test.') ||
+      relPath.includes('boundary.') ||
+      (relPath.endsWith('.ts') && !relPath.endsWith('.d.ts')),
+  );
+  expect(leakedDistFiles).toEqual([]);
+
+  const nonCfDtsFiles = allDistFiles.filter(
+    (relPath) => relPath.endsWith('.d.ts') && !relPath.startsWith('cloudflare/'),
+  );
+  expect(nonCfDtsFiles.length).toBeGreaterThan(0);
+  for (const relPath of nonCfDtsFiles) {
+    const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+    expect(dtsSource, `${relPath} must not reference @cloudflare/workers-types`).not.toContain(
+      '@cloudflare/workers-types',
+    );
+    expect(dtsSource, `${relPath} must not import cloudflare:*`).not.toContain('cloudflare:');
+    if (!relPath.startsWith('node/')) {
+      expect(dtsSource, `${relPath} must not reference @types/node`).not.toContain(
+        '@types/node',
+      );
+      expect(dtsSource, `${relPath} must not import node:*`).not.toContain('node:');
+    }
+  }
+
+  const allDtsFiles = allDistFiles.filter((relPath) => relPath.endsWith('.d.ts'));
+  expect(allDtsFiles.length).toBeGreaterThan(0);
+  const relativeTsSpecifierRe =
+    /(?:from|import)\s*\(?\s*['"]\.\.?\/[^'"]+?\.ts['"]/;
+  for (const relPath of allDtsFiles) {
+    const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+    expect(
+      relativeTsSpecifierRe.test(dtsSource),
+      `${relPath} must not contain relative .ts import/export specifiers`,
+    ).toBe(false);
+  }
+
+  const headlessDtsFiles = allDistFiles.filter(
+    (relPath) =>
+      relPath.endsWith('.d.ts') &&
+      !relPath.startsWith('net/') &&
+      !relPath.startsWith('runtime/'),
+  );
+  expect(headlessDtsFiles.length).toBeGreaterThan(0);
+  for (const relPath of headlessDtsFiles) {
+    const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+    expect(
+      findPatternViolations(dtsSource, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS),
+      `${relPath} must not reference DOM RTC* types`,
+    ).toEqual([]);
+  }
+}
 const ENGINE_SPATIAL_ROOT = join(ENGINE_SRC_ROOT, 'spatial');
 const ENGINE_PROTOCOL_ROOT = join(ENGINE_SRC_ROOT, 'protocol');
 const ENGINE_NET_ROOT = join(ENGINE_SRC_ROOT, 'net');
@@ -600,76 +675,109 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     }
 
     const distDir = join(ENGINE_PKG_ROOT, 'dist');
-    try {
-      const distStat = statSync(distDir);
-      if (distStat.isDirectory()) {
-        const allDistFiles = globSync('**/*', { cwd: distDir })
-          .map((p) => p.replace(/\\/g, '/'))
-          .filter((relPath) => statSync(join(distDir, relPath)).isFile());
-        expect(allDistFiles.length).toBeGreaterThan(0);
+    verifyCompiledDistBoundaries(distDir, process.env.CI);
+  });
 
-        const leakedDistFiles = allDistFiles.filter(
-          (relPath) =>
-            relPath.endsWith('.map') ||
-            relPath.includes('.test.') ||
-            relPath.includes('boundary.') ||
-            (relPath.endsWith('.ts') && !relPath.endsWith('.d.ts')),
-        );
-        expect(leakedDistFiles).toEqual([]);
+  it('fails hard when compiled dist/ violates any of the 5 boundary gates or is missing when CI=true', () => {
+    const missingDir = join(tmpdir(), `ironstep-missing-dist-${process.pid}-none`);
+    expect(() => verifyCompiledDistBoundaries(missingDir, undefined)).not.toThrow();
+    expect(() => verifyCompiledDistBoundaries(missingDir, 'true')).toThrow();
 
-        const nonCfDtsFiles = allDistFiles.filter(
-          (relPath) => relPath.endsWith('.d.ts') && !relPath.startsWith('cloudflare/'),
-        );
-        expect(nonCfDtsFiles.length).toBeGreaterThan(0);
-        for (const relPath of nonCfDtsFiles) {
-          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
-          expect(dtsSource, `${relPath} must not reference @cloudflare/workers-types`).not.toContain(
-            '@cloudflare/workers-types',
-          );
-          expect(dtsSource, `${relPath} must not import cloudflare:*`).not.toContain('cloudflare:');
-          if (!relPath.startsWith('node/')) {
-            expect(dtsSource, `${relPath} must not reference @types/node`).not.toContain(
-              '@types/node',
-            );
-            expect(dtsSource, `${relPath} must not import node:*`).not.toContain('node:');
-          }
-        }
+    const makeValidFixture = (root: string): void => {
+      mkdirSync(join(root, 'sim'), { recursive: true });
+      mkdirSync(join(root, 'net'), { recursive: true });
+      mkdirSync(join(root, 'cloudflare'), { recursive: true });
+      mkdirSync(join(root, 'node'), { recursive: true });
+      writeFileSync(join(root, 'sim', 'index.js'), 'export const x = 1;\n', 'utf8');
+      writeFileSync(join(root, 'sim', 'index.d.ts'), 'export declare const x = 1;\n', 'utf8');
+      writeFileSync(join(root, 'net', 'index.d.ts'), 'export declare const n = 1;\n', 'utf8');
+      writeFileSync(
+        join(root, 'cloudflare', 'index.d.ts'),
+        "import type { DurableObjectState } from '@cloudflare/workers-types';\nexport type S = DurableObjectState;\n",
+        'utf8',
+      );
+      writeFileSync(
+        join(root, 'node', 'index.d.ts'),
+        "import type { IncomingMessage } from 'node:http';\nexport type M = IncomingMessage;\n",
+        'utf8',
+      );
+    };
 
-        const allDtsFiles = allDistFiles.filter((relPath) => relPath.endsWith('.d.ts'));
-        expect(allDtsFiles.length).toBeGreaterThan(0);
-        const relativeTsSpecifierRe =
-          /(?:from|import)\s*\(?\s*['"]\.\.?\/[^'"]+?\.ts['"]/;
-        for (const relPath of allDtsFiles) {
-          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
-          expect(
-            relativeTsSpecifierRe.test(dtsSource),
-            `${relPath} must not contain relative .ts import/export specifiers`,
-          ).toBe(false);
-        }
-
-        const headlessDtsFiles = allDistFiles.filter(
-          (relPath) =>
-            relPath.endsWith('.d.ts') &&
-            !relPath.startsWith('net/') &&
-            !relPath.startsWith('runtime/'),
-        );
-        expect(headlessDtsFiles.length).toBeGreaterThan(0);
-        for (const relPath of headlessDtsFiles) {
-          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
-          expect(
-            findPatternViolations(dtsSource, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS),
-            `${relPath} must not reference DOM RTC* types`,
-          ).toEqual([]);
-        }
+    const runIsolated = (mutate: (dir: string) => void): void => {
+      const dir = mkdtempSync(join(tmpdir(), 'ironstep-dist-gate-'));
+      try {
+        makeValidFixture(dir);
+        mutate(dir);
+        verifyCompiledDistBoundaries(dir, 'true');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
-    } catch {
-      // dist/ is optional during unbuilt live-source TDD runs
-    }
+    };
+
+    expect(() => runIsolated(() => {})).not.toThrow();
+
+    // 1. Leaked .map / .test. / boundary. / raw .ts files
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(join(dir, 'sim', 'index.js.map'), '{}', 'utf8');
+      }),
+    ).toThrow();
+
+    // 2. @cloudflare/workers-types or cloudflare:* in non-CF .d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'sim', 'index.d.ts'),
+          "import 'cloudflare:workers';\nexport declare const x = 1;\n",
+          'utf8',
+        );
+      }),
+    ).toThrow();
+
+    // 3. @types/node or node:* in browser .d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'net', 'index.d.ts'),
+          "import 'node:fs';\nexport declare const n = 1;\n",
+          'utf8',
+        );
+      }),
+    ).toThrow();
+
+    // 4. Unrewritten relative .ts specifier in .d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'sim', 'index.d.ts'),
+          "export { x } from './other.ts';\n",
+          'utf8',
+        );
+      }),
+    ).toThrow();
+
+    // 5. DOM RTC* leak in headless dist/{sim,spatial,protocol,room,cloudflare,node}/*.d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'sim', 'index.d.ts'),
+          'export type Leak = RTCPeerConnection;\n',
+          'utf8',
+        );
+      }),
+    ).toThrow();
   });
 
   it('proves compiled dist/ subpaths execute in Node and typecheck for external NodeNext and Bundler consumers without @terribleturtles/source', async () => {
     const distDir = join(ENGINE_PKG_ROOT, 'dist');
-    if (!existsSync(distDir) || !statSync(distDir).isDirectory()) {
+    const hasDistDir = existsSync(distDir) && statSync(distDir).isDirectory();
+    if (process.env.CI === 'true') {
+      expect(
+        hasDistDir,
+        `compiled dist/ directory must exist at ${distDir} when CI=true`,
+      ).toBe(true);
+    }
+    if (!hasDistDir) {
       return;
     }
 
@@ -744,17 +852,56 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         );
       }
 
-      const consumerEntry = join(scratchDir, 'consumer.ts');
+      const es2022ConsumerEntry = join(scratchDir, 'es2022Consumer.ts');
       writeFileSync(
-        consumerEntry,
+        es2022ConsumerEntry,
+        [
+          "import { mulQ10, Prng, Timeline } from '@terribleturtles/ironstep/sim';",
+          "import { SpatialGrid, FlowField } from '@terribleturtles/ironstep/spatial';",
+          "import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';",
+          "import { DirectSimHost, RollbackDriver, WorkerHost, WorkerRuntime, createViewportLifecycle, startSimWorker } from '@terribleturtles/ironstep/runtime';",
+          "import type { DedicatedWorkerScopeLike, ViewportLifecycleOptions, WorkerLike, WorkerTransport } from '@terribleturtles/ironstep/runtime';",
+          'export type Es2022RuntimeTypes = [WorkerLike<never, never, null>, DedicatedWorkerScopeLike<never, never, null>, ViewportLifecycleOptions, WorkerTransport<null>];',
+          'export const es2022Smoke = [mulQ10, Prng, Timeline, SpatialGrid, FlowField, createLockstepProtocolCodec, DirectSimHost, RollbackDriver, WorkerHost, WorkerRuntime, createViewportLifecycle, startSimWorker];',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const browserConsumerEntry = join(scratchDir, 'browserConsumer.ts');
+      writeFileSync(
+        browserConsumerEntry,
+        [
+          "import type { BaseSimCommand, BaseSimConfig } from '@terribleturtles/ironstep/sim';",
+          "import { SpatialGrid } from '@terribleturtles/ironstep/spatial';",
+          "import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';",
+          "import { WorkerHost, createViewportLifecycle } from '@terribleturtles/ironstep/runtime';",
+          "import { LockstepClient, RollbackClockController } from '@terribleturtles/ironstep/net';",
+          'export function verifyDomAssignability(domWorker: Worker, domEl: HTMLElement): void {',
+          '  const host = new WorkerHost<BaseSimConfig, BaseSimCommand, null>(domWorker);',
+          '  const vp = createViewportLifecycle({ element: domEl });',
+          '  host.dispose();',
+          '  vp.dispose();',
+          '}',
+          'export const browserSmoke = [SpatialGrid, createLockstepProtocolCodec, LockstepClient, RollbackClockController];',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const nodeConsumerEntry = join(scratchDir, 'nodeConsumer.ts');
+      writeFileSync(
+        nodeConsumerEntry,
         [
           "import { mulQ10, Prng, Timeline } from '@terribleturtles/ironstep/sim';",
           "import { SpatialGrid } from '@terribleturtles/ironstep/spatial';",
           "import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';",
           "import { DirectSimHost, RollbackDriver } from '@terribleturtles/ironstep/runtime';",
           "import { LockstepClient, RollbackClockController } from '@terribleturtles/ironstep/net';",
-          "import { NodeRoomServer, createDirectorySqliteRoomStorage, openNodeSqliteRoomPort } from '@terribleturtles/ironstep/node';",
-          'export const smoke = [mulQ10, Prng, Timeline, SpatialGrid, createLockstepProtocolCodec, DirectSimHost, RollbackDriver, LockstepClient, RollbackClockController, NodeRoomServer, createDirectorySqliteRoomStorage, openNodeSqliteRoomPort];',
+          "import { LockstepRoomCore, NodeRoomServer, createDirectorySqliteRoomStorage, openNodeSqliteRoomPort } from '@terribleturtles/ironstep/node';",
+          "import type { LockstepRoomCoreOptions, RoomLockstepAdapter } from '@terribleturtles/ironstep/node';",
+          'export type NodeCoreOpts = [LockstepRoomCoreOptions<never, never>, RoomLockstepAdapter<never, never>];',
+          'export const nodeSmoke = [mulQ10, Prng, Timeline, SpatialGrid, createLockstepProtocolCodec, DirectSimHost, RollbackDriver, LockstepClient, RollbackClockController, LockstepRoomCore, NodeRoomServer, createDirectorySqliteRoomStorage, openNodeSqliteRoomPort];',
           '',
         ].join('\n'),
         'utf8',
@@ -765,11 +912,30 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         cfConsumerEntry,
         [
           "import { mulQ10 } from '@terribleturtles/ironstep/sim';",
+          "import { SpatialGrid } from '@terribleturtles/ironstep/spatial';",
           "import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';",
-          "import { LockstepRoomDO, handleRoomEdgeRoute } from '@terribleturtles/ironstep/cloudflare';",
-          "import type { RoomEdgeRouteOptions } from '@terribleturtles/ironstep/cloudflare';",
-          'export type CfRouteCheck = RoomEdgeRouteOptions;',
-          'export const cfSmoke = [mulQ10, createLockstepProtocolCodec, LockstepRoomDO, handleRoomEdgeRoute];',
+          "import { DirectSimHost } from '@terribleturtles/ironstep/runtime';",
+          "import { LockstepRoomDO, QuotaDO, handleRoomEdgeRoute } from '@terribleturtles/ironstep/cloudflare';",
+          "import type { RoomEdgeRouteOptions, RoomLockstepAdapter } from '@terribleturtles/ironstep/cloudflare';",
+          'export type CfRouteCheck = [RoomEdgeRouteOptions, RoomLockstepAdapter<never, never>];',
+          'export const cfSmoke = [mulQ10, SpatialGrid, createLockstepProtocolCodec, DirectSimHost, LockstepRoomDO, QuotaDO, handleRoomEdgeRoute];',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
+      writeFileSync(
+        join(scratchDir, 'workerConsumer.ts'),
+        [
+          "import type { BaseSimCommand, BaseSimConfig, SimModule } from '@terribleturtles/ironstep/sim';",
+          "import { startSimWorker } from '@terribleturtles/ironstep/runtime';",
+          'export function verifyWorkerScopeAssignability(',
+          '  sim: SimModule<BaseSimConfig, BaseSimCommand, null>,',
+          '  workerScope: DedicatedWorkerGlobalScope,',
+          '): void {',
+          '  const rt = startSimWorker(sim, undefined, workerScope);',
+          '  rt.dispose();',
+          '}',
           '',
         ].join('\n'),
         'utf8',
@@ -787,46 +953,74 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
           moduleResolution: ts.ModuleResolutionKind.Bundler,
         },
       ]) {
-        const program = ts.createProgram([consumerEntry], {
-          target: ts.ScriptTarget.ES2022,
-          module: mode.module,
-          moduleResolution: mode.moduleResolution,
-          strict: true,
-          noEmit: true,
-          skipLibCheck: false,
-          lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
-          typeRoots: [join(REPO_ROOT, 'node_modules', '@types')],
-          types: ['node'],
-        });
-        const diags = ts
-          .getPreEmitDiagnostics(program)
-          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
-        expect(
-          diags,
-          `External consumer (${mode.label}) failed against compiled dist/`,
-        ).toEqual([]);
+        const isolatedEnvs: readonly {
+          readonly name: string;
+          readonly entry: string;
+          readonly lib: readonly string[];
+          readonly typeRoots: readonly string[];
+          readonly types: readonly string[];
+        }[] = [
+          {
+            name: 'Pure ES2022',
+            entry: es2022ConsumerEntry,
+            lib: ['lib.es2022.d.ts'],
+            typeRoots: [],
+            types: [],
+          },
+          {
+            name: 'Pure Browser',
+            entry: browserConsumerEntry,
+            lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+            typeRoots: [],
+            types: [],
+          },
+          {
+            name: 'Dedicated WebWorker',
+            entry: join(scratchDir, 'workerConsumer.ts'),
+            lib: ['lib.es2022.d.ts', 'lib.webworker.d.ts'],
+            typeRoots: [],
+            types: [],
+          },
+          {
+            name: 'Pure Headless Node',
+            entry: nodeConsumerEntry,
+            lib: ['lib.es2022.d.ts'],
+            typeRoots: [join(REPO_ROOT, 'node_modules', '@types')],
+            types: ['node'],
+          },
+          {
+            name: 'Cloudflare Workers',
+            entry: cfConsumerEntry,
+            lib: ['lib.es2022.d.ts'],
+            typeRoots: [join(REPO_ROOT, 'node_modules')],
+            types: ['@cloudflare/workers-types'],
+          },
+        ];
 
-        const cfProgram = ts.createProgram([cfConsumerEntry], {
-          target: ts.ScriptTarget.ES2022,
-          module: mode.module,
-          moduleResolution: mode.moduleResolution,
-          strict: true,
-          noEmit: true,
-          skipLibCheck: false,
-          lib: ['lib.es2022.d.ts'],
-          typeRoots: [join(REPO_ROOT, 'node_modules')],
-          types: ['@cloudflare/workers-types'],
-        });
-        const cfDiags = ts
-          .getPreEmitDiagnostics(cfProgram)
-          .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
-        expect(
-          cfDiags,
-          `External Cloudflare consumer (${mode.label}) failed against compiled dist/`,
-        ).toEqual([]);
+        for (const envSpec of isolatedEnvs) {
+          const program = ts.createProgram([envSpec.entry], {
+            target: ts.ScriptTarget.ES2022,
+            module: mode.module,
+            moduleResolution: mode.moduleResolution,
+            strict: true,
+            exactOptionalPropertyTypes: true,
+            noEmit: true,
+            skipLibCheck: false,
+            lib: [...envSpec.lib],
+            typeRoots: [...envSpec.typeRoots],
+            types: [...envSpec.types],
+          });
+          const diags = ts
+            .getPreEmitDiagnostics(program)
+            .map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+          expect(
+            diags,
+            `Isolated ${envSpec.name} consumer (${mode.label}) failed against compiled dist/`,
+          ).toEqual([]);
+        }
       }
 
-      // 3. Compile & run examples/minimal-2p strictly against stripped compiled dist/ (0 monorepo shortcuts)
+      // 3. Compile & run examples/minimal-2p strictly against stripped compiled dist/ in pure Headless Node (0 DOM libs, 0 monorepo shortcuts)
       const exampleDest = join(scratchDir, 'minimal-2p');
       cpSync(join(REPO_ROOT, 'examples', 'minimal-2p', 'src'), join(exampleDest, 'src'), {
         recursive: true,
@@ -852,7 +1046,7 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
           skipLibCheck: false,
           rootDir: join(exampleDest, 'src'),
           outDir: join(exampleDest, 'dist'),
-          lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+          lib: ['lib.es2022.d.ts'],
           typeRoots: [join(REPO_ROOT, 'node_modules', '@types')],
           types: ['node'],
         },
@@ -866,6 +1060,57 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         exampleDiags,
         'examples/minimal-2p failed to compile against stripped compiled dist/',
       ).toEqual([]);
+
+      // 3b. Verify starter arenaSim snapshot header, deserializeInPlace, and playerId bounds validation
+      const arenaSimMod: Record<string, unknown> = await import(
+        pathToFileURL(join(exampleDest, 'dist', 'sim', 'arenaSim.js')).href
+      );
+      const inspectHeader = arenaSimMod['inspectArenaSnapshotHeader'];
+      const createMoveCmdFn = arenaSimMod['createMoveCmd'];
+      const ArenaSimCtor = arenaSimMod['ArenaSim'];
+      expect(typeof inspectHeader).toBe('function');
+      expect(typeof createMoveCmdFn).toBe('function');
+      expect(typeof ArenaSimCtor).toBe('function');
+      if (
+        typeof inspectHeader === 'function' &&
+        typeof createMoveCmdFn === 'function' &&
+        typeof ArenaSimCtor === 'function'
+      ) {
+        // 9-byte truncated snapshot must throw RangeError
+        expect(() => inspectHeader(new Uint8Array(9), '0.1.0')).toThrow(RangeError);
+        const simInstance: {
+          init: (seed: number, cfg: { tickHz: 30; playerCount: number }) => void;
+          step: (tick: number, cmds: readonly unknown[]) => void;
+          serialize: () => Uint8Array;
+          deserializeInPlace: (bytes: Uint8Array) => void;
+        } = Reflect.construct(ArenaSimCtor, []);
+        simInstance.init(42, { tickHz: 30, playerCount: 1 });
+        const validSnap = simInstance.serialize();
+        expect(() => inspectHeader(validSnap, '9.9.9')).toThrow(RangeError);
+        const badCfgSnap = validSnap.slice();
+        badCfgSnap[9] = 99;
+        expect(() => inspectHeader(badCfgSnap, '0.1.0')).toThrow(RangeError);
+        expect(() => simInstance.deserializeInPlace(new Uint8Array(12))).toThrow(RangeError);
+        expect(() => simInstance.deserializeInPlace(badCfgSnap)).toThrow(RangeError);
+        // Out-of-bounds playerId (slot 2 in a 1P match, or slot 0 / 3) and non-integer masks must throw RangeError
+        expect(() => createMoveCmdFn(0, 1, 1)).toThrow(RangeError);
+        expect(() => createMoveCmdFn(3, 1, 1)).toThrow(RangeError);
+        expect(() => createMoveCmdFn(1, Number.NaN, 1)).toThrow(RangeError);
+        expect(() => createMoveCmdFn(1, 1.5, 1)).toThrow(RangeError);
+        expect(() =>
+          simInstance.step(1, [{ tick: 1, seq: 0, playerId: 2, kind: 1, mask: 1 }]),
+        ).toThrow(RangeError);
+        expect(() =>
+          simInstance.step(1, [{ tick: 1, seq: 0, playerId: 1, kind: 1, mask: Number.NaN }]),
+        ).toThrow(RangeError);
+        // 1P snapshot with non-zero held[1] or out-of-bounds coordinate / negative score must throw RangeError
+        const nonZeroHeld1 = validSnap.slice();
+        nonZeroHeld1[11] = 1;
+        expect(() => simInstance.deserializeInPlace(nonZeroHeld1)).toThrow(RangeError);
+        const oobGoalSnap = validSnap.slice();
+        new DataView(oobGoalSnap.buffer).setInt32(12 + 4 * 4, 999_999, true);
+        expect(() => simInstance.deserializeInPlace(oobGoalSnap)).toThrow(RangeError);
+      }
 
       const demoEntryJs = join(exampleDest, 'dist', 'demo.js');
       for (const modeFlag of ['--rollback', '--lockstep'] as const) {
@@ -1803,6 +2048,127 @@ function findGenreTermViolations(relPath: string, content: string): string[] {
 }
 
 describe('engine public API surface & genre-agnostic terminology guardrails', () => {
+  it('forbids unexported internal src/room/ type leaks, raw DOM globals in /runtime, and removed pre-0.x /cloudflare exports', () => {
+    const roomIndexSource = readFileSync(join(ENGINE_ROOM_ROOT, 'index.ts'), 'utf8');
+    const internalRoomSymbolNames = new Set<string>();
+    for (const m of roomIndexSource.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) {
+      if (m[1] !== undefined) {
+        internalRoomSymbolNames.add(m[1]);
+      }
+    }
+    expect(internalRoomSymbolNames.has('QuotaNamespaceBinding')).toBe(true);
+
+    const checkNoUnexportedRoomTypeLeaks = (
+      program: ts.Program,
+      subpath: './cloudflare' | './node',
+    ): string[] => {
+      const lines = collectSubpathApiLines(program, subpath);
+      const exportedNames = new Set<string>();
+      for (const line of lines.slice(1)) {
+        const match = /^(?:class|interface|type|enum|function|const)\s+([A-Za-z0-9_]+)/.exec(
+          line,
+        );
+        if (match?.[1] !== undefined) {
+          exportedNames.add(match[1]);
+        }
+      }
+      const leaks: string[] = [];
+      for (const line of lines.slice(1)) {
+        for (const tokenMatch of line.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) {
+          const symName = tokenMatch[1];
+          if (
+            symName !== undefined &&
+            internalRoomSymbolNames.has(symName) &&
+            !exportedNames.has(symName)
+          ) {
+            leaks.push(`${subpath} leaks unexported src/room/ symbol "${symName}" in: ${line}`);
+          }
+        }
+      }
+
+      // Also traverse reachable compiled dist/**/*.d.ts files (including protected class members)
+      const distDir = join(ENGINE_PKG_ROOT, 'dist');
+      const entryDts = join(distDir, subpath === './cloudflare' ? 'cloudflare' : 'node', 'index.d.ts');
+      if (existsSync(entryDts)) {
+        const visited = new Set<string>();
+        const queue = [entryDts];
+        while (queue.length > 0) {
+          const curr = queue.pop()!;
+          if (visited.has(curr) || !existsSync(curr)) continue;
+          visited.add(curr);
+          const content = readFileSync(curr, 'utf8');
+          for (const spec of extractImportSpecifiers(content)) {
+            if (spec.startsWith('.')) {
+              const targetBase = resolve(dirname(curr), spec).replace(/\.js$/, '.d.ts');
+              queue.push(targetBase);
+            }
+          }
+          // Only scan public subpath .d.ts files (not internal dist/room/ declarations themselves, whose symbols must be re-exported if referenced publicly)
+          if (!curr.includes(`${join('dist', 'room')}`)) {
+            const stripped = content.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+            for (const tokenMatch of stripped.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) {
+              const symName = tokenMatch[1];
+              if (
+                symName !== undefined &&
+                internalRoomSymbolNames.has(symName) &&
+                !exportedNames.has(symName)
+              ) {
+                leaks.push(`${subpath} dist .d.ts (${relative(ENGINE_PKG_ROOT, curr)}) references unexported src/room/ symbol "${symName}"`);
+              }
+            }
+          }
+        }
+      }
+      return leaks;
+    };
+
+    const cfProgram = loadEngineProgram('tsconfig.cloudflare.json');
+    const nodeProgram = loadEngineProgram('tsconfig.node.json');
+    const clientProgram = loadEngineProgram('tsconfig.client.json');
+
+    expect(checkNoUnexportedRoomTypeLeaks(cfProgram, './cloudflare')).toEqual([]);
+    expect(checkNoUnexportedRoomTypeLeaks(nodeProgram, './node')).toEqual([]);
+
+    // Root README.md must also be free of removed GameLockstepAdapter references
+    const rootReadme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
+    expect(rootReadme).not.toContain('GameLockstepAdapter');
+
+    const runtimeSurface = collectSubpathApiLines(clientProgram, './runtime').join('\n');
+    for (const forbiddenDomGlobal of [
+      'Element',
+      'MessageEvent',
+      'ErrorEvent',
+      'Transferable',
+    ]) {
+      expect(
+        new RegExp(`\\b${forbiddenDomGlobal}\\b`).test(runtimeSurface),
+        `/runtime public API must not reference raw DOM global ${forbiddenDomGlobal}`,
+      ).toBe(false);
+    }
+
+    const cfSurface = collectSubpathApiLines(cfProgram, './cloudflare').join('\n');
+    for (const removedCfExport of [
+      'GameLockstepAdapter',
+      'LockstepCustomFrameContext',
+      'LockstepPeerDisconnectContext',
+      'ensureRoomSchema',
+      'hasRoomMetaTable',
+      'upsertSnapshotSync',
+      'readLatestVerifiedSnapshotSync',
+      'SnapshotVerificationRecord',
+      'UpsertSnapshotInput',
+      'encodeBoundedPendingCommandsBlob',
+      'parseSocketAttachment',
+      'sha256TokenBytes',
+    ]) {
+      expect(
+        new RegExp(`\\b${removedCfExport}\\b`).test(cfSurface),
+        `/cloudflare public API must not export removed symbol ${removedCfExport}`,
+      ).toBe(false);
+    }
+    expect(cfSurface).toContain('interface RoomLockstepAdapter<');
+  });
+
   it('locks the 7-subpath @terribleturtles/ironstep public API surface against packages/engine/api-surface.txt', () => {
     const actual = buildEngineApiSurfaceSnapshot();
     expect(actual).not.toMatch(/import\("/);

@@ -3,27 +3,58 @@
  * under arbitrary RTT jitter. Uses a single head timer and drains strictly from
  * index 0 so browser `setTimeout` rounding or coalescing can never invert two frames.
  */
+export interface FifoDelayScheduler {
+  now(): number;
+  scheduleTimeout(cb: () => void, delayMs: number): () => void;
+}
+
 interface QueuedDelivery {
   readonly deliverAtMs: number;
   readonly fn: () => void;
 }
 
+function createDefaultScheduler(
+  nowMs: () => number = () => performance.now(),
+): FifoDelayScheduler {
+  return {
+    now: nowMs,
+    scheduleTimeout: (cb, delayMs) => {
+      const id = globalThis.setTimeout(cb, delayMs);
+      return () => {
+        globalThis.clearTimeout(id);
+      };
+    },
+  };
+}
+
 export class FifoDelayQueue {
   private readonly queue: QueuedDelivery[] = [];
   private lastScheduledDeliverAtMs = 0;
-  private timerId: ReturnType<typeof setTimeout> | null = null;
+  private cancelTimer: (() => void) | null = null;
   private clearEpoch = 0;
   private draining = false;
   private disposed = false;
-  private readonly nowMs: () => number;
+  private readonly scheduler: FifoDelayScheduler;
 
-  public constructor(nowMs: () => number = () => performance.now()) {
-    this.nowMs = nowMs;
+  public constructor(
+    schedulerOrNow?: (() => number) | FifoDelayScheduler,
+  ) {
+    if (schedulerOrNow === undefined) {
+      this.scheduler = createDefaultScheduler();
+    } else if (typeof schedulerOrNow === 'function') {
+      this.scheduler = createDefaultScheduler(schedulerOrNow);
+    } else {
+      this.scheduler = schedulerOrNow;
+    }
   }
 
-  public enqueue(delayMs: number, fn: () => void): number {
+  public enqueue(
+    delayMs: number,
+    fn: () => void,
+    allowMicrotask = true,
+  ): number {
     if (this.disposed) return 0;
-    const now = this.nowMs();
+    const now = this.scheduler.now();
     const clampedDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
     const rawTarget = now + clampedDelay;
     const deliverAtMs =
@@ -34,10 +65,11 @@ export class FifoDelayQueue {
     const effectiveDelayMs = Math.max(0, deliverAtMs - now);
 
     if (
+      allowMicrotask &&
       effectiveDelayMs === 0 &&
       !this.draining &&
       this.queue.length === 0 &&
-      this.timerId === null
+      this.cancelTimer === null
     ) {
       const epoch = this.clearEpoch;
       queueMicrotask(() => {
@@ -55,9 +87,9 @@ export class FifoDelayQueue {
     this.clearEpoch += 1;
     this.queue.length = 0;
     this.lastScheduledDeliverAtMs = 0;
-    if (this.timerId !== null) {
-      globalThis.clearTimeout(this.timerId);
-      this.timerId = null;
+    if (this.cancelTimer !== null) {
+      this.cancelTimer();
+      this.cancelTimer = null;
     }
   }
 
@@ -67,14 +99,19 @@ export class FifoDelayQueue {
   }
 
   private armTimer(): void {
-    if (this.disposed || this.draining || this.timerId !== null || this.queue.length === 0) {
+    if (
+      this.disposed ||
+      this.draining ||
+      this.cancelTimer !== null ||
+      this.queue.length === 0
+    ) {
       return;
     }
     const head = this.queue[0];
     if (head === undefined) return;
-    const waitMs = Math.max(0, Math.ceil(head.deliverAtMs - this.nowMs()));
-    this.timerId = globalThis.setTimeout(() => {
-      this.timerId = null;
+    const waitMs = Math.max(0, Math.ceil(head.deliverAtMs - this.scheduler.now()));
+    this.cancelTimer = this.scheduler.scheduleTimeout(() => {
+      this.cancelTimer = null;
       this.drainDue();
     }, waitMs);
   }
@@ -83,7 +120,7 @@ export class FifoDelayQueue {
     if (this.disposed) return;
     this.draining = true;
     try {
-      const now = this.nowMs();
+      const now = this.scheduler.now();
       while (this.queue.length > 0 && !this.disposed) {
         const head = this.queue[0];
         if (head === undefined) break;

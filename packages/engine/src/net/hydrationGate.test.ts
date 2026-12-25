@@ -331,4 +331,55 @@ describe('HydrationGate & catch-up hydration helpers', () => {
     ).rejects.toThrow('socket closed mid-connect');
     expect(fallbackCalled).toBe(false);
   });
+
+  it('does not deadlock on snapshot fallback when DirectSimHost increments sessionId to 2 while getTelemetry() is still null', async () => {
+    const gate = new HydrationGate();
+    let internalHostSessionId = 0;
+    let publishedTelemetrySessionId: number | null = null;
+
+    const snapBundle = makeBundle({
+      currentTick: 10,
+      paused: true,
+      snapshot: {
+        tick: 8,
+        branchId: 0,
+        rootHash: 0xbad00000,
+        stateBlob: new Uint8Array([1, 2, 3]),
+      },
+    });
+    const fallbackBundle = makeBundle({
+      currentTick: 10,
+      paused: true,
+      snapshot: null,
+    });
+
+    const outcome = await hydrateCatchupBundle(gate, snapBundle, {
+      // Mirrors `() => this.host.getTelemetry()?.sessionId ?? 0` in LockstepClient:
+      // still returns 0 after attempt 1 fails before any telemetry frame is emitted!
+      getPreviousSessionId: () => publishedTelemetrySessionId ?? 0,
+      initHostFromSnapshotSession: () => {
+        internalHostSessionId += 1; // 0 -> 1
+        gate.reject('root hash mismatch');
+        return internalHostSessionId;
+      },
+      initHostSession: () => {
+        internalHostSessionId += 1; // 1 -> 2 (while predictedSession from 0 was 1!)
+        publishedTelemetrySessionId = internalHostSessionId;
+        gate.settle(internalHostSessionId);
+        return internalHostSessionId;
+      },
+      pushRemoteBranch: () => undefined,
+      pushRemoteCatchup: () => undefined,
+      expandCatchupTickEntries: () => [],
+      onClearConfirmedHashes: () => undefined,
+      onClearLatestHashes: () => undefined,
+      isEpochCurrent: () => true,
+      hasActiveSocket: () => true,
+      onSnapshotFallback: () => undefined,
+      fetchFallbackBundle: async () => fallbackBundle,
+    });
+
+    expect(outcome.status).toBe('hydrated');
+    expect(gate.isPending()).toBe(false);
+  });
 });

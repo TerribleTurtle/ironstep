@@ -9,14 +9,11 @@ import {
   WS_ERR_UNAUTHORIZED,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
-  encodeClientLobbyStartFrame,
-  encodeClientPauseFrame,
-  encodeClientRtcSignalFrame,
 } from '../protocol/index.ts';
 import { BinaryReader, BinaryWriter, createCommandStreamCodec } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import { LockstepRoomDO } from './index.ts';
-import type { GameLockstepAdapter, LockstepRoomEnv } from './index.ts';
+import type { LockstepRoomEnv, RoomLockstepAdapter } from './index.ts';
 
 interface RtcDoConfig extends BaseSimConfig {
   readonly tickHz: 20;
@@ -80,6 +77,12 @@ const RTC_DO_PROTOCOL = createLockstepProtocolCodec<
   decodeTickCommands: RTC_DO_CMD_CODEC.decodeTickCommands,
 });
 
+const {
+  encodeClientLobbyStartFrame,
+  encodeClientPauseFrame,
+  encodeClientRtcSignalFrame,
+} = RTC_DO_PROTOCOL;
+
 class CapturingRtcRoomDO extends LockstepRoomDO<
   LockstepRoomEnv,
   RtcDoConfig,
@@ -111,12 +114,14 @@ class CapturingRtcRoomDO extends LockstepRoomDO<
 
 function createRtcDoAdapter(
   nowFn: () => number,
-): GameLockstepAdapter<
+): RoomLockstepAdapter<
   RtcDoConfig,
   RtcDoCmd,
   RtcDoJoinReq,
   'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
-  0 | 1
+  0 | 1,
+  never,
+  WebSocket
 > {
   return {
     activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
@@ -223,10 +228,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         const offerBytes = new TextEncoder().encode('v=0\r\ns=cf-offer\r\n');
         await doInstance.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 2, signalKind: 'offer', payload: offerBytes },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 2,
+            signalKind: 'offer',
+            payload: offerBytes,
+          }).slice().buffer,
         );
         expect(
           doInstance.getSent(ws2).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
@@ -247,10 +254,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         clearAll(doInstance);
         await doInstance.webSocketMessage(
           wsSpec,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 1, signalKind: 'ready', payload: new Uint8Array(0) },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 1,
+            signalKind: 'ready',
+            payload: new Uint8Array(0),
+          }).slice().buffer,
         );
         expect(
           doInstance.getSent(wsSpec).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
@@ -264,17 +273,21 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
 
         await doInstance.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 1, signalKind: 'ready', payload: new Uint8Array(0) },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 1,
+            signalKind: 'ready',
+            payload: new Uint8Array(0),
+          }).slice().buffer,
         );
         await doInstance.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 4, signalKind: 'ready', payload: new Uint8Array(0) },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 4,
+            signalKind: 'ready',
+            payload: new Uint8Array(0),
+          }).slice().buffer,
         );
         const oversized = new Uint8Array(10 + MAX_RTC_SIGNAL_BYTES + 1);
         oversized[0] = WS_C2S_RTC_SIGNAL;
@@ -301,10 +314,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         const activeIce = new TextEncoder().encode('ice-active');
         await doInstance.webSocketMessage(
           ws2,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 1, signalKind: 'ice', payload: activeIce },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 1,
+            signalKind: 'ice',
+            payload: activeIce,
+          }).slice().buffer,
         );
         expect(
           doInstance
@@ -326,10 +341,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         const pausedAnswer = new TextEncoder().encode('sdp-paused');
         await doInstance.webSocketMessage(
           ws3,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 1, signalKind: 'answer', payload: pausedAnswer },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 1,
+            signalKind: 'answer',
+            payload: pausedAnswer,
+          }).slice().buffer,
         );
         expect(
           doInstance.getSent(ws1).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
@@ -347,10 +364,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         clearAll(doInstance);
         await doInstance.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 42, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([7]) },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 42,
+            toSlot: 2,
+            signalKind: 'ice',
+            payload: new Uint8Array([7]),
+          }).slice().buffer,
         );
         expect(doInstance.getSent(ws1)).toHaveLength(0);
         expect(doInstance.getSent(ws2)).toHaveLength(0);
@@ -362,10 +381,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         const postWakePayload = new TextEncoder().encode('post-wake-ice');
         await wokenDo.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 2, signalKind: 'ice', payload: postWakePayload },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 2,
+            signalKind: 'ice',
+            payload: postWakePayload,
+          }).slice().buffer,
         );
         expect(
           wokenDo.getSent(ws2).map((raw) => RTC_DO_PROTOCOL.decodeServerWsFrame(raw)),
@@ -385,10 +406,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         for (let i = 0; i < 64; i++) {
           await wokenDo.webSocketMessage(
             ws1,
-            encodeClientRtcSignalFrame(
-              { branchId: 0, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([i]) },
-              4,
-            ).slice().buffer,
+            encodeClientRtcSignalFrame({
+              branchId: 0,
+              toSlot: 2,
+              signalKind: 'ice',
+              payload: new Uint8Array([i]),
+            }).slice().buffer,
           );
         }
         expect(
@@ -398,10 +421,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         fakeNowMs = 84_999;
         await wokenDo.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([99]) },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 2,
+            signalKind: 'ice',
+            payload: new Uint8Array([99]),
+          }).slice().buffer,
         );
         expect(
           wokenDo.getSent(ws2).filter((b) => b[0] === WS_S2C_RTC_SIGNAL),
@@ -410,10 +435,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         fakeNowMs = 85_000;
         await wokenDo.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 2, signalKind: 'ice', payload: new Uint8Array([100]) },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 2,
+            signalKind: 'ice',
+            payload: new Uint8Array([100]),
+          }).slice().buffer,
         );
         expect(
           wokenDo.getSent(ws2).filter((b) => b[0] === WS_S2C_RTC_SIGNAL),
@@ -424,10 +451,12 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         clearAll(wokenDo);
         await wokenDo.webSocketMessage(
           ws1,
-          encodeClientRtcSignalFrame(
-            { branchId: 0, toSlot: 2, signalKind: 'bye', payload: new Uint8Array(0) },
-            4,
-          ).slice().buffer,
+          encodeClientRtcSignalFrame({
+            branchId: 0,
+            toSlot: 2,
+            signalKind: 'bye',
+            payload: new Uint8Array(0),
+          }).slice().buffer,
         );
         expect(wokenDo.getSent(ws1)).toHaveLength(0);
         expect(wokenDo.getSent(ws3)).toHaveLength(0);
@@ -444,6 +473,150 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         res3.webSocket?.close();
         resSpec.webSocket?.accept();
         resSpec.webSocket?.close();
+      }
+    });
+  });
+
+  it('enforces maxConnectedSpectators on LockstepRoomDO while permitting spectator reconnect supersede', async () => {
+    const stub = env.ROOM_DO.getByName('engine-spectator-cap-do-test');
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const adapter: RoomLockstepAdapter<
+        RtcDoConfig,
+        RtcDoCmd,
+        RtcDoJoinReq,
+        'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+        0 | 1,
+        never,
+        WebSocket
+      > = {
+        ...createRtcDoAdapter(() => 10_000),
+        maxConnectedSpectators: 1,
+      };
+      const doInstance = new CapturingRtcRoomDO(state, {}, adapter);
+
+      await doInstance.createOrJoinRoom('spec-cap-room', {
+        playerCount: 2,
+        waitingRoom: true,
+      });
+      const spec1 = await doInstance.createOrJoinRoom('spec-cap-room', {
+        spectator: true,
+      });
+      const spec2 = await doInstance.createOrJoinRoom('spec-cap-room', {
+        spectator: true,
+      });
+
+      const upgrade = (token: string) =>
+        doInstance.fetch(
+          new Request('https://example.test/api/rooms/spec-cap-room/ws', {
+            headers: {
+              Upgrade: 'websocket',
+              'Sec-WebSocket-Protocol': RTC_DO_PROTOCOL.buildClientWsProtocols(token).join(', '),
+            },
+          }),
+        );
+
+      const res1 = await upgrade(spec1.sessionToken);
+      expect(res1.status).toBe(101);
+
+      const res2 = await upgrade(spec2.sessionToken);
+      expect(res2.status).toBe(503);
+
+      const res1Reconnect = await upgrade(spec1.sessionToken);
+      expect(res1Reconnect.status).toBe(101);
+
+      res1.webSocket?.accept();
+      res1.webSocket?.close();
+      res1Reconnect.webSocket?.accept();
+      res1Reconnect.webSocket?.close();
+    });
+  });
+
+  it('matches Sec-WebSocket-Protocol by exact token, supports authenticateSessionToken, and enforces QuotaDO 0/string caps + non-empty ipHash', async () => {
+    const roomStub = env.ROOM_DO.getByName('engine-subproto-exact-do-test');
+
+    await runInDurableObject(roomStub, async (_instance, state) => {
+      const doInstance = new CapturingRtcRoomDO(
+        state,
+        {},
+        createRtcDoAdapter(() => 10_000),
+      );
+      // Uninitialized room returns null with 0 SQLite tables created
+      expect(await doInstance.authenticateSessionToken('a'.repeat(64))).toBeNull();
+      expect(
+        state.storage.sql
+          .exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_meta' LIMIT 1")
+          .toArray(),
+      ).toHaveLength(0);
+
+      const joined = await doInstance.createOrJoinRoom('subproto-room', {
+        playerCount: 2,
+        waitingRoom: true,
+      });
+      expect(await doInstance.authenticateSessionToken(joined.sessionToken)).toEqual({
+        slot: 1,
+        playerUid: joined.playerUid,
+        role: 'host',
+      });
+
+      // Substring super-rtc-do.v1-beta must NOT echo Sec-WebSocket-Protocol: rtc-do.v1
+      const subRes = await doInstance.fetch(
+        new Request('https://example.test/api/rooms/subproto-room/ws', {
+          headers: {
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Protocol': `super-${RTC_DO_PROTOCOL.wsSubprotocol}-beta, token.${joined.sessionToken}`,
+          },
+        }),
+      );
+      expect(subRes.status).toBe(101);
+      expect(subRes.headers.get('Sec-WebSocket-Protocol')).toBeNull();
+      subRes.webSocket?.accept();
+      subRes.webSocket?.close();
+    });
+
+    const quotaStub = env.QUOTA_DO.getByName('engine-quota-strict-caps-test');
+    const { QuotaDO } = await import('./quotaDO.ts');
+    await runInDurableObject(quotaStub, async (_instance, state) => {
+      // 1. Numeric string caps and 0 = hard closed (never fallback to 80_000 / 20)
+      const zeroGlobal = new QuotaDO(state, {
+        DAILY_BILLED_REQUEST_CAP: '0',
+        DAILY_ROOMS_PER_IP_CAP: '15',
+      });
+      const gateGlobalZero = await zeroGlobal.tryConsumeNewRoom('ip-hash-alpha');
+      expect(gateGlobalZero.allowed).toBe(false);
+      expect(gateGlobalZero.reason).toBe('global_daily_budget');
+      expect(gateGlobalZero.dailyBilledCap).toBe(0);
+      expect(gateGlobalZero.ipDailyCap).toBe(15);
+
+      const zeroIp = new QuotaDO(state, {
+        DAILY_BILLED_REQUEST_CAP: '500',
+        DAILY_ROOMS_PER_IP_CAP: 0,
+      });
+      const gateIpZero = await zeroIp.tryConsumeNewRoom('ip-hash-alpha');
+      expect(gateIpZero.allowed).toBe(false);
+      expect(gateIpZero.reason).toBe('ip_daily_limit');
+      expect(gateIpZero.dailyBilledCap).toBe(500);
+      expect(gateIpZero.ipDailyCap).toBe(0);
+
+      // 2. Invalid caps reject strictly instead of failing wide open
+      for (const badCap of [-1, Number.NaN, 'abc', ''] as const) {
+        expect(
+          () =>
+            new QuotaDO(state, {
+              DAILY_BILLED_REQUEST_CAP: badCap,
+            }),
+        ).toThrow(RangeError);
+      }
+
+      // 3. Empty or whitespace ipHash is rejected on checkNewRoomAllowed, tryConsumeNewRoom, and recordRoomCreated
+      const validQuota = new QuotaDO(state, {
+        DAILY_BILLED_REQUEST_CAP: 1000,
+        DAILY_ROOMS_PER_IP_CAP: 5,
+      });
+      for (const badIpHash of ['', '   ']) {
+        await expect(validQuota.checkNewRoomAllowed(badIpHash)).rejects.toThrow(RangeError);
+        await expect(validQuota.tryConsumeNewRoom(badIpHash)).rejects.toThrow(RangeError);
+        await expect(validQuota.recordRoomCreated(badIpHash)).rejects.toThrow(RangeError);
       }
     });
   });

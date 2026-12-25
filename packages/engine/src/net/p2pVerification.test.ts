@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   FNV1A_OFFSET_BASIS,
+  Prng,
+  RepeatLastCommandPredictor,
   createCommandStreamCodec,
   createStateDigest,
   digestsEqual,
@@ -27,6 +29,7 @@ import {
 } from './index.ts';
 import type {
   CreateRtcPeerConnectionFn,
+  LockstepSyncMode,
   RtcDataChannelInitLike,
   RtcDataChannelLike,
   RtcIceCandidateLike,
@@ -222,6 +225,7 @@ class HarnessDataChannel implements RtcDataChannelLike {
   public onmessage: ((event: { readonly data: unknown }) => void) | null = null;
   public peer: HarnessDataChannel | null = null;
   public onInterceptSend: ((data: Uint8Array) => Uint8Array | null) | null = null;
+  public scheduleDeliver: ((payload: Uint8Array, deliver: () => void) => void) | null = null;
 
   public constructor(label: string) {
     this.label = label;
@@ -241,7 +245,16 @@ class HarnessDataChannel implements RtcDataChannelLike {
     if (payload === null) return;
     const copy = new Uint8Array(payload.byteLength);
     copy.set(payload);
-    this.peer.onmessage?.({ data: copy.buffer });
+    const target = this.peer;
+    if (this.scheduleDeliver !== null) {
+      this.scheduleDeliver(copy, () => {
+        if (target.readyState === 'open') {
+          target.onmessage?.({ data: copy.buffer });
+        }
+      });
+      return;
+    }
+    target.onmessage?.({ data: copy.buffer });
   }
 
   public close(): void {
@@ -482,23 +495,38 @@ describe('targeted WebRTC P2P verification (resolveIceServers, 8 s NAT fallback,
           const match = /\/api\/rooms\/([^/]+)\/ws$/.exec(parsed.pathname);
           const roomId = match?.[1] ?? 'r1';
           const pair = createInMemoryPeerPair();
+          let lastDownDeliverMs = clock.now();
+          let closed = false;
           const wrappedHandlers = {
             onOpen: () => {
               handlers.onOpen();
             },
             onClose: (code: number, reason: string) => {
+              closed = true;
               handlers.onClose(code, reason);
             },
             onError: (msg: string) => handlers.onError(msg),
             onMessage: (data: ArrayBuffer | Uint8Array | string) => {
+              const copy =
+                data instanceof Uint8Array
+                  ? data.slice()
+                  : data instanceof ArrayBuffer
+                    ? data.slice(0)
+                    : data;
+              const now = clock.now();
               const delay = wsDelayMs.get(slotHint) ?? 0;
-              if (delay <= 0) {
-                handlers.onMessage(data);
+              const deliverAt = Math.max(now + delay, lastDownDeliverMs);
+              lastDownDeliverMs = deliverAt;
+              const waitMs = Math.max(0, deliverAt - now);
+              if (waitMs <= 0) {
+                handlers.onMessage(copy);
                 return;
               }
               clock.scheduleTimeout(() => {
-                handlers.onMessage(data);
-              }, delay);
+                if (!closed) {
+                  handlers.onMessage(copy);
+                }
+              }, waitMs);
             },
           };
           const conn = pair.connectClient(wrappedHandlers);
@@ -665,5 +693,298 @@ describe('targeted WebRTC P2P verification (resolveIceServers, 8 s NAT fallback,
     p1.host.dispose();
     p2.host.dispose();
     await server.close();
+  });
+
+  it('converges 2 rollback peers over lossy unordered P2P DataChannels when 0xd1 hints conflict with canonical WS', async () => {
+    const clock = new VirtualClock();
+    const fabric = new HarnessRtcFabric();
+    const rng = new Prng(0x70327021);
+    const serverTimers = new Map<number, () => void>();
+    let nextServerTimerId = 1;
+    const server = new NodeRoomServer<VerifyConfig, VerifyCmd>({
+      adapter: {
+        protocol: VERIFY_PROTOCOL,
+        activeMatchStatus: 0,
+        simVersion: '0.1.0',
+        defaultTickHz: 20,
+        createDefaultConfig: () => ({ tickHz: 20 }),
+        createRoomConfig: () => ({ tickHz: 20 }),
+        getPlayerCount: () => 2,
+        configsEqual: (a, b) => a.tickHz === b.tickHz,
+        stampIngressCommand: (cmd, tick, seq, slot) => ({
+          tick,
+          seq,
+          playerId: slot,
+          kind: cmd.kind,
+          delta: cmd.delta,
+        }),
+        inspectSnapshotHeader: () => ({ seed: 2026, tick: 0, config: { tickHz: 20 } }),
+        encodeReplayCommandStream: VERIFY_CMD_CODEC.encodeReplayCommandStream,
+      },
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+      nowMs: clock.now,
+      setTimer: (cb, delayMs) => {
+        const id = nextServerTimerId++;
+        serverTimers.set(id, clock.scheduleTimeout(cb, delayMs));
+        return id;
+      },
+      clearTimer: (handle) => {
+        if (typeof handle === 'number') {
+          const cancel = serverTimers.get(handle);
+          if (cancel !== undefined) {
+            serverTimers.delete(handle);
+            cancel();
+          }
+        }
+      },
+    });
+
+    const adapter = createLockstepClientAdapter({
+      protocol: VERIFY_PROTOCOL,
+      createDefaultConfig: () => ({ tickHz: 20 }),
+    });
+
+    const wsDelayMs = new Map<number, number>([
+      [1, 10],
+      [2, 130],
+    ]);
+
+    const makeRollbackPeer = (slotHint: number, syncMode: LockstepSyncMode = 'rollback') => {
+      const sim = new CounterSim();
+      const bridge = createLockstepHostBridge({ defaultMatchStatus: 0 });
+      const cancels = new Map<number, () => void>();
+      let nextSchedId = 1;
+      const host = new DirectSimHost(sim, {
+        tickHz: 20,
+        inputPredictor: new RepeatLastCommandPredictor<VerifyCmd>(),
+        scheduler: {
+          now: clock.now,
+          setTimeout: (cb, ms) => {
+            const id = nextSchedId++;
+            cancels.set(id, clock.scheduleTimeout(cb, ms));
+            return { id };
+          },
+          clearTimeout: (handle) => {
+            const cancel = cancels.get(handle.id);
+            if (cancel !== undefined) {
+              cancels.delete(handle.id);
+              cancel();
+            }
+          },
+        },
+        onFrame: (frame, tel) => bridge.onFrame(frame, tel),
+        onConfirmedTick: (ev, tel) => bridge.onConfirmedTick(ev, tel),
+      });
+      const errors: string[] = [];
+      const client = new LockstepClient(host, adapter, {
+        baseOrigin: 'http://lab.local',
+        syncMode,
+        rollback: { maxRollbackFrames: 16, inputDelayTicks: 0 },
+        autoInputDelay: false,
+        clockPingIntervalMs: 300,
+        fetchFn: async (input, init) => {
+          const req = new Request(input, init);
+          return (await server.handleApiFetch(req)) ?? new Response('Not Found', { status: 404 });
+        },
+        openSocketFn: (url, protocols, handlers) => {
+          const parsed = new URL(url);
+          const match = /\/api\/rooms\/([^/]+)\/ws$/.exec(parsed.pathname);
+          const roomId = match?.[1] ?? 'rb-p2p';
+          const pair = createInMemoryPeerPair();
+          let lastDownDeliverMs = clock.now();
+          let closed = false;
+          const conn = pair.connectClient({
+            onOpen: () => handlers.onOpen(),
+            onClose: (code, reason) => {
+              closed = true;
+              handlers.onClose(code, reason);
+            },
+            onError: (msg) => handlers.onError(msg),
+            onMessage: (data) => {
+              const copy =
+                data instanceof Uint8Array
+                  ? data.slice()
+                  : data instanceof ArrayBuffer
+                    ? data.slice(0)
+                    : data;
+              const now = clock.now();
+              const delay = wsDelayMs.get(slotHint) ?? 0;
+              const deliverAt = Math.max(now + delay, lastDownDeliverMs);
+              lastDownDeliverMs = deliverAt;
+              const waitMs = Math.max(0, deliverAt - now);
+              if (waitMs <= 0) {
+                handlers.onMessage(copy);
+                return;
+              }
+              clock.scheduleTimeout(() => {
+                if (!closed) handlers.onMessage(copy);
+              }, waitMs);
+            },
+          });
+          void server
+            .authenticateWsUpgrade(roomId, {
+              protocolHeader: protocols.join(', '),
+              originHeader: 'http://lab.local',
+              expectedOrigin: 'http://lab.local',
+              remoteIp: '127.0.0.1',
+            })
+            .then((auth) => {
+              if (!auth.ok) {
+                handlers.onError(auth.error);
+                handlers.onClose(1008, auth.error);
+                return;
+              }
+              server.attachAuthenticatedWebSocket(pair.serverSocket, auth);
+            });
+          return {
+            send: (payload) => conn.send(payload),
+            close: (code, reason) => {
+              closed = true;
+              conn.close(code, reason);
+            },
+          };
+        },
+        now: clock.now,
+        scheduleTimeout: clock.scheduleTimeout,
+        scheduleInterval: clock.scheduleInterval,
+        p2p: {
+          enabled: true,
+          enableTickGossip: false,
+          redundancyK: 4,
+          createPeerConnection: fabric.createFactoryForSlot(slotHint),
+        },
+        onError: (msg) => errors.push(msg),
+      });
+      bridge.attach(client);
+      return { sim, host, bridge, client, errors };
+    };
+
+    const p1 = makeRollbackPeer(1);
+    const p2 = makeRollbackPeer(2);
+    try {
+      await p1.client.connect('rb-p2p-conflict', { playerCount: 2, seed: 2026 });
+      await p2.client.connect('rb-p2p-conflict', { playerCount: 2, seed: 2026 });
+      for (let i = 0; i < 12; i += 1) {
+        clock.advanceBy(50);
+        await flushAsync(8);
+      }
+
+      expect(p1.host.getTelemetry()?.clockMode).toBe('rollback');
+      expect(p2.host.getTelemetry()?.clockMode).toBe('rollback');
+      expect(p1.client.getPeerLinkStates().find((p) => p.slot === 2)?.transport).toBe('p2p');
+      expect(p2.client.getPeerLinkStates().find((p) => p.slot === 1)?.transport).toBe('p2p');
+
+      // Configure lossy & unordered DataChannel delivery + inject 2 conflicting 0xd1 hints from Slot 1 -> Slot 2
+      let p2pDropped = 0;
+      let p2pDelivered = 0;
+      let conflictingHintsInjected = 0;
+
+      const slot1Dc = fabric.channelsBySlot.get(1)?.[0];
+      const slot2Dc = fabric.channelsBySlot.get(2)?.[0];
+      expect(slot1Dc).toBeDefined();
+      expect(slot2Dc).toBeDefined();
+
+      const attachLossyUnordered = (dc: HarnessDataChannel | undefined, tamperHints: boolean): void => {
+        if (dc === undefined) return;
+        if (tamperHints) {
+          dc.onInterceptSend = (bytes) => {
+            // RTC_P2P_INPUT_BUNDLE opcode is 0xd1 (209)
+            if (bytes[0] === 0xd1 && conflictingHintsInjected < 2) {
+              const decoded = VERIFY_PROTOCOL.decodeRtcPeerFrame(bytes, { tickHz: 20 });
+              if (decoded.type === 'inputBundle' && decoded.entries.length > 0) {
+                conflictingHintsInjected += 1;
+                const tamperedEntries = decoded.entries.map((e, idx) =>
+                  idx === decoded.entries.length - 1
+                    ? {
+                        tick: e.tick,
+                        commands: [
+                          { tick: e.tick, seq: 0, playerId: 1, kind: 1, delta: 50 },
+                        ],
+                      }
+                    : { tick: e.tick, commands: e.commands },
+                );
+                return VERIFY_PROTOCOL.encodeRtcInputBundleFrame(
+                  {
+                    branchId: decoded.branchId,
+                    senderSlot: decoded.senderSlot,
+                    entries: tamperedEntries,
+                  },
+                  { tickHz: 20 },
+                );
+              }
+            }
+            return bytes;
+          };
+        }
+        dc.scheduleDeliver = (payload, deliver) => {
+          // Never drop the injected conflicting hint frames so the conflict path is deterministically exercised
+          const isInputHint = payload[0] === 0xd1;
+          if ((!isInputHint || conflictingHintsInjected >= 2) && rng.nextInt(100) < 20) {
+            p2pDropped += 1;
+            return;
+          }
+          // Unordered jitter (5..45 ms, still faster than Slot 2's 130 ms WS delay!)
+          const jitterDelay = 5 + rng.nextInt(41);
+          clock.scheduleTimeout(() => {
+            p2pDelivered += 1;
+            deliver();
+          }, jitterDelay);
+        };
+      };
+
+      attachLossyUnordered(slot1Dc, true);
+      attachLossyUnordered(slot2Dc, false);
+
+      // Warm up CLOCK_PING & issue interleaved inputs from both peers
+      for (let step = 0; step < 24; step += 1) {
+        if (step % 2 === 0) {
+          p1.client.sendCommands([{ tick: 0, seq: 0, playerId: 1, kind: 1, delta: 7 + (step % 3) }]);
+        }
+        if (step % 3 === 0) {
+          p2.client.sendCommands([{ tick: 0, seq: 0, playerId: 2, kind: 1, delta: -4 - (step % 2) }]);
+        }
+        clock.advanceBy(50);
+        await flushAsync(4);
+      }
+
+      // Drop WS delay back to 0 (monotonic FIFO preserves order!), pause, and drain cleanly
+      wsDelayMs.set(2, 0);
+      p1.client.sendPause(true);
+      for (let step = 0; step < 12; step += 1) {
+        clock.advanceBy(50);
+        await flushAsync(4);
+      }
+
+      expect(conflictingHintsInjected).toBeGreaterThanOrEqual(1);
+      expect(p2pDropped).toBeGreaterThan(0);
+      expect(p2pDelivered).toBeGreaterThan(0);
+      expect(p1.errors).toEqual([]);
+      expect(p2.errors).toEqual([]);
+
+      const p2Metrics = p2.client.getRollbackNetMetrics();
+      expect(p2Metrics).not.toBeNull();
+      expect(p2Metrics!.rollbackCount).toBeGreaterThan(0);
+      expect(p2Metrics!.mispredictionCount).toBeGreaterThan(0);
+      expect(p2Metrics!.maxRollbackDepth).toBeGreaterThan(0);
+      // Conflicting 0xd1 hints cause clean rollback reconciliation WITHOUT tearing down P2P
+      expect(p2.client.getPeerLinkStates().find((p) => p.slot === 1)?.transport).toBe('p2p');
+
+      const t1 = p1.client.getState().appliedTick;
+      const t2 = p2.client.getState().appliedTick;
+      expect(t1).toBeGreaterThan(15);
+      expect(t2).toBe(t1);
+      expect(p1.host.getConfirmedTick()).toBe(t1);
+      expect(p2.host.getConfirmedTick()).toBe(t2);
+      expect(digestsEqual(p1.sim.hash(), p2.sim.hash())).toBe(true);
+    } finally {
+      p1.bridge.detach();
+      p2.bridge.detach();
+      p1.client.dispose();
+      p2.client.dispose();
+      p1.host.dispose();
+      p2.host.dispose();
+      await server.close();
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RoomRewindVoteState } from './roomRewindVote.ts';
+import { RoomRewindVoteState } from '../room/roomRewindVote.ts';
 
 describe('RoomRewindVoteState', () => {
   it('commits immediately on solo vote and requires strict majority for multi-player rooms', () => {
@@ -207,5 +207,85 @@ describe('RoomRewindVoteState', () => {
     // Stale branch row triggers storage delete flag
     expect(restored.rehydrate(stored, 4, 100)).toBe(true);
     expect(restored.active).toBeNull();
+  });
+
+  it('prunes offline slots on rehydrate/quorum checks and rejects competing targetTick overwrites while a proposal is active', () => {
+    // 1. Offline voter from before hibernation/restart must NOT count toward majority quorum
+    const preHibernate = new RoomRewindVoteState(4);
+    preHibernate.recordVote({
+      voterSlot: 1,
+      branchId: 1,
+      currentBranchId: 1,
+      rawTargetTick: 40,
+      currentTick: 100,
+      connectedPlayerCount: 3,
+      pause: true,
+    });
+    const row = preHibernate.toStorageRow();
+    expect(row).not.toBeNull();
+
+    // Slot 1 went offline while Slots 2 and 3 remain connected (mask = 0b110)
+    const woken = new RoomRewindVoteState(4);
+    expect(woken.rehydrate(row, 1, 100, 0b0110)).toBe(true);
+    expect(woken.active).toBeNull();
+
+    // Even if Slots 1 & 2 had voted (row votedMask = 0b011) and Slot 1 went offline while Slots 2, 3, 4 are connected (mask = 0b1110, 3 connected -> 2 votes required):
+    // Slot 2 is the ONLY connected voter (1/2), so Slot 2 re-sending vote must NOT commit without Slot 3 or 4!
+    const twoVotedRow = {
+      branchId: 1,
+      targetTick: 40,
+      proposerSlot: 1,
+      pauseCode: 1,
+      reasonCode: 0,
+      votedMask: 0b0011,
+      declinedMask: 0,
+    };
+    const woken3 = new RoomRewindVoteState(4);
+    expect(woken3.rehydrate(twoVotedRow, 1, 100, 0b1110)).toBe(false);
+    const reVoteSlot2 = woken3.recordVote({
+      voterSlot: 2,
+      branchId: 1,
+      currentBranchId: 1,
+      rawTargetTick: 40,
+      currentTick: 100,
+      connectedPlayerCount: 3,
+      connectedPlayerMask: 0b1110,
+    });
+    expect(reVoteSlot2.kind).toBe('updated');
+
+    // 2. Competing targetTick from another player cannot overwrite/reset an active proposal
+    const active4p = new RoomRewindVoteState(4);
+    active4p.recordVote({
+      voterSlot: 1,
+      branchId: 0,
+      currentBranchId: 0,
+      rawTargetTick: 50,
+      currentTick: 100,
+      connectedPlayerCount: 4,
+      connectedPlayerMask: 0b1111,
+      pause: true,
+    });
+    active4p.recordVote({
+      voterSlot: 2,
+      branchId: 0,
+      currentBranchId: 0,
+      rawTargetTick: 50,
+      currentTick: 100,
+      connectedPlayerCount: 4,
+      connectedPlayerMask: 0b1111,
+    });
+    expect(() =>
+      active4p.recordVote({
+        voterSlot: 4,
+        branchId: 0,
+        currentBranchId: 0,
+        rawTargetTick: 12,
+        currentTick: 100,
+        connectedPlayerCount: 4,
+        connectedPlayerMask: 0b1111,
+      }),
+    ).toThrow(RangeError);
+    expect(active4p.active?.targetTick).toBe(50);
+    expect(Array.from(active4p.active?.votedSlots ?? [])).toEqual([1, 2]);
   });
 });

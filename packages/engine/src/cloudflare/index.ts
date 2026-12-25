@@ -2,39 +2,41 @@ export { CLOCK_PING_COOLDOWN_MS, LockstepRoomDO } from './lockstepRoomDO.ts';
 export type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
-  GameLockstepAdapter,
-  LockstepCustomFrameContext,
-  LockstepPeerDisconnectContext,
+  FrameDeliveryMode,
   LockstepRoomEnv,
   LockstepSnapshotHeaderView,
   QuotaNamespaceBinding,
   QuotaStubLike,
+  RoomCustomFrameContext,
   RoomInspectionSummary,
+  RoomLockstepAdapter,
+  RoomPeerDisconnectContext,
+  RoomQuotaPort,
   UploadSnapshotRpcResult,
 } from './lockstepRoomDO.ts';
 
 export {
   DEFAULT_LOBBY_POLICY,
   evaluateLobbyLaunchPolicy,
-} from './lobbyPolicy.ts';
+} from '../room/lobbyPolicy.ts';
 export type {
   LobbyConfigValidationContext,
   LobbyLaunchPolicy,
   LobbyPolicyContext,
   LobbyPolicyDecision,
   LobbyPolicyEvent,
-} from './lobbyPolicy.ts';
+} from '../room/lobbyPolicy.ts';
 
 export {
   DEFAULT_PEER_LINK_POLICY,
   DEFAULT_PEER_LINK_THRESHOLDS,
   normalizePeerLinkThresholds,
-} from './peerLinkTracker.ts';
+} from '../room/peerLinkTracker.ts';
 export type {
   PeerLinkRoomPolicy,
   PeerLinkThresholds,
   PeerLinkTransition,
-} from './peerLinkTracker.ts';
+} from '../room/peerLinkTracker.ts';
 export type { PeerLinkStatus } from '../sim/types.ts';
 
 export {
@@ -60,37 +62,21 @@ export {
   ROOM_ERR_TAG_FULL,
   ROOM_ERR_TAG_NOT_INITIALIZED,
   ROOM_ERR_TAG_RATE_LIMITED,
-  computeMajorityVotesRequired,
-  computePeerConsensusTarget,
   createRoomCapacityLimitedError,
   createRoomFullError,
   createRoomNotInitializedError,
   createRoomRateLimitedError,
-  createSyntheticRootHashes,
-  decodeStoredPauseCode,
-  decodeStoredRole,
-  encodeBoundedPendingCommandsBlob,
-  encodeStoredPauseCode,
   extractBearerToken,
-  generateSeedU32,
-  generateSessionTokenHex,
   hashClientIp,
-  isActivePlayerAttachment,
-  isSendableCloseCode,
-  maskToSlotSet,
   normalizeClientIpForRateLimit,
   parseRoomRpcError,
-  parseSocketAttachment,
-  resolvePausedBySlot,
-  sha256TokenBytes,
-  slotSetToMask,
   timingSafeEqualBytes,
-} from './roomHelpers.ts';
+} from '../room/roomHelpers.ts';
 export type {
   ParsedRoomRpcError,
   RoomRpcErrorCode,
   SocketAttachment,
-} from './roomHelpers.ts';
+} from '../room/roomHelpers.ts';
 
 export {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
@@ -112,27 +98,3 @@ export type {
   RoomEdgeRouteOptions,
   RoomEdgeStubLike,
 } from './roomEdgeRouter.ts';
-
-export {
-  clearAllSnapshotsSync,
-  clearRoomDesyncSync,
-  deleteSnapshotAtTickSync,
-  ensureRoomMetaLobbyColumnsSync,
-  ensureRoomSchema,
-  hasRoomMetaTable,
-  promoteSoleSurvivorSnapshotsSync,
-  pruneSnapshotsSync,
-  readLatestVerifiedSnapshotSync,
-  readMaxVerifiedSnapshotTickSync,
-  readRoomDesyncSync,
-  readSnapshotVerificationSync,
-  readVerifiedSnapshotTicksSync,
-  truncateAndRebranchSnapshotsSync,
-  updateSnapshotVerificationSync,
-  upsertRoomDesyncSync,
-  upsertSnapshotSync,
-} from './roomSchema.ts';
-export type {
-  SnapshotVerificationRecord,
-  UpsertSnapshotInput,
-} from './roomSchema.ts';

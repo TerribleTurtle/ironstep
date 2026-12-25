@@ -1,6 +1,6 @@
 # `@terribleturtles/ironstep` — Minimal 2P Starter (`examples/minimal-2p`)
 
-A self-contained ~300-line TypeScript starter consuming compiled `@terribleturtles/ironstep/*` subpaths (no monorepo shortcuts, zero third-party runtime dependencies) over a real `node:http` + RFC 6455 WebSocket + `node:sqlite` room server.
+A self-contained ~440-line TypeScript starter consuming compiled `@terribleturtles/ironstep/*` subpaths (no monorepo shortcuts, zero third-party runtime dependencies) over a real `node:http` + RFC 6455 WebSocket + `node:sqlite` room server.
 
 ## What It Proves
 

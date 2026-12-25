@@ -18,19 +18,15 @@ import type {
   RoomPlayerProfile,
   RoomRole,
   RoomSafeSpotRecord,
-  RtcInputBundleEntry,
-  RtcTickBundleEntry,
   ServerDesyncAlertPayload,
   ServerRewindProposalPayload,
 } from '../protocol/index.ts';
-import { cloneStateDigest, fnv1aBytes } from '../sim/hash.ts';
 import type { ReplayCodec } from '../sim/replayCodec.ts';
 import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
   ClockMode,
-  DevBudgetAdvisorCallback,
   PeerLinkState,
   PeerLinkStatus,
   PeerLinkTransport,
@@ -49,11 +45,9 @@ import type {
   RoomFetchFn,
   RoomSocketConnection,
 } from './browserSocket.ts';
-import {
-  buildDesyncBugBundle,
-  buildFullReplay,
-  captureFrozenDesyncBugBundle,
-} from './clientDiagnostics.ts';
+import { ClientCheckpointCoordinator } from './clientCheckpointCoordinator.ts';
+import { buildDesyncBugBundle, buildFullReplay } from './clientDiagnostics.ts';
+import { ClientP2pController, byteArraysEqual } from './clientP2pController.ts';
 import {
   HydrationGate,
   deduplicateSafeSpots,
@@ -63,7 +57,6 @@ import {
 } from './hydrationGate.ts';
 import { TickJitterBuffer } from './jitterBuffer.ts';
 import { RollbackClockController } from './rollbackClock.ts';
-import { DEFAULT_RTC_MAX_PLAYERS, RtcPeerMesh } from './rtcPeerMesh.ts';
 import { TabTokenLease } from './tabTokenLease.ts';
 import { isRollbackSimHost } from './types.ts';
 import type {
@@ -73,12 +66,10 @@ import type {
   LockstepClientOptions,
   LockstepClientState,
   LockstepOverlayClearScope,
-  LockstepP2pOptions,
   LockstepSimHost,
   LockstepSyncMode,
   RollbackSimHost,
   RoomConnectionPhase,
-  VerifiedHashSample,
 } from './types.ts';
 
 export type {
@@ -100,18 +91,6 @@ export type {
 
 export const DEFAULT_CLOCK_PING_INTERVAL_MS = 500 as const;
 export const MIN_CLOCK_PING_INTERVAL_MS = 250 as const;
-const CONFIRMED_HASH_RING_SIZE = 64 as const;
-const MAX_UNVERIFIED_GOSSIP_TICKS = 16 as const;
-const MAX_TRACKED_PEER_HINTS_PER_SLOT = 128 as const;
-const EMPTY_TICK_COMMANDS_BLOB = new Uint8Array([0]);
-
-function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
 
 /**
  * Reusable genre-agnostic client lockstep room coordinator binding `LockstepRoomDO`
@@ -135,9 +114,6 @@ export class LockstepClient<
   private readonly clockPingIntervalMs: number;
   private readonly nowFn: () => number;
   private readonly scheduleIntervalFn: (cb: () => void, intervalMs: number) => () => void;
-  private readonly scheduleTimeoutFn:
-    | ((cb: () => void, delayMs: number) => () => void)
-    | undefined;
   private readonly rollbackClock: RollbackClockController;
   private readonly onPeerLinkStateChange:
     | ((peer: PeerLinkState, allPeers: readonly PeerLinkState[]) => void)
@@ -156,11 +132,6 @@ export class LockstepClient<
   private readonly pinnedTickHz: number | undefined;
   private readonly explicitHeartbeatIntervalTicks: number | undefined;
   private readonly explicitSnapshotUploadIntervalTicks: number | undefined;
-  private readonly autoUploadSnapshots: boolean;
-  private readonly autoFreezeDesyncBundle: boolean;
-  private readonly onDesyncBundleFrozen:
-    | ((bundle: ClientDiagnosticBugBundle<TSlotLabel>) => void)
-    | undefined;
   private readonly readStoredToken: ((roomId: string) => string | null) | undefined;
   private readonly writeStoredToken:
     | ((roomId: string, token: string) => void)
@@ -194,28 +165,14 @@ export class LockstepClient<
         state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
       ) => void)
     | undefined;
-  private readonly onPeerInputHint:
-    | ((senderSlot: number, tick: number, commands: readonly TCmd[]) => void)
-    | undefined;
-  private readonly onCustomPeerFrame:
-    | ((
-        senderSlot: number,
-        customOpcode: number,
-        payload: Uint8Array,
-        state: LockstepClientState<TConfig, TSlotLabel, TMatchStatus>,
-      ) => void)
-    | undefined;
-  private readonly onBudgetWarning: DevBudgetAdvisorCallback | undefined;
-  private lastWarnedP2pRoomKey: string | null = null;
-  private readonly p2pOptions: LockstepP2pOptions;
-  private readonly p2pMaxPlayers: number;
-  private readonly p2pEnableTickGossip: boolean;
-  private p2pEnabled: boolean;
-  private p2pMesh: RtcPeerMesh<TConfig, TCmd> | null = null;
+  private readonly p2p: ClientP2pController<TConfig, TCmd>;
+  private readonly checkpoints: ClientCheckpointCoordinator<
+    TConfig,
+    TCmd,
+    TSlotLabel,
+    TMatchStatus
+  >;
   private roomPlayerCount = 0;
-  private highestDispatchedTick = 0;
-  private readonly p2pGossipAppliedHashes = new Map<number, number>();
-  private readonly seenPeerHints = new Map<number, Map<number, number>>();
 
   private readonly tabTokenLease: TabTokenLease;
   private readonly jitterBuffer: TickJitterBuffer<TCmd>;
@@ -255,27 +212,11 @@ export class LockstepClient<
   private readonly hydrationGate = new HydrationGate();
   private preHydrationFrames: Uint8Array[] = [];
 
-  private lastHeartbeatTick = -1;
-  private lastReportedMatchStatus: TMatchStatus;
-  private lastUploadedSnapshotTick = -1;
-  private uploadInFlight = false;
-  private latestHashes: VerifiedHashSample | null = null;
-  private lastConfirmedProcessedTick = -1;
-  private lastConfirmedProcessedBranch = -1;
-  private readonly confirmedHashRing: (VerifiedHashSample | null)[] = new Array<
-    VerifiedHashSample | null
-  >(CONFIRMED_HASH_RING_SIZE).fill(null);
   private cancelClockPingInterval: (() => void) | null = null;
   private nextClockPingSeq = 1;
   private readonly peerLinkStates = new Map<number, PeerLinkState>();
   private connectionEpoch = 0;
   private disposed = false;
-  private hasTriggeredDesyncAutoFreeze = false;
-  private desyncAutoFreezeEpoch = 0;
-  private frozenDesyncBundle: ClientDiagnosticBugBundle<TSlotLabel> | null = null;
-  private frozenDesyncBundlePromise: Promise<
-    ClientDiagnosticBugBundle<TSlotLabel> | null
-  > | null = null;
 
   public constructor(
     host: LockstepSimHost<TConfig, TCmd> | RollbackSimHost<TConfig, TCmd>,
@@ -325,7 +266,6 @@ export class LockstepClient<
           globalThis.clearInterval(id);
         };
       });
-    this.scheduleTimeoutFn = options.scheduleTimeout;
     this.onPeerLinkStateChange = options.onPeerLinkStateChange;
     this.adapter = adapter;
     this.baseOrigin = options.baseOrigin ?? resolveDefaultOrigin();
@@ -342,9 +282,6 @@ export class LockstepClient<
       options.snapshotUploadIntervalTicks !== undefined
         ? Math.max(1, options.snapshotUploadIntervalTicks)
         : undefined;
-    this.autoUploadSnapshots = options.autoUploadSnapshots ?? true;
-    this.autoFreezeDesyncBundle = options.autoFreezeDesyncBundle ?? true;
-    this.onDesyncBundleFrozen = options.onDesyncBundleFrozen;
     this.readStoredToken = options.readStoredToken;
     this.writeStoredToken = options.writeStoredToken;
     this.onStateChange = options.onStateChange;
@@ -357,46 +294,137 @@ export class LockstepClient<
     this.onPlayerDirectoryUpdated = options.onPlayerDirectoryUpdated;
     this.onClearOverlays = options.onClearOverlays;
     this.onCustomServerFrame = options.onCustomServerFrame;
-    this.onPeerInputHint = options.onPeerInputHint;
-    this.onCustomPeerFrame = options.onCustomPeerFrame;
-    this.onBudgetWarning = options.onBudgetWarning;
-
-    if (typeof options.p2p === 'object' && options.p2p !== null) {
-      this.p2pOptions = options.p2p;
-      this.p2pEnabled = options.p2p.enabled !== false;
-    } else {
-      this.p2pOptions = {};
-      this.p2pEnabled = options.p2p === true;
-    }
-    const rawMaxP2p = this.p2pOptions.maxPlayers ?? DEFAULT_RTC_MAX_PLAYERS;
-    if (
-      this.onBudgetWarning !== undefined &&
-      this.p2pEnabled &&
-      Number.isFinite(rawMaxP2p) &&
-      Math.trunc(rawMaxP2p) > DEFAULT_RTC_MAX_PLAYERS
-    ) {
-      const requested = Math.trunc(rawMaxP2p);
-      this.onBudgetWarning({
-        code: 'p2p_full_mesh_limit',
-        severity: 'warn',
-        message: `Requested full-mesh P2P maxPlayers=${requested} exceeds ${DEFAULT_RTC_MAX_PLAYERS}; clamping to ${DEFAULT_RTC_MAX_PLAYERS}P and falling back to WS relay above ${DEFAULT_RTC_MAX_PLAYERS} players.`,
-        measured: requested,
-        threshold: DEFAULT_RTC_MAX_PLAYERS,
-      });
-    }
-    this.p2pMaxPlayers = Math.max(
-      2,
-      Math.min(
-        DEFAULT_RTC_MAX_PLAYERS,
-        Number.isFinite(rawMaxP2p) ? Math.trunc(rawMaxP2p) : DEFAULT_RTC_MAX_PLAYERS,
-      ),
-    );
-    this.p2pEnableTickGossip = this.p2pOptions.enableTickGossip !== false;
 
     this.simVersion = adapter.simVersion ?? '0.1.0';
     this.config = adapter.createDefaultConfig();
     this.matchStatus = adapter.activeMatchStatus;
-    this.lastReportedMatchStatus = adapter.activeMatchStatus;
+
+    this.p2p = new ClientP2pController<TConfig, TCmd>({
+      p2pOption: options.p2p,
+      protocol: adapter.protocol,
+      rollbackConfig: options.rollback,
+      rollbackHost,
+      nowFn: this.nowFn,
+      scheduleIntervalFn: this.scheduleIntervalFn,
+      scheduleTimeoutFn: options.scheduleTimeout,
+      isDisposed: () => this.disposed,
+      isConnected: () => this.isConnected(),
+      isHydrating: () => this.hydrating,
+      isInLobby: () => this.lobbyInLobby,
+      isPaused: () => this.paused,
+      hasActiveSocket: () => this.socket !== null,
+      getRoomId: () => this.roomId,
+      getSlot: () => this.slot,
+      isSpectator: () => this.role === 'spectator',
+      getSpectatorCount: () => this.spectatorCount,
+      getBranchId: () => this.branchId,
+      getAppliedTick: () => this.appliedTick,
+      getConnectedMask: () => this.connectedMask,
+      getEffectivePlayerCount: () => this.getEffectivePlayerCount(),
+      getConfig: () => this.config,
+      resolveHostClockMode: () => this.resolveHostClockMode(),
+      sendRtcSignal: (toSlot, signalKind, payload) => {
+        const sock = this.getActivePlayerSocket();
+        if (sock === null) return;
+        sock.send(
+          this.adapter.protocol.encodeClientRtcSignalFrame({
+            branchId: this.branchId,
+            toSlot,
+            signalKind,
+            payload,
+          }),
+        );
+      },
+      dispatchAuthoritativeTick: (tick, commands) =>
+        this.dispatchAuthoritativeTick(tick, commands),
+      confirmAlreadyDrainedLockstepTick: (tick, commands) => {
+        this.onDrainedTickCommands?.(commands);
+        this.host.pushRemoteTick(this.branchId, tick, commands, {
+          confirmed: true,
+        });
+      },
+      onFlushVerifiedPendingFrames: () =>
+        this.checkpoints.flushVerifiedPendingFrames(),
+      onMismatchRehydrationReset: () => {
+        this.jitterBuffer.clear();
+        this.checkpoints.clearPendingUnverified();
+      },
+      onTriggerCanonicalRehydration: () => {
+        this.startAsyncRehydration({
+          errorPrefix: 'Canonical re-hydration failed',
+          guardAlreadyHydrating: true,
+          disconnectOnError: true,
+        });
+      },
+      onRefreshPeerLinkStates: () => this.refreshPeerLinkStates(),
+      onReportError: (msg) => this.reportError(msg),
+      onPeerInputHint: options.onPeerInputHint,
+      onPeerDemoted: options.onPeerDemoted,
+      onCustomPeerFrame:
+        options.onCustomPeerFrame !== undefined
+          ? (senderSlot, customOpcode, payload) => {
+              options.onCustomPeerFrame?.(
+                senderSlot,
+                customOpcode,
+                payload,
+                this.getState(),
+              );
+            }
+          : undefined,
+      onBudgetWarning: options.onBudgetWarning,
+    });
+
+    this.checkpoints = new ClientCheckpointCoordinator<
+      TConfig,
+      TCmd,
+      TSlotLabel,
+      TMatchStatus
+    >({
+      host,
+      baseOrigin: this.baseOrigin,
+      fetchFn: this.fetchFn,
+      activeMatchStatus: adapter.activeMatchStatus,
+      autoUploadSnapshots: options.autoUploadSnapshots ?? true,
+      autoFreezeDesyncBundle: options.autoFreezeDesyncBundle ?? true,
+      onDesyncBundleFrozen: options.onDesyncBundleFrozen,
+      isDisposed: () => this.disposed,
+      getRoomId: () => this.roomId,
+      getSlot: () => this.slot,
+      isSpectator: () => this.role === 'spectator',
+      getUploaderSlot: () => this.uploaderSlot,
+      getBranchId: () => this.branchId,
+      getAppliedTick: () => this.appliedTick,
+      getMatchStatus: () => this.matchStatus,
+      getRawSocket: () => this.socket,
+      getActivePlayerSocket: () => this.getActivePlayerSocket(),
+      resolveHostClockMode: () => this.resolveHostClockMode(),
+      getHeartbeatIntervalTicks: () => this.getHeartbeatIntervalTicks(),
+      getSnapshotUploadIntervalTicks: () => this.getSnapshotUploadIntervalTicks(),
+      isAwaitingMismatchRehydration: () =>
+        this.p2p.isAwaitingMismatchRehydration(),
+      isTickUnverifiedByGossip: (tick, treatZeroAsUnverified) =>
+        this.p2p.isTickUnverifiedByGossip(tick, treatZeroAsUnverified),
+      getHighestWsVerifiedTick: () => this.p2p.getHighestWsVerifiedTick(),
+      encodeClientHeartbeatFrame: (input) =>
+        this.adapter.protocol.encodeClientHeartbeatFrame(input),
+      encodeClientSnapshotUploadFrame: (input) =>
+        this.adapter.protocol.encodeClientSnapshotUploadFrame(input),
+      parseRoomBugBundle: (raw) => this.adapter.protocol.parseRoomBugBundle(raw),
+      onConfirmedAppliedTick: (verifiedTick, resolvedStatus) => {
+        this.appliedTick = verifiedTick;
+        this.p2p.pruneSeenPeerHintsThrough(verifiedTick);
+        const prevMatchStatus = this.matchStatus;
+        this.matchStatus = resolvedStatus;
+        if (prevMatchStatus !== resolvedStatus) {
+          this.syncClockPingLoop();
+        }
+        this.onSimFrameApplied?.(this.appliedTick);
+      },
+      onMatchStatusUpdate: (resolvedStatus) => {
+        this.matchStatus = resolvedStatus;
+        this.syncClockPingLoop();
+      },
+    });
 
     this.tabTokenLease = new TabTokenLease({
       createTabChannel: options.createTabChannel,
@@ -423,13 +451,31 @@ export class LockstepClient<
       {
         isDisposed: () => this.disposed,
         onDrainSingle: (entry) => {
-          this.onDrainedTickCommands?.(entry.commands);
-          this.host.pushRemoteTick(this.branchId, entry.tick, entry.commands);
+          this.p2p.recordDrainedRemoteTick(entry.tick);
+          const isVerified = entry.tick <= this.p2p.getHighestWsVerifiedTick();
+          if (isVerified) {
+            this.onDrainedTickCommands?.(entry.commands);
+          }
+          this.host.pushRemoteTick(this.branchId, entry.tick, entry.commands, {
+            confirmed: isVerified,
+          });
         },
         onDrainBatch: (batch) => {
           const drainBranchId = this.branchId;
           const hbInterval = this.getHeartbeatIntervalTicks();
           const snapInterval = this.getSnapshotUploadIntervalTicks();
+          const flushVerifiedSlice = (segment: readonly CatchupTickEntry<TCmd>[]): void => {
+            if (segment.length === 1 && segment[0] !== undefined) {
+              this.host.pushRemoteTick(
+                drainBranchId,
+                segment[0].tick,
+                segment[0].commands,
+                { confirmed: true },
+              );
+            } else if (segment.length > 0) {
+              this.host.pushRemoteCatchup(drainBranchId, segment);
+            }
+          };
           let sliceStart = 0;
           for (let i = 0; i < batch.length; i++) {
             if (this.disposed || this.branchId !== drainBranchId) {
@@ -437,21 +483,29 @@ export class LockstepClient<
             }
             const entry = batch[i];
             if (entry === undefined) continue;
-            this.onDrainedTickCommands?.(entry.commands);
+            this.p2p.recordDrainedRemoteTick(entry.tick);
+            const highestVerified = this.p2p.getHighestWsVerifiedTick();
+            if (entry.tick <= highestVerified) {
+              this.onDrainedTickCommands?.(entry.commands);
+            }
+            if (entry.tick > highestVerified) {
+              if (sliceStart < i) {
+                flushVerifiedSlice(batch.slice(sliceStart, i));
+              }
+              this.host.pushRemoteTick(
+                drainBranchId,
+                entry.tick,
+                entry.commands,
+                { confirmed: false },
+              );
+              sliceStart = i + 1;
+              continue;
+            }
             const isCheckpointTick =
               entry.tick > 0 &&
               (entry.tick % hbInterval === 0 || entry.tick % snapInterval === 0);
             if (isCheckpointTick && i < batch.length - 1) {
-              const segment = batch.slice(sliceStart, i + 1);
-              if (segment.length === 1 && segment[0] !== undefined) {
-                this.host.pushRemoteTick(
-                  drainBranchId,
-                  segment[0].tick,
-                  segment[0].commands,
-                );
-              } else if (segment.length > 0) {
-                this.host.pushRemoteCatchup(drainBranchId, segment);
-              }
+              flushVerifiedSlice(batch.slice(sliceStart, i + 1));
               sliceStart = i + 1;
             }
           }
@@ -459,12 +513,7 @@ export class LockstepClient<
             return;
           }
           if (sliceStart < batch.length) {
-            const tail = sliceStart === 0 ? batch : batch.slice(sliceStart);
-            if (tail.length === 1 && tail[0] !== undefined) {
-              this.host.pushRemoteTick(drainBranchId, tail[0].tick, tail[0].commands);
-            } else if (tail.length > 0) {
-              this.host.pushRemoteCatchup(drainBranchId, tail);
-            }
+            flushVerifiedSlice(sliceStart === 0 ? batch : batch.slice(sliceStart));
           }
         },
       },
@@ -606,18 +655,12 @@ export class LockstepClient<
   }
 
   public isP2pEnabled(): boolean {
-    return this.p2pEnabled;
+    return this.p2p.isEnabled();
   }
 
   /** Toggle opt-in `2–4P` WebRTC P2P transport at runtime without reconnecting WS. */
   public setP2pEnabled(enabled: boolean): void {
-    const next = enabled === true;
-    if (this.p2pEnabled === next) {
-      return;
-    }
-    this.p2pEnabled = next;
-    this.syncP2pMeshState();
-    this.refreshPeerLinkStates();
+    this.p2p.setEnabled(enabled);
   }
 
   /**
@@ -626,28 +669,7 @@ export class LockstepClient<
    * `RTC_P2P_CUSTOM` frames (e.g. cursors) to bypass the WS relay safely.
    */
   public hasFullP2pCoverage(): boolean {
-    if (
-      this.disposed ||
-      !this.p2pEnabled ||
-      !this.isConnected() ||
-      this.hydrating ||
-      this.slot < 1 ||
-      this.role === 'spectator' ||
-      this.spectatorCount > 0 ||
-      this.p2pMesh === null
-    ) {
-      return false;
-    }
-    if (this.getEffectivePlayerCount() > this.p2pMaxPlayers) {
-      return false;
-    }
-    const remoteSlots: number[] = [];
-    for (let s = 1; s <= this.adapter.protocol.maxPlayers; s += 1) {
-      if (s !== this.slot && hasSlotInMask(this.connectedMask, s)) {
-        remoteSlots.push(s);
-      }
-    }
-    return this.p2pMesh.hasFullCoverage(remoteSlots);
+    return this.p2p.hasFullCoverage();
   }
 
   /**
@@ -659,16 +681,7 @@ export class LockstepClient<
     payload: Uint8Array,
     targetSlot?: number,
   ): boolean {
-    if (
-      this.disposed ||
-      !this.isConnected() ||
-      this.slot < 1 ||
-      this.role === 'spectator' ||
-      this.p2pMesh === null
-    ) {
-      return false;
-    }
-    return this.p2pMesh.sendCustomFrame(customOpcode, payload, targetSlot) > 0;
+    return this.p2p.sendCustomPeerFrame(customOpcode, payload, targetSlot);
   }
 
   public isConnected(): boolean {
@@ -935,18 +948,14 @@ export class LockstepClient<
       connectInFlight = false;
       this.hydrating = false;
       this.phase = 'connected';
-      this.syncP2pMeshState();
+      this.p2p.syncMeshState();
 
-      const buffered = this.preHydrationFrames;
-      this.preHydrationFrames = [];
-      for (let i = 0; i < buffered.length; i++) {
-        const raw = buffered[i];
-        if (raw !== undefined) {
-          this.processDecodedServerFrame(raw);
-        }
+      this.drainPreHydrationFrames(epoch);
+      if (epoch !== this.connectionEpoch) {
+        return this.getState();
       }
 
-      this.syncP2pMeshState();
+      this.p2p.syncMeshState();
       this.refreshPeerLinkStates();
       this.syncClockPingLoop();
       this.emitState();
@@ -1002,7 +1011,7 @@ export class LockstepClient<
       }
     }
 
-    this.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
+    this.checkpoints.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
   }
 
   /**
@@ -1021,123 +1030,7 @@ export class LockstepClient<
     if (this.phase !== 'connected' && !this.hydrating) {
       return;
     }
-    this.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
-  }
-
-  private recordConfirmedHash(branchId: number, tick: number, hashes: StateDigest): void {
-    const idx = (tick >>> 0) % CONFIRMED_HASH_RING_SIZE;
-    this.confirmedHashRing[idx] = {
-      branchId: branchId >>> 0,
-      tick: tick >>> 0,
-      hashes,
-    };
-  }
-
-  private findConfirmedHash(branchId: number, tick: number): VerifiedHashSample | null {
-    const uBranch = branchId >>> 0;
-    const uTick = tick >>> 0;
-    const ringSample = this.confirmedHashRing[uTick % CONFIRMED_HASH_RING_SIZE];
-    if (
-      ringSample !== undefined &&
-      ringSample !== null &&
-      ringSample.branchId === uBranch &&
-      ringSample.tick === uTick
-    ) {
-      return ringSample;
-    }
-    const latest = this.latestHashes;
-    if (latest !== null && latest.branchId === uBranch && latest.tick === uTick) {
-      return latest;
-    }
-    return null;
-  }
-
-  private clearConfirmedHashes(): void {
-    this.latestHashes = null;
-    this.lastConfirmedProcessedTick = -1;
-    this.lastConfirmedProcessedBranch = -1;
-    this.confirmedHashRing.fill(null);
-  }
-
-  private applyConfirmedFrame(
-    tick: number,
-    branchId: number,
-    hashes: StateDigest,
-    matchStatus: TMatchStatus,
-  ): void {
-    const verifiedBranchId = branchId >>> 0;
-    if (verifiedBranchId !== this.branchId) {
-      return;
-    }
-
-    const verifiedTick = tick >>> 0;
-    if (
-      verifiedBranchId === this.lastConfirmedProcessedBranch &&
-      verifiedTick === this.lastConfirmedProcessedTick &&
-      this.resolveHostClockMode() === 'rollback'
-    ) {
-      return;
-    }
-    this.lastConfirmedProcessedBranch = verifiedBranchId;
-    this.lastConfirmedProcessedTick = verifiedTick;
-
-    this.appliedTick = verifiedTick;
-    this.pruneSeenPeerHintsThrough(verifiedTick);
-    this.latestHashes = {
-      branchId: verifiedBranchId,
-      tick: verifiedTick,
-      hashes,
-    };
-    this.recordConfirmedHash(verifiedBranchId, verifiedTick, hashes);
-    const prevMatchStatus = this.matchStatus;
-    this.matchStatus = matchStatus;
-    if (prevMatchStatus !== matchStatus) {
-      this.syncClockPingLoop();
-    }
-    this.onSimFrameApplied?.(this.appliedTick);
-
-    if (this.socket === null || this.slot < 1 || this.role === 'spectator') {
-      return;
-    }
-
-    const activeStatus = this.adapter.activeMatchStatus;
-    const heartbeatInterval = this.getHeartbeatIntervalTicks();
-    const snapshotUploadInterval = this.getSnapshotUploadIntervalTicks();
-
-    const statusTransitioned =
-      matchStatus !== this.lastReportedMatchStatus &&
-      matchStatus !== activeStatus;
-    const dueForPeriodicHeartbeat =
-      this.appliedTick > 0 &&
-      this.appliedTick !== this.lastHeartbeatTick &&
-      (this.appliedTick % heartbeatInterval === 0 ||
-        this.appliedTick % snapshotUploadInterval === 0);
-
-    if (statusTransitioned || dueForPeriodicHeartbeat) {
-      this.lastHeartbeatTick = this.appliedTick;
-      this.lastReportedMatchStatus = matchStatus;
-      this.socket.send(
-        this.adapter.protocol.encodeClientHeartbeatFrame({
-          branchId: this.branchId,
-          tick: this.appliedTick,
-          matchStatus,
-          hashes,
-        }),
-      );
-    } else if (matchStatus === activeStatus) {
-      this.lastReportedMatchStatus = activeStatus;
-    }
-
-    if (
-      this.autoUploadSnapshots &&
-      this.slot === this.uploaderSlot &&
-      this.appliedTick > 0 &&
-      this.appliedTick !== this.lastUploadedSnapshotTick &&
-      this.appliedTick % snapshotUploadInterval === 0 &&
-      !this.uploadInFlight
-    ) {
-      void this.uploadSnapshotNow();
-    }
+    this.checkpoints.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
   }
 
   public notifySimError(message: string): boolean {
@@ -1176,14 +1069,14 @@ export class LockstepClient<
     if (isRollbackLive && this.rollbackHost !== null) {
       this.rollbackHost.enqueueBatch(normalized, this.branchId);
     }
-    if (this.p2pMesh !== null && !this.paused) {
+    if (!this.paused) {
       const hintTick = isRollbackLive
         ? targetTick
         : this.resolveOutboundP2pHintTick();
       const hintCmds = isRollbackLive
         ? normalized
         : normalized.map((cmd) => ({ ...cmd, tick: hintTick }));
-      this.p2pMesh.recordAndBroadcastLocalInput(hintTick, hintCmds);
+      this.p2p.broadcastLocalInput(hintTick, hintCmds);
     }
     return true;
   }
@@ -1332,40 +1225,7 @@ export class LockstepClient<
   }
 
   public async uploadSnapshotNow(): Promise<boolean> {
-    if (this.getActivePlayerSocket() === null || this.uploadInFlight) {
-      return false;
-    }
-
-    this.uploadInFlight = true;
-    try {
-      const exported = await this.host.exportState();
-      const socket = this.getActivePlayerSocket();
-      if (socket === null || (exported.branchId >>> 0) !== this.branchId) {
-        return false;
-      }
-
-      socket.send(
-        this.adapter.protocol.encodeClientHeartbeatFrame({
-          branchId: exported.branchId,
-          tick: exported.tick,
-          matchStatus: this.matchStatus,
-          hashes: exported.hashes,
-        }),
-      );
-
-      socket.send(
-        this.adapter.protocol.encodeClientSnapshotUploadFrame({
-          branchId: exported.branchId,
-          tick: exported.tick,
-          rootHash: exported.hashes.root,
-          stateBlob: exported.snapshot,
-        }),
-      );
-      this.lastUploadedSnapshotTick = exported.tick;
-      return true;
-    } finally {
-      this.uploadInFlight = false;
-    }
+    return this.checkpoints.executeSnapshotUpload(false);
   }
 
   public async exportFullReplay(
@@ -1401,7 +1261,7 @@ export class LockstepClient<
    * preserved across reconnects, rewinds, room resets, and disconnects until explicitly cleared.
    */
   public getFrozenDesyncBugBundle(): ClientDiagnosticBugBundle<TSlotLabel> | null {
-    return this.frozenDesyncBundle;
+    return this.checkpoints.getFrozenDesyncBugBundle();
   }
 
   /**
@@ -1410,21 +1270,12 @@ export class LockstepClient<
   public async waitForFrozenDesyncBugBundle(): Promise<
     ClientDiagnosticBugBundle<TSlotLabel> | null
   > {
-    if (this.frozenDesyncBundle !== null) {
-      return this.frozenDesyncBundle;
-    }
-    if (this.frozenDesyncBundlePromise !== null) {
-      return await this.frozenDesyncBundlePromise;
-    }
-    return null;
+    return this.checkpoints.waitForFrozenDesyncBugBundle();
   }
 
   /** Clear the cached auto-frozen desync bundle and re-arm auto-freeze for future alerts. */
   public clearFrozenDesyncBugBundle(): void {
-    this.desyncAutoFreezeEpoch += 1;
-    this.hasTriggeredDesyncAutoFreeze = false;
-    this.frozenDesyncBundle = null;
-    this.frozenDesyncBundlePromise = null;
+    this.checkpoints.clearFrozenDesyncBugBundle();
   }
 
   public async exportDesyncBugBundle(): Promise<
@@ -1446,7 +1297,7 @@ export class LockstepClient<
         slot: this.slot,
         branchId: this.branchId,
         appliedTick: this.appliedTick,
-        latestHashes: this.latestHashes,
+        latestHashes: this.checkpoints.getLatestHashes(),
         desyncAlert: this.desyncAlert,
       }),
     });
@@ -1507,12 +1358,8 @@ export class LockstepClient<
     if (bundle.rewindProposal !== undefined) {
       this.rewindProposal = normalizeCatchupRewindProposal(bundle.rewindProposal);
     }
-    this.lastHeartbeatTick = -1;
-    this.lastUploadedSnapshotTick = -1;
-    this.lastReportedMatchStatus = bundle.matchStatus;
-    this.clearConfirmedHashes();
-    this.p2pGossipAppliedHashes.clear();
-    this.seenPeerHints.clear();
+    this.checkpoints.resetForTimeline(bundle.matchStatus);
+    this.p2p.resetVerificationAndHintState(bundle.currentTick, false);
     this.jitterBuffer.clear();
     this.onClearOverlays?.('hydration');
 
@@ -1530,9 +1377,9 @@ export class LockstepClient<
         this.host.pushRemoteCatchup(branchId, entries),
       expandCatchupTickEntries: (targetBundle, startAfterTick) =>
         this.adapter.protocol.expandCatchupTickEntries(targetBundle, startAfterTick),
-      onClearConfirmedHashes: () => this.clearConfirmedHashes(),
+      onClearConfirmedHashes: () => this.checkpoints.clearConfirmedHashes(),
       onClearLatestHashes: () => {
-        this.latestHashes = null;
+        this.checkpoints.clearLatestHashes();
       },
       isEpochCurrent: () => epoch === this.connectionEpoch,
       hasActiveSocket: () => this.socket !== null,
@@ -1545,13 +1392,43 @@ export class LockstepClient<
     if (result.status === 'hydrated') {
       this.hydratedSnapshotTick = result.hydratedSnapshotTick;
       this.appliedTick = result.appliedTick;
-      this.highestDispatchedTick = result.appliedTick;
-      this.p2pMesh?.flushWindows(this.branchId);
+      this.p2p.setHydratedWatermark(result.appliedTick);
+      this.p2p.flushWindows(this.branchId);
       if (result.pausedPendingCommands !== null) {
         this.onAuthoritativePausedCommands?.(
           result.pausedPendingCommands,
           this.appliedTick,
         );
+      }
+    }
+  }
+
+  private drainPreHydrationFrames(epoch: number): void {
+    const queued = this.preHydrationFrames;
+    this.preHydrationFrames = [];
+    for (let i = 0; i < queued.length; i++) {
+      if (epoch !== this.connectionEpoch) {
+        return;
+      }
+      if (this.hydrating) {
+        const remaining: Uint8Array[] = [];
+        for (let j = i; j < queued.length; j++) {
+          const tail = queued[j];
+          if (tail !== undefined) {
+            remaining.push(tail);
+          }
+        }
+        if (remaining.length > 0) {
+          this.preHydrationFrames =
+            this.preHydrationFrames.length > 0
+              ? [...remaining, ...this.preHydrationFrames]
+              : remaining;
+        }
+        return;
+      }
+      const raw = queued[i];
+      if (raw !== undefined) {
+        this.processDecodedServerFrame(raw);
       }
     }
   }
@@ -1622,10 +1499,9 @@ export class LockstepClient<
             this.seed = frame.seed;
             this.config = frame.config;
             this.syncJitterBufferTickHz();
-            this.highestDispatchedTick = 0;
-            this.p2pGossipAppliedHashes.clear();
-            this.seenPeerHints.clear();
-            this.p2pMesh?.flushWindows(frame.branchId);
+            this.checkpoints.clearPendingUnverified();
+            this.p2p.resetVerificationAndHintState(0, false);
+            this.p2p.flushWindows(frame.branchId);
             this.onSessionConfig?.(frame.seed, frame.config);
             this.initHostSession(frame.seed, frame.config, frame.paused);
             if (frame.branchId > 0) {
@@ -1635,7 +1511,7 @@ export class LockstepClient<
             this.host.setPaused(frame.paused);
           }
         }
-        this.syncP2pMeshState();
+        this.p2p.syncMeshState();
         this.refreshPeerLinkStates();
         this.syncClockPingLoop();
         this.emitState();
@@ -1643,7 +1519,10 @@ export class LockstepClient<
       }
 
       case 'tick': {
-        if (frame.branchId !== this.branchId) {
+        if (
+          frame.branchId !== this.branchId ||
+          this.p2p.isAwaitingMismatchRehydration()
+        ) {
           return;
         }
         if (this.lobbyInLobby && frame.tick > 0) {
@@ -1657,37 +1536,7 @@ export class LockstepClient<
         if (frame.tick > this.serverTick) {
           this.serverTick = frame.tick;
         }
-
-        const gossipHash = this.p2pGossipAppliedHashes.get(frame.tick);
-        if (gossipHash !== undefined) {
-          this.p2pGossipAppliedHashes.delete(frame.tick);
-          const canonicalHash = this.hashTickCommands(frame.commands);
-          if (canonicalHash !== gossipHash) {
-            this.p2pEnabled = false;
-            this.teardownP2pMesh(true);
-            this.p2pGossipAppliedHashes.clear();
-            this.seenPeerHints.clear();
-            this.refreshPeerLinkStates();
-            this.reportError(
-              `P2P tick gossip mismatch at tick ${frame.tick}; re-hydrating canonical state`,
-            );
-            this.triggerCanonicalRehydration();
-            return;
-          }
-          if (this.p2pMesh !== null && this.p2pEnableTickGossip) {
-            this.p2pMesh.recordAndGossipAuthoritativeTick(frame.tick, frame.commands);
-          }
-          return;
-        }
-
-        if (frame.tick <= this.highestDispatchedTick) {
-          return;
-        }
-        this.highestDispatchedTick = frame.tick;
-        this.dispatchAuthoritativeTick(frame.tick, frame.commands);
-        if (this.p2pMesh !== null && this.p2pEnableTickGossip) {
-          this.p2pMesh.recordAndGossipAuthoritativeTick(frame.tick, frame.commands);
-        }
+        this.p2p.reconcileAuthoritativeWsTick(frame.tick, frame.commands);
         return;
       }
 
@@ -1750,7 +1599,7 @@ export class LockstepClient<
         if (frame.currentTick > this.serverTick) {
           this.serverTick = frame.currentTick;
         }
-        this.syncP2pMeshState();
+        this.p2p.syncMeshState();
         this.refreshPeerLinkStates();
         this.emitState();
         return;
@@ -1788,7 +1637,7 @@ export class LockstepClient<
         this.jitterBuffer.flushAll();
         this.host.setPaused(true);
         this.syncClockPingLoop();
-        this.triggerDesyncAutoFreeze(frame);
+        this.checkpoints.triggerDesyncAutoFreeze(frame);
         const msg = `Desync detected at tick ${frame.tick} (${frame.subsystem}: slot #${frame.slotA} vs #${frame.slotB})`;
         this.reportError(msg);
         return;
@@ -1800,30 +1649,7 @@ export class LockstepClient<
       }
 
       case 'hashCheck': {
-        const socket = this.getActivePlayerSocket();
-        if (socket === null || frame.branchId !== this.branchId) {
-          return;
-        }
-        const sample = this.findConfirmedHash(frame.branchId, frame.tick);
-        if (sample === null) {
-          return;
-        }
-        if (
-          this.resolveHostClockMode() !== 'rollback' &&
-          this.appliedTick !== frame.tick
-        ) {
-          return;
-        }
-        this.lastHeartbeatTick = sample.tick;
-        this.lastReportedMatchStatus = this.matchStatus;
-        socket.send(
-          this.adapter.protocol.encodeClientHeartbeatFrame({
-            branchId: sample.branchId,
-            tick: sample.tick,
-            matchStatus: this.matchStatus,
-            hashes: sample.hashes,
-          }),
-        );
+        this.checkpoints.handleHashCheck(frame.branchId, frame.tick);
         return;
       }
 
@@ -1834,7 +1660,7 @@ export class LockstepClient<
         this.roomPlayerCount = frame.playerCount;
         this.spectatorCount = frame.spectatorCount;
         this.players = [...frame.players];
-        this.syncP2pMeshState();
+        this.p2p.syncMeshState();
         this.refreshPeerLinkStates();
         this.onPlayerDirectoryUpdated?.(this.players);
         this.emitState();
@@ -1892,10 +1718,9 @@ export class LockstepClient<
         this.seed = frame.seed;
         this.config = frame.config;
         this.syncJitterBufferTickHz();
-        this.highestDispatchedTick = 0;
-        this.p2pGossipAppliedHashes.clear();
-        this.seenPeerHints.clear();
-        this.p2pMesh?.flushWindows(this.branchId);
+        this.checkpoints.clearPendingUnverified();
+        this.p2p.resetVerificationAndHintState(0, false);
+        this.p2p.flushWindows(this.branchId);
         this.onClearOverlays?.('all');
         this.onSessionConfig?.(frame.seed, frame.config);
         this.initHostSession(frame.seed, frame.config, this.paused);
@@ -1931,7 +1756,7 @@ export class LockstepClient<
         if (frame.branchId !== this.branchId) {
           return;
         }
-        this.p2pMesh?.handleSignal(frame);
+        this.p2p.handleRtcSignal(frame);
         return;
       }
     }
@@ -1963,14 +1788,9 @@ export class LockstepClient<
     this.lobbyReadyMask = 0;
     this.lobbyCountdownMs = 0;
     this.lobbyCountdownSyncedAtMs = 0;
-    this.lastHeartbeatTick = -1;
-    this.lastUploadedSnapshotTick = -1;
-    this.lastReportedMatchStatus = activeStatus;
-    this.clearConfirmedHashes();
-    this.highestDispatchedTick = 0;
-    this.p2pGossipAppliedHashes.clear();
-    this.seenPeerHints.clear();
-    this.p2pMesh?.flushWindows(frame.branchId);
+    this.checkpoints.resetForTimeline(activeStatus);
+    this.p2p.resetVerificationAndHintState(0, true);
+    this.p2p.flushWindows(frame.branchId);
     this.rollbackClock.reset();
     this.jitterBuffer.clear();
     this.onClearOverlays?.('all');
@@ -2000,14 +1820,9 @@ export class LockstepClient<
     this.matchStatus = activeStatus;
     this.rewindProposal = null;
     this.desyncAlert = null;
-    this.lastHeartbeatTick = -1;
-    this.lastUploadedSnapshotTick = -1;
-    this.lastReportedMatchStatus = activeStatus;
-    this.clearConfirmedHashes();
-    this.highestDispatchedTick = targetTick;
-    this.p2pGossipAppliedHashes.clear();
-    this.seenPeerHints.clear();
-    this.p2pMesh?.flushWindows(nextBranchId);
+    this.checkpoints.resetForTimeline(activeStatus);
+    this.p2p.resetVerificationAndHintState(targetTick, false);
+    this.p2p.flushWindows(nextBranchId);
     this.latestSafeSpots = this.latestSafeSpots
       .filter((spot) => spot.tick < targetTick)
       .map((spot) => ({ ...spot, branchId: nextBranchId }));
@@ -2028,94 +1843,59 @@ export class LockstepClient<
       return;
     }
 
-    const activeRoom = this.roomId;
-    const epoch = this.connectionEpoch;
-    if (activeRoom !== null) {
-      this.hydrating = true;
-      this.preHydrationFrames = [];
-      void this.fetchCatchupBundle(activeRoom, false)
-        .then(async (bundle) => {
-          if (epoch !== this.connectionEpoch) return;
-          await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
-          if (epoch !== this.connectionEpoch) return;
-          this.hydrating = false;
-          const queued = this.preHydrationFrames;
-          this.preHydrationFrames = [];
-          for (let i = 0; i < queued.length; i++) {
-            const raw = queued[i];
-            if (raw !== undefined) {
-              this.processDecodedServerFrame(raw);
-            }
-          }
-          this.refreshPeerLinkStates();
-          this.syncClockPingLoop();
-          this.emitState();
-        })
-        .catch((err: unknown) => {
-          if (epoch !== this.connectionEpoch) return;
-          this.hydrating = false;
-          this.preHydrationFrames = [];
-          const msg = err instanceof Error ? err.message : String(err);
-          this.reportError(`Rewind re-hydration failed: ${msg}`);
-        });
-    }
+    this.startAsyncRehydration({
+      errorPrefix: 'Rewind re-hydration failed',
+      guardAlreadyHydrating: false,
+      disconnectOnError: false,
+    });
   }
 
-  private triggerDesyncAutoFreeze(
-    alert: ServerDesyncAlertPayload<TSlotLabel>,
-  ): void {
+  private startAsyncRehydration(options: {
+    readonly errorPrefix: string;
+    readonly guardAlreadyHydrating: boolean;
+    readonly disconnectOnError: boolean;
+  }): void {
+    const activeRoom = this.roomId;
+    const epoch = this.connectionEpoch;
     if (
-      !this.autoFreezeDesyncBundle ||
-      this.hasTriggeredDesyncAutoFreeze ||
-      this.roomId === null
+      activeRoom === null ||
+      (options.guardAlreadyHydrating && this.hydrating)
     ) {
       return;
     }
-    this.hasTriggeredDesyncAutoFreeze = true;
-    const captureEpoch = ++this.desyncAutoFreezeEpoch;
-
-    const capturedRoomId = this.roomId;
-    const capturedSlot = this.slot;
-    const matchedSample =
-      this.findConfirmedHash(alert.branchId, alert.tick) ??
-      (this.latestHashes !== null && this.latestHashes.branchId === this.branchId
-        ? this.latestHashes
-        : null);
-    const capturedBranchId =
-      matchedSample !== null ? matchedSample.branchId : this.branchId;
-    const capturedTick =
-      matchedSample !== null ? matchedSample.tick : this.appliedTick;
-    const capturedHashes =
-      matchedSample !== null ? cloneStateDigest(matchedSample.hashes) : null;
-
-    const capturePromise = captureFrozenDesyncBugBundle({
-      roomId: capturedRoomId,
-      baseOrigin: this.baseOrigin,
-      fetchFn: this.fetchFn,
-      parseRoomBugBundle: (raw) => this.adapter.protocol.parseRoomBugBundle(raw),
-      capturedSlot,
-      capturedTick,
-      capturedBranchId,
-      capturedHashes,
-      desyncAlert: alert,
-    })
-      .then((bundle) => {
-        if (
-          captureEpoch === this.desyncAutoFreezeEpoch &&
-          this.hasTriggeredDesyncAutoFreeze &&
-          this.frozenDesyncBundle === null
-        ) {
-          this.frozenDesyncBundle = bundle;
-          if (!this.disposed) {
-            this.onDesyncBundleFrozen?.(bundle);
-          }
-          return bundle;
-        }
-        return null;
+    this.hydrating = true;
+    this.preHydrationFrames = [];
+    void this.fetchCatchupBundle(activeRoom, false)
+      .then(async (bundle) => {
+        if (epoch !== this.connectionEpoch) return;
+        await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
+        if (epoch !== this.connectionEpoch) return;
+        this.hydrating = false;
+        this.drainPreHydrationFrames(epoch);
+        if (epoch !== this.connectionEpoch) return;
+        this.p2p.syncMeshState();
+        this.refreshPeerLinkStates();
+        this.syncClockPingLoop();
+        this.emitState();
       })
-      .catch(() => null);
-
-    this.frozenDesyncBundlePromise = capturePromise;
+      .catch((err: unknown) => {
+        if (epoch !== this.connectionEpoch) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (options.disconnectOnError) {
+          const fullMessage = `${options.errorPrefix}: ${msg}`;
+          this.connectionEpoch++;
+          this.clearActiveSessionState({
+            closeSocketReason: options.errorPrefix,
+            gateRejectMessage: fullMessage,
+          });
+          this.phase = 'error';
+          this.reportError(fullMessage);
+        } else {
+          this.hydrating = false;
+          this.preHydrationFrames = [];
+          this.reportError(`${options.errorPrefix}: ${msg}`);
+        }
+      });
   }
 
   private reportError(message: string): void {
@@ -2133,20 +1913,16 @@ export class LockstepClient<
     this.tabTokenLease.cancelPendingProbes();
     this.tabTokenLease.clearClaim();
     this.stopClockPingLoop();
-    this.teardownP2pMesh(options.closeSocketReason !== undefined);
-    this.lastWarnedP2pRoomKey = null;
-    this.p2pGossipAppliedHashes.clear();
-    this.seenPeerHints.clear();
-    this.highestDispatchedTick = 0;
+    this.p2p.teardownMesh(options.closeSocketReason !== undefined);
+    this.p2p.clearWarnedRoomKey();
+    this.p2p.resetVerificationAndHintState(0, true);
     this.roomPlayerCount = 0;
     this.rollbackClock.reset();
     this.peerLinkStates.clear();
     this.jitterBuffer.clear();
     this.hydrating = false;
     this.preHydrationFrames = [];
-    this.clearConfirmedHashes();
-    this.lastHeartbeatTick = -1;
-    this.lastUploadedSnapshotTick = -1;
+    this.checkpoints.resetForSessionClear();
     this.hydrationGate.cancel(options.gateRejectMessage);
     if (this.socket !== null) {
       const sock = this.socket;
@@ -2277,7 +2053,7 @@ export class LockstepClient<
     const jitterMs = this.rollbackClock.getJitterMs();
 
     const changed: PeerLinkState[] = [];
-    const localHasP2p = this.p2pMesh?.hasAnyOpenPeer() === true;
+    const localHasP2p = this.p2p.hasAnyOpenPeer();
     for (const slot of slots) {
       const connected = hasSlotInMask(this.connectedMask, slot);
       const isLocal = slot === this.slot;
@@ -2287,7 +2063,7 @@ export class LockstepClient<
         : connected
           ? 'nominal'
           : 'disconnected';
-      const peerMetrics = !isLocal ? (this.p2pMesh?.getPeerMetrics(slot) ?? null) : null;
+      const peerMetrics = !isLocal ? this.p2p.getPeerMetrics(slot) : null;
       const transport: PeerLinkTransport = isLocal
         ? localHasP2p
           ? 'p2p'
@@ -2334,129 +2110,6 @@ export class LockstepClient<
     );
   }
 
-  private syncP2pMeshState(): void {
-    const effectivePlayers = this.getEffectivePlayerCount();
-    const eligible =
-      !this.disposed &&
-      this.p2pEnabled &&
-      this.phase === 'connected' &&
-      !this.hydrating &&
-      this.socket !== null &&
-      this.slot >= 1 &&
-      this.role !== 'spectator' &&
-      effectivePlayers <= this.p2pMaxPlayers;
-
-    if (effectivePlayers <= this.p2pMaxPlayers) {
-      this.lastWarnedP2pRoomKey = null;
-    } else if (
-      this.onBudgetWarning !== undefined &&
-      !this.disposed &&
-      this.p2pEnabled &&
-      this.phase === 'connected' &&
-      !this.hydrating &&
-      this.role !== 'spectator'
-    ) {
-      const warnKey = `${this.roomId ?? ''}:${effectivePlayers}`;
-      if (this.lastWarnedP2pRoomKey !== warnKey) {
-        this.lastWarnedP2pRoomKey = warnKey;
-        this.onBudgetWarning({
-          code: 'p2p_full_mesh_limit',
-          severity: 'warn',
-          message: `Room has ${effectivePlayers} players (> ${this.p2pMaxPlayers} full-mesh P2P limit); auto-clamping to WS relay.`,
-          measured: effectivePlayers,
-          threshold: this.p2pMaxPlayers,
-          tick: this.appliedTick,
-        });
-      }
-    }
-
-    if (!eligible) {
-      if (this.p2pMesh !== null) {
-        this.teardownP2pMesh(this.socket !== null);
-        this.refreshPeerLinkStates();
-      }
-      return;
-    }
-
-    if (this.p2pMesh === null) {
-      this.p2pMesh = new RtcPeerMesh<TConfig, TCmd>({
-        localSlot: this.slot,
-        branchId: this.branchId,
-        maxPlayers: this.p2pMaxPlayers,
-        ...(this.p2pOptions.redundancyK !== undefined
-          ? { redundancyK: this.p2pOptions.redundancyK }
-          : {}),
-        ...(this.p2pOptions.iceServers !== undefined
-          ? { iceServers: this.p2pOptions.iceServers }
-          : {}),
-        ...(this.p2pOptions.resolveIceServers !== undefined
-          ? { resolveIceServers: this.p2pOptions.resolveIceServers }
-          : {}),
-        ...(this.p2pOptions.connectTimeoutMs !== undefined
-          ? { connectTimeoutMs: this.p2pOptions.connectTimeoutMs }
-          : {}),
-        ...(this.p2pOptions.pingIntervalMs !== undefined
-          ? { pingIntervalMs: this.p2pOptions.pingIntervalMs }
-          : {}),
-        ...(this.p2pOptions.dataChannelLabel !== undefined
-          ? { dataChannelLabel: this.p2pOptions.dataChannelLabel }
-          : {}),
-        ...(this.p2pOptions.createPeerConnection !== undefined
-          ? { createPeerConnection: this.p2pOptions.createPeerConnection }
-          : {}),
-        ...((this.p2pOptions.scheduleTimeout ?? this.scheduleTimeoutFn) !== undefined
-          ? {
-              scheduleTimeout:
-                this.p2pOptions.scheduleTimeout ?? this.scheduleTimeoutFn,
-            }
-          : {}),
-        protocol: this.adapter.protocol,
-        getConfig: () => this.config,
-        sendSignal: (toSlot, signalKind, payload) => {
-          const sock = this.getActivePlayerSocket();
-          if (sock === null) return;
-          sock.send(
-            this.adapter.protocol.encodeClientRtcSignalFrame({
-              branchId: this.branchId,
-              toSlot,
-              signalKind,
-              payload,
-            }),
-          );
-        },
-        now: this.nowFn,
-        scheduleInterval: this.scheduleIntervalFn,
-        onPeerTransportChange: () => {
-          this.refreshPeerLinkStates();
-        },
-        onPeerMetricsUpdated: () => {
-          this.refreshPeerLinkStates();
-        },
-        onInputBundle: (senderSlot, entries) => {
-          this.handleP2pInputBundle(senderSlot, entries);
-        },
-        onTickBundle: (senderSlot, entries) => {
-          this.handleP2pTickBundle(senderSlot, entries);
-        },
-        onCustomFrame: (senderSlot, customOpcode, payload) => {
-          if (!this.disposed) {
-            this.onCustomPeerFrame?.(senderSlot, customOpcode, payload, this.getState());
-          }
-        },
-      });
-    }
-
-    this.p2pMesh.syncPeers(this.connectedMask);
-  }
-
-  private teardownP2pMesh(sendBye: boolean): void {
-    if (this.p2pMesh !== null) {
-      const mesh = this.p2pMesh;
-      this.p2pMesh = null;
-      mesh.dispose(sendBye);
-    }
-  }
-
   private resolveOutboundRollbackTargetTick(): number {
     const tel = this.host.getTelemetry();
     const predicted =
@@ -2475,165 +2128,15 @@ export class LockstepClient<
   private dispatchAuthoritativeTick(tick: number, commands: readonly TCmd[]): void {
     if (this.resolveHostClockMode() === 'rollback') {
       this.onDrainedTickCommands?.(commands);
-      this.host.pushRemoteTick(this.branchId, tick, commands);
+      this.host.pushRemoteTick(this.branchId, tick, commands, { confirmed: true });
     } else {
-      this.jitterBuffer.enqueue(tick, commands, this.appliedTick, this.paused);
-    }
-  }
-
-  private hashTickCommands(commands: readonly TCmd[]): number {
-    const blob =
-      commands.length === 0
-        ? EMPTY_TICK_COMMANDS_BLOB
-        : this.adapter.protocol.encodeTickCommands(commands, this.config);
-    return fnv1aBytes(blob);
-  }
-
-  private handleP2pInputBundle(
-    senderSlot: number,
-    entries: readonly RtcInputBundleEntry<TCmd>[],
-  ): void {
-    if (
-      this.disposed ||
-      this.phase !== 'connected' ||
-      this.hydrating ||
-      this.lobbyInLobby ||
-      this.paused ||
-      senderSlot < 1 ||
-      senderSlot === this.slot ||
-      entries.length === 0
-    ) {
-      return;
-    }
-
-    let slotMap = this.seenPeerHints.get(senderSlot);
-    if (slotMap === undefined) {
-      slotMap = new Map<number, number>();
-      this.seenPeerHints.set(senderSlot, slotMap);
-    }
-
-    const freshEntries: RtcInputBundleEntry<TCmd>[] = [];
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (entry === undefined) continue;
-      const uTick = entry.tick >>> 0;
-      if (uTick <= this.appliedTick) continue;
-
-      const filtered = entry.commands.filter(
-        (cmd) => (cmd.playerId >>> 0) === senderSlot,
+      this.jitterBuffer.enqueue(
+        tick,
+        commands,
+        Math.max(this.appliedTick, this.p2p.getLastDrainedRemoteTick()),
+        this.paused,
       );
-      const entryHash = this.hashTickCommands(filtered);
-      if (slotMap.get(uTick) === entryHash) {
-        continue;
-      }
-      if (slotMap.size >= MAX_TRACKED_PEER_HINTS_PER_SLOT) {
-        const oldestKey = slotMap.keys().next().value;
-        if (oldestKey !== undefined) {
-          slotMap.delete(oldestKey);
-        }
-      }
-      slotMap.set(uTick, entryHash);
-      freshEntries.push({ tick: uTick, commands: filtered });
-      this.onPeerInputHint?.(senderSlot, uTick, filtered);
     }
-
-    if (
-      freshEntries.length > 0 &&
-      this.resolveHostClockMode() === 'rollback' &&
-      this.rollbackHost !== null
-    ) {
-      this.rollbackHost.pushPeerInputHints?.(this.branchId, senderSlot, freshEntries);
-    }
-  }
-
-  private handleP2pTickBundle(
-    senderSlot: number,
-    entries: readonly RtcTickBundleEntry<TCmd>[],
-  ): void {
-    if (
-      this.disposed ||
-      !this.p2pEnableTickGossip ||
-      this.phase !== 'connected' ||
-      this.hydrating ||
-      this.lobbyInLobby ||
-      this.paused ||
-      senderSlot < 1 ||
-      senderSlot === this.slot ||
-      entries.length === 0
-    ) {
-      return;
-    }
-
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (entry === undefined) continue;
-      const uTick = entry.tick >>> 0;
-      if (uTick <= this.highestDispatchedTick) {
-        continue;
-      }
-      // Never skip over unreceived intermediate ticks on speculative P2P gossip.
-      if (uTick !== ((this.highestDispatchedTick + 1) >>> 0)) {
-        break;
-      }
-      // Never evict unverified ticks: cap P2P tick-tail lead so every gossip-applied tick
-      // remains tracked until canonical WS verifies its hash.
-      if (this.p2pGossipAppliedHashes.size >= MAX_UNVERIFIED_GOSSIP_TICKS) {
-        break;
-      }
-      this.p2pGossipAppliedHashes.set(uTick, entry.commandsBlobHash >>> 0);
-      this.highestDispatchedTick = uTick;
-      if (uTick > this.serverTick) {
-        this.serverTick = uTick;
-      }
-      this.dispatchAuthoritativeTick(uTick, entry.commands);
-    }
-  }
-
-  private pruneSeenPeerHintsThrough(tickInclusive: number): void {
-    if (this.seenPeerHints.size === 0) return;
-    for (const slotMap of this.seenPeerHints.values()) {
-      for (const tick of slotMap.keys()) {
-        if (tick <= tickInclusive) {
-          slotMap.delete(tick);
-        }
-      }
-    }
-  }
-
-  private triggerCanonicalRehydration(): void {
-    const activeRoom = this.roomId;
-    const epoch = this.connectionEpoch;
-    if (activeRoom === null || this.hydrating) {
-      return;
-    }
-    this.hydrating = true;
-    this.preHydrationFrames = [];
-    void this.fetchCatchupBundle(activeRoom, false)
-      .then(async (bundle) => {
-        if (epoch !== this.connectionEpoch) return;
-        await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
-        if (epoch !== this.connectionEpoch) return;
-        this.hydrating = false;
-        const queued = this.preHydrationFrames;
-        this.preHydrationFrames = [];
-        for (let i = 0; i < queued.length; i++) {
-          const raw = queued[i];
-          if (raw !== undefined) {
-            this.processDecodedServerFrame(raw);
-          }
-        }
-        this.syncP2pMeshState();
-        this.refreshPeerLinkStates();
-        this.syncClockPingLoop();
-        this.emitState();
-      })
-      .catch((err: unknown) => {
-        if (epoch !== this.connectionEpoch) return;
-        this.hydrating = false;
-        this.preHydrationFrames = [];
-        const msg = err instanceof Error ? err.message : String(err);
-        this.reportError(`Canonical re-hydration failed: ${msg}`);
-      });
   }
 
   private emitState(): void {

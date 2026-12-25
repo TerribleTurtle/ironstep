@@ -74,8 +74,11 @@ export interface ViewportDocumentLike extends EventTargetLike {
   readonly visibilityState?: string;
 }
 
+/** Structural element target observed by `ResizeObserverInstanceLike` (satisfied by DOM `Element` and headless stubs). */
+export type ViewportElementLike = object;
+
 export interface ResizeObserverInstanceLike {
-  observe(target: Element): void;
+  observe(target: ViewportElementLike): void;
   disconnect(): void;
 }
 
@@ -84,7 +87,7 @@ export type ResizeObserverFactory = (
 ) => ResizeObserverInstanceLike;
 
 export interface ViewportLifecycleOptions {
-  readonly element?: Element | null;
+  readonly element?: ViewportElementLike | null;
   readonly windowTarget?: ViewportWindowLike | null;
   readonly documentTarget?: ViewportDocumentLike | null;
   readonly createResizeObserver?: ResizeObserverFactory | null;
@@ -114,12 +117,22 @@ function resolveDefaultDocument(): ViewportDocumentLike | null {
 }
 
 function createDefaultResizeObserver(callback: () => void): ResizeObserverInstanceLike | null {
-  if (typeof ResizeObserver === 'undefined') {
+  if (typeof ResizeObserver === 'undefined' || typeof Element === 'undefined') {
     return null;
   }
-  return new ResizeObserver(() => {
+  const observer = new ResizeObserver(() => {
     callback();
   });
+  return {
+    observe(target: ViewportElementLike): void {
+      if (target instanceof Element) {
+        observer.observe(target);
+      }
+    },
+    disconnect(): void {
+      observer.disconnect();
+    },
+  };
 }
 
 /**

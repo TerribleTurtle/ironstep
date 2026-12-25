@@ -210,8 +210,18 @@ function createPairedDuelHost(
   clock: DeterministicClock,
   onFrame?: (byteLength: number, tick: number) => void,
 ): { readonly host: WorkerHost<DuelConfig, DuelCommand, null, DuelHud>; readonly worker: WorkerLike<DuelConfig, DuelCommand, null, DuelHud> } {
+  let onMsg:
+    | ((event: {
+        readonly data: WorkerToHostMessage<null, DuelHud, DuelCommand>;
+      }) => void)
+    | null = null;
   const worker: WorkerLike<DuelConfig, DuelCommand, null, DuelHud> = {
-    onmessage: null,
+    get onmessage() {
+      return onMsg;
+    },
+    set onmessage(fn) {
+      onMsg = fn;
+    },
     onerror: null,
     postMessage(msg: HostToWorkerMessage<DuelConfig, DuelCommand>) {
       runtime.handleMessage(msg);
@@ -222,7 +232,7 @@ function createPairedDuelHost(
   };
   const transport: WorkerTransport<null, DuelHud, DuelCommand> = {
     postMessage(msg: WorkerToHostMessage<null, DuelHud, DuelCommand>) {
-      worker.onmessage?.(new MessageEvent('message', { data: msg }));
+      onMsg?.({ data: msg });
     },
   };
   const runtime = new WorkerRuntime(sim, transport, {

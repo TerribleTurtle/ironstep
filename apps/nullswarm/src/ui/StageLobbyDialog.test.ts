@@ -7,9 +7,9 @@ import {
   parseStageSeed,
 } from './StageLobbyDialog.ts';
 import {
-  resolveNullSwarmP2pPreference,
-  summarizeNullSwarmNetTransport,
-} from '../game/net/roomClient.ts';
+  resolveP2pPreference,
+  summarizeNetTransport,
+} from '@terribleturtles/ironstep/net';
 import {
   MATCH_STATUS_ACTIVE,
   STAGE_LAYOUT_CORRIDOR_H,
@@ -70,8 +70,8 @@ describe('StageLobbyDialog helpers', () => {
   });
 
   it('keeps P2P off by default and summarizes Waiting Room transport badges cleanly', () => {
-    expect(resolveNullSwarmP2pPreference('', null)).toBe(false);
-    expect(resolveNullSwarmP2pPreference('?p2p=1', null)).toBe(true);
+    expect(resolveP2pPreference('', null)).toBe(false);
+    expect(resolveP2pPreference('?p2p=1', null)).toBe(true);
     const roomState = {
       phase: 'connected' as const,
       roomId: 'null-ab23',
@@ -103,13 +103,13 @@ describe('StageLobbyDialog helpers', () => {
       lastError: null,
     };
     expect(
-      summarizeNullSwarmNetTransport(
+      summarizeNetTransport(
         roomState,
         [
           { slot: 1, connected: true, status: 'nominal', transport: 'p2p', rttMs: 9, jitterMs: 1, lastConfirmedTick: 0, ticksBehind: 0 },
           { slot: 2, connected: true, status: 'nominal', transport: 'p2p', rttMs: 14, jitterMs: 2, lastConfirmedTick: 0, ticksBehind: 0 },
         ],
-        true,
+        { p2pEnabled: true },
       ),
     ).toMatchObject({ mode: 'p2p', label: 'P2P' });
   });

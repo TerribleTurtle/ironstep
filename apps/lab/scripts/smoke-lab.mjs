@@ -143,22 +143,34 @@ async function runSandboxSmoke(debugPort, origin) {
   }
 }
 
+async function waitForTabOneConnected(tab, label) {
+  return pollUntil(
+    async () => {
+      const s = await evalJson(tab.cdp, 'window.__IRONSTEP_LAB__.getSnapshot()');
+      return s.phase === 'connected' && s.slot === 1 ? s : null;
+    },
+    { timeoutMs: 6000, description: `${label} Tab 1 connected as slot 1` },
+  );
+}
+
 async function runTwoTabWebRtcVerification(debugPort, origin) {
   // Case A: Custom TURN via resolveIceServers() + live 2-tab P2P DataChannel establishment under throttled WS
   const t1 = await openTab(
     debugPort,
     `${origin}/?mode=live&room=rtc-turn-a&sync=rollback&p2p=1&iceMode=turn&rtt=120&jitter=25`,
   );
-  const t2 = await openTab(
-    debugPort,
-    `${origin}/?mode=live&room=rtc-turn-a&sync=rollback&p2p=1&iceMode=turn&rtt=120&jitter=25`,
-  );
+  let t2 = null;
   try {
+    await waitForTabOneConnected(t1, 'Case A');
+    t2 = await openTab(
+      debugPort,
+      `${origin}/?mode=live&room=rtc-turn-a&sync=rollback&p2p=1&iceMode=turn&rtt=120&jitter=25`,
+    );
     const p2pState = await pollUntil(
       async () => {
         const s1 = await evalJson(t1.cdp, 'window.__IRONSTEP_LAB__.getSnapshot()');
         const s2 = await evalJson(t2.cdp, 'window.__IRONSTEP_LAB__.getSnapshot()');
-        return s1.transport === 'P2P' && s2.transport === 'P2P' && s1.tick >= 20
+        return s1.transport === 'P2P' && s2.transport === 'P2P' && s1.tick >= 20 && s2.slot === 2
           ? { s1, s2 }
           : null;
       },
@@ -172,12 +184,17 @@ async function runTwoTabWebRtcVerification(debugPort, origin) {
         `Expected resolveIceServers() TURN URL in both tabs, got s1=${JSON.stringify(p2pState.s1.resolvedIceUrls)} s2=${JSON.stringify(p2pState.s2.resolvedIceUrls)}`,
       );
     }
+    if (t1.pageErrors.length > 0 || t2.pageErrors.length > 0) {
+      throw new Error(
+        `Case A uncaught browser errors: t1=${t1.pageErrors.join('; ')} t2=${t2.pageErrors.join('; ')}`,
+      );
+    }
     console.log(
       `[lab-webrtc] PASS Case A (resolveIceServers TURN + 2-tab throttled P2P) ticks=${p2pState.s1.tick}/${p2pState.s2.tick} transport=${p2pState.s1.transport}`,
     );
   } finally {
     await closeTab(debugPort, t1);
-    await closeTab(debugPort, t2);
+    if (t2 !== null) await closeTab(debugPort, t2);
   }
 
   // Case B: Default 8 s NAT timeout fallback (blackholed ICE) keeps authoritative WS relay advancing
@@ -185,11 +202,13 @@ async function runTwoTabWebRtcVerification(debugPort, origin) {
     debugPort,
     `${origin}/?mode=live&room=rtc-nat-b&sync=lockstep&p2p=1&iceMode=blackhole`,
   );
-  const nat2 = await openTab(
-    debugPort,
-    `${origin}/?mode=live&room=rtc-nat-b&sync=lockstep&p2p=1&iceMode=blackhole`,
-  );
+  let nat2 = null;
   try {
+    await waitForTabOneConnected(nat1, 'Case B');
+    nat2 = await openTab(
+      debugPort,
+      `${origin}/?mode=live&room=rtc-nat-b&sync=lockstep&p2p=1&iceMode=blackhole`,
+    );
     const startMs = Date.now();
     await pollUntil(
       async () => {
@@ -206,12 +225,17 @@ async function runTwoTabWebRtcVerification(debugPort, origin) {
     if (s1.transport !== 'RELAY' || s2.transport !== 'RELAY') {
       throw new Error(`Expected RELAY after 8 s NAT timeout, got ${s1.transport}/${s2.transport}`);
     }
+    if (nat1.pageErrors.length > 0 || nat2.pageErrors.length > 0) {
+      throw new Error(
+        `Case B uncaught browser errors: nat1=${nat1.pageErrors.join('; ')} nat2=${nat2.pageErrors.join('; ')}`,
+      );
+    }
     console.log(
       `[lab-webrtc] PASS Case B (8 s NAT timeout fallback) ticks=${s1.tick}/${s2.tick} transport=${s1.transport}`,
     );
   } finally {
     await closeTab(debugPort, nat1);
-    await closeTab(debugPort, nat2);
+    if (nat2 !== null) await closeTab(debugPort, nat2);
   }
 
   // Case C: Real 2-tab p2pEnableTickGossip mismatch recovery under asymmetric WS delay
@@ -219,11 +243,13 @@ async function runTwoTabWebRtcVerification(debugPort, origin) {
     debugPort,
     `${origin}/?mode=live&room=rtc-gossip-c&sync=lockstep&p2p=1&tamperGossip=1&rtt=0`,
   );
-  const g2 = await openTab(
-    debugPort,
-    `${origin}/?mode=live&room=rtc-gossip-c&sync=lockstep&p2p=1&rtt=220`,
-  );
+  let g2 = null;
   try {
+    await waitForTabOneConnected(g1, 'Case C');
+    g2 = await openTab(
+      debugPort,
+      `${origin}/?mode=live&room=rtc-gossip-c&sync=lockstep&p2p=1&rtt=220`,
+    );
     const recovered = await pollUntil(
       async () => {
         const s2 = await evalJson(g2.cdp, 'window.__IRONSTEP_LAB__.getSnapshot()');
@@ -245,12 +271,17 @@ async function runTwoTabWebRtcVerification(debugPort, origin) {
       },
       { timeoutMs: 6000, description: 'Both tabs continue advancing canonically after gossip mismatch recovery' },
     );
+    if (g1.pageErrors.length > 0 || g2.pageErrors.length > 0) {
+      throw new Error(
+        `Case C uncaught browser errors: g1=${g1.pageErrors.join('; ')} g2=${g2.pageErrors.join('; ')}`,
+      );
+    }
     console.log(
       `[lab-webrtc] PASS Case C (2-tab p2pEnableTickGossip mismatch recovery) recoveredAt=${recovered.tick} settled=${settled.s1.tick}/${settled.s2.tick} transport=${settled.s2.transport}`,
     );
   } finally {
     await closeTab(debugPort, g1);
-    await closeTab(debugPort, g2);
+    if (g2 !== null) await closeTab(debugPort, g2);
   }
 }
 

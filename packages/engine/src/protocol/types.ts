@@ -126,15 +126,38 @@ const ROOM_ID_RE = /^[A-Za-z0-9_-]{3,32}$/;
 const EVEN_HEX_RE = /^(?:[0-9a-f]{2})*$/;
 const DISCONNECT_SAFE_SPOT_RE = /^disconnect:slot-(\d+)$/;
 
-/** Shared UTF-8 codecs for sibling protocol modules (not re-exported on public barrel). */
-export const UTF8_ENCODER = new TextEncoder();
-export const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+/** Shared UTF-8 codecs for sibling protocol modules (not re-exported on public barrel; typed structurally for pure ES2022 `.d.ts` consumers). */
+export const UTF8_ENCODER: { encode(input?: string): Uint8Array } =
+  new TextEncoder();
+export const UTF8_DECODER: { decode(input?: Uint8Array): string } =
+  new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Encode `text` as UTF-8 and truncate to at most `maxBytes` on a clean codepoint
+ * boundary so `TextDecoder('utf-8', { fatal: true })` never encounters a split sequence.
+ */
+export function encodeTruncatedUtf8(text: string, maxBytes: number): Uint8Array {
+  if (maxBytes <= 0) {
+    return new Uint8Array(0);
+  }
+  const full = UTF8_ENCODER.encode(text);
+  if (full.byteLength <= maxBytes) {
+    return full;
+  }
+  let end = maxBytes;
+  while (end > 0 && ((full[end] ?? 0) & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return full.subarray(0, end);
+}
 
 export interface ClientHeartbeatPayload<TMatchStatus extends number = number> {
   readonly branchId: number;
   readonly tick: number;
   readonly matchStatus: TMatchStatus;
   readonly hashes: StateDigest;
+  /** Optional 32-byte canonical `sha256(SimModule.serialize())` snapshot body corroboration digest. */
+  readonly snapshotSha256?: Uint8Array;
 }
 
 export interface ClientSnapshotUploadPayload {
@@ -704,7 +727,7 @@ export function encodePlayerDirectoryRecords(
     }
     assertByteRange(p.slot, 1, maxPlayers, 'playerProfile.slot');
     const cleanName = sanitizeDisplayName(p.displayName) ?? formatDefaultPlayerName(p.slot);
-    const nameBytes = UTF8_ENCODER.encode(cleanName).subarray(0, MAX_DISPLAY_NAME_BYTES);
+    const nameBytes = encodeTruncatedUtf8(cleanName, MAX_DISPLAY_NAME_BYTES);
     encodedNames.push(nameBytes);
     byteLength += 3 + nameBytes.byteLength;
   }

@@ -191,6 +191,7 @@ export interface ArenaRenderInput {
   readonly predictionLead: number;
   readonly rttMs: number;
   readonly hasDrift: boolean;
+  readonly driftedSlots?: readonly number[];
   readonly driftArmed: boolean;
   readonly budgetFlashUntilMs: number;
 }
@@ -461,7 +462,9 @@ export class ArenaRenderer {
         pointerTarget: input.pointerTarget,
         trails: this.trailsP1,
         nowMs: input.nowMs,
+        localSlot: input.p1LocalSlot,
         hasDrift: input.hasDrift,
+        driftedSlots: input.driftedSlots ?? [],
         xrayEnabled: input.xrayEnabled,
       });
 
@@ -482,7 +485,9 @@ export class ArenaRenderer {
         pointerTarget: null,
         trails: this.trailsP2,
         nowMs: input.nowMs,
+        localSlot: 2,
         hasDrift: false,
+        driftedSlots: [],
         xrayEnabled: input.xrayEnabled,
       });
 
@@ -532,7 +537,9 @@ export class ArenaRenderer {
         pointerTarget: input.pointerTarget,
         trails: this.trailsP1,
         nowMs: input.nowMs,
+        localSlot: input.p1LocalSlot,
         hasDrift: input.hasDrift,
+        driftedSlots: input.driftedSlots ?? [],
         xrayEnabled: input.xrayEnabled,
       });
     }
@@ -687,11 +694,23 @@ export class ArenaRenderer {
       readonly pointerTarget: PointerTargetView | null;
       readonly trails: readonly TrailSample[][];
       readonly nowMs: number;
+      readonly localSlot: number;
       readonly hasDrift: boolean;
+      readonly driftedSlots: readonly number[];
       readonly xrayEnabled: boolean;
     },
   ): void {
     const { x0, y0, w, h, hud, track, confirmedHud, pointerTarget, trails, nowMs } = cfg;
+    const localIndex =
+      hud !== undefined && cfg.localSlot >= 1 && cfg.localSlot <= hud.players.length
+        ? cfg.localSlot - 1
+        : 0;
+    const remoteIndex =
+      hud !== undefined && hud.players.length > 1
+        ? localIndex === 0
+          ? 1
+          : 0
+        : -1;
     const layout = computePaneLayout(x0, y0, w, h);
     const { playX, playY, playW, playH, cellSize } = layout;
     const playerRadius = Math.max(13, Math.min(18, cellSize * 0.92));
@@ -735,11 +754,12 @@ export class ArenaRenderer {
         ctx.arc(tx, ty, 6 + t * 24, 0, Math.PI * 2);
         ctx.stroke();
       }
-      if (pointerTarget.active && hud !== undefined && hud.players[0] !== undefined) {
-        const p1Pos = track.getRenderPos(0, nowMs);
-        const px = playX + p1Pos.x * cellSize;
-        const py = playY + p1Pos.y * cellSize;
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+      if (pointerTarget.active && hud !== undefined && hud.players[localIndex] !== undefined) {
+        const localPos = track.getRenderPos(localIndex, nowMs);
+        const px = playX + localPos.x * cellSize;
+        const py = playY + localPos.y * cellSize;
+        const localColor = PLAYER_COLORS[localIndex] ?? '#38bdf8';
+        ctx.strokeStyle = hexWithAlpha(localColor, 0.35);
         ctx.lineWidth = 1.6;
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
@@ -748,7 +768,7 @@ export class ArenaRenderer {
         ctx.stroke();
         ctx.setLineDash([]);
 
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+        ctx.strokeStyle = hexWithAlpha(localColor, 0.9);
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.arc(tx, ty, 9, 0, Math.PI * 2);
@@ -810,40 +830,54 @@ export class ArenaRenderer {
         }
       }
 
-      // X-Ray only: Confirmed "Server Truth" ghost ring (only when visibly separated > 14px)
+      // X-Ray only: Confirmed "Server Truth" ghost rings for local & remote peers
       if (cfg.xrayEnabled && confirmedHud !== null) {
-        const cp = confirmedHud.players[0];
-        if (cp !== undefined && hud.players[0] !== undefined) {
-          const p1Vis = track.getRenderPos(0, nowMs);
+        const ghostIndices =
+          remoteIndex >= 0 ? [localIndex, remoteIndex] : [localIndex];
+        for (let g = 0; g < ghostIndices.length; g += 1) {
+          const pIdx = ghostIndices[g];
+          if (pIdx === undefined) continue;
+          const cp = confirmedHud.players[pIdx];
+          const pp = hud.players[pIdx];
+          if (cp === undefined || pp === undefined) continue;
+          const visPos = track.getRenderPos(pIdx, nowMs);
           const cx = playX + (cp.xQ10 / Q10_SCALE) * cellSize;
           const cy = playY + (cp.yQ10 / Q10_SCALE) * cellSize;
-          const px = playX + p1Vis.x * cellSize;
-          const py = playY + p1Vis.y * cellSize;
+          const px = playX + visPos.x * cellSize;
+          const py = playY + visPos.y * cellSize;
           const dist = Math.hypot(px - cx, py - cy);
-
-          if (dist > 14) {
-            ctx.strokeStyle = 'rgba(125, 211, 252, 0.72)';
-            ctx.lineWidth = 2.2;
-            ctx.setLineDash([5, 4]);
+          const isLocalGhost = pIdx === localIndex;
+          if (!isLocalGhost && cp.xQ10 === pp.xQ10 && cp.yQ10 === pp.yQ10) {
+            continue;
+          }
+          if (dist <= (isLocalGhost ? 14 : 6)) {
+            continue;
+          }
+          const ghostBase = PLAYER_COLORS[pIdx] ?? '#7dd3fc';
+          ctx.strokeStyle = hexWithAlpha(ghostBase, isLocalGhost ? 0.72 : 0.55);
+          ctx.lineWidth = isLocalGhost ? 2.2 : 1.6;
+          ctx.setLineDash([5, 4]);
+          if (isLocalGhost) {
             ctx.beginPath();
             ctx.moveTo(cx, cy);
             ctx.lineTo(px, py);
             ctx.stroke();
+          }
+          ctx.strokeStyle = hexWithAlpha(ghostBase, isLocalGhost ? 0.9 : 0.75);
+          ctx.lineWidth = isLocalGhost ? 2.4 : 1.8;
+          ctx.beginPath();
+          ctx.arc(cx, cy, playerRadius + 1, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-            ctx.strokeStyle = 'rgba(125, 211, 252, 0.9)';
-            ctx.lineWidth = 2.4;
-            ctx.beginPath();
-            ctx.arc(cx, cy, playerRadius + 1, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.setLineDash([]);
-
+          if (isLocalGhost) {
             this.drawPill(
               ctx,
               cx,
               Math.max(playY + 14, cy - playerRadius - 14),
               'SERVER',
               'rgba(12, 34, 56, 0.92)',
-              'rgba(125, 211, 252, 0.85)',
+              hexWithAlpha(ghostBase, 0.85),
               '#e0f2fe',
               10,
             );
@@ -860,7 +894,12 @@ export class ArenaRenderer {
         const py = playY + vis.y * cellSize;
         const color = PLAYER_COLORS[i] ?? '#e6edf7';
 
-        if (i === 0 && cfg.hasDrift) {
+        const isDriftedPlayer =
+          cfg.hasDrift &&
+          (cfg.driftedSlots.length > 0
+            ? cfg.driftedSlots.includes(p.slot)
+            : i === localIndex);
+        if (isDriftedPlayer) {
           const alertR = playerRadius + 7 + 4 * Math.sin(nowMs * 0.015);
           ctx.strokeStyle = 'rgba(248, 113, 113, 0.95)';
           ctx.lineWidth = 3;

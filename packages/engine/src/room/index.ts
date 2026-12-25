@@ -14,6 +14,7 @@ export type {
   RoomInspectionSummary,
   RoomLockstepAdapter,
   RoomPeerDisconnectContext,
+  RoomQuotaPort,
   UploadSnapshotRpcResult,
 } from './hostPort.ts';
 
@@ -49,6 +50,7 @@ export {
   extractBearerToken,
   generateSeedU32,
   generateSessionTokenHex,
+  hasWsSubprotocol,
   hashClientIp,
   isActivePlayerAttachment,
   isSendableCloseCode,

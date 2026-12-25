@@ -1,10 +1,4 @@
 import {
-  MAX_PENDING_COMMANDS_BLOB_BYTES,
-  encodeBoundedPendingCommandsBlob as encodeEngineBoundedPendingCommandsBlob,
-  hashClientIp as hashEngineClientIp,
-} from '@terribleturtles/ironstep/cloudflare';
-import { encodeTickCommands } from '../src/game/sim/codec.ts';
-import {
   BUILDING_DEF_BY_ID,
   CMD_CLEAR_UNITS,
   CMD_PLACE_BUILDING,
@@ -24,23 +18,6 @@ import {
 import type { SwarmCommand, SwarmSimConfig } from '../src/game/sim/config.ts';
 
 export const PYLON_IP_HASH_SALT_PREFIX = 'pylonfall-ip:' as const;
-
-export function hashClientIp(clientIp: string): Promise<string> {
-  return hashEngineClientIp(clientIp, PYLON_IP_HASH_SALT_PREFIX);
-}
-
-export function encodeBoundedPendingCommandsBlob(
-  commands: readonly SwarmCommand[],
-  config: SwarmSimConfig,
-  maxBytes: number = MAX_PENDING_COMMANDS_BLOB_BYTES,
-): Uint8Array {
-  return encodeEngineBoundedPendingCommandsBlob(
-    commands,
-    config,
-    (cmds, cfg) => encodeTickCommands(cmds, cfg),
-    maxBytes,
-  );
-}
 
 export function assertValidIngressCommand(
   config: SwarmSimConfig,

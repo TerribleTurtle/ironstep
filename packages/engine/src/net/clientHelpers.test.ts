@@ -136,6 +136,45 @@ describe('net convenience helpers', () => {
       { sessionId: 1 },
     );
     expect(narrowedStatuses).toEqual([1]);
+
+    // P1-6: Speculative rollback frames (tick > telemetry.confirmedTick) MUST NOT pollute lastMatchStatus
+    const rbBridge = createLockstepHostBridge<0 | 1, { readonly ended: boolean }>({
+      defaultMatchStatus: 0,
+      resolveMatchStatus: (hud) => (hud?.ended === true ? 1 : 0),
+    });
+    const confirmedReported: number[] = [];
+    rbBridge.attach({
+      notifySimFrame: () => {},
+      notifyConfirmedTick: (_sid, _tick, _branch, _hashes, status) => {
+        confirmedReported.push(status);
+      },
+    });
+    rbBridge.onFrame(
+      { meta: { tick: 8, branchId: 0, hashes: digest, hud: { ended: true } } },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 4 },
+    );
+    rbBridge.onConfirmedTick(
+      { tick: 5, branchId: 0, hashes: digest },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 5 },
+    );
+    // Finding #4: Exact prediction hit (or 0xd2-ahead lockstep) confirms tick 8 via status-only
+    // event WITHOUT re-emitting onFrame(tick=8) -> bridge MUST promote cached status=1 for matching (branchId, tick, rootHash)!
+    rbBridge.onConfirmedTick(
+      { tick: 8, branchId: 0, hashes: digest },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 8 },
+    );
+    // Finding #4: Rollback misprediction carrying confirmed event.hud directly at tick 9 while predictedTick=12
+    // MUST also resolve status=1 immediately!
+    const altDigest = createStateDigest(9, 9, 9, 9, 9);
+    rbBridge.onConfirmedTick(
+      { tick: 9, branchId: 0, hashes: altDigest, hud: { ended: false } },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 9 },
+    );
+    rbBridge.onConfirmedTick(
+      { tick: 10, branchId: 0, hashes: altDigest, hud: { ended: true } },
+      { sessionId: 1, clockMode: 'rollback', confirmedTick: 10 },
+    );
+    expect(confirmedReported).toEqual([0, 1, 0, 1]);
   });
 
   it('createLockstepClientAdapter applies sensible defaults and infers tickHz from default config', () => {

@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ARENA_CMD_CODEC,
   ARENA_CMD_IMPULSE,
   ARENA_CMD_TOGGLE_WALL,
   ARENA_DIGEST_LABELS,
+  ARENA_PROTOCOL,
   BenchmarkArenaSim,
   ChaosCluster,
   decodeArenaConfig,
-  ARENA_CMD_CODEC,
 } from '../benchmarks/chaosHarness.ts';
 import type {
   ArenaConfig,
@@ -18,6 +19,21 @@ import type { LockstepSyncMode } from './net/index.ts';
 import { replayBugBundle } from './runtime/index.ts';
 import { Prng, digestsEqual } from './sim/index.ts';
 import type { StateDigest } from './sim/index.ts';
+
+const EXPECTED_DISCONNECT_ERROR_RE = /closed|disconnect|cell-drop|chaos-drop|1006|socket/i;
+
+function assertOnlyExpectedDisconnectErrors(
+  errors: readonly string[],
+  label: string,
+): void {
+  expect(errors.length, `${label} expected disconnect error`).toBeGreaterThanOrEqual(1);
+  for (const msg of errors) {
+    expect(
+      EXPECTED_DISCONNECT_ERROR_RE.test(msg),
+      `${label} unexpected non-disconnect pre-reconnect error: ${msg}`,
+    ).toBe(true);
+  }
+}
 
 async function pauseAndConverge(
   cluster: ChaosCluster,
@@ -192,9 +208,11 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
       // Phase C: mid-match reconnect for P4 using its stored session token
       const p4 = peers[3];
       expect(p4?.getStoredToken()).not.toBeNull();
-      // Expected disconnect error from intentional forceDropSocket('p4')
-      expect(p4?.errors.length).toBeGreaterThanOrEqual(1);
-      if (p4 !== undefined) p4.errors.length = 0;
+      // Expected disconnect error from intentional forceDropSocket('p4') — must not mask unrelated errors
+      if (p4 !== undefined) {
+        assertOnlyExpectedDisconnectErrors(p4.errors, 'p4');
+        p4.errors.length = 0;
+      }
       await p4?.reconnect(cluster.roomId);
 
       // Continue ticking after reconnect
@@ -299,6 +317,13 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
       expect(cluster.counters.p2pFramesSent).toBeGreaterThan(20);
       expect(cluster.counters.p2pFramesDelivered).toBeGreaterThan(10);
       expect(cluster.counters.p2pFramesDropped).toBeGreaterThan(0);
+      for (const peer of peers) {
+        const tel = peer.host.getTelemetry();
+        expect(tel?.clockMode, `peer ${peer.key} clockMode`).toBe('rollback');
+        expect(tel?.rollback?.rollbackCount ?? 0, `peer ${peer.key} rollbackCount`).toBeGreaterThan(0);
+        expect(tel?.rollback?.mispredictionCount ?? 0, `peer ${peer.key} mispredictionCount`).toBeGreaterThan(0);
+        expect(tel?.rollback?.maxRollbackDepth ?? 0, `peer ${peer.key} maxRollbackDepth`).toBeGreaterThan(0);
+      }
 
       await verifyCleanBugBundleReplay(cluster, converged);
     } finally {
@@ -673,6 +698,7 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
             if (target !== undefined) {
               expect(cluster.wsProxy.forceDropSocket(target.key)).toBe(true);
               await cluster.clock.advanceByAsync(350, 20);
+              assertOnlyExpectedDisconnectErrors(target.errors, fc.name);
               target.errors.length = 0;
               await target.reconnect(cluster.roomId);
             }
@@ -696,6 +722,25 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
 
         const converged = await pauseAndConverge(cluster, peers, 1_500);
         expect(converged.tick, fc.name).toBeGreaterThan(20);
+        if (fc.syncMode === 'rollback') {
+          let impairedRollbacks = 0;
+          let impairedMispreds = 0;
+          let maxDepth = 0;
+          for (let i = 0; i < peers.length; i += 1) {
+            const peer = peers[i];
+            if (peer === undefined) continue;
+            const tel = peer.host.getTelemetry();
+            expect(tel?.clockMode, `${fc.name} ${peer.key} clockMode`).toBe('rollback');
+            if (i > 0) {
+              impairedRollbacks += tel?.rollback?.rollbackCount ?? 0;
+              impairedMispreds += tel?.rollback?.mispredictionCount ?? 0;
+              maxDepth = Math.max(maxDepth, tel?.rollback?.maxRollbackDepth ?? 0);
+            }
+          }
+          expect(impairedRollbacks, `${fc.name} impaired rollbackCount`).toBeGreaterThan(0);
+          expect(impairedMispreds, `${fc.name} impaired mispredictionCount`).toBeGreaterThan(0);
+          expect(maxDepth, `${fc.name} impaired maxRollbackDepth`).toBeGreaterThan(0);
+        }
         if (fc.injectRewind === true) {
           expect(converged.branchId, `${fc.name} rewind branch`).toBe(1);
         }
@@ -903,6 +948,88 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
         await cluster.close();
       }
     }
+
+    // Case 4: Rollback-mode desync verdict (confirmed heartbeat catches drift under speculative lead)
+    {
+      const cluster = new ChaosCluster({
+        roomId: 'fault-rollback-slotb',
+        seed: 0x77778888,
+        chaosSeed: 704,
+        config: { ...baseConfig, tickHz: 30 },
+      });
+      try {
+        const p1 = await cluster.addPeer({
+          key: 'frb1',
+          displayName: 'RollClean1',
+          impairment: { rttMs: 60, jitterMs: 15 },
+          syncMode: 'rollback',
+          heartbeatIntervalTicks: 10,
+        });
+        const p2 = await cluster.addPeer({
+          key: 'frb2',
+          displayName: 'RollDrifted2',
+          impairment: { rttMs: 120, jitterMs: 25 },
+          syncMode: 'rollback',
+          heartbeatIntervalTicks: 10,
+          faultHook: (ctx) => {
+            if (ctx.tick === 15) {
+              ctx.posX[0] = ((ctx.posX[0] ?? 0) + 54321) | 0;
+            }
+          },
+        });
+
+        p1.client.sendCommands([
+          { tick: 0, seq: 0, playerId: 1, kind: ARENA_CMD_IMPULSE, argA: 20, argB: -12 },
+        ]);
+        p2.client.sendCommands([
+          { tick: 0, seq: 0, playerId: 2, kind: ARENA_CMD_IMPULSE, argA: -14, argB: 18 },
+        ]);
+        await cluster.clock.advanceByAsync(3_500, 20);
+
+        expect(p1.host.getTelemetry()?.clockMode).toBe('rollback');
+        expect(p2.host.getTelemetry()?.clockMode).toBe('rollback');
+        expect(p1.client.getState().desyncAlert).not.toBeNull();
+        expect(p2.client.getState().desyncAlert).not.toBeNull();
+
+        const serverBundle = await cluster.exportServerBugBundle();
+        expect(serverBundle.desync).not.toBeNull();
+        const verdict = replayBugBundle({
+          bundle: serverBundle,
+          createSim: () => new BenchmarkArenaSim(),
+          decodeConfig: decodeArenaConfig,
+          decodeReplayCommandStream: ARENA_CMD_CODEC.decodeReplayCommandStream,
+          digestSlotLabels: ARENA_DIGEST_LABELS,
+        });
+        expect(verdict.hasDrift).toBe(true);
+        expect(verdict.driftedSlots).toEqual([2]);
+        expect(verdict.driftedSubsystem).toBe('actors');
+        if (serverBundle.desync?.slotB === 2) {
+          expect(verdict.verdict).toBe('slotB_drifted');
+        } else {
+          expect(verdict.verdict).toBe('slotA_drifted');
+        }
+
+        const frozenP2 = p2.client.getFrozenDesyncBugBundle();
+        expect(frozenP2).not.toBeNull();
+        if (frozenP2 !== null) {
+          const clientVerdict = replayBugBundle({
+            bundle: {
+              ...frozenP2,
+              serverBundle: { ...frozenP2.serverBundle, desync: null },
+            },
+            createSim: () => new BenchmarkArenaSim(),
+            decodeConfig: decodeArenaConfig,
+            decodeReplayCommandStream: ARENA_CMD_CODEC.decodeReplayCommandStream,
+            digestSlotLabels: ARENA_DIGEST_LABELS,
+          });
+          expect(clientVerdict.verdict).toBe('client_drifted');
+          expect(clientVerdict.clientComparison?.matches).toBe(false);
+          expect(clientVerdict.driftedSubsystem).toBe('actors');
+        }
+      } finally {
+        await cluster.close();
+      }
+    }
   });
 
   it('bounds Timeline snapshot bytes, heap, and RSS across a 1,200-tick 2P rollback + P2P soak', async () => {
@@ -914,6 +1041,7 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
       gridHeight: 32,
       enableSpatial: true,
     };
+    const maxSnapshotBudgetBytes = 16 * 1024;
     const cluster = new ChaosCluster({
       roomId: 'chaos-long-soak',
       seed: 0x80809090,
@@ -929,7 +1057,7 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
         syncMode: 'rollback',
         p2p: true,
         autoInputDelay: true,
-        maxTotalSnapshotBytes: 256 * 1024,
+        maxTotalSnapshotBytes: maxSnapshotBudgetBytes,
         snapshotUploadIntervalTicks: 120,
       });
       const p2 = await cluster.addPeer({
@@ -939,7 +1067,7 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
         syncMode: 'rollback',
         p2p: true,
         autoInputDelay: true,
-        maxTotalSnapshotBytes: 256 * 1024,
+        maxTotalSnapshotBytes: maxSnapshotBudgetBytes,
         snapshotUploadIntervalTicks: 120,
       });
 
@@ -965,6 +1093,25 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
 
       const converged = await pauseAndConverge(cluster, [p1, p2], 1_200);
       expect(converged.tick).toBeGreaterThanOrEqual(1_200);
+
+      // Verify rollback mode genuinely executed AND Timeline ring evicted snapshots to stay within maxTotalSnapshotBytes
+      const singleSnapBytes = p1.sim.getMaxSnapshotByteLength();
+      const maxRingSnapshots = Math.floor(maxSnapshotBudgetBytes / singleSnapBytes);
+      expect(maxRingSnapshots).toBeGreaterThanOrEqual(2);
+      for (const peer of [p1, p2]) {
+        const tel = peer.host.getTelemetry();
+        expect(tel?.clockMode, `${peer.key} clockMode`).toBe('rollback');
+        expect(tel?.rollback?.rollbackCount ?? 0, `${peer.key} rollbackCount`).toBeGreaterThan(0);
+        expect(tel?.rollback?.mispredictionCount ?? 0, `${peer.key} mispredictionCount`).toBeGreaterThan(0);
+        expect(tel?.rollback?.maxRollbackDepth ?? 0, `${peer.key} maxRollbackDepth`).toBeGreaterThan(0);
+        expect(tel?.snapshotCount ?? 0, `${peer.key} retained snapshots >= 2`).toBeGreaterThanOrEqual(2);
+        expect(
+          tel?.snapshotCount ?? 0,
+          `${peer.key} retained snapshots bounded by maxTotalSnapshotBytes`,
+        ).toBeLessThanOrEqual(1 + maxRingSnapshots);
+        const retainedRingBytes = ((tel?.snapshotCount ?? 1) - 1) * singleSnapBytes;
+        expect(retainedRingBytes).toBeLessThanOrEqual(maxSnapshotBudgetBytes);
+      }
 
       const memAfter = process.memoryUsage();
       const heapDeltaMb = (memAfter.heapUsed - memBefore.heapUsed) / (1024 * 1024);
@@ -1013,7 +1160,7 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
         snapshotUploadIntervalTicks: 40,
       });
 
-      // Stall P1 right across the tick-40 snapshot boundary (~1.5 s -> 2.1 s)
+      // Stall P1 & P2 right across the tick-40 snapshot & heartbeat boundary (~1.4 s -> 2.0 s)
       await cluster.clock.advanceByAsync(1_400, 20);
       cluster.wsProxy.triggerBurstStall('bc1', 600);
       cluster.wsProxy.triggerBurstStall('bc2', 600);
@@ -1024,10 +1171,63 @@ describe('Phase 2 Headless Network-Chaos Soak, Fuzz & Desync Verdict Suite', () 
       expect(inspection.snapshotTicks.length).toBeGreaterThanOrEqual(1);
       expect(inspection.snapshotTicks.includes(40)).toBe(true);
 
+      // Catchup only serves verified=1 snapshots, proving BOTH peers' aligned tick-40 heartbeats were received & matched
+      const catchupRes = await cluster.server.handleFetch(
+        new Request(`${cluster.baseOrigin}/api/rooms/${cluster.roomId}/catchup`),
+        '127.0.0.1',
+      );
+      expect(catchupRes.status).toBe(200);
+      const catchup = ARENA_PROTOCOL.decodeCatchupBundle(
+        new Uint8Array(await catchupRes.arrayBuffer()),
+      );
+      expect(catchup.snapshot).not.toBeNull();
+      expect(catchup.snapshot?.tick).toBeGreaterThanOrEqual(40);
+
       const converged = await pauseAndConverge(cluster, [p1, p2], 1_000);
       await verifyCleanBugBundleReplay(cluster, converged);
     } finally {
       await cluster.close();
+    }
+
+    // Companion check: drift injected at tick 35 right before the tick-40 burst stall MUST still trigger aligned tick-40 desync
+    const driftCluster = new ChaosCluster({
+      roomId: 'chaos-burst-heartbeat-align',
+      seed: 0x2468ace1,
+      chaosSeed: 910,
+      config,
+    });
+    try {
+      const p1 = await driftCluster.addPeer({
+        key: 'bch1',
+        displayName: 'BurstHb1',
+        impairment: { rttMs: 40, jitterMs: 10 },
+        syncMode: 'lockstep',
+        heartbeatIntervalTicks: 20,
+        snapshotUploadIntervalTicks: 40,
+      });
+      const p2 = await driftCluster.addPeer({
+        key: 'bch2',
+        displayName: 'BurstHb2',
+        impairment: { rttMs: 40, jitterMs: 10 },
+        syncMode: 'lockstep',
+        heartbeatIntervalTicks: 20,
+        snapshotUploadIntervalTicks: 40,
+        faultHook: (ctx) => {
+          if (ctx.tick === 35) {
+            ctx.posX[0] = ((ctx.posX[0] ?? 0) + 4242) | 0;
+          }
+        },
+      });
+
+      await driftCluster.clock.advanceByAsync(1_400, 20);
+      driftCluster.wsProxy.triggerBurstStall('bch1', 600);
+      driftCluster.wsProxy.triggerBurstStall('bch2', 600);
+      await driftCluster.clock.advanceByAsync(1_800, 20);
+
+      expect(p1.client.getState().desyncAlert?.tick).toBe(40);
+      expect(p2.client.getState().desyncAlert?.tick).toBe(40);
+    } finally {
+      await driftCluster.close();
     }
   });
 });

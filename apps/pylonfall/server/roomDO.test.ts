@@ -7,6 +7,7 @@ import {
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
   ROOM_ERR_TAG_FULL,
   ROOM_ERR_TAG_NOT_INITIALIZED,
   createRoomFullError,
@@ -58,11 +59,7 @@ import {
 } from '../src/game/sim/config.ts';
 import type { SwarmCommand } from '../src/game/sim/config.ts';
 import { createSwarmSim } from '../src/game/sim/swarmSim.ts';
-import {
-  MAX_PENDING_COMMANDS_BLOB_BYTES,
-  RoomDO,
-  encodeBoundedPendingCommandsBlob,
-} from './roomDO.ts';
+import { RoomDO } from './roomDO.ts';
 
 const {
   encodeClientCommandsFrame,
@@ -632,6 +629,14 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       expect(nonDesignatedRes.accepted).toBe(false);
       expect(nonDesignatedRes.reason).toContain('Only designated uploader slot #1');
 
+      // Client 1 uploads a valid Snapshot v6 via exportState(), corroborated by connected Client 2 (>= 2 peer quorum!)
+      expect(await rig1.client.uploadSnapshotNow()).toBe(true);
+      await waitUntil(
+        async () => (await stub.getRoomInspection()).snapshotTicks.length === 1,
+      );
+      const snapTick = (await stub.getRoomInspection()).snapshotTicks[0] ?? 0;
+      expect(snapTick).toBe(preDisconnectTick);
+
       // Forced disconnect of Client 2 -> pins Safe-Spot at exact disconnect tick
       rig2.forceCloseSocket(1000, 'network drop');
       await waitUntil(
@@ -640,14 +645,6 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       const afterDropInfo = await stub.getRoomInspection();
       expect(afterDropInfo.safeSpots[0]?.tick).toBe(preDisconnectTick);
       expect(afterDropInfo.safeSpots[0]?.reason).toBe('disconnect:slot-2');
-
-      // Client 1 uploads a valid Snapshot v6 via exportState()
-      expect(await rig1.client.uploadSnapshotNow()).toBe(true);
-      await waitUntil(
-        async () => (await stub.getRoomInspection()).snapshotTicks.length === 1,
-      );
-      const snapTick = (await stub.getRoomInspection()).snapshotTicks[0] ?? 0;
-      expect(snapTick).toBe(preDisconnectTick);
 
       // Tampered Snapshot v6 header upload (wrong seed / truncated bytes) must be rejected by inspectSnapshotHeader!
       const hostToken = rig1.client.getSessionToken() ?? '';
@@ -1706,31 +1703,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
         `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/catchup`,
       );
       expect(catchupAfterOverflow.status).toBe(200);
-
-      // 4. Direct byte-budget boundary verification on encodeBoundedPendingCommandsBlob (<= maxCommandPacketBytes - 16)
       expect(MAX_PENDING_COMMANDS_BLOB_BYTES).toBe(65536 - 16);
-      const smallCanonical = [
-        createPlaceBuildingCmd(1, 0, 1, 10, 10, BUILDING_WALL),
-        createPlaceBuildingCmd(1, 1, 2, 11, 10, BUILDING_PYLON),
-      ];
-      const exactBlob = encodeBoundedPendingCommandsBlob(
-        smallCanonical,
-        STANDARD_CONFIG,
-      );
-      expect(
-        encodeBoundedPendingCommandsBlob(
-          smallCanonical,
-          STANDARD_CONFIG,
-          exactBlob.byteLength,
-        ),
-      ).toEqual(exactBlob);
-      expect(() =>
-        encodeBoundedPendingCommandsBlob(
-          smallCanonical,
-          STANDARD_CONFIG,
-          exactBlob.byteLength - 1,
-        ),
-      ).toThrow(/exceed max byte budget/);
     } finally {
       rig1.dispose();
       rig2.dispose();

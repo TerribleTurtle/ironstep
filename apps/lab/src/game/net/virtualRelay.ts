@@ -16,7 +16,7 @@ import type {
   RtcPeerConnectionLike,
   RtcSessionDescriptionLike,
 } from '@terribleturtles/ironstep/net';
-import { digestsEqual } from '@terribleturtles/ironstep/sim';
+import { Prng, deriveSeed, digestsEqual } from '@terribleturtles/ironstep/sim';
 import type { StateDigest } from '@terribleturtles/ironstep/sim';
 import {
   DEFAULT_LAB_CONFIG,
@@ -27,6 +27,7 @@ import {
 } from '../sim/labSim.ts';
 import type { LabCommand, LabConfig } from '../sim/labSim.ts';
 import { FifoDelayQueue } from './fifoDelayQueue.ts';
+import type { FifoDelayScheduler } from './fifoDelayQueue.ts';
 import { LAB_PROTOCOL } from './protocol.ts';
 import type { LabDigestSlot } from './protocol.ts';
 
@@ -46,7 +47,26 @@ export interface VirtualPacketEvent {
   readonly durationMs: number;
 }
 
+export type VirtualRelayScheduler = FifoDelayScheduler;
+
+export interface VirtualLabRelayOptions {
+  readonly scheduler?: VirtualRelayScheduler;
+  readonly rngSeed?: number;
+  readonly onPacketEvent?: (ev: VirtualPacketEvent) => void;
+}
+
+const DEFAULT_VIRTUAL_SCHEDULER: VirtualRelayScheduler = {
+  now: () => performance.now(),
+  scheduleTimeout: (cb, delayMs) => {
+    const id = globalThis.setTimeout(cb, delayMs);
+    return () => {
+      globalThis.clearTimeout(id);
+    };
+  },
+};
+
 const HEARTBEAT_RETENTION_TICKS = 120 as const;
+const MAX_CATCHUP_TICKS_PER_PUMP = 8 as const;
 
 interface PeerSlotConn {
   readonly slot: number;
@@ -202,8 +222,9 @@ class VirtualPeerConnection implements RtcPeerConnectionLike {
 
 /**
  * Lightweight browser/Node binary relay & virtual P2P fabric for the in-page 2P Lab Sandbox.
- * Uses `FifoDelayQueue` to guarantee strict TCP/WebSocket ordering under heavy jitter,
- * unordered lossy delivery on virtual P2P DataChannels, heartbeat desync detection, and `/bug-bundle`.
+ * Uses `FifoDelayQueue` wired to an injectable `VirtualRelayScheduler` to guarantee strict
+ * TCP/WebSocket ordering under heavy jitter, seeded PRNG packet impairment, drift-free
+ * 30.000 Hz metronome pacing, heartbeat desync pause/alerting, live packet telemetry, and `/bug-bundle`.
  */
 export class VirtualLabRelay {
   public readonly profile: VirtualNetProfile;
@@ -218,14 +239,18 @@ export class VirtualLabRelay {
   private readonly allCommands: LabCommand[] = [];
   private readonly heartbeatsByTick = new Map<number, Map<number, StateDigest>>();
   private readonly pcs = new Map<number, VirtualPeerConnection>();
-  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly timerCancels = new Set<() => void>();
+  private readonly scheduler: VirtualRelayScheduler;
+  private readonly rng: Prng;
 
   private nextPcId = 1;
-  private nextSeq = 1;
   private currentTick = 0;
   private branchId = 0;
+  private paused = false;
   private desync: RoomDesyncRecord<LabDigestSlot> | null = null;
-  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private cancelTickTimer: (() => void) | null = null;
+  private metronomeAnchorMs = 0;
+  private metronomeTickCount = 0;
   private disposed = false;
 
   public constructor(
@@ -233,13 +258,27 @@ export class VirtualLabRelay {
     seed: number,
     profile: VirtualNetProfile,
     config: LabConfig = DEFAULT_LAB_CONFIG,
-    onPacketEvent?: (ev: VirtualPacketEvent) => void,
+    options?: VirtualLabRelayOptions,
   ) {
     this.roomId = roomId;
     this.seed = seed >>> 0;
     this.profile = profile;
     this.config = config;
-    this.onPacketEvent = onPacketEvent;
+    this.scheduler = options?.scheduler ?? DEFAULT_VIRTUAL_SCHEDULER;
+    this.onPacketEvent = options?.onPacketEvent;
+    this.rng = new Prng(
+      options?.rngSeed !== undefined
+        ? options.rngSeed >>> 0
+        : deriveSeed(this.seed, 0x564c4142),
+    );
+  }
+
+  public getCurrentTick(): number {
+    return this.currentTick;
+  }
+
+  public isPaused(): boolean {
+    return this.paused;
   }
 
   public emitPacketEvent(ev: VirtualPacketEvent): void {
@@ -250,7 +289,7 @@ export class VirtualLabRelay {
     return this.pcs.get(id);
   }
 
-  public createPeerConnectionFactory(ownerSlot: 1 | 2): CreateRtcPeerConnectionFn {
+  public createPeerConnectionFactory(ownerSlot: 1 | 2 = 1): CreateRtcPeerConnectionFn {
     return () => {
       const id = this.nextPcId++;
       const pc = new VirtualPeerConnection(id, ownerSlot, this);
@@ -261,13 +300,18 @@ export class VirtualLabRelay {
 
   public shouldDropPacket(): boolean {
     const pct = this.profile.lossPct;
-    return pct > 0 && Math.random() * 100 < pct;
+    if (pct <= 0) return false;
+    if (pct >= 100) return true;
+    return this.rng.nextInt(10_000) < Math.round(pct * 100);
   }
 
   private sampleOneWayMs(scale: number): number {
     const baseOneWay = Math.max(0, (this.profile.rttMs * scale) / 2);
     const jitter = Math.max(0, this.profile.jitterMs * scale);
-    const offset = jitter > 0 ? (Math.random() * 2 - 1) * jitter : 0;
+    const offset =
+      jitter > 0
+        ? ((this.rng.nextInt(20_001) - 10_000) / 10_000) * jitter
+        : 0;
     return Math.max(0, Math.round(baseOneWay + offset));
   }
 
@@ -280,11 +324,12 @@ export class VirtualLabRelay {
       });
       return 0;
     }
-    const id = globalThis.setTimeout(() => {
-      this.timers.delete(id);
+    let cancel: () => void = () => {};
+    cancel = this.scheduler.scheduleTimeout(() => {
+      this.timerCancels.delete(cancel);
       if (!this.disposed) fn();
     }, delayMs);
-    this.timers.add(id);
+    this.timerCancels.add(cancel);
     return delayMs;
   }
 
@@ -298,9 +343,13 @@ export class VirtualLabRelay {
     if (this.disposed) return 0;
     const queue = direction === 'up' ? peer.upQueue : peer.downQueue;
     const delayMs = delayed ? this.sampleOneWayMs(1) : 0;
-    return queue.enqueue(delayMs, () => {
-      if (!this.disposed) fn();
-    });
+    return queue.enqueue(
+      delayMs,
+      () => {
+        if (!this.disposed) fn();
+      },
+      !delayed,
+    );
   }
 
   public readonly fetchFn: RoomFetchFn = async (input: string) => {
@@ -311,8 +360,8 @@ export class VirtualLabRelay {
       const entry: PeerSlotConn = {
         slot,
         token,
-        upQueue: new FifoDelayQueue(),
-        downQueue: new FifoDelayQueue(),
+        upQueue: new FifoDelayQueue(this.scheduler),
+        downQueue: new FifoDelayQueue(this.scheduler),
         handlers: null,
         open: false,
       };
@@ -329,7 +378,7 @@ export class VirtualLabRelay {
         configHex: bytesToHex(encodeLabConfig(this.config)),
         branchId: this.branchId,
         currentTick: this.currentTick,
-        paused: false,
+        paused: this.paused,
         matchStatus: LOCKSTEP_MATCH_ACTIVE,
       });
     }
@@ -341,7 +390,7 @@ export class VirtualLabRelay {
         config: this.config,
         branchId: this.branchId,
         currentTick: this.currentTick,
-        paused: false,
+        paused: this.paused,
         matchStatus: LOCKSTEP_MATCH_ACTIVE,
         snapshot: null,
         tickCommands: this.tickRows.slice(),
@@ -397,10 +446,10 @@ export class VirtualLabRelay {
           config: this.config,
           branchId: this.branchId,
           currentTick: this.currentTick,
-          paused: false,
+          paused: this.paused,
           matchStatus: LOCKSTEP_MATCH_ACTIVE,
           connectedMask: mask,
-          uploaderSlot: 1,
+          uploaderSlot: this.getUploaderSlot(),
         }),
       );
       this.broadcastRaw(
@@ -409,7 +458,7 @@ export class VirtualLabRelay {
           connectedMask: this.getConnectedMask(),
           playerCount: this.config.playerCount,
           currentTick: this.currentTick,
-          uploaderSlot: 1,
+          uploaderSlot: this.getUploaderSlot(),
         }),
         false,
       );
@@ -452,11 +501,27 @@ export class VirtualLabRelay {
         }
       },
       close: () => {
-        if (peer !== undefined) {
+        if (peer !== undefined && peer.open) {
           peer.open = false;
           peer.handlers = null;
           peer.upQueue.clear();
           peer.downQueue.clear();
+          const remainingMask = this.getConnectedMask();
+          if (remainingMask === 0) {
+            this.stopMetronome();
+          }
+          if (!this.disposed && remainingMask !== 0) {
+            this.broadcastRaw(
+              LAB_PROTOCOL.encodeServerPeerRosterFrame({
+                branchId: this.branchId,
+                connectedMask: remainingMask,
+                playerCount: this.config.playerCount,
+                currentTick: this.currentTick,
+                uploaderSlot: this.getUploaderSlot(),
+              }),
+              false,
+            );
+          }
         }
       },
     };
@@ -464,14 +529,11 @@ export class VirtualLabRelay {
 
   public dispose(): void {
     this.disposed = true;
-    if (this.tickTimer !== null) {
-      globalThis.clearInterval(this.tickTimer);
-      this.tickTimer = null;
+    this.stopMetronome();
+    for (const cancel of this.timerCancels) {
+      cancel();
     }
-    for (const id of this.timers) {
-      globalThis.clearTimeout(id);
-    }
-    this.timers.clear();
+    this.timerCancels.clear();
     for (const peer of this.peers.values()) {
       peer.open = false;
       peer.handlers = null;
@@ -492,46 +554,119 @@ export class VirtualLabRelay {
     return mask;
   }
 
+  private getUploaderSlot(): number {
+    let lowest = 0;
+    for (const peer of this.peers.values()) {
+      if (peer.open && (lowest === 0 || peer.slot < lowest)) {
+        lowest = peer.slot;
+      }
+    }
+    return lowest || 1;
+  }
+
+  private stopMetronome(): void {
+    if (this.cancelTickTimer !== null) {
+      this.cancelTickTimer();
+      this.cancelTickTimer = null;
+    }
+  }
+
   private ensureMetronome(): void {
-    if (this.tickTimer !== null || this.disposed) return;
-    const periodMs = Math.round(1000 / LAB_TICK_HZ);
-    this.tickTimer = globalThis.setInterval(() => {
-      if (this.disposed) return;
-      const nextTick = this.currentTick + 1;
-      this.currentTick = nextTick;
-      const rawCmds = this.futureByTick.get(nextTick) ?? [];
-      this.futureByTick.delete(nextTick);
-      const stamped: LabCommand[] = rawCmds.map((c) => ({
-        tick: nextTick,
-        seq: this.nextSeq++,
-        playerId: c.playerId,
-        kind: c.kind,
-        mask: c.mask,
-      }));
-      if (stamped.length > 0) {
-        this.allCommands.push(...stamped);
+    if (
+      this.cancelTickTimer !== null ||
+      this.disposed ||
+      this.paused ||
+      this.getConnectedMask() === 0
+    ) {
+      return;
+    }
+    this.metronomeAnchorMs = this.scheduler.now();
+    this.metronomeTickCount = 0;
+    this.scheduleNextTick();
+  }
+
+  private scheduleNextTick(): void {
+    if (
+      this.disposed ||
+      this.paused ||
+      this.getConnectedMask() === 0 ||
+      this.cancelTickTimer !== null
+    ) {
+      return;
+    }
+    const periodMs = 1000 / LAB_TICK_HZ;
+    const nextDeadline = this.metronomeAnchorMs + (this.metronomeTickCount + 1) * periodMs;
+    const delayMs = Math.max(0, nextDeadline - this.scheduler.now());
+    this.cancelTickTimer = this.scheduler.scheduleTimeout(() => {
+      this.cancelTickTimer = null;
+      this.pumpMetronome();
+    }, delayMs);
+  }
+
+  private pumpMetronome(): void {
+    if (this.disposed || this.paused || this.getConnectedMask() === 0) {
+      return;
+    }
+    const periodMs = 1000 / LAB_TICK_HZ;
+    const now = this.scheduler.now();
+    let steps = 0;
+    while (!this.disposed && !this.paused && steps < MAX_CATCHUP_TICKS_PER_PUMP) {
+      const dueMs = this.metronomeAnchorMs + (this.metronomeTickCount + 1) * periodMs;
+      if (dueMs > now + 0.001) {
+        break;
       }
-      const { frame, commandsBlob } = LAB_PROTOCOL.encodeServerTickFrame(
-        this.branchId,
-        nextTick,
-        stamped,
-        this.config,
-      );
-      if (commandsBlob.byteLength > 0) {
-        this.tickRows.push({ tick: nextTick, commandsBlob });
+      this.metronomeTickCount += 1;
+      steps += 1;
+      this.emitNextTick();
+    }
+    if (!this.disposed && !this.paused && this.getConnectedMask() > 0) {
+      const nextDue = this.metronomeAnchorMs + (this.metronomeTickCount + 1) * periodMs;
+      if (nextDue <= this.scheduler.now()) {
+        // Re-anchor cleanly if the tab was backgrounded beyond MAX_CATCHUP_TICKS_PER_PUMP
+        this.metronomeAnchorMs = this.scheduler.now();
+        this.metronomeTickCount = 0;
       }
-      this.broadcastRaw(frame, true);
-      // Report total room 30 Hz server tick downlink traffic (visualized subtly without spamming input bursts)
-      this.emitPacketEvent({
-        fromSlot: nextTick % 2 === 0 ? 1 : 2,
-        toSlot: nextTick % 2 === 0 ? 2 : 1,
-        transport: 'ws',
-        kind: 'tick',
-        bytes: frame.byteLength * Math.max(1, this.peers.size),
-        dropped: false,
-        durationMs: Math.max(90, this.profile.rttMs),
-      });
-    }, periodMs);
+      this.scheduleNextTick();
+    }
+  }
+
+  private emitNextTick(): void {
+    const nextTick = this.currentTick + 1;
+    this.currentTick = nextTick;
+    const rawCmds = this.futureByTick.get(nextTick) ?? [];
+    this.futureByTick.delete(nextTick);
+    // Canonical (playerId, arrivalOrder) sort matching LockstepRoomCore & RollbackDriver
+    rawCmds.sort((a, b) => a.playerId - b.playerId);
+    const stamped: LabCommand[] = rawCmds.map((c, idx) => ({
+      tick: nextTick,
+      seq: idx,
+      playerId: c.playerId,
+      kind: c.kind,
+      mask: c.mask,
+    }));
+    if (stamped.length > 0) {
+      this.allCommands.push(...stamped);
+    }
+    const { frame, commandsBlob } = LAB_PROTOCOL.encodeServerTickFrame(
+      this.branchId,
+      nextTick,
+      stamped,
+      this.config,
+    );
+    if (commandsBlob.byteLength > 0) {
+      this.tickRows.push({ tick: nextTick, commandsBlob });
+    }
+    this.broadcastRaw(frame, true);
+    // Report total room 30 Hz server tick downlink traffic (visualized subtly without spamming input bursts)
+    this.emitPacketEvent({
+      fromSlot: nextTick % 2 === 0 ? 1 : 2,
+      toSlot: nextTick % 2 === 0 ? 2 : 1,
+      transport: 'ws',
+      kind: 'tick',
+      bytes: frame.byteLength * Math.max(1, this.peers.size),
+      dropped: false,
+      durationMs: Math.max(90, this.profile.rttMs),
+    });
   }
 
   private handleClientFrame(fromSlot: number, bytes: Uint8Array): void {
@@ -542,7 +677,7 @@ export class VirtualLabRelay {
         const maxTick = this.currentTick + 8;
         const desired = decoded.packet.tick;
         const targetTick =
-          desired >= minTick && desired <= maxTick ? desired : minTick;
+          desired < minTick ? minTick : desired > maxTick ? maxTick : desired;
         let bucket = this.futureByTick.get(targetTick);
         if (bucket === undefined) {
           bucket = [];
@@ -554,6 +689,29 @@ export class VirtualLabRelay {
             bucket.push({ ...cmd, playerId: fromSlot });
           }
         }
+        return;
+      }
+
+      case 'pause': {
+        if (this.desync !== null && !decoded.paused) {
+          return;
+        }
+        this.paused = decoded.paused;
+        if (this.paused) {
+          this.stopMetronome();
+        } else {
+          this.ensureMetronome();
+        }
+        this.broadcastRaw(
+          LAB_PROTOCOL.encodeServerPauseStateFrame({
+            paused: this.paused,
+            matchStatus: LOCKSTEP_MATCH_ACTIVE,
+            actorSlot: fromSlot,
+            branchId: this.branchId,
+            currentTick: this.currentTick,
+          }),
+          false,
+        );
         return;
       }
 
@@ -597,6 +755,8 @@ export class VirtualLabRelay {
               hashesA: first[1],
               hashesB: second[1],
             };
+            this.paused = true;
+            this.stopMetronome();
             this.broadcastRaw(
               LAB_PROTOCOL.encodeServerDesyncAlertFrame({
                 branchId: this.branchId,
@@ -606,6 +766,16 @@ export class VirtualLabRelay {
                 subsystem,
                 hashA: div?.hashA ?? first[1].root,
                 hashB: div?.hashB ?? second[1].root,
+              }),
+              false,
+            );
+            this.broadcastRaw(
+              LAB_PROTOCOL.encodeServerPauseStateFrame({
+                paused: true,
+                matchStatus: LOCKSTEP_MATCH_ACTIVE,
+                actorSlot: 0,
+                branchId: this.branchId,
+                currentTick: this.currentTick,
               }),
               false,
             );

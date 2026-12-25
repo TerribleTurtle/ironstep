@@ -1,27 +1,32 @@
-import { extractWsSessionToken } from '../protocol/index.ts';
 import type { BaseJoinRoomRequest } from '../protocol/index.ts';
-import {
-  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
-  MAX_JOIN_JSON_BYTES,
-  NO_INDEX_ROBOTS_TAG,
-  isAllowedSecFetchSite,
-  isJsonContentType,
-  parseCatchupQueryParams,
-  parseRoomApiRoute,
-} from '../room/roomHttpCore.ts';
-import type { ParsedRoomApiRoute } from '../room/roomHttpCore.ts';
-import { secondsUntilNextUtcDay } from '../room/roomTime.ts';
-import type {
-  CatchupQueryOptions,
-  CreateOrJoinRoomOptions,
-} from './lockstepRoomDO.ts';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
   extractBearerToken,
   hashClientIp,
   normalizeClientIpForRateLimit,
-  parseRoomRpcError,
-} from './roomHelpers.ts';
+} from '../room/roomHelpers.ts';
+import type { SocketAttachment } from '../room/roomHelpers.ts';
+import {
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+  MAX_BOUNDED_REQUEST_BYTES_LIMIT,
+  MAX_JOIN_JSON_BYTES,
+  NO_INDEX_ROBOTS_TAG,
+  applyRoomSecurityHeaders,
+  extractWsAuthToken,
+  formatRoomRpcHttpError,
+  isJsonContentType,
+  isNullBodyHttpStatus,
+  isOriginAllowed,
+  parseCatchupQueryParams,
+  parseRoomApiRoute,
+  readBoundedStreamBytes,
+  validateJoinRequestHeaders,
+} from '../room/roomHttpCore.ts';
+import type { ParsedRoomApiRoute } from '../room/roomHttpCore.ts';
+import type {
+  CatchupQueryOptions,
+  CreateOrJoinRoomOptions,
+} from './lockstepRoomDO.ts';
 
 export {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
@@ -51,6 +56,9 @@ export interface RoomEdgeStubLike<
   getCatchupBundleBytes(options?: CatchupQueryOptions): Promise<Uint8Array>;
   getRoomInspection(): Promise<TInspection>;
   exportBugBundle(roomId: string): Promise<TBugBundle>;
+  authenticateSessionToken?(
+    sessionToken: string,
+  ): Promise<SocketAttachment | null>;
 }
 
 export interface RoomEdgeRouteOptions<
@@ -69,6 +77,11 @@ export interface RoomEdgeRouteOptions<
   readonly maxJoinJsonBytes?: number;
   readonly rateLimitRetryAfterSec?: string;
   readonly extractWsToken?: (request: Request) => string | null;
+  /**
+   * Require a valid room session `Authorization: Bearer <token>` on read endpoints
+   * (`GET /catchup`, `/status`, `/bug-bundle`). Defaults to `false` (public-by-roomId).
+   */
+  readonly requireAuthOnRead?: boolean;
 }
 
 /**
@@ -81,14 +94,8 @@ export function withEdgeSecurityHeaders(response: Response): Response {
     return response;
   }
   const headers = new Headers(response.headers);
-  headers.set('X-Robots-Tag', NO_INDEX_ROBOTS_TAG);
-  headers.set('X-Content-Type-Options', 'nosniff');
-  const body =
-    response.status === 204 ||
-    response.status === 205 ||
-    response.status === 304
-      ? null
-      : response.body;
+  applyRoomSecurityHeaders(headers);
+  const body = isNullBodyHttpStatus(response.status) ? null : response.body;
   return new Response(body, {
     status: response.status,
     statusText: response.statusText,
@@ -156,51 +163,7 @@ export async function readBoundedBytes(
   request: Request,
   maxBytes: number,
 ): Promise<Uint8Array | 'too_large'> {
-  const contentLenHeader = request.headers.get('content-length');
-  if (contentLenHeader !== null && /^\d+$/.test(contentLenHeader)) {
-    const declared = Number.parseInt(contentLenHeader, 10);
-    if (declared > maxBytes) {
-      return 'too_large';
-    }
-  }
-  if (request.body === null) {
-    return new Uint8Array(0);
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value !== undefined) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel('Payload exceeds maximum allowed byte length');
-          return 'too_large';
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (chunks.length === 1 && chunks[0] !== undefined) {
-    return chunks[0];
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
-    if (chunk !== undefined) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-  }
-  return merged;
+  return readBoundedStreamBytes(request, maxBytes, 'readBoundedBytes');
 }
 
 /**
@@ -220,6 +183,17 @@ export async function handleRoomEdgeRoute<
   url: URL,
   options: RoomEdgeRouteOptions<TJoinReq, TJoinRes, TInspection, TBugBundle>,
 ): Promise<Response | null> {
+  const maxJoinBytes = options.maxJoinJsonBytes ?? MAX_JOIN_JSON_BYTES;
+  if (
+    !Number.isInteger(maxJoinBytes) ||
+    maxJoinBytes < 1 ||
+    maxJoinBytes > MAX_BOUNDED_REQUEST_BYTES_LIMIT
+  ) {
+    throw new RangeError(
+      `RoomEdgeRouteOptions maxJoinJsonBytes must be an integer in 1..${MAX_BOUNDED_REQUEST_BYTES_LIMIT}, got ${String(options.maxJoinJsonBytes)}`,
+    );
+  }
+
   if (!url.pathname.startsWith('/api/rooms/')) {
     return null;
   }
@@ -250,7 +224,7 @@ export async function handleRoomEdgeRoute<
         426,
       );
     }
-    if (request.headers.get('Origin') !== url.origin) {
+    if (!isOriginAllowed(request.headers.get('Origin'), url.origin, true)) {
       return jsonNoStore(
         { error: 'Cross-origin WebSocket upgrade rejected' },
         403,
@@ -259,9 +233,10 @@ export async function handleRoomEdgeRoute<
     const sessionToken =
       options.extractWsToken !== undefined
         ? options.extractWsToken(request)
-        : (extractWsSessionToken(
+        : extractWsAuthToken(
             request.headers.get('Sec-WebSocket-Protocol'),
-          ) ?? extractBearerToken(request.headers.get('Authorization')));
+            request.headers.get('Authorization'),
+          );
     if (sessionToken === null) {
       return jsonNoStore(
         { error: 'Missing or malformed session token' },
@@ -285,24 +260,9 @@ export async function handleRoomEdgeRoute<
 
   try {
     if (parsed.action === 'join' && request.method === 'POST') {
-      const origin = request.headers.get('Origin');
-      if (origin !== null && origin !== url.origin) {
-        return jsonNoStore(
-          { error: 'Cross-origin join request rejected' },
-          403,
-        );
-      }
-      if (!isAllowedSecFetchSite(request.headers.get('Sec-Fetch-Site'))) {
-        return jsonNoStore(
-          { error: 'Cross-site join request rejected' },
-          403,
-        );
-      }
-      if (!isJsonContentType(request.headers.get('Content-Type'))) {
-        return jsonNoStore(
-          { error: 'Expected Content-Type: application/json' },
-          415,
-        );
+      const headerErr = validateJoinRequestHeaders(request.headers, url.origin);
+      if (headerErr !== null) {
+        return jsonNoStore({ error: headerErr.error }, headerErr.status);
       }
 
       const joinAllowed = await checkEdgeRateLimit(
@@ -318,10 +278,7 @@ export async function handleRoomEdgeRoute<
       }
 
       let body: unknown = {};
-      const joinBytes = await readBoundedBytes(
-        request,
-        options.maxJoinJsonBytes ?? MAX_JOIN_JSON_BYTES,
-      );
+      const joinBytes = await readBoundedBytes(request, maxJoinBytes);
       if (joinBytes === 'too_large') {
         return jsonNoStore(
           { error: 'Join request payload too large' },
@@ -364,39 +321,59 @@ export async function handleRoomEdgeRoute<
           { 'Retry-After': retryAfterSec },
         );
       }
-    }
 
-    if (parsed.action === 'catchup' && request.method === 'GET') {
-      const catchupOptions: CatchupQueryOptions = parseCatchupQueryParams(
-        url.searchParams.get('ignoreSnapshots'),
-        url.searchParams.get('fromTick'),
-      );
-      const stub = options.getRoomStub(parsed.roomId);
-      const bytes = await stub.getCatchupBundleBytes(catchupOptions);
-      return new Response(bytes, {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Cache-Control': 'no-store',
-        },
-      });
-    }
+      let readToken: string | null = null;
+      if (options.requireAuthOnRead === true) {
+        readToken = extractBearerToken(request.headers.get('Authorization'));
+        if (readToken === null) {
+          return jsonNoStore(
+            { error: 'Missing or malformed session token' },
+            401,
+          );
+        }
+      }
 
-    if (parsed.action === 'status' && request.method === 'GET') {
       const stub = options.getRoomStub(parsed.roomId);
-      const summary = await stub.getRoomInspection();
-      return jsonNoStore(summary);
-    }
+      if (readToken !== null) {
+        if (stub.authenticateSessionToken === undefined) {
+          return jsonNoStore(
+            { error: 'Room stub does not support read authentication' },
+            500,
+          );
+        }
+        const identity = await stub.authenticateSessionToken(readToken);
+        if (identity === null) {
+          return jsonNoStore({ error: 'Invalid room session token' }, 401);
+        }
+      }
 
-    if (parsed.action === 'bug-bundle' && request.method === 'GET') {
-      const stub = options.getRoomStub(parsed.roomId);
+      if (parsed.action === 'catchup') {
+        const catchupOptions: CatchupQueryOptions = parseCatchupQueryParams(
+          url.searchParams.get('ignoreSnapshots'),
+          url.searchParams.get('fromTick'),
+        );
+        const bytes = await stub.getCatchupBundleBytes(catchupOptions);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+
+      if (parsed.action === 'status') {
+        const summary = await stub.getRoomInspection();
+        return jsonNoStore(summary);
+      }
+
       const bugBundle = await stub.exportBugBundle(parsed.roomId);
       return jsonNoStore(bugBundle);
     }
 
     return jsonNoStore({ error: 'Not Found' }, 404);
   } catch (err: unknown) {
-    const rpcErr = parseRoomRpcError(err);
+    const rpcErr = formatRoomRpcHttpError(err);
     console.error({
       event: 'room_do_rpc_error',
       roomId: parsed.roomId,
@@ -404,10 +381,10 @@ export async function handleRoomEdgeRoute<
       code: rpcErr.code,
       error: rpcErr.message,
     });
-    const extraHeaders =
-      rpcErr.status === 429 || rpcErr.status === 503
-        ? { 'Retry-After': String(secondsUntilNextUtcDay()) }
-        : undefined;
-    return jsonNoStore({ error: rpcErr.message }, rpcErr.status, extraHeaders);
+    return jsonNoStore(
+      { error: rpcErr.message },
+      rpcErr.status,
+      rpcErr.extraHeaders,
+    );
   }
 }
