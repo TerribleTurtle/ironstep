@@ -140,14 +140,20 @@ export class QuotaDO<
     );
   }
 
-  private pruneExpiredDaysSync(utcDay: string): void {
-    if (this.lastPrunedUtcDay === utcDay) {
-      return;
+  private runWithPruneTransactionSync<T>(utcDay: string, fn: () => T): T {
+    const needsPrune = this.lastPrunedUtcDay !== utcDay;
+    const result = this.ctx.storage.transactionSync(() => {
+      if (needsPrune) {
+        const sql = this.ctx.storage.sql;
+        sql.exec('DELETE FROM quota_daily WHERE utc_day < ?', utcDay);
+        sql.exec('DELETE FROM ip_daily_creates WHERE utc_day < ?', utcDay);
+      }
+      return fn();
+    });
+    if (needsPrune) {
+      this.lastPrunedUtcDay = utcDay;
     }
-    const sql = this.ctx.storage.sql;
-    sql.exec('DELETE FROM quota_daily WHERE utc_day < ?', utcDay);
-    sql.exec('DELETE FROM ip_daily_creates WHERE utc_day < ?', utcDay);
-    this.lastPrunedUtcDay = utcDay;
+    return result;
   }
 
   private readDailyRowSync(utcDay: string): QuotaDailyRow {
@@ -236,8 +242,7 @@ export class QuotaDO<
     const dailyBilledCap = this.getDailyBilledCap();
     const ipDailyCap = this.getIpDailyCap();
 
-    return this.ctx.storage.transactionSync(() => {
-      this.pruneExpiredDaysSync(utcDay);
+    return this.runWithPruneTransactionSync(utcDay, () => {
       const daily = this.readDailyRowSync(utcDay);
       const billedRequests = computeDailyBilledRequests(
         daily.direct_requests,
@@ -311,8 +316,7 @@ export class QuotaDO<
   ): Promise<void> {
     const cleanIpHash = assertNonEmptyIpHash(ipHash);
     const utcDay = formatUtcDay(nowMs);
-    this.ctx.storage.transactionSync(() => {
-      this.pruneExpiredDaysSync(utcDay);
+    this.runWithPruneTransactionSync(utcDay, () => {
       const sql = this.ctx.storage.sql;
       sql.exec(
         `INSERT INTO quota_daily (utc_day, direct_requests, ws_messages, rooms_created)
@@ -350,8 +354,7 @@ export class QuotaDO<
       return;
     }
     const utcDay = formatUtcDay(nowMs);
-    this.ctx.storage.transactionSync(() => {
-      this.pruneExpiredDaysSync(utcDay);
+    this.runWithPruneTransactionSync(utcDay, () => {
       this.ctx.storage.sql.exec(
         `INSERT INTO quota_daily (utc_day, direct_requests, ws_messages, rooms_created)
          VALUES (?, ?, ?, 0)

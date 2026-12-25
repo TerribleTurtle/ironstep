@@ -1244,8 +1244,18 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       );
       expect(unknownApi?.status).toBe(404);
 
-      // 2. Unauthenticated 404 probes against nonexistent rooms create ZERO .sqlite files on disk!
-      for (const action of ['status', 'catchup', 'bug-bundle'] as const) {
+      // 2. Unauthenticated probes against nonexistent rooms create ZERO .sqlite files on disk,
+      //    with GET /status standardized on 200 { initialized: false } and /catchup + /bug-bundle on 404!
+      const ghostStatusRes = await fetch(`${baseOrigin}/api/rooms/ghost-probe-999/status`);
+      expect(ghostStatusRes.status).toBe(200);
+      expect(await ghostStatusRes.json()).toMatchObject({
+        initialized: false,
+        tickCommandRowCount: 0,
+        snapshotTicks: [],
+        safeSpots: [],
+        desync: null,
+      });
+      for (const action of ['catchup', 'bug-bundle'] as const) {
         const res = await fetch(`${baseOrigin}/api/rooms/ghost-probe-999/${action}`);
         expect(res.status).toBe(404);
       }
@@ -2036,6 +2046,223 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
     } finally {
       httpServer.close();
       await server.close();
+    }
+  });
+
+  it('propagates maxConnectedSpectators > 32 to LockstepRoomCore, marks entry.disposed before idle eviction closes, aligns checkRateLimit/HEAD/throw edge contracts, and allows cross-site join when Origin matches allowedOrigins', async () => {
+    let nowMs = 20_000;
+    let rateLimitMode: 'allow' | 'deny_default' | 'throw' = 'allow';
+    let failNextOpenRoomId: string | null = null;
+
+    const tempDir = mkdtempSync(join(tmpdir(), 'ironstep-node-a1-'));
+    const storage = createDirectorySqliteRoomStorage(tempDir);
+
+    const server = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      roomExists: (roomId) => {
+        if (roomId === failNextOpenRoomId) {
+          throw new Error('simulated_storage_io_failure');
+        }
+        return storage.roomExists(roomId);
+      },
+      openRoomSql: storage.openRoomSql,
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      allowedOrigins: ['https://frontend.example.test'],
+      maxConnectedSpectators: 35,
+      maxRooms: 2,
+      idleEvictMs: 1_000,
+      nowMs: () => nowMs,
+      checkRateLimit: async () => {
+        if (rateLimitMode === 'throw') {
+          throw new Error('transient_redis_outage');
+        }
+        if (rateLimitMode === 'deny_default') {
+          return { allowed: false };
+        }
+        return { allowed: true };
+      },
+    });
+
+    const httpServer = createServer((req, res) => {
+      void server.handleNodeRequest(req, res);
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
+    const baseOrigin = `http://127.0.0.1:${port}`;
+
+    const makeSyncSocket = () => {
+      let state: number = NODE_WS_READY_STATE_OPEN;
+      const sent: Uint8Array[] = [];
+      const listeners = new Map<string, ((...args: readonly unknown[]) => void)[]>();
+      const sock: NodeWebSocketLike = {
+        get readyState() {
+          return state;
+        },
+        send(data) {
+          if (state === NODE_WS_READY_STATE_OPEN && data instanceof Uint8Array) {
+            sent.push(data.slice());
+          }
+        },
+        close(code = 1000, reason = '') {
+          if (state === NODE_WS_READY_STATE_CLOSED) return;
+          state = NODE_WS_READY_STATE_CLOSED;
+          for (const fn of listeners.get('close') ?? []) {
+            fn(code, reason);
+          }
+        },
+        on(event, fn) {
+          const list = listeners.get(event) ?? [];
+          list.push(fn);
+          listeners.set(event, list);
+        },
+      };
+      return { sock, sent };
+    };
+
+    try {
+      // 1. HEAD returns 405 Method Not Allowed on room routes across handleNodeRequest, handleFetch, and handleApiFetch
+      //    (while handleApiFetch still returns null for non-/api/ HEAD fallthrough)
+      const headNodeStatus = await fetch(`${baseOrigin}/api/rooms/spec-35-room/status`, {
+        method: 'HEAD',
+      });
+      expect(headNodeStatus.status).toBe(405);
+      expect(
+        (
+          await server.handleFetch(
+            new Request(`${baseOrigin}/api/rooms/spec-35-room/status`, { method: 'HEAD' }),
+          )
+        ).status,
+      ).toBe(405);
+      expect(
+        (
+          await server.handleApiFetch(
+            new Request(`${baseOrigin}/api/rooms/spec-35-room/ws`, { method: 'HEAD' }),
+          )
+        )?.status,
+      ).toBe(405);
+      expect(
+        await server.handleApiFetch(
+          new Request(`${baseOrigin}/index.html`, { method: 'HEAD' }),
+        ),
+      ).toBeNull();
+
+      // 2. checkRateLimit default Retry-After is '60' (EDGE_RATE_LIMIT_RETRY_AFTER_SEC), and throws fail open!
+      rateLimitMode = 'deny_default';
+      const rlHttp = await fetch(`${baseOrigin}/api/rooms/spec-35-room/status`);
+      expect(rlHttp.status).toBe(429);
+      expect(rlHttp.headers.get('Retry-After')).toBe('60');
+
+      const rlWs = await server.authenticateWsUpgrade('spec-35-room', {
+        protocolHeader: `counter.v1, token.${'a'.repeat(64)}`,
+        originHeader: 'https://frontend.example.test',
+        expectedOrigin: baseOrigin,
+      });
+      expect(rlWs).toEqual({
+        ok: false,
+        status: 429,
+        error: 'Rate limit exceeded',
+        retryAfterSeconds: 60,
+      });
+
+      rateLimitMode = 'throw';
+      const failOpenStatus = await fetch(`${baseOrigin}/api/rooms/spec-35-room/status`);
+      expect(failOpenStatus.status).toBe(200);
+      expect(await failOpenStatus.json()).toMatchObject({ initialized: false });
+      expect(readdirSync(tempDir)).toEqual([]);
+      rateLimitMode = 'allow';
+
+      // 3. Cross-site POST /join with Origin matching allowedOrigins + Sec-Fetch-Site: cross-site succeeds!
+      const hostJoinRes = await fetch(`${baseOrigin}/api/rooms/spec-35-room/join`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://frontend.example.test',
+          'Sec-Fetch-Site': 'cross-site',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ playerCount: 2, seed: 4242 }),
+      });
+      expect(hostJoinRes.status).toBe(200);
+
+      // 4. maxConnectedSpectators = 35 (> 32 core default) accepts all 35 spectators without silent 1008 closes!
+      const specSockets: ReturnType<typeof makeSyncSocket>[] = [];
+      for (let i = 0; i < 35; i++) {
+        const spRes = await server.handleFetch(
+          new Request(`${baseOrigin}/api/rooms/spec-35-room/join`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ spectator: true }),
+          }),
+        );
+        const spJoin = COUNTER_PROTOCOL.parseJoinRoomResponse(await spRes.json());
+        const spSock = makeSyncSocket();
+        const attached = await server.attachWebSocket('spec-35-room', spSock.sock, {
+          protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(spJoin.sessionToken).join(', '),
+          originHeader: 'https://frontend.example.test',
+          expectedOrigin: baseOrigin,
+        });
+        expect(attached.accepted).toBe(true);
+        expect(spSock.sock.readyState).toBe(NODE_WS_READY_STATE_OPEN);
+        expect(spSock.sent[0]?.[0]).toBe(0x12); // WELCOME frame received
+        specSockets.push(spSock);
+      }
+
+      // 36th spectator rejected with 503 + retryAfterSeconds: 60
+      const sp36Res = await server.handleFetch(
+        new Request(`${baseOrigin}/api/rooms/spec-35-room/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ spectator: true }),
+        }),
+      );
+      const sp36Join = COUNTER_PROTOCOL.parseJoinRoomResponse(await sp36Res.json());
+      const sp36Upgrade = await server.authenticateWsUpgrade('spec-35-room', {
+        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(sp36Join.sessionToken).join(', '),
+        originHeader: 'https://frontend.example.test',
+        expectedOrigin: baseOrigin,
+      });
+      expect(sp36Upgrade).toEqual({
+        ok: false,
+        status: 503,
+        error: 'Room spectator capacity reached',
+        retryAfterSeconds: 60,
+      });
+
+      // 5. Unexpected storage throw in authenticateWsUpgrade closes socket 1011 and rethrows (never mapped to 404!)
+      failNextOpenRoomId = 'boom-room';
+      let closedCode = 0;
+      const errSock: NodeWebSocketLike = {
+        readyState: NODE_WS_READY_STATE_OPEN,
+        send: () => {},
+        close: (code = 1000) => {
+          closedCode = code;
+        },
+        on: () => {},
+      };
+      await expect(
+        server.attachWebSocket('boom-room', errSock, {
+          protocolHeader: `counter.v1, token.${'b'.repeat(64)}`,
+          originHeader: 'https://frontend.example.test',
+          expectedOrigin: baseOrigin,
+        }),
+      ).rejects.toThrow('simulated_storage_io_failure');
+      expect(closedCode).toBe(1011);
+      failNextOpenRoomId = null;
+
+      // 6. Idle eviction marks entry.disposed = true BEFORE closing sockets so closing spectator #0
+      //    never triggers re-entrant PEER_ROSTER / PLAYER_DIRECTORY broadcasts to spectators #1..34!
+      for (const s of specSockets) {
+        s.sent.length = 0;
+      }
+      nowMs += 2_000;
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      for (const s of specSockets) {
+        expect(s.sent).toEqual([]);
+      }
+    } finally {
+      httpServer.close();
+      await server.close();
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

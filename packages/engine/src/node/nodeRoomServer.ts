@@ -5,6 +5,7 @@ import type {
   DefaultDigestSlotLabel,
 } from '../protocol/index.ts';
 import type { RoomLockstepAdapter } from '../room/hostPort.ts';
+import { createUninitializedRoomInspection } from '../room/lockstepRoomCore.ts';
 import type { LockstepRoomCore } from '../room/lockstepRoomCore.ts';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
@@ -12,9 +13,11 @@ import {
   extractBearerToken,
   hashClientIp,
   normalizeClientIpForRateLimit,
+  parseRoomRpcError,
 } from '../room/roomHelpers.ts';
 import type { SocketAttachment } from '../room/roomHelpers.ts';
 import {
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
   MAX_BOUNDED_REQUEST_BYTES_LIMIT,
   MAX_JOIN_JSON_BYTES,
   extractWsAuthToken,
@@ -27,7 +30,6 @@ import {
   selectWsSubprotocol,
   validateJoinRequestHeaders,
 } from '../room/roomHttpCore.ts';
-import { secondsUntilNextUtcDay } from '../room/roomTime.ts';
 import type { RoomSqlPort } from '../room/sqlPort.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import {
@@ -50,6 +52,22 @@ import {
 import type { NodeWebSocketLike } from './wsBridge.ts';
 
 const DEFAULT_MAX_ROOMS = 256 as const;
+const DEFAULT_RETRY_AFTER_SECONDS = Number.parseInt(
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+  10,
+);
+
+function resolveRateLimitRetryAfterSeconds(
+  retryAfterSeconds: number | undefined,
+): number {
+  if (
+    retryAfterSeconds !== undefined &&
+    Number.isFinite(retryAfterSeconds)
+  ) {
+    return Math.max(1, Math.trunc(retryAfterSeconds));
+  }
+  return DEFAULT_RETRY_AFTER_SECONDS;
+}
 
 export interface NodeWsUpgradeHeaders {
   readonly protocolHeader?: string | null;
@@ -118,6 +136,7 @@ export type NodeWsUpgradeAuthResult<
       readonly ok: false;
       readonly status: 400 | 401 | 403 | 404 | 429 | 503;
       readonly error: string;
+      readonly retryAfterSeconds?: number;
     };
 
 export type NodeWsAttachResult =
@@ -285,6 +304,7 @@ export class NodeRoomServer<
       openRoomSql: options.openRoomSql,
       roomExists: options.roomExists,
       maxRooms: rawMaxRooms,
+      maxConnectedSpectators: options.maxConnectedSpectators,
       idleEvictMs: options.idleEvictMs,
       nowMs: options.nowMs,
       setTimer: options.setTimer,
@@ -382,7 +402,7 @@ export class NodeRoomServer<
         headers.forwardedForHeader ?? null,
         headers.remoteIp ?? undefined,
       );
-      const decision = await this.options.checkRateLimit({
+      const decision = await this.evaluateRateLimit({
         action: 'ws',
         roomId,
         clientIp,
@@ -393,11 +413,45 @@ export class NodeRoomServer<
           ok: false,
           status: decision.status ?? 429,
           error: decision.message ?? 'Rate limit exceeded',
+          retryAfterSeconds: resolveRateLimitRetryAfterSeconds(
+            decision.retryAfterSeconds,
+          ),
         };
       }
     }
 
-    const entry = await this.registry.getExistingEntry(roomId);
+    let entry: ManagedRoomEntry<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S
+    > | null;
+    try {
+      entry = await this.registry.getExistingEntry(roomId);
+    } catch (err: unknown) {
+      const rpcErr = parseRoomRpcError(err);
+      if (
+        rpcErr.code === 'ROOM_CAPACITY_LIMITED' ||
+        rpcErr.code === 'ROOM_RATE_LIMITED'
+      ) {
+        return {
+          ok: false,
+          status: rpcErr.status === 429 ? 429 : 503,
+          error: rpcErr.message,
+          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
+        };
+      }
+      if (rpcErr.code === 'ROOM_NOT_INITIALIZED') {
+        return {
+          ok: false,
+          status: 404,
+          error: rpcErr.message,
+        };
+      }
+      throw err;
+    }
     if (entry === null) {
       return {
         ok: false,
@@ -424,6 +478,7 @@ export class NodeRoomServer<
         ok: false,
         status: 503,
         error: 'Room spectator capacity reached',
+        retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
       };
     }
 
@@ -461,17 +516,12 @@ export class NodeRoomServer<
     try {
       auth = await this.authenticateWsUpgrade(roomId, headers);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
       try {
-        socket.close(1011, msg.slice(0, 120));
+        socket.close(1011, 'Internal Server Error');
       } catch {
         // Ignore already-closed socket
       }
-      return {
-        accepted: false,
-        status: 404,
-        error: msg,
-      };
+      throw err;
     }
 
     if (!auth.ok) {
@@ -675,7 +725,7 @@ export class NodeRoomServer<
               }
             }
 
-            let bodyConsumed = method === 'GET' || method === 'HEAD';
+            let bodyConsumed = method === 'GET';
             const routed = await this.handleApiFetchInternal(
               method,
               fullUrl,
@@ -774,6 +824,10 @@ export class NodeRoomServer<
       );
     }
 
+    if (!FETCH_ALLOWED_METHODS.has(method)) {
+      return jsonNoStoreResponse({ error: 'Method Not Allowed' }, 405);
+    }
+
     if (parsed.action === 'ws') {
       if (method !== 'GET') {
         return jsonNoStoreResponse({ error: 'Method Not Allowed' }, 405);
@@ -819,17 +873,16 @@ export class NodeRoomServer<
             : parsed.action === 'status'
               ? 'status'
               : 'bug-bundle';
-      const decision = await this.options.checkRateLimit({
+      const decision = await this.evaluateRateLimit({
         action: rateLimitAction,
         roomId: parsed.roomId,
         clientIp: clientIpKey,
         method,
       });
       if (!decision.allowed) {
-        const retryAfter =
-          decision.retryAfterSeconds !== undefined
-            ? String(Math.max(1, Math.trunc(decision.retryAfterSeconds)))
-            : String(secondsUntilNextUtcDay());
+        const retryAfter = String(
+          resolveRateLimitRetryAfterSeconds(decision.retryAfterSeconds),
+        );
         return jsonNoStoreResponse(
           { error: decision.message ?? 'Rate limit exceeded' },
           decision.status ?? 429,
@@ -959,12 +1012,21 @@ export class NodeRoomServer<
       ? await this.registry.openExistingOrProbeEntry(roomId, true)
       : await this.registry.getExistingEntry(roomId, true);
     if (entry === null) {
-      return readToken !== null
-        ? jsonNoStoreResponse({ error: 'Invalid room session token' }, 401)
-        : jsonNoStoreResponse(
-            { error: 'Room has not been initialized yet; POST /join first' },
-            404,
-          );
+      if (readToken !== null) {
+        return jsonNoStoreResponse({ error: 'Invalid room session token' }, 401);
+      }
+      if (action === 'status') {
+        return jsonNoStoreResponse(
+          createUninitializedRoomInspection({
+            simVersion: this.options.adapter.simVersion,
+            matchStatus: this.options.adapter.activeMatchStatus,
+          }),
+        );
+      }
+      return jsonNoStoreResponse(
+        { error: 'Room has not been initialized yet; POST /join first' },
+        404,
+      );
     }
     try {
       if (allowUninitialized && !entry.core.isInitialized()) {
@@ -1009,6 +1071,25 @@ export class NodeRoomServer<
       if (allowUninitialized) {
         this.registry.releaseIfUninitialized(roomId, entry);
       }
+    }
+  }
+
+  private async evaluateRateLimit(
+    input: NodeRoomRateLimitInput,
+  ): Promise<NodeRoomRateLimitDecision> {
+    if (this.options.checkRateLimit === undefined) {
+      return { allowed: true };
+    }
+    try {
+      return await this.options.checkRateLimit(input);
+    } catch (err: unknown) {
+      console.error({
+        event: 'node_rate_limit_error',
+        action: input.action,
+        roomId: input.roomId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { allowed: true };
     }
   }
 

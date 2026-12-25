@@ -36,7 +36,11 @@ import {
   createRfc6455WebSocketAdapter,
   openNodeSqliteRoomPort,
 } from './index.ts';
-import type { NodeWebSocketLike, RoomLockstepAdapter } from './index.ts';
+import type {
+  NodeWebSocketLike,
+  NodeWsUpgradeAuthResult,
+  RoomLockstepAdapter,
+} from './index.ts';
 
 function buildClientFrame(options: {
   readonly fin?: boolean;
@@ -684,6 +688,165 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       detachUpgrade();
       httpServer.close();
       await roomServer.close();
+    }
+  });
+
+  it('flushes rejectHttp before socket.destroy(), emits Retry-After on 429/503 upgrades, and destroys post-101 throws without writing HTTP 500 bytes', async () => {
+    const httpServer = createServer();
+    const upgradeErrors: unknown[] = [];
+    const baseProtocol = createLockstepProtocolCodec<BaseSimConfig, BaseSimCommand>({
+      maxPlayers: 2,
+      isValidMatchStatus: (raw): raw is number => raw === 0,
+      encodeConfig: () => new Uint8Array([20]),
+      decodeConfig: () => ({ tickHz: 20 }),
+      encodeCommandPacket: () => new Uint8Array(0),
+      decodeCommandPacket: () => ({ branchId: 0, tick: 0, commands: [] }),
+      encodeTickCommands: () => new Uint8Array([0]),
+      decodeTickCommands: () => [],
+    });
+    const baseAdapter: RoomLockstepAdapter<
+      BaseSimConfig,
+      BaseSimCommand,
+      BaseJoinRoomRequest,
+      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+      number,
+      never,
+      NodeWebSocketLike
+    > = {
+      simVersion: '0.1.0',
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      protocol: baseProtocol,
+      createDefaultConfig: () => ({ tickHz: 20 }),
+      createRoomConfig: () => ({ tickHz: 20 }),
+      configsEqual: () => true,
+      getPlayerCount: () => 2,
+      stampIngressCommand: (cmd) => cmd,
+      inspectSnapshotHeader: () => ({ seed: 1, tick: 0, config: { tickHz: 20 } }),
+      encodeReplayCommandStream: () => new Uint8Array(0),
+    };
+    const backingServer = new NodeRoomServer({
+      adapter: baseAdapter,
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+    });
+    const realCore = await backingServer.getOrOpenRoom('room-1');
+
+    let nextAuthResult: NodeWsUpgradeAuthResult<BaseSimConfig, BaseSimCommand> = {
+      ok: false,
+      status: 429,
+      error: 'rate limited',
+      retryAfterSeconds: 45,
+    };
+
+    const fakeRoomServer: Pick<
+      NodeRoomServer<BaseSimConfig, BaseSimCommand>,
+      'authenticateWsUpgrade' | 'attachAuthenticatedWebSocket'
+    > = {
+      authenticateWsUpgrade: async () => nextAuthResult,
+      attachAuthenticatedWebSocket: () => {
+        throw new Error('post_101_attach_crash');
+      },
+    };
+
+    const detach = attachNodeHttpUpgrade(httpServer, fakeRoomServer, {
+      onUpgradeError: (err) => upgradeErrors.push(err),
+    });
+
+    const createAsyncFlushDuplex = () => {
+      const flushed: Buffer[] = [];
+      let destroyedBeforeFlush = false;
+      let pendingWrite = false;
+      const sock = new Duplex({
+        read() {},
+        write(chunk, _enc, cb) {
+          pendingWrite = true;
+          const buf = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk);
+          globalThis.setTimeout(() => {
+            if (sock.destroyed) {
+              destroyedBeforeFlush = true;
+              return;
+            }
+            flushed.push(buf);
+            pendingWrite = false;
+            cb();
+          }, 10);
+        },
+        destroy(err, cb) {
+          if (pendingWrite) {
+            destroyedBeforeFlush = true;
+          }
+          cb(err);
+        },
+      });
+      return {
+        sock,
+        flushed,
+        wasDestroyedBeforeFlush: () => destroyedBeforeFlush,
+      };
+    };
+
+    const emitUpgrade = (sock: Duplex) => {
+      httpServer.emit(
+        'upgrade',
+        {
+          method: 'GET',
+          url: '/api/rooms/room-1/ws',
+          headers: {
+            host: '127.0.0.1:8080',
+            upgrade: 'websocket',
+            connection: 'Upgrade',
+            'sec-websocket-version': '13',
+            'sec-websocket-key': Buffer.alloc(16, 5).toString('base64'),
+            origin: 'http://127.0.0.1:8080',
+          },
+          socket: { remoteAddress: '127.0.0.1' },
+        },
+        sock,
+        Buffer.alloc(0),
+      );
+    };
+
+    try {
+      // 1. Async-flush Duplex receives full 429 + Connection: close + Content-Length: 0 + Retry-After: 45 BEFORE destroy()
+      const d429 = createAsyncFlushDuplex();
+      emitUpgrade(d429.sock);
+      await new Promise((r) => globalThis.setTimeout(r, 40));
+      const text429 = Buffer.concat(d429.flushed).toString('utf8');
+      expect(d429.wasDestroyedBeforeFlush()).toBe(false);
+      expect(d429.sock.destroyed).toBe(true);
+      expect(text429).toContain('HTTP/1.1 429 Rejected\r\n');
+      expect(text429).toContain('Connection: close\r\n');
+      expect(text429).toContain('Content-Length: 0\r\n');
+      expect(text429).toContain('Retry-After: 45\r\n');
+
+      // 2. 503 without explicit retryAfterSeconds still emits Retry-After: 60
+      nextAuthResult = { ok: false, status: 503, error: 'spectators full' };
+      const d503 = createAsyncFlushDuplex();
+      emitUpgrade(d503.sock);
+      await new Promise((r) => globalThis.setTimeout(r, 40));
+      const text503 = Buffer.concat(d503.flushed).toString('utf8');
+      expect(text503).toContain('HTTP/1.1 503 Rejected\r\n');
+      expect(text503).toContain('Retry-After: 60\r\n');
+
+      // 3. Post-101 throw inside attachAuthenticatedWebSocket destroys socket WITHOUT appending HTTP/1.1 500 bytes!
+      nextAuthResult = {
+        ok: true,
+        roomId: 'room-1',
+        core: realCore,
+        identity: { slot: 1, playerUid: 'u1', role: 'host' },
+        selectedProtocol: 'lockstep.v1',
+      };
+      const { sock: post101Sock, written: post101Written } = createMockDuplex();
+      emitUpgrade(post101Sock);
+      await new Promise((r) => globalThis.setTimeout(r, 20));
+      const wireAfter101 = Buffer.concat(post101Written).toString('utf8');
+      expect(wireAfter101).toContain('HTTP/1.1 101 Switching Protocols\r\n');
+      expect(wireAfter101).not.toContain('500 Internal Server Error');
+      expect(post101Sock.destroyed).toBe(true);
+      expect(upgradeErrors).toHaveLength(1);
+    } finally {
+      detach();
+      await backingServer.close();
     }
   });
 });

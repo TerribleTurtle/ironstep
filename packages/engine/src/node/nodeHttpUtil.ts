@@ -11,7 +11,6 @@ const VALID_HOST_HEADER_RE = /^[A-Za-z0-9.\-:[\]]+$/;
 
 export const FETCH_ALLOWED_METHODS: ReadonlySet<string> = new Set([
   'GET',
-  'HEAD',
   'POST',
   'PUT',
   'DELETE',

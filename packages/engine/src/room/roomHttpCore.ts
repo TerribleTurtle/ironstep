@@ -165,15 +165,26 @@ export function isJsonContentType(contentTypeHeader: string | null): boolean {
   return mediaType === 'application/json';
 }
 
+function isAllowedCrossOriginSecFetchSite(
+  secFetchSiteHeader: string | null,
+): boolean {
+  if (isAllowedSecFetchSite(secFetchSiteHeader)) {
+    return true;
+  }
+  const normalized = (secFetchSiteHeader ?? '').trim().toLowerCase();
+  return normalized === 'same-site' || normalized === 'cross-site';
+}
+
 /** Validate `Origin`, `Sec-Fetch-Site`, and `Content-Type` headers on `POST /join`. */
 export function validateJoinRequestHeaders(
   headers: HeaderGetterLike,
   expectedOrigin: string | null,
   allowedOrigins?: readonly string[],
 ): RoomHttpRejection | null {
+  const originHeader = headers.get('Origin');
   if (
     !isOriginAllowed(
-      headers.get('Origin'),
+      originHeader,
       expectedOrigin,
       false,
       allowedOrigins,
@@ -181,7 +192,16 @@ export function validateJoinRequestHeaders(
   ) {
     return { status: 403, error: 'Cross-origin join request rejected' };
   }
-  if (!isAllowedSecFetchSite(headers.get('Sec-Fetch-Site'))) {
+  const matchedAllowedOrigin =
+    originHeader !== null &&
+    allowedOrigins !== undefined &&
+    allowedOrigins.length > 0 &&
+    allowedOrigins.includes(originHeader);
+  const secFetchSite = headers.get('Sec-Fetch-Site');
+  const secFetchAllowed = matchedAllowedOrigin
+    ? isAllowedCrossOriginSecFetchSite(secFetchSite)
+    : isAllowedSecFetchSite(secFetchSite);
+  if (!secFetchAllowed) {
     return { status: 403, error: 'Cross-site join request rejected' };
   }
   if (!isJsonContentType(headers.get('Content-Type'))) {

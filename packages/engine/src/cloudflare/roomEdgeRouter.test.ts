@@ -363,6 +363,18 @@ describe('roomEdgeRouter.ts reusable Cloudflare edge room routing & guards', () 
     const unknownRes = await dispatch(new Request(`${ORIGIN}/api/rooms/alpha1/nope`));
     expect(unknownRes?.status).toBe(404);
 
+    // HEAD on any /api/rooms/:roomId/* action returns 405 Method Not Allowed (parity with /node),
+    // while non-room HEAD requests still return null for static asset fallthrough
+    for (const action of ['ws', 'join', 'status', 'catchup', 'bug-bundle'] as const) {
+      const headRes = await dispatch(
+        new Request(`${ORIGIN}/api/rooms/alpha1/${action}`, { method: 'HEAD' }),
+      );
+      expect(headRes?.status).toBe(405);
+    }
+    expect(
+      await dispatch(new Request(`${ORIGIN}/index.html`, { method: 'HEAD' })),
+    ).toBeNull();
+
     // [ROOM_*] error tag stripping + Retry-After on 429/503
     harness.setNextJoinError(createRoomFullError('alpha1', 2));
     const fullRes = await dispatch(

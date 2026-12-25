@@ -71,6 +71,7 @@ export interface NodeRoomRegistryOptions<
     | Promise<RoomSqlPort | ManagedRoomSqlPort | null>;
   readonly roomExists?: ((roomId: string) => boolean | Promise<boolean>) | undefined;
   readonly maxRooms: number;
+  readonly maxConnectedSpectators?: number | undefined;
   readonly idleEvictMs?: number | undefined;
   readonly nowMs?: (() => number) | undefined;
   readonly setTimer?: ((callback: () => void, delayMs: number) => unknown) | undefined;
@@ -264,12 +265,13 @@ export class NodeRoomRegistry<
       return 0;
     }
     let evicted = 0;
-    for (const [roomId, entry] of this.rooms.entries()) {
+    for (const [roomId, entry] of [...this.rooms.entries()]) {
       if (
         entry.activeJoins === 0 &&
         entry.core.getConnectedPlayerCount() === 0 &&
         nowMs - entry.lastActivityAtMs >= threshold
       ) {
+        entry.disposed = true;
         for (const socket of [...entry.sockets]) {
           try {
             socket.close(1001, 'Idle room evicted');
@@ -418,6 +420,9 @@ export class NodeRoomRegistry<
           adapter: this.options.adapter,
           sql: sqlPort,
           roomIdLabel: roomId,
+          ...(this.options.maxConnectedSpectators !== undefined
+            ? { maxConnectedSpectators: this.options.maxConnectedSpectators }
+            : {}),
           ...(this.options.nowMs !== undefined
             ? { nowMs: this.options.nowMs }
             : {}),

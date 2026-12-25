@@ -6,7 +6,11 @@ import type {
   DefaultDigestSlotLabel,
 } from '../protocol/index.ts';
 import { isSendableCloseCode } from '../room/roomHelpers.ts';
-import { concatUint8Arrays, parseRoomApiRoute } from '../room/roomHttpCore.ts';
+import {
+  EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+  concatUint8Arrays,
+  parseRoomApiRoute,
+} from '../room/roomHttpCore.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import {
   readCommaJoinedHeader,
@@ -681,20 +685,47 @@ export function attachNodeHttpUpgrade<
     head: Buffer,
   ): void => {
     let socketClosed = socket.destroyed || socket.writableEnded;
+    const absorbPostRejectError = (): void => {
+      // Absorb post-reject / post-upgrade teardown reset errors.
+    };
     const onEarlyError = (err: Error): void => {
       options.onUpgradeError?.(err);
     };
     const onEarlyClose = (): void => {
       socketClosed = true;
+      socket.off('error', onEarlyError);
     };
     socket.on('error', onEarlyError);
     socket.once('close', onEarlyClose);
 
     const rejectHttp = (statusLine: string, extraHeaders = ''): void => {
-      if (!socket.destroyed && !socket.writableEnded) {
-        socket.end(`HTTP/1.1 ${statusLine}\r\n${extraHeaders}\r\n`);
+      socket.off('error', onEarlyError);
+      socket.off('close', onEarlyClose);
+      if (socket.destroyed || socket.writableEnded) {
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+        return;
       }
-      socket.destroy();
+      socket.on('error', absorbPostRejectError);
+      socket.once('close', () => {
+        socket.off('error', absorbPostRejectError);
+      });
+      const fallbackTimer = setTimeout(() => {
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+      }, CLOSE_DESTROY_FALLBACK_MS);
+      fallbackTimer.unref?.();
+      socket.end(
+        `HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n${extraHeaders}\r\n`,
+        () => {
+          clearTimeout(fallbackTimer);
+          if (!socket.destroyed) {
+            socket.destroy();
+          }
+        },
+      );
     };
 
     const rawUrl = req.url ?? '/';
@@ -768,6 +799,7 @@ export function attachNodeHttpUpgrade<
     const forwardedForHeader = readCommaJoinedHeader(req.headers['x-forwarded-for']);
 
     void (async () => {
+      let upgraded = false;
       try {
         const auth = await roomServer.authenticateWsUpgrade(parsed.roomId, {
           protocolHeader,
@@ -781,7 +813,19 @@ export function attachNodeHttpUpgrade<
           return;
         }
         if (!auth.ok) {
-          rejectHttp(`${auth.status} Rejected`);
+          const retryHeader =
+            auth.status === 429 || auth.status === 503
+              ? `Retry-After: ${
+                  auth.retryAfterSeconds !== undefined &&
+                  Number.isFinite(auth.retryAfterSeconds)
+                    ? Math.max(1, Math.trunc(auth.retryAfterSeconds))
+                    : EDGE_RATE_LIMIT_RETRY_AFTER_SEC
+                }\r\n`
+              : auth.retryAfterSeconds !== undefined &&
+                  Number.isFinite(auth.retryAfterSeconds)
+                ? `Retry-After: ${Math.max(1, Math.trunc(auth.retryAfterSeconds))}\r\n`
+                : '';
+          rejectHttp(`${auth.status} Rejected`, retryHeader);
           return;
         }
         const acceptKey = createHash('sha1')
@@ -796,6 +840,7 @@ export function attachNodeHttpUpgrade<
         if (auth.selectedProtocol !== null) {
           responseHeaders.push(`Sec-WebSocket-Protocol: ${auth.selectedProtocol}`);
         }
+        upgraded = true;
         socket.write(`${responseHeaders.join('\r\n')}\r\n\r\n`);
 
         const wsAdapter = createRfc6455WebSocketAdapter(socket, head, {
@@ -817,7 +862,19 @@ export function attachNodeHttpUpgrade<
         roomServer.attachAuthenticatedWebSocket(wsAdapter, auth);
       } catch (err) {
         options.onUpgradeError?.(err);
-        rejectHttp('500 Internal Server Error');
+        if (upgraded) {
+          socket.off('error', onEarlyError);
+          socket.off('close', onEarlyClose);
+          if (!socket.destroyed) {
+            socket.on('error', absorbPostRejectError);
+            socket.once('close', () => {
+              socket.off('error', absorbPostRejectError);
+            });
+            socket.destroy();
+          }
+        } else {
+          rejectHttp('500 Internal Server Error');
+        }
       }
     })();
   };
