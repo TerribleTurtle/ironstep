@@ -5,6 +5,7 @@ export default defineConfig({
     projects: [
       './vitest.unit.config.ts',
       './vitest.workers.config.ts',
+      './vitest.workers.pylonfall.config.ts',
       './apps/nullswarm/vitest.workers.config.ts',
     ],
   },

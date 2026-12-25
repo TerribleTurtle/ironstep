@@ -4,7 +4,6 @@ import { defineConfig } from 'vitest/config';
 
 export const WORKERS_TEST_INCLUDE_GLOBS = [
   'packages/engine/src/cloudflare/**/*.test.ts',
-  'apps/pylonfall/server/**/*.test.ts',
 ] as const;
 
 export default defineConfig({
@@ -20,16 +19,14 @@ export default defineConfig({
   },
   plugins: [
     cloudflareTest({
-      config: resolve(import.meta.dirname, 'apps/pylonfall/cloudflare.config.ts'),
-      miniflare: {
-        bindings: {
-          ENABLE_LEADERBOARDS: true,
-        },
-      },
+      config: resolve(
+        import.meta.dirname,
+        'packages/engine/test/cloudflare/cloudflare.config.ts',
+      ),
     }),
   ],
   test: {
-    name: 'workers',
+    name: 'workers:engine',
     include: [...WORKERS_TEST_INCLUDE_GLOBS],
     exclude: ['**/node_modules/**', '**/dist/**'],
     fileParallelism: process.env.CI !== 'true',

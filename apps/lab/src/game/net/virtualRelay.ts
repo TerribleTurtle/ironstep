@@ -22,7 +22,6 @@ import {
   DEFAULT_LAB_CONFIG,
   LAB_CMD_CODEC,
   LAB_SIM_VERSION,
-  LAB_TICK_HZ,
   encodeLabConfig,
 } from '../sim/labSim.ts';
 import type { LabCommand, LabConfig } from '../sim/labSim.ts';
@@ -224,7 +223,7 @@ class VirtualPeerConnection implements RtcPeerConnectionLike {
  * Lightweight browser/Node binary relay & virtual P2P fabric for the in-page 2P Lab Sandbox.
  * Uses `FifoDelayQueue` wired to an injectable `VirtualRelayScheduler` to guarantee strict
  * TCP/WebSocket ordering under heavy jitter, seeded PRNG packet impairment, drift-free
- * 30.000 Hz metronome pacing, heartbeat desync pause/alerting, live packet telemetry, and `/bug-bundle`.
+ * configurable (`20`/`30 Hz`) metronome pacing, heartbeat desync pause/alerting, live packet telemetry, and `/bug-bundle`.
  */
 export class VirtualLabRelay {
   public readonly profile: VirtualNetProfile;
@@ -594,7 +593,7 @@ export class VirtualLabRelay {
     ) {
       return;
     }
-    const periodMs = 1000 / LAB_TICK_HZ;
+    const periodMs = 1000 / this.config.tickHz;
     const nextDeadline = this.metronomeAnchorMs + (this.metronomeTickCount + 1) * periodMs;
     const delayMs = Math.max(0, nextDeadline - this.scheduler.now());
     this.cancelTickTimer = this.scheduler.scheduleTimeout(() => {
@@ -607,7 +606,7 @@ export class VirtualLabRelay {
     if (this.disposed || this.paused || this.getConnectedMask() === 0) {
       return;
     }
-    const periodMs = 1000 / LAB_TICK_HZ;
+    const periodMs = 1000 / this.config.tickHz;
     const now = this.scheduler.now();
     let steps = 0;
     while (!this.disposed && !this.paused && steps < MAX_CATCHUP_TICKS_PER_PUMP) {
@@ -657,7 +656,7 @@ export class VirtualLabRelay {
       this.tickRows.push({ tick: nextTick, commandsBlob });
     }
     this.broadcastRaw(frame, true);
-    // Report total room 30 Hz server tick downlink traffic (visualized subtly without spamming input bursts)
+    // Report total room server tick downlink traffic (visualized subtly without spamming input bursts)
     this.emitPacketEvent({
       fromSlot: nextTick % 2 === 0 ? 1 : 2,
       toSlot: nextTick % 2 === 0 ? 2 : 1,

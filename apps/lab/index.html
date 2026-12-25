@@ -122,7 +122,7 @@
             </span>
             <span class="legend-item">
               <span class="leg-tick-dot" aria-hidden="true"></span>
-              <span><strong>Sync Tick</strong> (30 Hz background clock)</span>
+              <span><strong>Sync Tick</strong> (<span id="legend-tick-hz">30 Hz</span> background clock)</span>
             </span>
             <span class="legend-item">
               <span class="leg-rewind" aria-hidden="true">REWIND</span>
@@ -283,6 +283,19 @@
             <select id="sel-sync">
               <option value="rollback">Rollback (Instant Feel)</option>
               <option value="lockstep">Lockstep (Wait for Server)</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <div class="label-with-tip">
+              <label for="sel-hz">Tick Rate</label>
+              <button type="button" class="tip-btn sm" interestfor="tip-tickhz" popovertarget="tip-tickhz" popovertargetaction="show" aria-label="About Tick Rate">?</button>
+              <div id="tip-tickhz" class="tip-pop" popover="hint">
+                How many simulation ticks run per second. 20 Hz (50 ms/tick) is classic for RTS and strategy lockstep games; 30 Hz (33 ms/tick) gives tighter response for action rollback games.
+              </div>
+            </div>
+            <select id="sel-hz">
+              <option value="30">30 Hz (Action · 33 ms)</option>
+              <option value="20">20 Hz (Strategy · 50 ms)</option>
             </select>
           </div>
           <div class="checks">

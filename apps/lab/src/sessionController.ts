@@ -1,4 +1,3 @@
-import type { BaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
 import {
   LockstepClient,
   createLockstepClientAdapter,
@@ -25,7 +24,7 @@ import {
 } from './impairmentTransport.ts';
 import type { IceTestMode } from './impairmentTransport.ts';
 import { LAB_DIGEST_SLOTS, LAB_PROTOCOL } from './game/net/protocol.ts';
-import type { LabDigestSlot } from './game/net/protocol.ts';
+import type { LabDigestSlot, LabJoinRoomRequest } from './game/net/protocol.ts';
 import { VirtualLabRelay } from './game/net/virtualRelay.ts';
 import type {
   VirtualNetProfile,
@@ -45,7 +44,7 @@ import {
   createLabInputCmd,
   decodeLabConfig,
 } from './game/sim/labSim.ts';
-import type { LabCommand, LabConfig, LabHud } from './game/sim/labSim.ts';
+import type { LabCommand, LabConfig, LabHud, LabTickHz } from './game/sim/labSim.ts';
 import type { PointerTargetView } from './ui/arenaRenderer.ts';
 
 export type TopologyMode = 'sandbox' | 'live';
@@ -60,6 +59,7 @@ export type DemoPresetId =
 export interface LabControlSettings {
   readonly topology: TopologyMode;
   readonly syncMode: LockstepSyncMode;
+  readonly tickHz: LabTickHz;
   readonly autoInputDelay: boolean;
   readonly p2pEnabled: boolean;
   readonly autopilot: boolean;
@@ -80,6 +80,7 @@ export function applyDemoPresetSettings(
     return {
       topology: 'sandbox',
       syncMode: 'rollback',
+      tickHz: current.tickHz,
       autoInputDelay: true,
       p2pEnabled: false,
       autopilot: true,
@@ -149,10 +150,11 @@ export function applyTopologyChangeSettings(
   };
 }
 
-/** Build the query string for the Live "Tab 2" link, forwarding active impairment and ICE mode. */
+/** Build the query string for the Live "Tab 2" link, forwarding active impairment, tick rate, and ICE mode. */
 export function buildTab2LinkHref(options: {
   readonly roomId: string;
   readonly syncMode: LockstepSyncMode;
+  readonly tickHz: LabTickHz;
   readonly p2pEnabled: boolean;
   readonly autoInputDelay: boolean;
   readonly profile: VirtualNetProfile;
@@ -162,6 +164,7 @@ export function buildTab2LinkHref(options: {
     mode: 'live',
     room: options.roomId.trim() || 'lab-room',
     sync: options.syncMode,
+    hz: String(options.tickHz),
     p2p: options.p2pEnabled ? '1' : '0',
     autoDelay: options.autoInputDelay ? '1' : '0',
     rtt: String(options.profile.rttMs),
@@ -180,7 +183,7 @@ export interface LabPeerRig {
   readonly client: LockstepClient<
     LabConfig,
     LabCommand,
-    BaseJoinRoomRequest,
+    LabJoinRoomRequest,
     LabDigestSlot,
     number
   >;
@@ -191,6 +194,7 @@ export interface LabPeerRig {
 export interface LabDiagnosticSnapshot {
   readonly topology: TopologyMode;
   readonly syncMode: LockstepSyncMode;
+  readonly tickHz: LabTickHz;
   readonly phase: string;
   readonly slot: number;
   readonly tick: number;
@@ -208,6 +212,7 @@ export interface LabDiagnosticSnapshot {
 export interface LabSessionConfig {
   readonly topology: TopologyMode;
   readonly syncMode: LockstepSyncMode;
+  readonly tickHz: LabTickHz;
   readonly autoInputDelay: boolean;
   readonly p2pEnabled: boolean;
   readonly roomId: string;
@@ -230,6 +235,7 @@ export interface LabSessionCallbacks {
   readonly onConnectError: (message: string) => void;
   readonly onSessionConnected: () => void;
   readonly onDesyncArmed: () => void;
+  readonly onSessionTickHz?: (tickHz: LabTickHz) => void;
 }
 
 function angleTo8WayMask(dx: number, dy: number): number {
@@ -322,9 +328,14 @@ export class LabSessionController {
   private pointerDown = false;
   private botIntervalId: number | null = null;
   private sessionSeq = 0;
+  private activeTickHz: LabTickHz = LAB_TICK_HZ;
 
   public constructor(callbacks: LabSessionCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  public getActiveTickHz(): LabTickHz {
+    return this.activeTickHz;
   }
 
   public getPrimaryPeer(): LabPeerRig | null {
@@ -456,6 +467,7 @@ export class LabSessionController {
   public async start(cfg: LabSessionConfig): Promise<boolean> {
     this.teardown();
     const mySeq = this.sessionSeq;
+    this.activeTickHz = cfg.tickHz;
     this.budgetWarnings.length = 0;
     this.resolvedIceUrls.length = 0;
     this.lastDesyncVerdict = null;
@@ -463,13 +475,17 @@ export class LabSessionController {
     this.callbacks.onSessionReset();
 
     const roomId = cfg.roomId.trim() || 'lab-room';
+    const sessionSimConfig: LabConfig = {
+      tickHz: cfg.tickHz,
+      playerCount: DEFAULT_LAB_CONFIG.playerCount,
+    };
     try {
       if (cfg.topology === 'sandbox') {
         const relay = new VirtualLabRelay(
           roomId,
           1337,
           cfg.profile,
-          DEFAULT_LAB_CONFIG,
+          sessionSimConfig,
           { onPacketEvent: (ev) => this.callbacks.onPacketEvent(ev) },
         );
         this.virtualRelay = relay;
@@ -480,6 +496,7 @@ export class LabSessionController {
         await p1.client.connect(roomId, {
           seed: 1337,
           playerCount: 2,
+          tickHz: cfg.tickHz,
           displayName: 'Peer-1',
         });
         if (mySeq !== this.sessionSeq) return false;
@@ -490,6 +507,7 @@ export class LabSessionController {
         await p1.client.connect(roomId, {
           seed: 1337,
           playerCount: 2,
+          tickHz: cfg.tickHz,
           displayName: 'Lab-Tab',
         });
       }
@@ -537,7 +555,7 @@ export class LabSessionController {
           this.botPeer.client.sendCommands([createLabInputCmd(2, mask2)]);
         }
       }
-    }, 33);
+    }, Math.round(1000 / this.activeTickHz));
     return true;
   }
 
@@ -577,8 +595,10 @@ export class LabSessionController {
 
   public triggerBudgetSpike(): void {
     if (this.primaryPeer === null) return;
-    // Exceed 60% of 33.3 ms even across a 2-tick batch, and hold snapshot inflation across multi-tick rollback resimulation
-    this.primaryPeer.proxy.armBudgetSpike(45, 20_000, 16);
+    // Exceed 60% of the active tick budget (33.3 ms @ 30 Hz, 50 ms @ 20 Hz) even across a 2-tick batch,
+    // and hold snapshot inflation across multi-tick rollback resimulation.
+    const spinMs = Math.ceil((1000 / this.activeTickHz) * 1.35);
+    this.primaryPeer.proxy.armBudgetSpike(spinMs, 20_000, 16);
   }
 
   public getDiagnosticSnapshot(
@@ -594,6 +614,7 @@ export class LabSessionController {
     return {
       topology,
       syncMode,
+      tickHz: this.activeTickHz,
       phase: state?.phase ?? 'disconnected',
       slot: state?.slot ?? 0,
       tick: tel?.tick ?? state?.appliedTick ?? 0,
@@ -686,8 +707,13 @@ export class LabSessionController {
     const bridge = createLockstepHostBridge<LabHud>();
     const errors: string[] = [];
 
+    const defaultSessionConfig: LabConfig = {
+      tickHz: cfg.tickHz,
+      playerCount: DEFAULT_LAB_CONFIG.playerCount,
+    };
+
     const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(proxy, {
-      tickHz: LAB_TICK_HZ,
+      tickHz: cfg.tickHz,
       // LabSim uses sticky change-only held inputs, so the default EmptyInputPredictor
       // naturally predicts "peer keeps holding current direction" with zero false rollbacks.
       ...(isPrimary
@@ -735,15 +761,15 @@ export class LabSessionController {
       protocol: LAB_PROTOCOL,
       replayCodec: LAB_REPLAY_CODEC,
       simVersion: LAB_SIM_VERSION,
-      createDefaultConfig: () => DEFAULT_LAB_CONFIG,
+      createDefaultConfig: () => defaultSessionConfig,
     });
 
     const resolveIce = relay === null ? buildIceResolver(cfg.iceTestMode) : undefined;
-    let activeSessionConfig: LabConfig = DEFAULT_LAB_CONFIG;
+    let activeSessionConfig: LabConfig = defaultSessionConfig;
     const client = new LockstepClient<
       LabConfig,
       LabCommand,
-      BaseJoinRoomRequest,
+      LabJoinRoomRequest,
       LabDigestSlot,
       number
     >(host, adapter, {
@@ -758,6 +784,10 @@ export class LabSessionController {
       tabProbeTimeoutMs: 20,
       onSessionConfig: (_seed, sessionConfig) => {
         activeSessionConfig = sessionConfig;
+        if (isPrimary && this.activeTickHz !== sessionConfig.tickHz) {
+          this.activeTickHz = sessionConfig.tickHz;
+          this.callbacks.onSessionTickHz?.(sessionConfig.tickHz);
+        }
       },
       ...(isPrimary ? { onBudgetWarning: (w) => this.handleBudgetWarning(w) } : {}),
       p2p: {

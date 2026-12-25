@@ -19,6 +19,7 @@ import {
   createLabInputCmd,
   decodeLabConfig,
   encodeLabConfig,
+  inspectLabSnapshotHeader,
 } from './labSim.ts';
 import { LAB_DIGEST_SLOTS } from '../net/protocol.ts';
 
@@ -158,5 +159,46 @@ describe('apps/lab LabSim determinism & replayBugBundle pinpoint', () => {
     const padded = new Uint8Array(LAB_SNAPSHOT_BYTES + 256);
     padded.set(valid);
     expect(() => sim.deserializeInPlace(padded)).not.toThrow();
+  });
+
+  it('supports 20 Hz alongside 30 Hz across config codec, snapshots, distinct digests, and determinism checks while rejecting other rates', () => {
+    const cfg20 = decodeLabConfig(new Uint8Array([20, 2]));
+    expect(cfg20).toEqual({ tickHz: 20, playerCount: 2 });
+    expect(encodeLabConfig(cfg20)).toEqual(new Uint8Array([20, 2]));
+    expect(() => decodeLabConfig(new Uint8Array([15, 2]))).toThrow(RangeError);
+    expect(() => decodeLabConfig(new Uint8Array([60, 2]))).toThrow(RangeError);
+
+    const sim20 = new LabSim();
+    const sim30 = new LabSim();
+    sim20.init(1337, cfg20);
+    sim30.init(1337, DEFAULT_LAB_CONFIG);
+    expect(digestsEqual(sim20.hash(), sim30.hash())).toBe(false);
+
+    const snap20 = sim20.serialize();
+    expect(inspectLabSnapshotHeader(snap20).config).toEqual({ tickHz: 20, playerCount: 2 });
+
+    const restored = new LabSim();
+    restored.deserializeInPlace(snap20);
+    expect(digestsEqual(restored.hash(), sim20.hash())).toBe(true);
+
+    const check20 = runDeterminismCheck({
+      createSim: () => new LabSim(),
+      seed: 1337,
+      config: cfg20,
+      totalTicks: 60,
+      commands: [
+        createLabInputCmd(1, INPUT_RIGHT, 5),
+        createLabInputCmd(2, INPUT_LEFT | INPUT_UP, 8),
+        createLabInputCmd(1, INPUT_DOWN, 25),
+      ],
+      snapshotTicks: [20, 40],
+      syncTest: { chaos: true, maxChaosFrames: 6, seed: 0x54321 },
+      encodeConfig: encodeLabConfig,
+      encodeReplayCommandStream: LAB_CMD_CODEC.encodeReplayCommandStream,
+      digestSlotLabels: LAB_DIGEST_SLOTS,
+    });
+    expect(check20.ok).toBe(true);
+    expect(check20.checkedInPlaceRoundTrip).toBe(true);
+    expect(check20.syncTestChecks).toBeGreaterThan(0);
   });
 });

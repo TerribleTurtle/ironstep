@@ -30,7 +30,11 @@ import {
   tickHzToMs,
   validateTickHz,
 } from '@terribleturtles/ironstep/sim';
-import { SIM_TICK_HZ, SIM_TICK_MS } from '../../../apps/pylonfall/src/game/sim/config.ts';
+import {
+  SIM_TICK_HZ as NULLSWARM_TICK_HZ,
+  SIM_TICK_MS as NULLSWARM_TICK_MS,
+} from '../../../apps/nullswarm/src/game/sim/config.ts';
+import { LAB_SUPPORTED_TICK_HZ, LAB_TICK_HZ } from '../../../apps/lab/src/game/sim/labSim.ts';
 import { UNIT_TEST_INCLUDE_GLOBS } from '../../../vitest.unit.config.ts';
 import { WORKERS_TEST_INCLUDE_GLOBS } from '../../../vitest.workers.config.ts';
 import { NULLSWARM_WORKERS_TEST_INCLUDE_GLOBS } from '../../../apps/nullswarm/vitest.workers.config.ts';
@@ -51,9 +55,12 @@ const ENGINE_SRC_ROOT = resolve(import.meta.dirname);
 const ENGINE_PKG_ROOT = resolve(ENGINE_SRC_ROOT, '..');
 const REPO_ROOT = resolve(ENGINE_PKG_ROOT, '../..');
 const APPS_ROOT = join(REPO_ROOT, 'apps');
-const PYLONFALL_ROOT = join(APPS_ROOT, 'pylonfall');
-const PYLONFALL_SRC_ROOT = join(PYLONFALL_ROOT, 'src');
-const PYLONFALL_SERVER_ROOT = join(PYLONFALL_ROOT, 'server');
+const NULLSWARM_ROOT = join(APPS_ROOT, 'nullswarm');
+const NULLSWARM_SRC_ROOT = join(NULLSWARM_ROOT, 'src');
+const NULLSWARM_SERVER_ROOT = join(NULLSWARM_ROOT, 'server');
+const LAB_ROOT = join(APPS_ROOT, 'lab');
+const LAB_SRC_ROOT = join(LAB_ROOT, 'src');
+const LAB_SERVER_ROOT = join(LAB_ROOT, 'server');
 
 const ENGINE_SIM_ROOT = join(ENGINE_SRC_ROOT, 'sim');
 
@@ -142,7 +149,7 @@ const ENGINE_RUNTIME_ROOT = join(ENGINE_SRC_ROOT, 'runtime');
 const ENGINE_ROOM_ROOT = join(ENGINE_SRC_ROOT, 'room');
 const ENGINE_CLOUDFLARE_ROOT = join(ENGINE_SRC_ROOT, 'cloudflare');
 const ENGINE_NODE_ROOT = join(ENGINE_SRC_ROOT, 'node');
-const GAME_SIM_ROOT = join(PYLONFALL_SRC_ROOT, 'game', 'sim');
+const GAME_SIM_ROOT = join(NULLSWARM_SRC_ROOT, 'game', 'sim');
 
 const SIM_DIRS = [
   ENGINE_SIM_ROOT,
@@ -591,8 +598,10 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     expect(tickHzToMs(20)).toBe(50);
     expect(tickHzToMs(60)).toBe(1000 / 60);
     expect(STATE_DIGEST_SLOT_COUNT).toBe(5);
-    expect(SIM_TICK_HZ).toBe(20);
-    expect(SIM_TICK_MS).toBe(50);
+    expect(NULLSWARM_TICK_HZ).toBe(30);
+    expect(NULLSWARM_TICK_MS).toBe(1000 / 30);
+    expect(LAB_TICK_HZ).toBe(30);
+    expect(LAB_SUPPORTED_TICK_HZ).toEqual([20, 30]);
     expect(1 << Q10_SHIFT).toBe(Q10_SCALE);
     expect(UNIT_STRIDE_I32 * 4).toBe(UNIT_STRIDE_BYTES);
     expect(UNIT_STRIDE_BYTES).toBe(24);
@@ -1259,15 +1268,17 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     expect(boundaryBlocks.length).toBeGreaterThanOrEqual(13);
 
     const eslint = new ESLint({ cwd: REPO_ROOT });
-    const appCwdEslint = new ESLint({ cwd: PYLONFALL_ROOT });
-    const appResolvedMain = await appCwdEslint.calculateConfigForFile(
-      join(PYLONFALL_SRC_ROOT, 'main.ts'),
-    );
-    expect(
-      isPlainRecord(appResolvedMain) &&
-        isPlainRecord(appResolvedMain['rules']) &&
-        appResolvedMain['rules']['no-restricted-imports'] !== undefined,
-    ).toBe(true);
+    for (const appRoot of [NULLSWARM_ROOT, LAB_ROOT]) {
+      const appCwdEslint = new ESLint({ cwd: appRoot });
+      const appResolvedMain = await appCwdEslint.calculateConfigForFile(
+        join(appRoot, 'src', 'main.ts'),
+      );
+      expect(
+        isPlainRecord(appResolvedMain) &&
+          isPlainRecord(appResolvedMain['rules']) &&
+          appResolvedMain['rules']['no-restricted-imports'] !== undefined,
+      ).toBe(true);
+    }
 
     for (const block of boundaryBlocks) {
       const blockName = String(block['name']);
@@ -1376,9 +1387,12 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       '../../cloudflare/index.ts',
       `${ENGINE_PKG}/spatial`,
       `${ENGINE_PKG}/cloudflare`,
-      '../../../../../apps/pylonfall/src/main.ts',
-      '../../../../../apps/pylonfall/src/game/sim/config.ts',
-      '../../../../../apps/pylonfall/server/roomDO.ts',
+      '../../../../../apps/nullswarm/src/main.ts',
+      '../../../../../apps/nullswarm/src/game/sim/config.ts',
+      '../../../../../apps/nullswarm/server/roomDO.ts',
+      '../../../../../apps/lab/src/main.ts',
+      '../../../../../apps/lab/src/game/sim/labSim.ts',
+      '../../../../../apps/lab/server/index.ts',
       'cloudflare:workers',
     ];
     for (const spec of engineSimForbiddenSpecs) {
@@ -1441,10 +1455,10 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     ).toBe(true);
     expect(
       isAllowedForEngineCloudflare(
-        '../../../apps/pylonfall/server/roomHelpers.ts',
+        '../../../apps/nullswarm/server/roomDO.ts',
         normalizeSpecifierTarget(
           engineCloudflareFile,
-          '../../../apps/pylonfall/server/roomHelpers.ts',
+          '../../../apps/nullswarm/server/roomDO.ts',
         ),
       ),
     ).toBe(false);
@@ -1456,10 +1470,19 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     ).toBe(false);
     expect(
       isAllowedForEngineCloudflare(
-        '../../../apps/pylonfall/src/game/sim/config.ts',
+        '../../../apps/nullswarm/src/game/sim/config.ts',
         normalizeSpecifierTarget(
           engineCloudflareFile,
-          '../../../apps/pylonfall/src/game/sim/config.ts',
+          '../../../apps/nullswarm/src/game/sim/config.ts',
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedForEngineCloudflare(
+        '../../../apps/lab/src/game/sim/labSim.ts',
+        normalizeSpecifierTarget(
+          engineCloudflareFile,
+          '../../../apps/lab/src/game/sim/labSim.ts',
         ),
       ),
     ).toBe(false);
@@ -1467,16 +1490,21 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
 
   it('flags client src/** imports of server/** or cloudflare:*, server/** imports of browser runtime/net/worker, and browser globals in pure sim', () => {
     const clientFiles = [
-      join(PYLONFALL_SRC_ROOT, 'main.ts'),
-      join(PYLONFALL_SRC_ROOT, 'ui', 'DevHud.ts'),
-      join(PYLONFALL_SRC_ROOT, 'game', 'net', 'roomClient.ts'),
+      join(NULLSWARM_SRC_ROOT, 'main.ts'),
+      join(NULLSWARM_SRC_ROOT, 'ui', 'Hud.ts'),
+      join(NULLSWARM_SRC_ROOT, 'game', 'net', 'roomClient.ts'),
       join(ENGINE_NET_ROOT, 'lockstepClient.ts'),
-      join(PYLONFALL_SRC_ROOT, 'game', 'worker.ts'),
+      join(NULLSWARM_SRC_ROOT, 'game', 'worker.ts'),
+      join(LAB_SRC_ROOT, 'main.ts'),
+      join(LAB_SRC_ROOT, 'sessionController.ts'),
     ];
     for (const file of clientFiles) {
+      const targetServerFile = file.startsWith(LAB_SRC_ROOT)
+        ? join(LAB_SERVER_ROOT, 'index.ts')
+        : join(NULLSWARM_SERVER_ROOT, 'roomDO.ts');
       const relServerSpec = relative(
         dirname(file),
-        join(PYLONFALL_SERVER_ROOT, 'roomDO.ts'),
+        targetServerFile,
       ).replace(/\\/g, '/');
       const spec = relServerSpec.startsWith('.') ? relServerSpec : `./${relServerSpec}`;
       const target = normalizeSpecifierTarget(file, spec);
@@ -1508,7 +1536,7 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       ).toBe(true);
     }
 
-    const serverFile = join(PYLONFALL_SERVER_ROOT, 'index.ts');
+    const serverFile = join(NULLSWARM_SERVER_ROOT, 'index.ts');
     const serverForbiddenSpecs = [
       `${ENGINE_PKG}`,
       `${ENGINE_PKG}/runtime`,
@@ -1516,7 +1544,7 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       '../src/game/worker.ts',
       '../src/game/net/roomClient.ts',
       '../src/game/net/roomOverlays.ts',
-      '../src/ui/DevHud.ts',
+      '../src/ui/Hud.ts',
       '../src/game/render/pixiRenderer.ts',
       '../src/game/audio/soundEngine.ts',
       '../src/main.ts',
@@ -1534,7 +1562,7 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       `${ENGINE_PKG}/sim`,
       `${ENGINE_PKG}/protocol`,
       `${ENGINE_PKG}/cloudflare`,
-      '../src/game/sim/archiveEntry.ts',
+      '../src/game/sim/nullSwarmSim.ts',
       '../src/game/net/protocol.ts',
       'cloudflare:workers',
     ];

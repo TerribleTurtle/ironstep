@@ -8,12 +8,9 @@ import {
   attachNodeHttpUpgrade,
   openNodeSqliteRoomPort,
 } from '@terribleturtles/ironstep/node';
-import {
-  LOCKSTEP_MATCH_ACTIVE,
-  parseBaseJoinRoomRequest,
-} from '@terribleturtles/ironstep/protocol';
-import { LAB_PROTOCOL } from '../src/game/net/protocol.ts';
-import type { LabDigestSlot } from '../src/game/net/protocol.ts';
+import { LOCKSTEP_MATCH_ACTIVE } from '@terribleturtles/ironstep/protocol';
+import { LAB_PROTOCOL, parseLabJoinRoomRequest } from '../src/game/net/protocol.ts';
+import type { LabDigestSlot, LabJoinRoomRequest } from '../src/game/net/protocol.ts';
 import {
   DEFAULT_LAB_CONFIG,
   LAB_CMD_CODEC,
@@ -64,7 +61,7 @@ export async function startLabNodeServer(options?: {
   const roomServer = new NodeRoomServer<
     LabConfig,
     LabCommand,
-    ReturnType<typeof parseBaseJoinRoomRequest>,
+    LabJoinRoomRequest,
     LabDigestSlot
   >({
     adapter: {
@@ -74,7 +71,7 @@ export async function startLabNodeServer(options?: {
       protocol: LAB_PROTOCOL,
       createDefaultConfig: () => DEFAULT_LAB_CONFIG,
       createRoomConfig: (req) => ({
-        tickHz: LAB_TICK_HZ,
+        tickHz: req.tickHz ?? LAB_TICK_HZ,
         playerCount: req.playerCount ?? 2,
       }),
       getPlayerCount: (cfg) => cfg.playerCount,
@@ -90,7 +87,7 @@ export async function startLabNodeServer(options?: {
       encodeReplayCommandStream: LAB_CMD_CODEC.encodeReplayCommandStream,
     },
     openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
-    parseJoinRequest: parseBaseJoinRoomRequest,
+    parseJoinRequest: parseLabJoinRoomRequest,
   });
 
   const httpServer = createServer((req, res) => {

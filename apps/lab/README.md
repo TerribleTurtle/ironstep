@@ -20,8 +20,8 @@ node apps/lab/scripts/smoke-lab.mjs --webrtc
 
 ## Features
 
-- **In-Page 2P Sandbox (default):** Runs two live `LockstepClient` + `DirectSimHost` instances over a deterministic seeded, fractional-`30 Hz` FIFO binary relay (`VirtualLabRelay`) with real-time **RTT (`0–300 ms`)**, **Jitter (`0–100 ms`)**, and **P2P Loss (`0–25%`)** sliders.
+- **In-Page 2P Sandbox (default):** Runs two live `LockstepClient` + `DirectSimHost` instances over a deterministic seeded, configurable `20 Hz` / `30 Hz` FIFO binary relay (`VirtualLabRelay`) with real-time **RTT (`0–300 ms`)**, **Jitter (`0–100 ms`)**, and **P2P Loss (`0–25%`)** sliders.
 - **Live 2-Tab `/node` Mode:** Switch Topology to **Live 2-Tab** (or open `?mode=live&room=lab-room&sync=rollback&p2p=1`) against `apps/lab/server/index.ts` (`NodeRoomServer` + `:memory:` SQLite + RFC 6455 WS upgrade), with slot-parameterized local/remote ghost rings and live WebSocket + WebRTC DataChannel impairment controls.
-- **Sync & Delay Controls:** Toggle **Rollback** vs. **Lockstep**, `autoInputDelay`, Direct P2P, and local Autopilot (or steer directly with `WASD` / Arrow keys).
+- **Sync, Tick Rate & Delay Controls:** Toggle **Rollback** vs. **Lockstep**, **20 Hz** (strategy) vs. **30 Hz** (action), `autoInputDelay`, Direct P2P, and local Autopilot (or steer directly with `WASD` / Arrow keys).
 - **Confirmed Ghost Rings, Sparklines & Dev Budget Advisor:** Renders true confirmed-tick ghost rings from `ev.hud`, plots RTT, decaying per-frame peak rollback depth, prediction lead, and `step()` ms against the `60%` tick-budget reference line, and wires `onBudgetWarning` with a **Simulate Budget Spike** demo trigger.
 - **1-Click Desync Inspector:** **Inject Desync** schedules durable local drift on the active slot, pauses on the heartbeat `desyncAlert` + auto-frozen `ClientDiagnosticBugBundle`, runs `replayBugBundle()` in-page, and displays the verdict, diverging subsystem (`players`), and digest comparison JSON.

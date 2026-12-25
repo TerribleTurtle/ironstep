@@ -8,8 +8,8 @@ import type { DevBudgetWarning } from '@terribleturtles/ironstep/sim';
 import type { IceTestMode } from './impairmentTransport.ts';
 import type { LabDigestSlot } from './game/net/protocol.ts';
 import type { VirtualNetProfile } from './game/net/virtualRelay.ts';
-import { LAB_TICK_HZ } from './game/sim/labSim.ts';
-import type { LabConfig } from './game/sim/labSim.ts';
+import { LAB_TICK_HZ, isSupportedLabTickHz } from './game/sim/labSim.ts';
+import type { LabConfig, LabTickHz } from './game/sim/labSim.ts';
 import {
   LabSessionController,
   applyDemoPresetSettings,
@@ -32,6 +32,7 @@ interface LabDiagnosticApi {
   triggerBudgetSpike(): void;
   setImpairment(rttMs: number, jitterMs: number, lossPct: number): void;
   setSyncMode(mode: LockstepSyncMode): Promise<void>;
+  setTickHz(hz: LabTickHz): Promise<void>;
   setAutoInputDelay(enabled: boolean): Promise<void>;
 }
 
@@ -111,6 +112,8 @@ const elInpRoom = byId('inp-room', HTMLInputElement);
 const elBtnNewRoom = byId('btn-new-room', HTMLButtonElement);
 const elLinkTab2 = byId('link-tab2', HTMLAnchorElement);
 const elSelSync = byId('sel-sync', HTMLSelectElement);
+const elSelHz = byId('sel-hz', HTMLSelectElement);
+const elLegendTickHz = byId('legend-tick-hz', HTMLSpanElement);
 const elChkAutoDelay = byId('chk-autodelay', HTMLInputElement);
 const elChkP2p = byId('chk-p2p', HTMLInputElement);
 const elChkAutopilot = byId('chk-autopilot', HTMLInputElement);
@@ -151,6 +154,8 @@ const sparkSim = new SparklineChart(byId('spark-sim', HTMLCanvasElement), {
 const query = new URLSearchParams(window.location.search);
 let topology: TopologyMode = query.get('mode') === 'live' ? 'live' : 'sandbox';
 let syncMode: LockstepSyncMode = query.get('sync') === 'lockstep' ? 'lockstep' : 'rollback';
+const parsedQueryHz = Number(query.get('hz') ?? '');
+let tickHz: LabTickHz = isSupportedLabTickHz(parsedQueryHz) ? parsedQueryHz : LAB_TICK_HZ;
 let autoInputDelay = query.get('autoDelay') !== '0';
 let p2pEnabled = query.get('p2p') === '1' || query.get('p2p') === 'true';
 let autopilot = query.get('autopilot') !== '0';
@@ -162,6 +167,7 @@ let userCustomizedRoom = hasExplicitQueryRoom;
 const hasCustomQueryPreset =
   query.has('mode') ||
   query.has('sync') ||
+  query.has('hz') ||
   query.has('rtt') ||
   query.has('jitter') ||
   query.has('loss') ||
@@ -189,6 +195,7 @@ const profile: VirtualNetProfile = {
 
 elSelSession.value = topology;
 elSelSync.value = syncMode;
+elSelHz.value = String(tickHz);
 elChkAutoDelay.checked = autoInputDelay;
 elChkP2p.checked = p2pEnabled;
 elChkAutopilot.checked = autopilot;
@@ -312,13 +319,17 @@ function updateLabels(): void {
   elLinkTab2.href = buildTab2LinkHref({
     roomId: elInpRoom.value,
     syncMode,
+    tickHz,
     p2pEnabled,
     autoInputDelay,
     profile,
     iceTestMode,
   });
   elPillMode.textContent = topology === 'live' ? `LIVE · ${elInpRoom.value.trim()}` : 'SANDBOX 2P';
-  elPillSync.textContent = syncMode.toUpperCase();
+  elPillSync.textContent = `${syncMode.toUpperCase()} · ${tickHz} Hz`;
+  elLegendTickHz.textContent = `${tickHz} Hz`;
+  const tickMs = 1000 / tickHz;
+  sparkSim.setScale(tickMs, tickMs * 0.6);
   syncViewButtons();
   syncPresetButtons();
   updateStoryFromCurrentSettings();
@@ -454,12 +465,18 @@ const session = new LabSessionController({
       `Corrupting Peer ${armedSlot} position on the next tick to see if the engine catches it automatically.`,
     );
   },
+  onSessionTickHz: (nextHz) => {
+    tickHz = nextHz;
+    elSelHz.value = String(nextHz);
+    updateLabels();
+  },
 });
 
 function startCurrentSession(): Promise<boolean> {
   return session.start({
     topology,
     syncMode,
+    tickHz,
     autoInputDelay,
     p2pEnabled,
     roomId: elInpRoom.value,
@@ -552,6 +569,7 @@ function renderArenaAndTelemetry(): void {
   arenaRenderer.draw({
     nowMs,
     syncMode,
+    tickHz: session.getActiveTickHz(),
     splitView: splitView && topology === 'sandbox',
     xrayEnabled,
     p1Hud,
@@ -576,6 +594,7 @@ function readControlSettings(): LabControlSettings {
   return {
     topology,
     syncMode,
+    tickHz,
     autoInputDelay,
     p2pEnabled,
     autopilot,
@@ -586,6 +605,7 @@ function readControlSettings(): LabControlSettings {
 function writeControlSettings(next: LabControlSettings): void {
   topology = next.topology;
   syncMode = next.syncMode;
+  tickHz = next.tickHz;
   autoInputDelay = next.autoInputDelay;
   p2pEnabled = next.p2pEnabled;
   autopilot = next.autopilot;
@@ -600,6 +620,7 @@ function applySlidersToDom(): void {
   elRngLoss.value = String(profile.lossPct);
   elSelSession.value = topology;
   elSelSync.value = syncMode;
+  elSelHz.value = String(tickHz);
   elChkAutoDelay.checked = autoInputDelay;
   elChkP2p.checked = p2pEnabled;
   elChkAutopilot.checked = autopilot;
@@ -704,6 +725,13 @@ elSelSession.addEventListener('change', () => {
 elSelSync.addEventListener('change', () => {
   activePreset = 'custom';
   syncMode = elSelSync.value === 'lockstep' ? 'lockstep' : 'rollback';
+  void startCurrentSession();
+}, { signal });
+
+elSelHz.addEventListener('change', () => {
+  activePreset = 'custom';
+  const parsed = Number(elSelHz.value);
+  tickHz = isSupportedLabTickHz(parsed) ? parsed : LAB_TICK_HZ;
   void startCurrentSession();
 }, { signal });
 
@@ -866,6 +894,14 @@ window.__IRONSTEP_LAB__ = {
   async setSyncMode(mode: LockstepSyncMode) {
     syncMode = mode;
     elSelSync.value = mode;
+    await startCurrentSession();
+  },
+  async setTickHz(hz: LabTickHz) {
+    if (!isSupportedLabTickHz(hz)) {
+      throw new RangeError(`Unsupported Lab tickHz: ${String(hz)}`);
+    }
+    tickHz = hz;
+    elSelHz.value = String(hz);
     await startCurrentSession();
   },
   async setAutoInputDelay(enabled: boolean) {
