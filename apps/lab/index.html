@@ -75,10 +75,37 @@
 
         <div class="canvas-wrap">
           <canvas id="arena-canvas" aria-label="Deterministic arena simulation"></canvas>
-          <div id="stage-overlay" class="stage-overlay mono">
-            Click / Drag or WASD steers P1 · Cyan/Amber dots = Live packets · Dashed ring = Server truth · Pink = Rewind
-          </div>
         </div>
+
+        <section class="panel legend-bar" aria-label="Arena visual legend">
+          <div class="legend-items">
+            <span class="legend-item">
+              <span class="leg-disc cyan" aria-hidden="true">P1</span>
+              <span><strong>You</strong> (Player 1)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-disc amber" aria-hidden="true">P2</span>
+              <span><strong>Friend</strong> (Player 2)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-dashed" aria-hidden="true"></span>
+              <span><strong>Server Truth</strong> (confirmed spot)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-orb" aria-hidden="true"></span>
+              <span><strong>Orb</strong> (+1 point)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-packets" aria-hidden="true"><i></i><i></i></span>
+              <span><strong>Live Packets</strong> (inputs in flight)</span>
+            </span>
+            <span class="legend-item">
+              <span class="leg-rewind" aria-hidden="true">REWIND</span>
+              <span><strong>Lag Fix</strong> (instant rollback)</span>
+            </span>
+          </div>
+          <p class="legend-hint">Click or drag inside Peer 1&rsquo;s box (or press WASD / Arrows) to steer manually.</p>
+        </section>
 
         <section class="panel" aria-label="Live telemetry sparklines">
           <div class="panel-head">
@@ -96,12 +123,6 @@
                 Real-time gauges showing fake internet delay, how many frames rollback had to rewind, how far ahead your screen is predicting, and how fast each simulation tick runs.
               </div>
             </div>
-            <span class="legend-inline">
-              <span class="swatch cyan"></span>P1
-              <span class="swatch amber"></span>P2
-              <span class="swatch emerald"></span>Orbs
-              <span class="swatch pink"></span>Rewind
-            </span>
           </div>
 
           <div class="spark-grid">

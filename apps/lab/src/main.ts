@@ -63,6 +63,7 @@ class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud
   public readonly inner: LabSim;
   public extraStepWorkMs = 0;
   public extraSnapshotBytes = 0;
+  public extraSnapshotCallsRemaining = 0;
   public pendingDrift = false;
   public pendingDriftTick: number | null = null;
 
@@ -98,7 +99,7 @@ class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud
 
   public serializeInto(dest: Uint8Array): number {
     const baseLen = this.inner.serializeInto(dest);
-    if (this.extraSnapshotBytes <= 0) {
+    if (this.extraSnapshotBytes <= 0 || this.extraSnapshotCallsRemaining <= 0) {
       return baseLen;
     }
     const total = baseLen + this.extraSnapshotBytes;
@@ -106,16 +107,22 @@ class BudgetLabSimProxy implements SimModule<LabConfig, LabCommand, null, LabHud
       throw new RangeError(`Buffer too small for spiked snapshot (${dest.byteLength} < ${total})`);
     }
     dest.fill(0, baseLen, total);
-    this.extraSnapshotBytes = 0;
+    this.extraSnapshotCallsRemaining -= 1;
+    if (this.extraSnapshotCallsRemaining <= 0) {
+      this.extraSnapshotBytes = 0;
+    }
     return total;
   }
 
   public serialize(): Uint8Array {
     const base = this.inner.serialize();
-    if (this.extraSnapshotBytes <= 0) return base;
+    if (this.extraSnapshotBytes <= 0 || this.extraSnapshotCallsRemaining <= 0) return base;
     const padded = new Uint8Array(base.byteLength + this.extraSnapshotBytes);
     padded.set(base);
-    this.extraSnapshotBytes = 0;
+    this.extraSnapshotCallsRemaining -= 1;
+    if (this.extraSnapshotCallsRemaining <= 0) {
+      this.extraSnapshotBytes = 0;
+    }
     return padded;
   }
 
@@ -966,7 +973,11 @@ function readManualMask(hud: LabHud | undefined, slot: number): number {
   return mask;
 }
 
-/** Smart orb-chasing steering (pure UI bot outside LabSim so simulation determinism is untouched). */
+/**
+ * Coordinated orb-chasing steering (pure UI bot outside LabSim so simulation determinism is untouched).
+ * Assigns Player 1 and Player 2 to *distinct* orbs whenever multiple orbs exist and gently routes
+ * Player 2 around Player 1 when close so they stay visually clean and rarely stack on top of each other.
+ */
 function computeSmartBotMask(
   hud: LabHud | undefined,
   slot: number,
@@ -978,26 +989,54 @@ function computeSmartBotMask(
     return dirs[(Math.floor(step / 6) + slot) % dirs.length] ?? INPUT_RIGHT;
   }
 
-  // Pick nearest orb (with a slight slot bias so P1 and P2 naturally cross paths & race)
+  const p1 = hud.players[0];
+  let p1TargetIdx = -1;
+  if (p1 !== undefined) {
+    let bestP1Dist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < hud.orbs.length; i += 1) {
+      const orb = hud.orbs[i];
+      if (orb === undefined) continue;
+      const d = Math.hypot(orb.xQ10 - p1.xQ10, orb.yQ10 - p1.yQ10);
+      if (d < bestP1Dist) {
+        bestP1Dist = d;
+        p1TargetIdx = i;
+      }
+    }
+  }
+
   let bestOrb = hud.orbs[0];
-  let bestScore = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < hud.orbs.length; i += 1) {
-    const orb = hud.orbs[i];
-    if (orb === undefined) continue;
-    const dx = orb.xQ10 - me.xQ10;
-    const dy = orb.yQ10 - me.yQ10;
-    const dist = Math.hypot(dx, dy);
-    const bias = (i + slot) % hud.orbs.length === 0 ? 0.85 : 1.0;
-    const score = dist * bias;
-    if (score < bestScore) {
-      bestScore = score;
-      bestOrb = orb;
+  if (slot === 1 && p1TargetIdx >= 0) {
+    bestOrb = hud.orbs[p1TargetIdx];
+  } else {
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < hud.orbs.length; i += 1) {
+      if (hud.orbs.length > 1 && i === p1TargetIdx) continue;
+      const orb = hud.orbs[i];
+      if (orb === undefined) continue;
+      const d = Math.hypot(orb.xQ10 - me.xQ10, orb.yQ10 - me.yQ10);
+      if (d < bestDist) {
+        bestDist = d;
+        bestOrb = orb;
+      }
     }
   }
   if (bestOrb === undefined) return INPUT_RIGHT;
 
-  const dx = bestOrb.xQ10 - me.xQ10;
-  const dy = bestOrb.yQ10 - me.yQ10;
+  let dx = bestOrb.xQ10 - me.xQ10;
+  let dy = bestOrb.yQ10 - me.yQ10;
+
+  // Gentle separation when P2 passes very close to P1 so circles stay cleanly readable
+  if (slot === 2 && p1 !== undefined) {
+    const sepX = me.xQ10 - p1.xQ10;
+    const sepY = me.yQ10 - p1.yQ10;
+    const sepDist = Math.hypot(sepX, sepY);
+    if (sepDist > 0 && sepDist < Q10_SCALE * 3.5) {
+      const push = (Q10_SCALE * 3.5 - sepDist) * 1.4;
+      dx += (sepX / sepDist) * push;
+      dy += (sepY / sepDist) * push;
+    }
+  }
+
   const deadzone = Q10_SCALE * 0.45;
   let mask = 0;
   if (dx > deadzone) mask |= INPUT_RIGHT;
@@ -1124,8 +1163,10 @@ async function runInjectDesync(): Promise<ReplayBugBundleResult<LabConfig, LabDi
 
 function triggerBudgetSpike(): void {
   if (primaryPeer === null) return;
-  primaryPeer.proxy.extraStepWorkMs = 26;
+  // Exceed 60% of 33.3 ms even across a 2-tick batch, and hold snapshot inflation across multi-tick rollback resimulation
+  primaryPeer.proxy.extraStepWorkMs = 45;
   primaryPeer.proxy.extraSnapshotBytes = 20_000;
+  primaryPeer.proxy.extraSnapshotCallsRemaining = 16;
 }
 
 function applySlidersToDom(): void {
@@ -1244,6 +1285,7 @@ elBtnViewSplit.addEventListener(
   () => {
     splitView = true;
     syncViewButtons();
+    renderArenaAndTelemetry();
   },
   { signal },
 );
@@ -1253,6 +1295,7 @@ elBtnViewSingle.addEventListener(
   () => {
     splitView = false;
     syncViewButtons();
+    renderArenaAndTelemetry();
   },
   { signal },
 );
