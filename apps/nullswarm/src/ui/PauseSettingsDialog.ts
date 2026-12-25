@@ -1,7 +1,5 @@
-import {
-  NULLSWARM_P2P_PRIVACY_NOTICE,
-  summarizeNullSwarmNetTransport,
-} from '../game/net/roomClient.ts';
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
+import { NULLSWARM_P2P_PRIVACY_NOTICE } from '../game/net/roomClient.ts';
 import type {
   NullSwarmRoomState,
   PeerLinkState,
@@ -566,10 +564,10 @@ export class PauseSettingsDialog {
       : NULLSWARM_P2P_PRIVACY_NOTICE;
     this.coopP2pPillEl.hidden = !isConnected;
     if (isConnected) {
-      const transport = summarizeNullSwarmNetTransport(
+      const transport = summarizeNetTransport(
         input.roomState,
         input.peerLinks ?? [],
-        effectiveP2p,
+        { p2pEnabled: effectiveP2p },
       );
       this.coopP2pPillEl.setAttribute('data-transport', transport.mode);
       this.coopP2pPillEl.textContent = transport.label;

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { bytesToHex } from '@terribleturtles/ironstep/protocol';
+import {
+  resolveP2pPreference,
+  summarizeNetTransport,
+} from '@terribleturtles/ironstep/net';
 import type {
   CreateRtcPeerConnectionFn,
   RoomSocketConnection,
@@ -26,8 +30,6 @@ import type { PeerLinkState } from './roomClient.ts';
 import {
   NULLSWARM_P2P_PRIVACY_NOTICE,
   NullSwarmRoomClient,
-  resolveNullSwarmP2pPreference,
-  summarizeNullSwarmNetTransport,
 } from './roomClient.ts';
 import { NULLSWARM_PROTOCOL_CODEC } from './protocol.ts';
 import { writeNullSwarmConfigLE } from '../sim/codec.ts';
@@ -204,13 +206,13 @@ async function flushMicrotasks(count = 24): Promise<void> {
 
 describe('NullSwarmRoomClient opt-in P2P preferences and transport summary', () => {
   it('defaults P2P to off and honors ?p2p=1/0 overrides over localStorage', () => {
-    expect(resolveNullSwarmP2pPreference('', null)).toBe(false);
-    expect(resolveNullSwarmP2pPreference('', '0')).toBe(false);
-    expect(resolveNullSwarmP2pPreference('', '1')).toBe(true);
-    expect(resolveNullSwarmP2pPreference('?p2p=1', null)).toBe(true);
-    expect(resolveNullSwarmP2pPreference('?p2p=true', '0')).toBe(true);
-    expect(resolveNullSwarmP2pPreference('?p2p=0', '1')).toBe(false);
-    expect(resolveNullSwarmP2pPreference('?p2p=false', '1')).toBe(false);
+    expect(resolveP2pPreference('', null)).toBe(false);
+    expect(resolveP2pPreference('', '0')).toBe(false);
+    expect(resolveP2pPreference('', '1')).toBe(true);
+    expect(resolveP2pPreference('?p2p=1', null)).toBe(true);
+    expect(resolveP2pPreference('?p2p=true', '0')).toBe(true);
+    expect(resolveP2pPreference('?p2p=0', '1')).toBe(false);
+    expect(resolveP2pPreference('?p2p=false', '1')).toBe(false);
     expect(NULLSWARM_P2P_PRIVACY_NOTICE).toContain('IP');
   });
 
@@ -252,7 +254,9 @@ describe('NullSwarmRoomClient opt-in P2P preferences and transport summary', () 
       { slot: 2, connected: true, status: 'nominal', transport: 'p2p', rttMs: 18, jitterMs: 3, lastConfirmedTick: 10, ticksBehind: 0 },
       { slot: 3, connected: true, status: 'nominal', transport: 'p2p', rttMs: 24, jitterMs: 4, lastConfirmedTick: 10, ticksBehind: 0 },
     ];
-    expect(summarizeNullSwarmNetTransport(baseState, fullP2pPeers, true)).toMatchObject({
+    expect(
+      summarizeNetTransport(baseState, fullP2pPeers, { p2pEnabled: true }),
+    ).toMatchObject({
       mode: 'p2p',
       label: 'P2P',
       p2pPeerCount: 2,
@@ -265,16 +269,25 @@ describe('NullSwarmRoomClient opt-in P2P preferences and transport summary', () 
       { slot: 2, connected: true, status: 'nominal', transport: 'p2p', rttMs: 18, jitterMs: 3, lastConfirmedTick: 10, ticksBehind: 0 },
       { slot: 3, connected: true, status: 'nominal', transport: 'relay', rttMs: 0, jitterMs: 0, lastConfirmedTick: 10, ticksBehind: 0 },
     ];
-    expect(summarizeNullSwarmNetTransport(baseState, mixedPeers, true)).toMatchObject({
+    expect(
+      summarizeNetTransport(baseState, mixedPeers, { p2pEnabled: true }),
+    ).toMatchObject({
       mode: 'mixed',
       label: 'P2P · MIX',
       p2pPeerCount: 1,
       remotePeerCount: 2,
     });
 
-    expect(summarizeNullSwarmNetTransport(baseState, fullP2pPeers, false).mode).toBe('relay');
     expect(
-      summarizeNullSwarmNetTransport({ ...baseState, role: 'spectator', slot: 0 }, fullP2pPeers, true).mode,
+      summarizeNetTransport(baseState, fullP2pPeers, { p2pEnabled: false })
+        .mode,
+    ).toBe('relay');
+    expect(
+      summarizeNetTransport(
+        { ...baseState, role: 'spectator', slot: 0 },
+        fullP2pPeers,
+        { p2pEnabled: true },
+      ).mode,
     ).toBe('relay');
   });
 
@@ -461,7 +474,11 @@ describe('NullSwarmRoomClient opt-in P2P preferences and transport summary', () 
     await flushMicrotasks();
 
     expect(c1.hasFullP2pCoverage()).toBe(false);
-    expect(summarizeNullSwarmNetTransport(c1.getState(), c1.getPeerLinkStates(), c1.isP2pEnabled()).mode).toBe('relay');
+    expect(
+      summarizeNetTransport(c1.getState(), c1.getPeerLinkStates(), {
+        p2pEnabled: c1.isP2pEnabled(),
+      }).mode,
+    ).toBe('relay');
 
     // Opt in on both peers -> real handshake completes -> P2P active!
     c1.setP2pEnabled(true);
@@ -471,7 +488,11 @@ describe('NullSwarmRoomClient opt-in P2P preferences and transport summary', () 
     expect(c1.isP2pEnabled()).toBe(true);
     expect(c1.hasFullP2pCoverage()).toBe(true);
     expect(c2.hasFullP2pCoverage()).toBe(true);
-    expect(summarizeNullSwarmNetTransport(c1.getState(), c1.getPeerLinkStates(), c1.isP2pEnabled()).mode).toBe('p2p');
+    expect(
+      summarizeNetTransport(c1.getState(), c1.getPeerLinkStates(), {
+        p2pEnabled: c1.isP2pEnabled(),
+      }).mode,
+    ).toBe('p2p');
 
     // Send live input and commit canonical server ticks -> export .nswm and verify bit-identically
     expect(c1.sendInputByte(INPUT_RIGHT)).toBe(true);
@@ -494,7 +515,11 @@ describe('NullSwarmRoomClient opt-in P2P preferences and transport summary', () 
     expect(c2.isP2pEnabled()).toBe(false);
     expect(c2.hasFullP2pCoverage()).toBe(false);
     expect(c1.hasFullP2pCoverage()).toBe(false);
-    expect(summarizeNullSwarmNetTransport(c1.getState(), c1.getPeerLinkStates(), c1.isP2pEnabled()).mode).toBe('relay');
+    expect(
+      summarizeNetTransport(c1.getState(), c1.getPeerLinkStates(), {
+        p2pEnabled: c1.isP2pEnabled(),
+      }).mode,
+    ).toBe('relay');
 
     c1.dispose();
     c2.dispose();

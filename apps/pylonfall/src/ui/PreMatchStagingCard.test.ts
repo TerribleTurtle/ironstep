@@ -8,9 +8,10 @@ import {
   createCompetitiveConfig,
 } from '../game/sim/config.ts';
 import {
-  resolvePylonP2pPreference,
-  summarizePylonNetTransport,
-} from '../game/net/roomClient.ts';
+  resolveP2pPreference,
+  summarizeNetTransport,
+} from '@terribleturtles/ironstep/net';
+import { PYLONFALL_P2P_MAX_PLAYERS } from '../game/net/roomClient.ts';
 import {
   computeLobbyCountdownRemainingMs,
   formatReadyWaveBriefing,
@@ -84,10 +85,10 @@ describe('PreMatchStagingCard helpers', () => {
   });
 
   it('defaults P2P to off, honors ?p2p=1 override, and auto-clamps 5-8P and spectators to RELAY', () => {
-    expect(resolvePylonP2pPreference('', null)).toBe(false);
-    expect(resolvePylonP2pPreference('', '1')).toBe(true);
-    expect(resolvePylonP2pPreference('?p2p=1', '0')).toBe(true);
-    expect(resolvePylonP2pPreference('?p2p=0', '1')).toBe(false);
+    expect(resolveP2pPreference('', null)).toBe(false);
+    expect(resolveP2pPreference('', '1')).toBe(true);
+    expect(resolveP2pPreference('?p2p=1', '0')).toBe(true);
+    expect(resolveP2pPreference('?p2p=0', '1')).toBe(false);
 
     const makeCoopState = (playerCount: number, role: 'host' | 'guest' | 'spectator') => ({
       phase: 'connected' as const,
@@ -121,22 +122,46 @@ describe('PreMatchStagingCard helpers', () => {
       { slot: 1, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 12, jitterMs: 2, lastConfirmedTick: 0, ticksBehind: 0 },
       { slot: 2, connected: true, status: 'nominal' as const, transport: 'p2p' as const, rttMs: 16, jitterMs: 2, lastConfirmedTick: 0, ticksBehind: 0 },
     ];
-    expect(summarizePylonNetTransport(makeCoopState(4, 'host'), p2pLinks, true)).toMatchObject({
+    expect(
+      summarizeNetTransport(makeCoopState(4, 'host'), p2pLinks, {
+        p2pEnabled: true,
+        maxP2pPlayers: PYLONFALL_P2P_MAX_PLAYERS,
+        playerCount: 4,
+      }),
+    ).toMatchObject({
       mode: 'p2p',
       label: 'P2P',
       clampedReason: null,
     });
-    expect(summarizePylonNetTransport(makeCoopState(4, 'host'), p2pLinks, false)).toMatchObject({
+    expect(
+      summarizeNetTransport(makeCoopState(4, 'host'), p2pLinks, {
+        p2pEnabled: false,
+        maxP2pPlayers: PYLONFALL_P2P_MAX_PLAYERS,
+        playerCount: 4,
+      }),
+    ).toMatchObject({
       mode: 'relay',
       label: 'RELAY',
       clampedReason: null,
     });
-    expect(summarizePylonNetTransport(makeCoopState(5, 'host'), p2pLinks, true)).toMatchObject({
+    expect(
+      summarizeNetTransport(makeCoopState(5, 'host'), p2pLinks, {
+        p2pEnabled: true,
+        maxP2pPlayers: PYLONFALL_P2P_MAX_PLAYERS,
+        playerCount: 5,
+      }),
+    ).toMatchObject({
       mode: 'relay',
       label: 'RELAY',
       clampedReason: 'team_size',
     });
-    expect(summarizePylonNetTransport(makeCoopState(2, 'spectator'), p2pLinks, true)).toMatchObject({
+    expect(
+      summarizeNetTransport(makeCoopState(2, 'spectator'), p2pLinks, {
+        p2pEnabled: true,
+        maxP2pPlayers: PYLONFALL_P2P_MAX_PLAYERS,
+        playerCount: 2,
+      }),
+    ).toMatchObject({
       mode: 'relay',
       label: 'RELAY',
       clampedReason: 'spectator',

@@ -31,10 +31,7 @@ import type {
   SwarmSimConfig,
 } from '../src/game/sim/config.ts';
 import { inspectSnapshotHeader } from '../src/game/sim/swarmSim.ts';
-import {
-  LockstepRoomDO,
-  MAX_PENDING_COMMANDS_BLOB_BYTES,
-} from '@terribleturtles/ironstep/cloudflare';
+import { LockstepRoomDO } from '@terribleturtles/ironstep/cloudflare';
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
@@ -47,10 +44,8 @@ import type {
 import {
   assertValidIngressCommand,
   buildRoomSimConfig,
-  encodeBoundedPendingCommandsBlob,
 } from './roomHelpers.ts';
 
-export { MAX_PENDING_COMMANDS_BLOB_BYTES, encodeBoundedPendingCommandsBlob };
 export type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,

@@ -4,10 +4,10 @@ import {
   MAX_ROOM_ID_LEN,
   sanitizeDisplayName,
 } from '@terribleturtles/ironstep/protocol';
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
 import {
   PYLONFALL_P2P_MAX_PLAYERS,
   PYLONFALL_P2P_PRIVACY_NOTICE,
-  summarizePylonNetTransport,
 } from '../game/net/roomClient.ts';
 import type { PeerLinkState, RoomClientState } from '../game/net/roomClient.ts';
 import {
@@ -753,11 +753,11 @@ export class PlayerMenuPopover {
     );
     this.coopP2pBadge.hidden = !isCoopConnected;
     if (isCoopConnected) {
-      const transport = summarizePylonNetTransport(
-        coop,
-        input.peerLinks ?? [],
+      const transport = summarizeNetTransport(coop, input.peerLinks ?? [], {
         p2pEnabled,
-      );
+        maxP2pPlayers: PYLONFALL_P2P_MAX_PLAYERS,
+        playerCount: coop.config.playerCount,
+      });
       setDataIfChanged(this.coopP2pBadge, 'transport', transport.mode);
       setTextIfChanged(this.coopP2pBadge, transport.label);
       this.coopP2pBadge.title = transport.title;

@@ -1,10 +1,11 @@
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
 import {
   countMaskBits,
   hasSlotInMask,
 } from '@terribleturtles/ironstep/protocol';
 import {
+  PYLONFALL_P2P_MAX_PLAYERS,
   PYLONFALL_P2P_PRIVACY_NOTICE,
-  summarizePylonNetTransport,
 } from '../game/net/roomClient.ts';
 import type {
   LockstepLobbyState,
@@ -500,10 +501,14 @@ export class PreMatchStagingCard {
 
       this.updateLobbyRoster(coopState);
       const p2pEnabled = input.p2pEnabled ?? false;
-      const transport = summarizePylonNetTransport(
+      const transport = summarizeNetTransport(
         coopState,
         input.peerLinks ?? [],
-        p2pEnabled,
+        {
+          p2pEnabled,
+          maxP2pPlayers: PYLONFALL_P2P_MAX_PLAYERS,
+          playerCount: coopState.config.playerCount,
+        },
       );
       const p2pClamped = transport.clampedReason !== null;
       setDisabledIfChanged(this.lobbyP2pToggle, p2pClamped);

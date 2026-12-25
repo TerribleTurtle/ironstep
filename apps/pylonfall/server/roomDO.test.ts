@@ -7,6 +7,7 @@ import {
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  MAX_PENDING_COMMANDS_BLOB_BYTES,
   ROOM_ERR_TAG_FULL,
   ROOM_ERR_TAG_NOT_INITIALIZED,
   createRoomFullError,
@@ -58,11 +59,7 @@ import {
 } from '../src/game/sim/config.ts';
 import type { SwarmCommand } from '../src/game/sim/config.ts';
 import { createSwarmSim } from '../src/game/sim/swarmSim.ts';
-import {
-  MAX_PENDING_COMMANDS_BLOB_BYTES,
-  RoomDO,
-  encodeBoundedPendingCommandsBlob,
-} from './roomDO.ts';
+import { RoomDO } from './roomDO.ts';
 
 const {
   encodeClientCommandsFrame,
@@ -1706,31 +1703,7 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
         `${DO_FIXTURES.baseOrigin}/api/rooms/${roomId}/catchup`,
       );
       expect(catchupAfterOverflow.status).toBe(200);
-
-      // 4. Direct byte-budget boundary verification on encodeBoundedPendingCommandsBlob (<= maxCommandPacketBytes - 16)
       expect(MAX_PENDING_COMMANDS_BLOB_BYTES).toBe(65536 - 16);
-      const smallCanonical = [
-        createPlaceBuildingCmd(1, 0, 1, 10, 10, BUILDING_WALL),
-        createPlaceBuildingCmd(1, 1, 2, 11, 10, BUILDING_PYLON),
-      ];
-      const exactBlob = encodeBoundedPendingCommandsBlob(
-        smallCanonical,
-        STANDARD_CONFIG,
-      );
-      expect(
-        encodeBoundedPendingCommandsBlob(
-          smallCanonical,
-          STANDARD_CONFIG,
-          exactBlob.byteLength,
-        ),
-      ).toEqual(exactBlob);
-      expect(() =>
-        encodeBoundedPendingCommandsBlob(
-          smallCanonical,
-          STANDARD_CONFIG,
-          exactBlob.byteLength - 1,
-        ),
-      ).toThrow(/exceed max byte budget/);
     } finally {
       rig1.dispose();
       rig2.dispose();

@@ -1,6 +1,7 @@
+import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
 import type { WorkerTelemetry } from '@terribleturtles/ironstep/runtime';
 import type { RewindProposalReason } from '@terribleturtles/ironstep/protocol';
-import { summarizePylonNetTransport } from '../game/net/roomClient.ts';
+import { PYLONFALL_P2P_MAX_PLAYERS } from '../game/net/roomClient.ts';
 import type { PeerLinkState, RoomClientState } from '../game/net/roomClient.ts';
 import type { HudSafeInsets } from '../game/render/camera.ts';
 import type {
@@ -844,10 +845,6 @@ export class DevHud {
     };
   }
 
-  public isMenuPopoverOpen(): boolean {
-    return this.playerMenu.isOpen();
-  }
-
   public setCoopRoomDraft(roomId: string): void {
     this.playerMenu.setCoopRoomDraft(roomId);
   }
@@ -919,10 +916,6 @@ export class DevHud {
     this.timeline.setOpen(open);
   }
 
-  public toggleTimelinePanel(): void {
-    this.timeline.toggle();
-  }
-
   public clearTimelineBookmarks(): void {
     this.timeline.clearBookmarks();
   }
@@ -941,7 +934,11 @@ export class DevHud {
 
   public resetMatchOverlay(): void {
     this.matchOverlay.reset();
-    this.clearRelaySeveredAlert();
+    if (this.relayAlertTimerId !== null) {
+      window.clearTimeout(this.relayAlertTimerId);
+      this.relayAlertTimerId = null;
+    }
+    setDataIfChanged(this.relayAlertBanner, 'visible', 'false');
   }
 
   public triggerRelaySeveredAlert(): void {
@@ -957,14 +954,6 @@ export class DevHud {
         setDataIfChanged(this.relayAlertBanner, 'visible', 'false');
       }
     }, JUICE_THEME.pylonAlertDurationMs);
-  }
-
-  public clearRelaySeveredAlert(): void {
-    if (this.relayAlertTimerId !== null) {
-      window.clearTimeout(this.relayAlertTimerId);
-      this.relayAlertTimerId = null;
-    }
-    setDataIfChanged(this.relayAlertBanner, 'visible', 'false');
   }
 
   public showError(message: string | null): void {
@@ -1580,11 +1569,11 @@ export class DevHud {
       return;
     }
 
-    const transportSummary = summarizePylonNetTransport(
-      coop,
-      peerLinks,
+    const transportSummary = summarizeNetTransport(coop, peerLinks, {
       p2pEnabled,
-    );
+      maxP2pPlayers: PYLONFALL_P2P_MAX_PLAYERS,
+      playerCount: coop.config.playerCount,
+    });
     const peerTransportBySlot = new Map<number, string>();
     for (let i = 0; i < peerLinks.length; i++) {
       const link = peerLinks[i];
