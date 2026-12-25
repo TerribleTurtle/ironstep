@@ -4,8 +4,12 @@
   "private": true,
   "type": "module",
   "description": "Minimal 2-player deterministic lockstep and rollback starter consuming compiled @terribleturtles/ironstep/* over /node.",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "lint": "eslint .",
     "start": "node dist/demo.js --rollback",
     "start:rollback": "node dist/demo.js --rollback",
     "start:lockstep": "node dist/demo.js --lockstep"

@@ -17,6 +17,9 @@ import type {
   SimModule,
   StateDigest,
 } from '../sim/types.ts';
+import { DirectSimHost } from './directSimHost.ts';
+import { startSimWorker } from './startSimWorker.ts';
+import type { DedicatedWorkerScopeLike } from './startSimWorker.ts';
 import { WorkerHost } from './workerHost.ts';
 import type { ViteHotLike, WorkerLike } from './workerHost.ts';
 import { WorkerRuntime } from './workerRuntime.ts';
@@ -1282,5 +1285,273 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
     expect(confirmedEvents).toEqual([1]);
 
     host.dispose();
+  });
+
+  it('SimHostCore.processConfirmedEvents skips pushing stale events into confirmedEventsQueue after session reset or dispose', () => {
+    const sim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    let reinitTriggered = false;
+    const host = new DirectSimHost(sim, {
+      scheduler,
+      onFrame: (_frame, tel) => {
+        if (!reinitTriggered && tel.tick >= 1) {
+          reinitTriggered = true;
+          // Start a fresh session mid-callback before processConfirmedEvents runs
+          host.init(99, createConfig(8), { clockMode: 'remote', paused: false });
+        }
+      },
+    });
+    host.init(42, createConfig(8), { clockMode: 'remote', paused: false });
+    host.drainConfirmedEvents();
+
+    // Push tick 1 on session 1: onFrame resets to session 2, so session 1's confirmed event MUST NOT enter session 2's queue!
+    host.pushRemoteTick(0, 1, [createCmd(1, CMD_ADD_VALUE, 5)], { confirmed: true });
+    expect(reinitTriggered).toBe(true);
+    expect(host.drainConfirmedEvents()).toEqual([]);
+
+    // Now dispose inside onConfirmedTick on the first of 2 batched events ->
+    // dispose() clears the queue, and the guard must prevent event 2 from being pushed after dispose.
+    const seenTicks2: number[] = [];
+    const workerMsgBox: {
+      handler:
+        | ((ev: {
+            readonly data: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>;
+          }) => void)
+        | null;
+    } = { handler: null };
+    const fakeWorker: WorkerLike<TestConfig, TestCommand, TestWorldDelta> = {
+      get onmessage() {
+        return workerMsgBox.handler;
+      },
+      set onmessage(fn) {
+        workerMsgBox.handler = fn;
+      },
+      onerror: null,
+      postMessage() {},
+      terminate() {},
+    };
+    const host2 = new WorkerHost(fakeWorker, {
+      onConfirmedTick: (ev) => {
+        seenTicks2.push(ev.tick);
+        host2.dispose();
+      },
+    });
+    const sess2 = host2.init(42, createConfig(8), { clockMode: 'remote', paused: false });
+    const dummyHashes = createStateDigest(1, 2, 3, 4, 5);
+    workerMsgBox.handler?.({
+      data: {
+        type: 'frame',
+        sessionId: sess2,
+        frameKind: 'live',
+        unitBuf: new ArrayBuffer(0),
+        meta: {
+          tick: 2,
+          branchId: 0,
+          activeUnits: 0,
+          worldVersion: 1,
+          worldDelta: {
+            worldVersion: 1,
+            terrainVersion: 1,
+            terrainLoaded: true,
+            wallCount: 0,
+          },
+          hashes: dummyHashes,
+        },
+        telemetry: {
+          sessionId: sess2,
+          tick: 2,
+          confirmedTick: 2,
+          branchId: 0,
+          minReplayableTick: 0,
+          maxRecordedTick: 2,
+          paused: false,
+          clockMode: 'remote',
+          activeUnits: 0,
+          simMs: 0,
+          simEmaMs: 0,
+          snapshotCount: 1,
+          freeBufferCount: 0,
+          droppedFrameCount: 0,
+          lastSeekTicks: 0,
+          lastSeekMs: 0,
+        },
+        confirmedEvents: [
+          { sessionId: sess2, branchId: 0, tick: 1, hashes: dummyHashes },
+          { sessionId: sess2, branchId: 0, tick: 2, hashes: dummyHashes },
+        ],
+      },
+    });
+    expect(seenTicks2).toEqual([1]);
+    expect(host2.drainConfirmedEvents()).toEqual([]);
+
+    host.dispose();
+  });
+
+  it('WorkerRuntime historical exportState restores sim state on throw, slices default export buffer, and invalidates both world and terrain packed versions', () => {
+    const sim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const reusableSnap = new Uint8Array(sim.serialize().byteLength);
+    let throwOnReplayTick: number | null = null;
+    const seenPackArgs: { lastWorld: number; lastTerrain: number }[] = [];
+
+    const wrappedSim: SimModule<TestConfig, TestCommand, TestWorldDelta> = {
+      simVersion: sim.simVersion,
+      init: (seed, cfg) => sim.init(seed, cfg),
+      setBranchId: (b) => sim.setBranchId(b),
+      step: (tick, cmds) => {
+        if (throwOnReplayTick !== null && tick === throwOnReplayTick) {
+          throw new Error(`injected replay boom at tick ${tick}`);
+        }
+        sim.step(tick, cmds);
+      },
+      hash: () => sim.hash(),
+      serialize: () => {
+        const bytes = sim.serialize();
+        reusableSnap.set(bytes);
+        return reusableSnap;
+      },
+      deserialize: (bytes) => sim.deserialize(bytes),
+      getTick: () => sim.getTick(),
+      getRenderBufferByteLength: () => sim.getRenderBufferByteLength(),
+      packRenderFrame: (buf, lastWorld, lastTerrain) => {
+        seenPackArgs.push({
+          lastWorld: lastWorld ?? -99,
+          lastTerrain: lastTerrain ?? -99,
+        });
+        return sim.packRenderFrame(buf, lastWorld, lastTerrain);
+      },
+    };
+
+    const messages: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>[] = [];
+    const runtime = new WorkerRuntime(
+      wrappedSim,
+      {
+        postMessage(message) {
+          messages.push(message);
+          if (message.type === 'frame') {
+            runtime.handleMessage({
+              type: 'recycle',
+              sessionId: message.sessionId,
+              buf: message.unitBuf,
+            });
+          }
+        },
+      },
+      { scheduler, snapshotIntervalTicks: 10 },
+    );
+
+    runtime.handleMessage({
+      type: 'init',
+      sessionId: 1,
+      seed: 123,
+      config: createConfig(8),
+      clockMode: 'local',
+      paused: true,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      runtime.handleMessage({ type: 'stepOnce', sessionId: 1 });
+    }
+    expect(sim.getTick()).toBe(5);
+    const hashAtTick5 = sim.hash();
+
+    // 1. Default exportState MUST return a sliced owned buffer (never sim's reusable scratch buffer)
+    messages.length = 0;
+    runtime.handleMessage({
+      type: 'exportState',
+      sessionId: 1,
+      requestId: 10,
+      includeCommands: false,
+    });
+    const expMsg = messages.find((m) => m.type === 'exportedState');
+    expect(expMsg).toBeDefined();
+    if (expMsg?.type === 'exportedState') {
+      expect(expMsg.snapshot.buffer).not.toBe(reusableSnap.buffer);
+    }
+
+    // 2. Historical exportState throwing mid-replay MUST restore sim state & currentTick in finally
+    throwOnReplayTick = 3;
+    messages.length = 0;
+    runtime.handleMessage({
+      type: 'exportState',
+      sessionId: 1,
+      requestId: 11,
+      includeCommands: false,
+      targetTick: 4,
+    });
+    throwOnReplayTick = null;
+    expect(messages.some((m) => m.type === 'error')).toBe(true);
+    expect(sim.getTick()).toBe(5);
+    expect(sim.hash()).toEqual(hashAtTick5);
+    expect(runtime.getTelemetry().tick).toBe(5);
+
+    // 3. handleSeek, forkIfPreviewing, and executeBranchRewind MUST reset BOTH worldVersion and terrainVersion to -1
+    seenPackArgs.length = 0;
+    runtime.handleMessage({ type: 'seek', sessionId: 1, targetTick: 2, pause: true });
+    expect(seenPackArgs[seenPackArgs.length - 1]).toEqual({
+      lastWorld: -1,
+      lastTerrain: -1,
+    });
+
+    // Enqueue while previewing at tick 2 (< maxRecordedTick 5) -> triggers forkIfPreviewing()
+    seenPackArgs.length = 0;
+    runtime.handleMessage({
+      type: 'enqueue',
+      sessionId: 1,
+      command: createCmd(1, CMD_ADD_VALUE, 1),
+    });
+    runtime.handleMessage({ type: 'stepOnce', sessionId: 1 });
+    expect(seenPackArgs[seenPackArgs.length - 1]).toEqual({
+      lastWorld: -1,
+      lastTerrain: -1,
+    });
+
+    // Explicit branch rewind -> triggers executeBranchRewind()
+    seenPackArgs.length = 0;
+    runtime.handleMessage({ type: 'branch', sessionId: 1, targetTick: 1, pause: true });
+    expect(seenPackArgs[seenPackArgs.length - 1]).toEqual({
+      lastWorld: -1,
+      lastTerrain: -1,
+    });
+
+    runtime.dispose();
+  });
+
+  it('startSimWorker detaches its message listener on direct dispose() and on dispose message', () => {
+    const createScope = () => {
+      const listeners = new Set<
+        (event: { readonly data: HostToWorkerMessage<TestConfig, TestCommand> }) => void
+      >();
+      let removedCount = 0;
+      const scope: DedicatedWorkerScopeLike<TestConfig, TestCommand, TestWorldDelta> = {
+        postMessage() {},
+        addEventListener(_type, listener) {
+          listeners.add(listener);
+        },
+        removeEventListener(_type, listener) {
+          if (listeners.delete(listener)) {
+            removedCount += 1;
+          }
+        },
+      };
+      return { scope, listeners, getRemovedCount: () => removedCount };
+    };
+
+    // 1. Direct runtime.dispose() detaches listener once
+    const s1 = createScope();
+    const rt1 = startSimWorker(new DeterministicMockSim(), { scheduler: new FakeScheduler() }, s1.scope);
+    expect(s1.listeners.size).toBe(1);
+    rt1.dispose();
+    rt1.dispose();
+    expect(s1.listeners.size).toBe(0);
+    expect(s1.getRemovedCount()).toBe(1);
+
+    // 2. Host-sent { type: 'dispose' } message also detaches listener
+    const s2 = createScope();
+    startSimWorker(new DeterministicMockSim(), { scheduler: new FakeScheduler() }, s2.scope);
+    expect(s2.listeners.size).toBe(1);
+    const [listener] = [...s2.listeners];
+    listener?.({ data: { type: 'dispose' } });
+    expect(s2.listeners.size).toBe(0);
+    expect(s2.getRemovedCount()).toBe(1);
   });
 });

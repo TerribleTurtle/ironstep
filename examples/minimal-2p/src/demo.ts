@@ -10,8 +10,9 @@ import {
 import { LOCKSTEP_MATCH_ACTIVE, parseBaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
 import { DirectSimHost, runDeterminismCheck } from '@terribleturtles/ironstep/runtime';
 import { stepReplayTicks } from '@terribleturtles/ironstep/sim';
+import { ARENA_PROTOCOL } from './protocol.js';
 import {
-  ARENA_CMD_CODEC, ARENA_PROTOCOL, ARENA_REPLAY_CODEC, ARENA_SIM_VERSION, ARENA_TICK_HZ,
+  ARENA_CMD_CODEC, ARENA_REPLAY_CODEC, ARENA_SIM_VERSION, ARENA_TICK_HZ,
   ArenaSim, DEFAULT_ARENA_CONFIG, INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP,
   createMoveCmd, inspectArenaSnapshotHeader,
 } from './sim/arenaSim.js';
@@ -100,7 +101,6 @@ async function main(): Promise<void> {
       ...(syncMode === 'rollback'
         ? { rollback: { maxRollbackFrames: 12, inputDelayTicks: 0 }, autoInputDelay: true }
         : {}),
-      tabProbeTimeoutMs: 10,
     });
     bridge.attach(client);
     return { sim, host, bridge, client };

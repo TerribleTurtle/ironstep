@@ -684,6 +684,26 @@ describe('ProceduralSoundEngine (@terribleturtles/ironstep/runtime)', () => {
       expect(oscGain?.disconnectCount).toBe(1);
       expect(osc?.onended).toBeNull();
 
+      // Short duration (durationSec <= attackSec) must NOT schedule two gain ramps at the same timestamp
+      backend.playOscillatorLayer({
+        type: 'sine',
+        startFreqHz: 440,
+        endFreqHz: 440,
+        startTime: 2.5,
+        attackSec: 0.02,
+        durationSec: 0.005,
+        peakGain: 0.5,
+        stopTime: 2.51,
+      });
+      const shortOscGain = createdGains[2];
+      const rampTimes = (shortOscGain?.gain.values ?? [])
+        .filter((v) => v.kind === 'exp')
+        .map((v) => v.time);
+      expect(rampTimes.length).toBe(2);
+      expect(rampTimes[0]!).toBeGreaterThan(2.5);
+      expect(rampTimes[0]!).toBeLessThan(rampTimes[1]!);
+      expect(rampTimes[1]!).toBeCloseTo(2.505, 6);
+
       // Play noise layer with valid buffer and trigger onended -> disconnects src + filter + voice gain
       const buf = backend.createNoiseBuffer(64, 48000);
       backend.playNoiseLayer({
@@ -701,10 +721,10 @@ describe('ProceduralSoundEngine (@terribleturtles/ironstep/runtime)', () => {
 
       expect(createdSources.length).toBe(1);
       expect(createdFilters.length).toBe(1);
-      expect(createdGains.length).toBe(3);
+      expect(createdGains.length).toBe(4);
       const src = createdSources[0];
       const filter = createdFilters[0];
-      const noiseGain = createdGains[2];
+      const noiseGain = createdGains[3];
       expect(src?.startedAt).toBe(2.0);
       expect(src?.stoppedAt).toBe(2.09);
       expect(src?.onended).not.toBeNull();

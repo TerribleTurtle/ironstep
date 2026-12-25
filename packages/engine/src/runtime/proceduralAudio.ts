@@ -171,7 +171,6 @@ export interface ProceduralSoundEngineOptions<TCueId extends string>
 
 interface ActiveVoiceEntry {
   readonly expiresAtSec: number;
-  readonly priority: SfxPriority;
 }
 
 function clampExp(value: number, minExpValue: number): number {
@@ -305,10 +304,21 @@ export function createBrowserAudioBackend(
       }
 
       const peak = clampExp(params.peakGain, minFloor);
-      const attackEnd = Math.min(tEnd, t0 + Math.max(0.001, params.attackSec));
-      gain.gain.setValueAtTime(minFloor, t0);
-      gain.gain.exponentialRampToValueAtTime(peak, attackEnd);
-      gain.gain.exponentialRampToValueAtTime(minFloor, tEnd);
+      const effectiveAttack = Math.max(0.001, params.attackSec);
+      const attackEnd =
+        params.durationSec > effectiveAttack
+          ? t0 + effectiveAttack
+          : t0 + Math.max(0, params.durationSec) * 0.5;
+      if (attackEnd > t0 && attackEnd < tEnd) {
+        gain.gain.setValueAtTime(minFloor, t0);
+        gain.gain.exponentialRampToValueAtTime(peak, attackEnd);
+        gain.gain.exponentialRampToValueAtTime(minFloor, tEnd);
+      } else {
+        gain.gain.setValueAtTime(peak, t0);
+        if (tEnd > t0) {
+          gain.gain.exponentialRampToValueAtTime(minFloor, tEnd);
+        }
+      }
 
       osc.connect(gain);
       gain.connect(masterGain);
@@ -612,7 +622,6 @@ export class ProceduralSoundEngine<TCueId extends string> {
     this.lastPlayedMs.set(cueId, now);
     this.activeVoices.push({
       expiresAtSec: t0 + totalDurationSec + this.config.stopPaddingSec,
-      priority: recipe.priority,
     });
     return true;
   }

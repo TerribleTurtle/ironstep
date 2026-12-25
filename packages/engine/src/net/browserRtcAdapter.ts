@@ -186,6 +186,14 @@ function wrapBrowserDataChannel(raw: NativeRtcDataChannel): RtcDataChannelLike {
       raw.send(toExactArrayBuffer(data));
     },
     close() {
+      raw.onopen = null;
+      raw.onclose = null;
+      raw.onerror = null;
+      raw.onmessage = null;
+      adapter.onopen = null;
+      adapter.onclose = null;
+      adapter.onerror = null;
+      adapter.onmessage = null;
       raw.close();
     },
   };
@@ -302,6 +310,14 @@ export function defaultCreateRtcPeerConnection(
       });
     },
     close() {
+      rawPc.onicecandidate = null;
+      rawPc.ondatachannel = null;
+      rawPc.onconnectionstatechange = null;
+      rawPc.oniceconnectionstatechange = null;
+      adapter.onicecandidate = null;
+      adapter.ondatachannel = null;
+      adapter.onconnectionstatechange = null;
+      adapter.oniceconnectionstatechange = null;
       rawPc.close();
     },
   };

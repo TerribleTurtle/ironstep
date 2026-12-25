@@ -927,6 +927,10 @@ export class LockstepClient<
         socket.close(1000, 'Superseded');
         return this.getState();
       }
+      if (closedDuringConnectError !== null) {
+        socket.close(1000, 'Closed during connect');
+        throw new Error(closedDuringConnectError);
+      }
       this.socket = socket;
 
       const catchupBundle = await this.fetchCatchupBundle(roomId, false);
@@ -2030,7 +2034,7 @@ export class LockstepClient<
       // Wait for initial WS_S2C_WELCOME / WS_S2C_PEER_ROSTER roster mask before emitting peer states.
       return;
     }
-    const slots = new Set<number>();
+    const slots = new Set<number>(this.peerLinkStates.keys());
     for (let i = 0; i < this.players.length; i += 1) {
       const p = this.players[i];
       if (p !== undefined && p.slot >= 1) {

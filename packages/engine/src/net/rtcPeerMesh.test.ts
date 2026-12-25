@@ -647,6 +647,176 @@ describe('RtcPeerMesh (2-4P glare-free unordered DataChannels, Trickle ICE & per
     meshes.get(1)?.dispose(false);
     meshes.get(2)?.dispose(false);
   });
+
+  it('resets RTT/jitter EMA and activity fields when peer resources reset on fallback or renegotiation', async () => {
+    const timers = new FakeTimerHub();
+    const fabric = new MockRtcFabric();
+    const cfg: MeshConfig = { tickHz: 20 };
+    const meshes = new Map<number, RtcPeerMesh<MeshConfig, MeshCmd>>();
+
+    const makeMesh = (slot: 1 | 2): RtcPeerMesh<MeshConfig, MeshCmd> =>
+      new RtcPeerMesh<MeshConfig, MeshCmd>({
+        localSlot: slot,
+        branchId: 0,
+        maxPlayers: 4,
+        pingIntervalMs: 100,
+        createPeerConnection: fabric.createFactoryForSlot(slot),
+        protocol: MESH_PROTOCOL,
+        getConfig: () => cfg,
+        now: timers.now,
+        scheduleInterval: timers.scheduleInterval,
+        scheduleTimeout: timers.scheduleTimeout,
+        sendSignal: (toSlot, signalKind, payload) => {
+          meshes.get(toSlot)?.handleSignal({
+            branchId: 0,
+            fromSlot: slot,
+            signalKind,
+            payload,
+          });
+        },
+      });
+
+    meshes.set(1, makeMesh(1));
+    meshes.set(2, makeMesh(2));
+    meshes.get(1)!.syncPeers(0b11);
+    meshes.get(2)!.syncPeers(0b11);
+    await flushMicrotasks();
+
+    const m1 = meshes.get(1)!;
+    const m2 = meshes.get(2)!;
+    timers.advanceBy(100);
+    const slot1Dc = fabric.createdBySlot.get(1)?.[0]?.localChannel ?? null;
+    expect(slot1Dc).not.toBeNull();
+    slot1Dc!.onmessage?.({
+      data: MESH_PROTOCOL.encodeRtcPongFrame({
+        branchId: 0,
+        senderSlot: 2,
+        seq: 1,
+        clientSendMs: (timers.now() - 120) >>> 0,
+      }),
+    });
+    slot1Dc!.onmessage?.({
+      data: MESH_PROTOCOL.encodeRtcPongFrame({
+        branchId: 0,
+        senderSlot: 2,
+        seq: 2,
+        clientSendMs: (timers.now() - 20) >>> 0,
+      }),
+    });
+
+    const beforeReset = m1.getPeerMetrics(2);
+    expect(beforeReset).not.toBeNull();
+    expect(beforeReset!.rttMs).toBeGreaterThan(0);
+    expect(beforeReset!.jitterMs).toBeGreaterThan(0);
+    expect(beforeReset!.lastActivityMs).toBeGreaterThan(0);
+
+    // Force peer 2 fallback (resets peer resources)
+    slot1Dc!.onclose?.();
+    const afterReset = m1.getPeerMetrics(2);
+    expect(afterReset).not.toBeNull();
+    expect(afterReset!.rttMs).toBe(0);
+    expect(afterReset!.jitterMs).toBe(0);
+    expect(afterReset!.lastActivityMs).toBe(0);
+
+    m1.dispose(false);
+    m2.dispose(false);
+  });
+
+  it('defaultCreateRtcPeerConnection nulls native PC and DataChannel event handlers on close()', () => {
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection');
+    const nativePcs: FakeNativePc[] = [];
+    let nativeDcRef: FakeNativeDc | null = null;
+
+    class FakeNativeDc {
+      public readonly label: string;
+      public readonly readyState = 'open' as const;
+      public binaryType = 'arraybuffer';
+      public onopen: (() => void) | null = null;
+      public onclose: (() => void) | null = null;
+      public onerror: ((e: unknown) => void) | null = null;
+      public onmessage: ((e: { readonly data: unknown }) => void) | null = null;
+      public closed = false;
+      public constructor(label: string) {
+        this.label = label;
+      }
+      public send(_data: ArrayBuffer): void {}
+      public close(): void {
+        this.closed = true;
+      }
+    }
+
+    class FakeNativePc {
+      public readonly connectionState = 'connected';
+      public readonly iceConnectionState = 'connected';
+      public onicecandidate: ((e: { readonly candidate: unknown }) => void) | null = null;
+      public ondatachannel: ((e: { readonly channel: unknown }) => void) | null = null;
+      public onconnectionstatechange: (() => void) | null = null;
+      public oniceconnectionstatechange: (() => void) | null = null;
+      public closed = false;
+      public constructor(_cfg?: unknown) {
+        nativePcs.push(this);
+      }
+      public createDataChannel(label: string): FakeNativeDc {
+        const dc = new FakeNativeDc(label);
+        nativeDcRef = dc;
+        return dc;
+      }
+      public async createOffer(): Promise<{ readonly sdp: string }> {
+        return { sdp: 'offer' };
+      }
+      public async createAnswer(): Promise<{ readonly sdp: string }> {
+        return { sdp: 'answer' };
+      }
+      public async setLocalDescription(): Promise<void> {}
+      public async setRemoteDescription(): Promise<void> {}
+      public async addIceCandidate(): Promise<void> {}
+      public close(): void {
+        this.closed = true;
+      }
+    }
+
+    Object.defineProperty(globalThis, 'RTCPeerConnection', {
+      value: FakeNativePc,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const pc = defaultCreateRtcPeerConnection(DEFAULT_RTC_STUN_SERVERS);
+      expect(pc).not.toBeNull();
+      const dc = pc!.createDataChannel('ironstep');
+      const nativePcRef = nativePcs[0]!;
+
+      expect(nativePcRef!.onicecandidate).not.toBeNull();
+      expect(nativePcRef!.ondatachannel).not.toBeNull();
+      expect(nativePcRef!.onconnectionstatechange).not.toBeNull();
+      expect(nativePcRef!.oniceconnectionstatechange).not.toBeNull();
+      expect(nativeDcRef!.onopen).not.toBeNull();
+      expect(nativeDcRef!.onclose).not.toBeNull();
+      expect(nativeDcRef!.onerror).not.toBeNull();
+      expect(nativeDcRef!.onmessage).not.toBeNull();
+
+      dc.close();
+      expect(nativeDcRef!.closed).toBe(true);
+      expect(nativeDcRef!.onopen).toBeNull();
+      expect(nativeDcRef!.onclose).toBeNull();
+      expect(nativeDcRef!.onerror).toBeNull();
+      expect(nativeDcRef!.onmessage).toBeNull();
+
+      pc!.close();
+      expect(nativePcRef!.closed).toBe(true);
+      expect(nativePcRef!.onicecandidate).toBeNull();
+      expect(nativePcRef!.ondatachannel).toBeNull();
+      expect(nativePcRef!.onconnectionstatechange).toBeNull();
+      expect(nativePcRef!.oniceconnectionstatechange).toBeNull();
+    } finally {
+      if (origDesc !== undefined) {
+        Object.defineProperty(globalThis, 'RTCPeerConnection', origDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, 'RTCPeerConnection');
+      }
+    }
+  });
 });
 
 // Keep BinaryReader/BinaryWriter referenced strictly via MESH_CMD_CODEC sanity check

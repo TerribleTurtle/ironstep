@@ -26,11 +26,11 @@ const DEFAULT_ROLLBACK_INITIAL_SLOT_BYTES: 4096
 const DEFAULT_ROLLBACK_RING_CAPACITY: 32
 const DEFAULT_TICK_HZ: 20
 const DEFAULT_TICK_MS: 50
-const DIR8_DX: Int8Array<ArrayBuffer>
-const DIR8_DY: Int8Array<ArrayBuffer>
-const DIR8_STEP_COST: Uint8Array<ArrayBuffer>
-const DIR8_VX_Q10: Int16Array<ArrayBuffer>
-const DIR8_VY_Q10: Int16Array<ArrayBuffer>
+const DIR8_DX: Int8Array<ArrayBufferLike>
+const DIR8_DY: Int8Array<ArrayBufferLike>
+const DIR8_STEP_COST: Uint8Array<ArrayBufferLike>
+const DIR8_VX_Q10: Int16Array<ArrayBufferLike>
+const DIR8_VY_Q10: Int16Array<ArrayBufferLike>
 const DIR_NONE: 255
 interface DecodedReplay<TConfig, TCmd extends BaseSimCommand>: { branchId: number; claimedRootHash: number; commands: readonly TCmd[]; config: TConfig; finalTick: number; formatVersion: number; headerByteLength: number; magic: number; seed: number; simVersion: string }
 type DevBudgetAdvisorCallback = (warning: DevBudgetWarning) => void
@@ -444,10 +444,10 @@ type ViewportSizeClass = "compact" | "regular" | "wide"
 interface ViewportWindowLike: { addEventListener: (type: string, listener: () => void) => void; cancelAnimationFrame: (id: number) => void; removeEventListener: (type: string, listener: () => void) => void; requestAnimationFrame: (cb: (timestamp: number) => void) => number; screen?: { readonly orientation?: EventTargetLike | null; } | null; visualViewport?: EventTargetLike | null }
 interface VirtualStickBounds: { maxX: number; maxY: number; minX: number; minY: number }
 interface VirtualStickConfig: { bits?: CardinalMaskBits; deadzonePx?: number; leashFollow?: boolean; maxRadiusPx?: number; mode?: "floating" | "fixed" }
-type VirtualStickDirection8 = 0 | 4 | 1 | -1 | 6 | 5 | 2 | 3 | 7
+type VirtualStickDirection8 = 0 | 4 | 1 | 6 | 5 | 2 | 3 | -1 | 7
 type VirtualStickMode = "floating" | "fixed"
-interface VirtualStickQuantization: { mask4: number; sector8: 0 | 4 | 1 | -1 | 6 | 5 | 2 | 3 | 7 }
-interface VirtualStickState: { active: boolean; knobX: number; knobY: number; magnitude: number; mask4: number; normX: number; normY: number; originX: number; originY: number; pointerId: number | null; sector8: 0 | 4 | 1 | -1 | 6 | 5 | 2 | 3 | 7 }
+interface VirtualStickQuantization: { mask4: number; sector8: 0 | 4 | 1 | 6 | 5 | 2 | 3 | -1 | 7 }
+interface VirtualStickState: { active: boolean; knobX: number; knobY: number; magnitude: number; mask4: number; normX: number; normY: number; originX: number; originY: number; pointerId: number | null; sector8: 0 | 4 | 1 | 6 | 5 | 2 | 3 | -1 | 7 }
 class VisualErrorSmoother: new (options?: VisualErrorSmootherOptions): VisualErrorSmoother -> { clear: () => void; clearSlot: (slot: number) => void; decay: (dtMs: number) => number; getActiveCount: () => number; getCapacity: () => number; getOffsetX: (slot: number) => number; getOffsetY: (slot: number) => number; recordCorrection: (slot: number, deltaX: number, deltaY: number) => void }
 interface VisualErrorSmootherOptions: { capacity?: number; epsilon?: number; halfLifeMs?: number; maxSnapDistance?: number }
 interface ViteHotLike: { dispose: (cb: () => void) => void }

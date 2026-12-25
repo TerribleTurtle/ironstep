@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ENGINE_PKG_ROOT = resolve(SCRIPT_DIR, '..');
-const PKG_JSON_PATH = join(ENGINE_PKG_ROOT, 'package.json');
+const PKG_JSON_PATH =
+  process.argv[3] !== undefined && process.argv[3].length > 0
+    ? resolve(process.argv[3])
+    : join(ENGINE_PKG_ROOT, 'package.json');
 const SOURCE_CONDITION = '@terribleturtles/source';
 
 const backupKey = createHash('sha256')
@@ -21,7 +24,7 @@ const mode = process.argv[2];
 if (mode === 'strip') {
   const raw = readFileSync(PKG_JSON_PATH, 'utf8');
   const parsed = JSON.parse(raw);
-  let hasSourceCondition = false;
+  let changed = false;
   if (parsed.exports && typeof parsed.exports === 'object') {
     const nextExports = {};
     for (const [subpath, conds] of Object.entries(parsed.exports)) {
@@ -29,7 +32,7 @@ if (mode === 'strip') {
         const filtered = {};
         for (const [cond, target] of Object.entries(conds)) {
           if (cond === SOURCE_CONDITION) {
-            hasSourceCondition = true;
+            changed = true;
             continue;
           }
           filtered[cond] = target;
@@ -41,7 +44,11 @@ if (mode === 'strip') {
     }
     parsed.exports = nextExports;
   }
-  if (hasSourceCondition) {
+  if (parsed.scripts !== undefined) {
+    delete parsed.scripts;
+    changed = true;
+  }
+  if (changed) {
     // Always refresh backup from an unstripped manifest so stale backups never clobber updates
     writeFileSync(BACKUP_PATH, raw, 'utf8');
     writeFileSync(PKG_JSON_PATH, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8');

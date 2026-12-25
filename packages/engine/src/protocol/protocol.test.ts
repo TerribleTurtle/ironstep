@@ -733,4 +733,133 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
     );
     expect(leakedFrameEncoders).toEqual([]);
   });
+
+  it('parseRoomBugBundle rejects missing or non-numeric root and slot fields in StateDigest', () => {
+    const baseBundle = {
+      roomId: 'room-1',
+      simVersion: '1.0.0',
+      seed: 1,
+      configHex: '00',
+      branchId: 0,
+      currentTick: 10,
+      replayStreamHex: '',
+      safeSpots: [],
+    };
+    const validDigest = { root: 123, slots: [1, 2, 3, 4, 5] };
+
+    // Missing root -> desync must be rejected (null)
+    const missingRoot = parseRoomBugBundle({
+      ...baseBundle,
+      desync: {
+        branchId: 0,
+        tick: 10,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'root',
+        hashesA: { slots: [1, 2, 3, 4, 5] },
+        hashesB: validDigest,
+      },
+    });
+    expect(missingRoot.desync).toBeNull();
+
+    // Non-numeric slot in slots[] -> desync must be rejected (null)
+    const badArraySlot = parseRoomBugBundle({
+      ...baseBundle,
+      desync: {
+        branchId: 0,
+        tick: 10,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'root',
+        hashesA: { root: 123, slots: [1, 'bad', 3, 4, 5] },
+        hashesB: validDigest,
+      },
+    });
+    expect(badArraySlot.desync).toBeNull();
+
+    // Empty object / missing legacy slot keys -> desync must be rejected (null)
+    const emptyDigest = parseRoomBugBundle({
+      ...baseBundle,
+      desync: {
+        branchId: 0,
+        tick: 10,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'root',
+        hashesA: { root: 123 },
+        hashesB: validDigest,
+      },
+    });
+    expect(emptyDigest.desync).toBeNull();
+
+    // Valid legacy named-key digest still parses cleanly
+    const legacyValid = parseRoomBugBundle({
+      ...baseBundle,
+      desync: {
+        branchId: 0,
+        tick: 10,
+        slotA: 1,
+        slotB: 2,
+        subsystem: 'root',
+        hashesA: {
+          root: 7,
+          [DEFAULT_DIGEST_SLOT_LABELS[0]]: 1,
+          [DEFAULT_DIGEST_SLOT_LABELS[1]]: 2,
+          [DEFAULT_DIGEST_SLOT_LABELS[2]]: 3,
+          [DEFAULT_DIGEST_SLOT_LABELS[3]]: 4,
+          [DEFAULT_DIGEST_SLOT_LABELS[4]]: 5,
+        },
+        hashesB: validDigest,
+      },
+    });
+    expect(legacyValid.desync?.hashesA).toEqual({
+      root: 7,
+      slots: [1, 2, 3, 4, 5],
+    });
+  });
+
+  it('rejects non-zero reserved bytes on WS_S2C_REMOTE_BRANCH and WS_S2C_SAFE_SPOT', () => {
+    const remoteBranch = ARENA_PROTOCOL.encodeServerRemoteBranchFrame({
+      paused: true,
+      actorSlot: 1,
+      branchId: 2,
+      targetTick: 10,
+    });
+    expect(ARENA_PROTOCOL.decodeServerWsFrame(remoteBranch)).toEqual({
+      type: 'remoteBranch',
+      paused: true,
+      actorSlot: 1,
+      branchId: 2,
+      targetTick: 10,
+    });
+    const badRemoteBranch = remoteBranch.slice();
+    badRemoteBranch[3] = 1;
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badRemoteBranch)).toThrow(
+      RangeError,
+    );
+
+    const safeSpot = ARENA_PROTOCOL.encodeServerSafeSpotFrame({
+      disconnectedSlot: 2,
+      safeSpotId: 5,
+      branchId: 1,
+      tick: 20,
+    });
+    expect(ARENA_PROTOCOL.decodeServerWsFrame(safeSpot)).toEqual({
+      type: 'safeSpot',
+      disconnectedSlot: 2,
+      safeSpotId: 5,
+      branchId: 1,
+      tick: 20,
+    });
+    const badSafeSpot2 = safeSpot.slice();
+    badSafeSpot2[2] = 0x01;
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badSafeSpot2)).toThrow(
+      RangeError,
+    );
+    const badSafeSpot3 = safeSpot.slice();
+    badSafeSpot3[3] = 0x80;
+    expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badSafeSpot3)).toThrow(
+      RangeError,
+    );
+  });
 });

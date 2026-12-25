@@ -90,6 +90,16 @@ export function startSimWorker<
   };
   resolvedScope.addEventListener('message', onMessage);
 
+  const baseDispose = runtime.dispose.bind(runtime);
+  let listenerDetached = false;
+  runtime.dispose = (): void => {
+    if (!listenerDetached) {
+      listenerDetached = true;
+      resolvedScope.removeEventListener('message', onMessage);
+    }
+    baseDispose();
+  };
+
   return runtime;
 }
 

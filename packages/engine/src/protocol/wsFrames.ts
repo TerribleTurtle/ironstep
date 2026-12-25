@@ -1309,6 +1309,10 @@ export function createWsFrameCodecs<
           if (rawPaused !== 0 && rawPaused !== 1) {
             throw new RangeError(`Invalid remoteBranch paused flag: ${rawPaused}`);
           }
+          const reserved = bytes[3] ?? 0;
+          if (reserved !== 0) {
+            throw new RangeError(`Non-zero remoteBranch reserved byte: ${reserved}`);
+          }
           return {
             kind: 'core',
             frame: {
@@ -1341,6 +1345,9 @@ export function createWsFrameCodecs<
         case WS_S2C_SAFE_SPOT: {
           if (bytes.byteLength !== 16) {
             throw new RangeError(`Invalid safeSpot frame length: ${bytes.byteLength}`);
+          }
+          if ((bytes[2] ?? 0) !== 0 || (bytes[3] ?? 0) !== 0) {
+            throw new RangeError('Non-zero safeSpot reserved bytes');
           }
           return {
             kind: 'core',

@@ -116,6 +116,10 @@ export function parseJoinRoomResponse(
   };
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function parseStateDigestField(
   raw: unknown,
   legacySlotKeys?: readonly [string, string, string, string, string],
@@ -123,31 +127,52 @@ function parseStateDigestField(
   if (!isPlainRecord(raw)) {
     return null;
   }
-  const rawSlots = raw['slots'];
-  if (Array.isArray(rawSlots) && rawSlots.length === 5) {
+  const rawRoot = raw['root'];
+  if (!isFiniteNumber(rawRoot)) {
+    return null;
+  }
+  if ('slots' in raw && raw['slots'] !== undefined) {
+    const rawSlots = raw['slots'];
+    if (!Array.isArray(rawSlots) || rawSlots.length !== 5) {
+      return null;
+    }
+    const s0: unknown = rawSlots[0];
+    const s1: unknown = rawSlots[1];
+    const s2: unknown = rawSlots[2];
+    const s3: unknown = rawSlots[3];
+    const s4: unknown = rawSlots[4];
+    if (
+      !isFiniteNumber(s0) ||
+      !isFiniteNumber(s1) ||
+      !isFiniteNumber(s2) ||
+      !isFiniteNumber(s3) ||
+      !isFiniteNumber(s4)
+    ) {
+      return null;
+    }
     return {
-      root: typeof raw['root'] === 'number' ? raw['root'] >>> 0 : 0,
-      slots: [
-        typeof rawSlots[0] === 'number' ? rawSlots[0] >>> 0 : 0,
-        typeof rawSlots[1] === 'number' ? rawSlots[1] >>> 0 : 0,
-        typeof rawSlots[2] === 'number' ? rawSlots[2] >>> 0 : 0,
-        typeof rawSlots[3] === 'number' ? rawSlots[3] >>> 0 : 0,
-        typeof rawSlots[4] === 'number' ? rawSlots[4] >>> 0 : 0,
-      ],
+      root: rawRoot >>> 0,
+      slots: [s0 >>> 0, s1 >>> 0, s2 >>> 0, s3 >>> 0, s4 >>> 0],
     };
   }
   const keys = legacySlotKeys ?? DEFAULT_DIGEST_SLOT_LABELS;
-  const readKey = (k: string): number =>
-    typeof raw[k] === 'number' ? raw[k] >>> 0 : 0;
+  const k0: unknown = raw[keys[0]];
+  const k1: unknown = raw[keys[1]];
+  const k2: unknown = raw[keys[2]];
+  const k3: unknown = raw[keys[3]];
+  const k4: unknown = raw[keys[4]];
+  if (
+    !isFiniteNumber(k0) ||
+    !isFiniteNumber(k1) ||
+    !isFiniteNumber(k2) ||
+    !isFiniteNumber(k3) ||
+    !isFiniteNumber(k4)
+  ) {
+    return null;
+  }
   return {
-    root: typeof raw['root'] === 'number' ? raw['root'] >>> 0 : 0,
-    slots: [
-      readKey(keys[0]),
-      readKey(keys[1]),
-      readKey(keys[2]),
-      readKey(keys[3]),
-      readKey(keys[4]),
-    ],
+    root: rawRoot >>> 0,
+    slots: [k0 >>> 0, k1 >>> 0, k2 >>> 0, k3 >>> 0, k4 >>> 0],
   };
 }
 
