@@ -302,7 +302,7 @@ export class DirectSimHost<
     return this.core.getLastSyncTestReproBundle();
   }
 
-  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] {
     return this.core.drainConfirmedEvents();
   }
 
@@ -384,6 +384,10 @@ export class DirectSimHost<
     entries: readonly PeerInputHintEntry<TCmd>[],
   ): void {
     this.core.pushPeerInputHints(branchId, senderSlot, entries);
+  }
+
+  public clearPeerInputHints(branchId: number, senderSlot: number): void {
+    this.core.clearPeerInputHints(branchId, senderSlot);
   }
 
   public exportState(

@@ -187,11 +187,16 @@ export function ensureRoomMetaLobbyColumnsSync(sql: RoomSqlPort): void {
   }
 }
 
+const verifiedSnapshotsSha256ColumnPorts = new WeakSet<RoomSqlPort>();
+
 /**
  * Ensures pre-existing `snapshots` tables include the 32-byte `blob_sha256` column,
- * backfilling digests for any legacy rows in place.
+ * backfilling digests for any legacy rows in place (cached per `RoomSqlPort`).
  */
 function ensureSnapshotsBlobSha256ColumnSync(sql: RoomSqlPort): boolean {
+  if (verifiedSnapshotsSha256ColumnPorts.has(sql)) {
+    return true;
+  }
   const cols = sql.query('PRAGMA table_info(snapshots)');
   if (cols.length === 0) {
     return false;
@@ -199,6 +204,7 @@ function ensureSnapshotsBlobSha256ColumnSync(sql: RoomSqlPort): boolean {
   for (let i = 0; i < cols.length; i++) {
     const colRow = cols[i];
     if (colRow !== undefined && colRow['name'] === 'blob_sha256') {
+      verifiedSnapshotsSha256ColumnPorts.add(sql);
       return true;
     }
   }
@@ -217,6 +223,7 @@ function ensureSnapshotsBlobSha256ColumnSync(sql: RoomSqlPort): boolean {
       tick,
     );
   }
+  verifiedSnapshotsSha256ColumnPorts.add(sql);
   return true;
 }
 
@@ -428,7 +435,7 @@ export function upsertSnapshotSync(
 }
 
 export function deleteSnapshotAtTickSync(sql: RoomSqlPort, tick: number): void {
-  sql.run('DELETE FROM snapshots WHERE tick = ?', tick >>> 0);
+  sql.run('DELETE FROM snapshots WHERE tick = ? AND verified = 0', tick >>> 0);
 }
 
 export function truncateAndRebranchSnapshotsSync(
@@ -452,18 +459,35 @@ export function clearAllSnapshotsSync(sql: RoomSqlPort): void {
 export function pruneSnapshotsSync(
   sql: RoomSqlPort,
   maxRetainedSnapshots: number = NET_TUNING.maxRetainedSnapshots,
+  maxPendingSnapshots = 2,
 ): void {
   sql.run(
     `DELETE FROM snapshots
-     WHERE tick NOT IN (
-       SELECT tick FROM snapshots
-       ORDER BY tick DESC
-       LIMIT ?
-     )
-     AND tick NOT IN (
-       SELECT tick FROM safe_spots
-     )`,
+     WHERE verified = 1
+       AND tick NOT IN (
+         SELECT tick FROM snapshots
+         WHERE verified = 1
+         ORDER BY tick DESC
+         LIMIT ?
+       )
+       AND tick NOT IN (
+         SELECT tick FROM safe_spots
+       )`,
     maxRetainedSnapshots,
+  );
+  sql.run(
+    `DELETE FROM snapshots
+     WHERE verified = 0
+       AND tick NOT IN (
+         SELECT tick FROM snapshots
+         WHERE verified = 0
+         ORDER BY tick DESC
+         LIMIT ?
+       )
+       AND tick NOT IN (
+         SELECT tick FROM safe_spots
+       )`,
+    maxPendingSnapshots,
   );
 }
 

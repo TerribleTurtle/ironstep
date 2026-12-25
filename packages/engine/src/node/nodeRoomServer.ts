@@ -340,7 +340,7 @@ const FETCH_ALLOWED_METHODS = new Set([
 
 function sanitizeHostHeader(rawHost: string | null): string | null {
   if (rawHost === null) {
-    return 'localhost';
+    return null;
   }
   const trimmed = rawHost.trim();
   if (trimmed.length === 0 || !VALID_HOST_HEADER_RE.test(trimmed)) {
@@ -352,13 +352,26 @@ function sanitizeHostHeader(rawHost: string | null): string | null {
 function resolveNodeRequestScheme(
   req: IncomingMessage,
   trustProxyHeaders: boolean,
+  trustedProxyHops: number,
 ): 'http' | 'https' {
   if (trustProxyHeaders) {
     const xfProto = readHeaderSingle(req.headers['x-forwarded-proto']);
-    if (xfProto !== null) {
-      const first = xfProto.split(',', 1)[0]?.trim().toLowerCase();
-      if (first === 'https') return 'https';
-      if (first === 'http') return 'http';
+    if (xfProto !== null && xfProto.trim().length > 0) {
+      const parts = xfProto.split(',');
+      const targetIdx = Math.max(0, parts.length - trustedProxyHops);
+      let chainValid = true;
+      for (let i = targetIdx; i < parts.length; i++) {
+        const hop = (parts[i] ?? '').trim().toLowerCase();
+        if (hop !== 'http' && hop !== 'https') {
+          chainValid = false;
+          break;
+        }
+      }
+      if (chainValid) {
+        const chosen = (parts[targetIdx] ?? '').trim().toLowerCase();
+        if (chosen === 'https') return 'https';
+        if (chosen === 'http') return 'http';
+      }
     }
   }
   const sock = req.socket;
@@ -892,59 +905,70 @@ export class NodeRoomServer<
       );
     }
 
+    const isMatchedJoin = parsed.action === 'join' && method === 'POST';
+    const isMatchedRead =
+      (parsed.action === 'catchup' ||
+        parsed.action === 'status' ||
+        parsed.action === 'bug-bundle') &&
+      method === 'GET';
+    if (!isMatchedJoin && !isMatchedRead) {
+      return jsonNoStoreResponse({ error: 'Not Found' }, 404);
+    }
+
+    if (isMatchedJoin) {
+      const origin = headers.get('Origin');
+      if (!this.isOriginAllowed(origin, url.origin, false)) {
+        return jsonNoStoreResponse(
+          { error: 'Cross-origin join request rejected' },
+          403,
+        );
+      }
+      if (!isAllowedSecFetchSite(headers.get('Sec-Fetch-Site'))) {
+        return jsonNoStoreResponse(
+          { error: 'Cross-site join request rejected' },
+          403,
+        );
+      }
+      if (!isJsonContentType(headers.get('Content-Type'))) {
+        return jsonNoStoreResponse(
+          { error: 'Expected Content-Type: application/json' },
+          415,
+        );
+      }
+    }
+
     const clientIpKey = this.resolveClientIp(headers, remoteIp);
 
     if (this.options.checkRateLimit !== undefined) {
-      const rateLimitAction: NodeRoomRateLimitAction | null =
-        parsed.action === 'join' ||
-        parsed.action === 'catchup' ||
-        parsed.action === 'status' ||
-        parsed.action === 'bug-bundle'
-          ? parsed.action
-          : null;
-      if (rateLimitAction !== null) {
-        const decision = await this.options.checkRateLimit({
-          action: rateLimitAction,
-          roomId: parsed.roomId,
-          clientIp: clientIpKey,
-          method,
-        });
-        if (!decision.allowed) {
-          const retryAfter =
-            decision.retryAfterSeconds !== undefined
-              ? String(Math.max(1, Math.trunc(decision.retryAfterSeconds)))
-              : String(secondsUntilNextUtcDay());
-          return jsonNoStoreResponse(
-            { error: decision.message ?? 'Rate limit exceeded' },
-            decision.status ?? 429,
-            { 'Retry-After': retryAfter },
-          );
-        }
+      const rateLimitAction: NodeRoomRateLimitAction =
+        parsed.action === 'join'
+          ? 'join'
+          : parsed.action === 'catchup'
+            ? 'catchup'
+            : parsed.action === 'status'
+              ? 'status'
+              : 'bug-bundle';
+      const decision = await this.options.checkRateLimit({
+        action: rateLimitAction,
+        roomId: parsed.roomId,
+        clientIp: clientIpKey,
+        method,
+      });
+      if (!decision.allowed) {
+        const retryAfter =
+          decision.retryAfterSeconds !== undefined
+            ? String(Math.max(1, Math.trunc(decision.retryAfterSeconds)))
+            : String(secondsUntilNextUtcDay());
+        return jsonNoStoreResponse(
+          { error: decision.message ?? 'Rate limit exceeded' },
+          decision.status ?? 429,
+          { 'Retry-After': retryAfter },
+        );
       }
     }
 
     try {
-      if (parsed.action === 'join' && method === 'POST') {
-        const origin = headers.get('Origin');
-        if (!this.isOriginAllowed(origin, url.origin, false)) {
-          return jsonNoStoreResponse(
-            { error: 'Cross-origin join request rejected' },
-            403,
-          );
-        }
-        if (!isAllowedSecFetchSite(headers.get('Sec-Fetch-Site'))) {
-          return jsonNoStoreResponse(
-            { error: 'Cross-site join request rejected' },
-            403,
-          );
-        }
-        if (!isJsonContentType(headers.get('Content-Type'))) {
-          return jsonNoStoreResponse(
-            { error: 'Expected Content-Type: application/json' },
-            415,
-          );
-        }
-
+      if (isMatchedJoin) {
         const joinBytes = await readJoinBodyBytes();
         if (joinBytes === 'too_large') {
           return jsonNoStoreResponse(
@@ -962,17 +986,21 @@ export class NodeRoomServer<
         }
         const joinReq = this.options.parseJoinRequest(body);
         if (joinReq.spectator === true) {
-          const existingEntry = await this.getExistingEntry(parsed.roomId);
+          const existingEntry = await this.getExistingEntry(parsed.roomId, true);
           if (existingEntry === null) {
             throw createRoomNotInitializedError(
               `Room "${parsed.roomId}" has not been initialized yet; a player must create it first`,
             );
           }
-          const joinedSpec = await existingEntry.core.createOrJoinRoom(
-            parsed.roomId,
-            joinReq,
-          );
-          return jsonNoStoreResponse(joinedSpec);
+          try {
+            const joinedSpec = await existingEntry.core.createOrJoinRoom(
+              parsed.roomId,
+              joinReq,
+            );
+            return jsonNoStoreResponse(joinedSpec);
+          } finally {
+            existingEntry.activeJoins = Math.max(0, existingEntry.activeJoins - 1);
+          }
         }
 
         const ipHash = await hashClientIp(
@@ -1019,34 +1047,39 @@ export class NodeRoomServer<
             401,
           );
         }
-        const catchupOptions = parseCatchupQueryParams(
-          url.searchParams.get('ignoreSnapshots'),
-          url.searchParams.get('fromTick'),
-        );
-        const entry = await this.getExistingEntry(parsed.roomId);
+        const entry = await this.getExistingEntry(parsed.roomId, true);
         if (entry === null) {
-          return jsonNoStoreResponse(
-            { error: 'Room has not been initialized yet; POST /join first' },
-            404,
+          return readToken !== null
+            ? jsonNoStoreResponse({ error: 'Invalid room session token' }, 401)
+            : jsonNoStoreResponse(
+                { error: 'Room has not been initialized yet; POST /join first' },
+                404,
+              );
+        }
+        try {
+          const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
+          if (authErr !== null) {
+            return authErr;
+          }
+          const catchupOptions = parseCatchupQueryParams(
+            url.searchParams.get('ignoreSnapshots'),
+            url.searchParams.get('fromTick'),
           );
+          const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          return withNodeSecurityHeaders(
+            new Response(copy, {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'Cache-Control': 'no-store',
+              },
+            }),
+          );
+        } finally {
+          entry.activeJoins = Math.max(0, entry.activeJoins - 1);
         }
-        const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
-        if (authErr !== null) {
-          return authErr;
-        }
-        entry.lastActivityAtMs = this.nowMs();
-        const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        return withNodeSecurityHeaders(
-          new Response(copy, {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Cache-Control': 'no-store',
-            },
-          }),
-        );
       }
 
       if (parsed.action === 'status' && method === 'GET') {
@@ -1057,12 +1090,14 @@ export class NodeRoomServer<
             401,
           );
         }
-        const entry = await this.openExistingOrProbeEntry(parsed.roomId);
+        const entry = await this.openExistingOrProbeEntry(parsed.roomId, true);
         if (entry === null) {
-          return jsonNoStoreResponse(
-            { error: 'Room has not been initialized yet; POST /join first' },
-            404,
-          );
+          return readToken !== null
+            ? jsonNoStoreResponse({ error: 'Invalid room session token' }, 401)
+            : jsonNoStoreResponse(
+                { error: 'Room has not been initialized yet; POST /join first' },
+                404,
+              );
         }
         try {
           if (entry.core.isInitialized()) {
@@ -1075,14 +1110,14 @@ export class NodeRoomServer<
             }
           } else if (readToken !== null) {
             return jsonNoStoreResponse(
-              { error: 'Room has not been initialized yet; POST /join first' },
-              404,
+              { error: 'Invalid room session token' },
+              401,
             );
           }
-          entry.lastActivityAtMs = this.nowMs();
           const summary = await entry.core.getRoomInspection();
           return jsonNoStoreResponse(summary);
         } finally {
+          entry.activeJoins = Math.max(0, entry.activeJoins - 1);
           this.releaseIfUninitialized(parsed.roomId, entry);
         }
       }
@@ -1095,20 +1130,25 @@ export class NodeRoomServer<
             401,
           );
         }
-        const entry = await this.getExistingEntry(parsed.roomId);
+        const entry = await this.getExistingEntry(parsed.roomId, true);
         if (entry === null) {
-          return jsonNoStoreResponse(
-            { error: 'Room has not been initialized yet; POST /join first' },
-            404,
-          );
+          return readToken !== null
+            ? jsonNoStoreResponse({ error: 'Invalid room session token' }, 401)
+            : jsonNoStoreResponse(
+                { error: 'Room has not been initialized yet; POST /join first' },
+                404,
+              );
         }
-        const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
-        if (authErr !== null) {
-          return authErr;
+        try {
+          const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
+          if (authErr !== null) {
+            return authErr;
+          }
+          const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
+          return jsonNoStoreResponse(bugBundle);
+        } finally {
+          entry.activeJoins = Math.max(0, entry.activeJoins - 1);
         }
-        entry.lastActivityAtMs = this.nowMs();
-        const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
-        return jsonNoStoreResponse(bugBundle);
       }
 
       return jsonNoStoreResponse({ error: 'Not Found' }, 404);
@@ -1149,6 +1189,7 @@ export class NodeRoomServer<
           const scheme = resolveNodeRequestScheme(
             req,
             this.options.trustProxyHeaders === true,
+            this.trustedProxyHops,
           );
           const rawUrl = req.url ?? '/';
           const fullUrl = new URL(
@@ -1401,6 +1442,7 @@ export class NodeRoomServer<
 
   private async getExistingEntry(
     roomId: string,
+    acquireJoinRef = false,
   ): Promise<
     ManagedRoomEntry<
       TConfig,
@@ -1411,11 +1453,14 @@ export class NodeRoomServer<
       TCustomC2S
     > | null
   > {
-    const opened = await this.openExistingOrProbeEntry(roomId);
+    const opened = await this.openExistingOrProbeEntry(roomId, acquireJoinRef);
     if (opened === null) {
       return null;
     }
     if (!opened.core.isInitialized()) {
+      if (acquireJoinRef) {
+        opened.activeJoins = Math.max(0, opened.activeJoins - 1);
+      }
       this.releaseIfUninitialized(roomId, opened);
       return null;
     }
@@ -1617,7 +1662,11 @@ export class NodeRoomServer<
         core.rehydrateFromStorageSync();
       } catch (err: unknown) {
         try {
-          closeSql?.();
+          if (createIfMissing && removeUninitializedSql !== null) {
+            removeUninitializedSql();
+          } else {
+            closeSql?.();
+          }
         } catch {
           // Preserve rehydrate error
         }

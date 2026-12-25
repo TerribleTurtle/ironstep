@@ -370,6 +370,25 @@ export class RoomRewindVoteState {
     );
   }
 
+  public evaluateRehydratedQuorum(
+    connectedMask: number,
+    currentBranchId: number,
+  ): RewindVoteOutcome {
+    if (this.proposal === null) {
+      return { kind: 'noop' };
+    }
+    const connectedCount = countMaskBits(connectedMask);
+    if (connectedCount === 0) {
+      return { kind: 'noop' };
+    }
+    return this.evaluateQuorumAfterChange(
+      connectedCount,
+      connectedMask,
+      currentBranchId,
+      true,
+    );
+  }
+
   private evaluateQuorumAfterChange(
     remainingPlayers: number,
     connectedMask: number,

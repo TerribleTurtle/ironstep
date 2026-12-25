@@ -924,6 +924,23 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         'utf8',
       );
 
+      writeFileSync(
+        join(scratchDir, 'workerConsumer.ts'),
+        [
+          "import type { BaseSimCommand, BaseSimConfig, SimModule } from '@terribleturtles/ironstep/sim';",
+          "import { startSimWorker } from '@terribleturtles/ironstep/runtime';",
+          'export function verifyWorkerScopeAssignability(',
+          '  sim: SimModule<BaseSimConfig, BaseSimCommand, null>,',
+          '  workerScope: DedicatedWorkerGlobalScope,',
+          '): void {',
+          '  const rt = startSimWorker(sim, undefined, workerScope);',
+          '  rt.dispose();',
+          '}',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+
       for (const mode of [
         {
           label: 'NodeNext',
@@ -954,6 +971,13 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
             name: 'Pure Browser',
             entry: browserConsumerEntry,
             lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+            typeRoots: [],
+            types: [],
+          },
+          {
+            name: 'Dedicated WebWorker',
+            entry: join(scratchDir, 'workerConsumer.ts'),
+            lib: ['lib.es2022.d.ts', 'lib.webworker.d.ts'],
             typeRoots: [],
             types: [],
           },
@@ -1068,12 +1092,24 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         expect(() => inspectHeader(badCfgSnap, '0.1.0')).toThrow(RangeError);
         expect(() => simInstance.deserializeInPlace(new Uint8Array(12))).toThrow(RangeError);
         expect(() => simInstance.deserializeInPlace(badCfgSnap)).toThrow(RangeError);
-        // Out-of-bounds playerId (slot 2 in a 1P match, or slot 0 / 3) must throw RangeError
+        // Out-of-bounds playerId (slot 2 in a 1P match, or slot 0 / 3) and non-integer masks must throw RangeError
         expect(() => createMoveCmdFn(0, 1, 1)).toThrow(RangeError);
         expect(() => createMoveCmdFn(3, 1, 1)).toThrow(RangeError);
+        expect(() => createMoveCmdFn(1, Number.NaN, 1)).toThrow(RangeError);
+        expect(() => createMoveCmdFn(1, 1.5, 1)).toThrow(RangeError);
         expect(() =>
           simInstance.step(1, [{ tick: 1, seq: 0, playerId: 2, kind: 1, mask: 1 }]),
         ).toThrow(RangeError);
+        expect(() =>
+          simInstance.step(1, [{ tick: 1, seq: 0, playerId: 1, kind: 1, mask: Number.NaN }]),
+        ).toThrow(RangeError);
+        // 1P snapshot with non-zero held[1] or out-of-bounds coordinate / negative score must throw RangeError
+        const nonZeroHeld1 = validSnap.slice();
+        nonZeroHeld1[11] = 1;
+        expect(() => simInstance.deserializeInPlace(nonZeroHeld1)).toThrow(RangeError);
+        const oobGoalSnap = validSnap.slice();
+        new DataView(oobGoalSnap.buffer).setInt32(12 + 4 * 4, 999_999, true);
+        expect(() => simInstance.deserializeInPlace(oobGoalSnap)).toThrow(RangeError);
       }
 
       const demoEntryJs = join(exampleDest, 'dist', 'demo.js');
@@ -2049,6 +2085,40 @@ describe('engine public API surface & genre-agnostic terminology guardrails', ()
           }
         }
       }
+
+      // Also traverse reachable compiled dist/**/*.d.ts files (including protected class members)
+      const distDir = join(ENGINE_PKG_ROOT, 'dist');
+      const entryDts = join(distDir, subpath === './cloudflare' ? 'cloudflare' : 'node', 'index.d.ts');
+      if (existsSync(entryDts)) {
+        const visited = new Set<string>();
+        const queue = [entryDts];
+        while (queue.length > 0) {
+          const curr = queue.pop()!;
+          if (visited.has(curr) || !existsSync(curr)) continue;
+          visited.add(curr);
+          const content = readFileSync(curr, 'utf8');
+          for (const spec of extractImportSpecifiers(content)) {
+            if (spec.startsWith('.')) {
+              const targetBase = resolve(dirname(curr), spec).replace(/\.js$/, '.d.ts');
+              queue.push(targetBase);
+            }
+          }
+          // Only scan public subpath .d.ts files (not internal dist/room/ declarations themselves, whose symbols must be re-exported if referenced publicly)
+          if (!curr.includes(`${join('dist', 'room')}`)) {
+            const stripped = content.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+            for (const tokenMatch of stripped.matchAll(/\b([A-Z][A-Za-z0-9_]*)\b/g)) {
+              const symName = tokenMatch[1];
+              if (
+                symName !== undefined &&
+                internalRoomSymbolNames.has(symName) &&
+                !exportedNames.has(symName)
+              ) {
+                leaks.push(`${subpath} dist .d.ts (${relative(ENGINE_PKG_ROOT, curr)}) references unexported src/room/ symbol "${symName}"`);
+              }
+            }
+          }
+        }
+      }
       return leaks;
     };
 
@@ -2058,6 +2128,10 @@ describe('engine public API surface & genre-agnostic terminology guardrails', ()
 
     expect(checkNoUnexportedRoomTypeLeaks(cfProgram, './cloudflare')).toEqual([]);
     expect(checkNoUnexportedRoomTypeLeaks(nodeProgram, './node')).toEqual([]);
+
+    // Root README.md must also be free of removed GameLockstepAdapter references
+    const rootReadme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
+    expect(rootReadme).not.toContain('GameLockstepAdapter');
 
     const runtimeSurface = collectSubpathApiLines(clientProgram, './runtime').join('\n');
     for (const forbiddenDomGlobal of [

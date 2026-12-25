@@ -26,7 +26,7 @@ packages/
 │       │                     # createLockstepClientAdapter, resolveP2pPreference, summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
 │       ├── room/             # Internal runtime-free LockstepRoomCore (RoomSqlPort, RoomHostPort, FrameDeliveryMode,
 │       │                     # LobbyLaunchPolicy, PeerLinkTracker, authenticated slot-unicast RTC signaling; 0 cloudflare:* / 0 node:*)
-│       ├── cloudflare/       # Hibernating SQLite LockstepRoomDO (over LockstepRoomCore, GameLockstepAdapter),
+│       ├── cloudflare/       # Hibernating SQLite LockstepRoomDO (over LockstepRoomCore, RoomLockstepAdapter),
 │       │                     # QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
 │       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, attachNodeHttpUpgrade, createRfc6455WebSocketAdapter,
 │                             # createDirectorySqliteRoomStorage, createSqliteRoomPort, openNodeSqliteRoomPort, NodeWebSocketLike; 0 runtime deps)
@@ -41,7 +41,7 @@ apps/
 │   ├── cloudflare.config.ts # cf 1.0 Worker + SQLite RoomDO, LeaderboardDO, QuotaDO (40k/day) & R2 sim archive
 │   ├── vite.config.ts       # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
 │   ├── scripts/             # Headless sim/v<semver>.js archive builder & app CDP browser verification wrapper
-│   ├── server/              # Pylon Fall Worker router (delegating /api/rooms/*), GameLockstepAdapter, LeaderboardDO & R2 host
+│   ├── server/              # Pylon Fall Worker router (delegating /api/rooms/*), RoomLockstepAdapter, LeaderboardDO & R2 host
 │   └── src/                 # Pure SwarmSim, PixiJS v8 WebGPU/WebGL2 renderer, procedural Web Audio & HUD
 └── nullswarm/        # 30 Hz 1–4P Co-op Cyber Survivor consuming @terribleturtles/ironstep/* by package name
     ├── cloudflare.config.ts     # cf 1.0 Worker + isolated SQLite RoomDO & QuotaDO (40k/day, rate limits '2001'/'2002')

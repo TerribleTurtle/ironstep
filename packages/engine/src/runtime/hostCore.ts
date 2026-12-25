@@ -102,7 +102,7 @@ export class SimHostCore<
   private telemetry: WorkerTelemetry | null = null;
   private lastFrameReceivedMs = 0;
   private lastSyncTestReproBundle: SyncTestReproBundle<TCmd> | null = null;
-  private readonly confirmedEventsQueue: ConfirmedTickEvent[] = [];
+  private readonly confirmedEventsQueue: ConfirmedTickEvent<THud>[] = [];
   private readonly pendingExports = new Map<number, PendingExportRequest<TCmd>>();
   private readonly pendingQueries = new Map<number, PendingQueryRequest<TQueryRes>>();
 
@@ -160,7 +160,7 @@ export class SimHostCore<
     return this.lastSyncTestReproBundle;
   }
 
-  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] {
     if (this.confirmedEventsQueue.length === 0) {
       return [];
     }
@@ -374,6 +374,16 @@ export class SimHostCore<
       branchId: branchId >>> 0,
       senderSlot: senderSlot >>> 0,
       entries,
+    });
+  }
+
+  public clearPeerInputHints(branchId: number, senderSlot: number): void {
+    this.assertNotDisposed();
+    this.sender.postMessage({
+      type: 'clearPeerInputHints',
+      sessionId: this.sessionId,
+      branchId: branchId >>> 0,
+      senderSlot: senderSlot >>> 0,
     });
   }
 
@@ -626,7 +636,7 @@ export class SimHostCore<
   }
 
   private processConfirmedEvents(
-    events: readonly ConfirmedTickEvent[] | undefined,
+    events: readonly ConfirmedTickEvent<THud>[] | undefined,
     telemetry: WorkerTelemetry,
     expectedSession: number = this.sessionId,
   ): void {

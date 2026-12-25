@@ -46,7 +46,10 @@ export function createMoveCmd(playerId: number, mask: number, tick = 0): ArenaCm
   if (!Number.isInteger(playerId) || playerId < 1 || playerId > MAX_PLAYERS) {
     throw new RangeError(`Invalid arena playerId: ${String(playerId)} (expected 1..${MAX_PLAYERS})`);
   }
-  return { tick, seq: 0, playerId, kind: CMD_INPUT, mask: mask & 0x0f };
+  if (!Number.isInteger(mask) || (mask & ~0x0f) !== 0) {
+    throw new RangeError(`Invalid arena input mask: ${String(mask)} (expected integer in 0..15)`);
+  }
+  return { tick, seq: 0, playerId, kind: CMD_INPUT, mask };
 }
 
 export function encodeArenaConfig(cfg: ArenaConfig): Uint8Array {
@@ -81,6 +84,7 @@ export const ARENA_CMD_CODEC = createCommandStreamCodec<ArenaConfig, ArenaCmd>({
       cmd.playerId < 1 ||
       cmd.playerId > maxPlayerId ||
       cmd.kind !== CMD_INPUT ||
+      !Number.isInteger(cmd.mask) ||
       (cmd.mask & ~0x0f) !== 0
     ) {
       throw new RangeError(`Invalid command for player ${String(cmd.playerId)}`);
@@ -171,7 +175,7 @@ export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, ArenaHud
   public init(seed: number, config: ArenaConfig): void {
     encodeArenaConfig(config);
     this.seed = seed >>> 0;
-    this.cfg = config;
+    this.cfg = { tickHz: ARENA_TICK_HZ, playerCount: config.playerCount };
     this.tick = 0;
     this.branchId = 0;
     this.state.set([6 * Q10_SCALE, 16 * Q10_SCALE, 26 * Q10_SCALE, 16 * Q10_SCALE, 0, 0, 0]);
@@ -200,6 +204,7 @@ export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, ArenaHud
         cmd.playerId < 1 ||
         cmd.playerId > this.cfg.playerCount ||
         cmd.kind !== CMD_INPUT ||
+        !Number.isInteger(cmd.mask) ||
         (cmd.mask & ~0x0f) !== 0
       ) {
         throw new RangeError(`Invalid arena command for player ${String(cmd.playerId)}`);
@@ -256,10 +261,26 @@ export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, ArenaHud
     const header = inspectArenaSnapshotHeader(bytes);
     const h0 = bytes[10] ?? 0;
     const h1 = bytes[11] ?? 0;
-    if ((h0 & ~0x0f) !== 0 || (h1 & ~0x0f) !== 0) {
+    if (
+      (h0 & ~0x0f) !== 0 ||
+      (h1 & ~0x0f) !== 0 ||
+      (header.config.playerCount === 1 && h1 !== 0)
+    ) {
       throw new RangeError(`Invalid arena snapshot held masks (${h0}, ${h1})`);
     }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const coords: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const c = view.getInt32(12 + i * 4, true);
+      if (c < 0 || c > MAX_COORD_Q10) {
+        throw new RangeError(`Invalid arena snapshot coordinate[${i}]: ${c}`);
+      }
+      coords.push(c);
+    }
+    const score = view.getInt32(12 + 6 * 4, true);
+    if (score < 0) {
+      throw new RangeError(`Invalid arena snapshot score: ${score}`);
+    }
     const s0 = view.getUint32(40, true);
     const s1 = view.getUint32(44, true);
     const s2 = view.getUint32(48, true);
@@ -271,8 +292,9 @@ export class ArenaSim implements SimModule<ArenaConfig, ArenaCmd, null, ArenaHud
     this.tick = header.tick;
     this.cfg = header.config;
     this.held[0] = h0;
-    this.held[1] = h1;
-    for (let i = 0; i < 7; i++) this.state[i] = view.getInt32(12 + i * 4, true);
+    this.held[1] = header.config.playerCount === 1 ? 0 : h1;
+    for (let i = 0; i < 6; i++) this.state[i] = coords[i] ?? 0;
+    this.state[6] = score;
     this.rng.setState(s0, s1, s2, s3);
   }
 

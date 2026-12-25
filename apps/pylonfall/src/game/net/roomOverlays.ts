@@ -503,6 +503,19 @@ export class RoomOverlays {
     this.clearPendingBlueprints();
   }
 
+  public clearPeerPendingBlueprints(senderSlot: number): void {
+    if (this.pendingBlueprints.length === 0 || senderSlot < 1) {
+      return;
+    }
+    const next = this.pendingBlueprints.filter(
+      (bp) => bp.paused || bp.playerId !== senderSlot,
+    );
+    if (next.length !== this.pendingBlueprints.length) {
+      this.pendingBlueprints = next;
+      this.onPendingBlueprintsChange?.(this.pendingBlueprints);
+    }
+  }
+
   private dispatchCursorPayloadNow(
     payload: ClientCursorPayload,
     nowMs: number,

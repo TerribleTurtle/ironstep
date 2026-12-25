@@ -1,4 +1,5 @@
 import {
+  DEFAULT_RTC_REDUNDANCY_K,
   NET_TUNING,
   countMaskBits,
   formatDefaultPlayerName,
@@ -219,6 +220,7 @@ export class LockstepClient<
   private readonly onPeerInputHint:
     | ((senderSlot: number, tick: number, commands: readonly TCmd[]) => void)
     | undefined;
+  private readonly onPeerDemoted: ((senderSlot: number) => void) | undefined;
   private readonly onCustomPeerFrame:
     | ((
         senderSlot: number,
@@ -238,7 +240,10 @@ export class LockstepClient<
   private highestDispatchedTick = 0;
   private highestWsVerifiedTick = 0;
   private lastDrainedRemoteTick = 0;
-  private readonly p2pGossipPendingBlobs = new Map<number, Uint8Array>();
+  private readonly p2pGossipPendingBlobs = new Map<
+    number,
+    { readonly blob: Uint8Array; readonly senderSlot: number }
+  >();
   private readonly pendingUnverifiedFrames = new Map<
     number,
     PendingUnverifiedSimFrame<TMatchStatus>
@@ -394,6 +399,7 @@ export class LockstepClient<
     this.onClearOverlays = options.onClearOverlays;
     this.onCustomServerFrame = options.onCustomServerFrame;
     this.onPeerInputHint = options.onPeerInputHint;
+    this.onPeerDemoted = options.onPeerDemoted;
     this.onCustomPeerFrame = options.onCustomPeerFrame;
     this.onBudgetWarning = options.onBudgetWarning;
 
@@ -462,9 +468,12 @@ export class LockstepClient<
           if (entry.tick > this.lastDrainedRemoteTick) {
             this.lastDrainedRemoteTick = entry.tick;
           }
-          this.onDrainedTickCommands?.(entry.commands);
+          const isVerified = entry.tick <= this.highestWsVerifiedTick;
+          if (isVerified) {
+            this.onDrainedTickCommands?.(entry.commands);
+          }
           this.host.pushRemoteTick(this.branchId, entry.tick, entry.commands, {
-            confirmed: entry.tick <= this.highestWsVerifiedTick,
+            confirmed: isVerified,
           });
         },
         onDrainBatch: (batch) => {
@@ -493,7 +502,9 @@ export class LockstepClient<
             if (entry.tick > this.lastDrainedRemoteTick) {
               this.lastDrainedRemoteTick = entry.tick;
             }
-            this.onDrainedTickCommands?.(entry.commands);
+            if (entry.tick <= this.highestWsVerifiedTick) {
+              this.onDrainedTickCommands?.(entry.commands);
+            }
             if (entry.tick > this.highestWsVerifiedTick) {
               if (sliceStart < i) {
                 flushVerifiedSlice(batch.slice(sliceStart, i));
@@ -1958,48 +1969,66 @@ export class LockstepClient<
           this.serverTick = frame.tick;
         }
 
-        const gossipBlob = this.p2pGossipPendingBlobs.get(frame.tick);
-        if (gossipBlob !== undefined) {
+        const pendingGossip = this.p2pGossipPendingBlobs.get(frame.tick);
+        if (pendingGossip !== undefined) {
           this.p2pGossipPendingBlobs.delete(frame.tick);
           const canonicalBlob = this.encodeTickCommandsBlob(frame.commands);
-          if (!byteArraysEqual(canonicalBlob, gossipBlob)) {
-            this.p2pEnabled = false;
-            this.teardownP2pMesh(true);
-            this.jitterBuffer.clear();
-            this.p2pGossipPendingBlobs.clear();
-            this.pendingUnverifiedFrames.clear();
-            this.deferredSnapshotUploadRequested = false;
-            this.awaitingMismatchRehydration = true;
-            this.seenPeerHints.clear();
-            this.p2pInputBuckets.clear();
-            this.refreshPeerLinkStates();
-            this.reportError(
-              `P2P tick gossip mismatch at tick ${frame.tick}; re-hydrating canonical state`,
-            );
-            this.triggerCanonicalRehydration();
+          if (!byteArraysEqual(canonicalBlob, pendingGossip.blob)) {
+            if (this.resolveHostClockMode() === 'rollback') {
+              const badSender = pendingGossip.senderSlot;
+              for (const [gTick, gEntry] of this.p2pGossipPendingBlobs.entries()) {
+                if (gEntry.senderSlot === badSender) {
+                  this.p2pGossipPendingBlobs.delete(gTick);
+                }
+              }
+              this.demoteAbusiveP2pPeerToRelay(badSender);
+              this.reportError(
+                `P2P tick gossip mismatch at tick ${frame.tick} from slot ${badSender}; demoting peer to relay`,
+              );
+            } else {
+              this.p2pEnabled = false;
+              this.teardownP2pMesh(true);
+              this.jitterBuffer.clear();
+              this.p2pGossipPendingBlobs.clear();
+              this.pendingUnverifiedFrames.clear();
+              this.deferredSnapshotUploadRequested = false;
+              this.awaitingMismatchRehydration = true;
+              this.seenPeerHints.clear();
+              this.p2pInputBuckets.clear();
+              this.refreshPeerLinkStates();
+              this.reportError(
+                `P2P tick gossip mismatch at tick ${frame.tick}; re-hydrating canonical state`,
+              );
+              this.triggerCanonicalRehydration();
+              return;
+            }
+          } else {
+            if (frame.tick > this.highestWsVerifiedTick) {
+              this.highestWsVerifiedTick = frame.tick;
+            }
+            if (this.resolveHostClockMode() === 'rollback') {
+              if (frame.tick > this.highestDispatchedTick) {
+                this.highestDispatchedTick = frame.tick;
+                this.dispatchAuthoritativeTick(frame.tick, frame.commands);
+              }
+              this.flushVerifiedPendingFrames();
+            } else {
+              if (frame.tick <= this.lastDrainedRemoteTick) {
+                this.onDrainedTickCommands?.(frame.commands);
+                this.host.pushRemoteTick(this.branchId, frame.tick, frame.commands, {
+                  confirmed: true,
+                });
+              }
+              this.flushVerifiedPendingFrames();
+            }
+            if (this.p2pMesh !== null && this.p2pEnableTickGossip) {
+              this.p2pMesh.recordAndGossipAuthoritativeTick(
+                frame.tick,
+                frame.commands,
+              );
+            }
             return;
           }
-          if (frame.tick > this.highestWsVerifiedTick) {
-            this.highestWsVerifiedTick = frame.tick;
-          }
-          if (this.resolveHostClockMode() === 'rollback') {
-            if (frame.tick > this.highestDispatchedTick) {
-              this.highestDispatchedTick = frame.tick;
-              this.dispatchAuthoritativeTick(frame.tick, frame.commands);
-            }
-            this.flushVerifiedPendingFrames();
-          } else {
-            if (frame.tick <= this.lastDrainedRemoteTick) {
-              this.host.pushRemoteTick(this.branchId, frame.tick, frame.commands, {
-                confirmed: true,
-              });
-            }
-            this.flushVerifiedPendingFrames();
-          }
-          if (this.p2pMesh !== null && this.p2pEnableTickGossip) {
-            this.p2pMesh.recordAndGossipAuthoritativeTick(frame.tick, frame.commands);
-          }
-          return;
         }
 
         if (frame.tick > this.highestWsVerifiedTick) {
@@ -2872,12 +2901,29 @@ export class LockstepClient<
     return DEFAULT_MAX_PEER_HINT_LEAD_TICKS;
   }
 
-  private consumePeerInputToken(senderSlot: number): boolean {
+  private computePeerBundleTokenCost(
+    entries: readonly { readonly commands: readonly TCmd[] }[],
+  ): number {
+    let totalCommands = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      totalCommands += entries[i]?.commands.length ?? 0;
+    }
+    return (
+      Math.max(1, Math.ceil(entries.length / DEFAULT_RTC_REDUNDANCY_K)) +
+      Math.floor(totalCommands / 16)
+    );
+  }
+
+  private consumePeerInputToken(senderSlot: number, cost = 1): boolean {
+    const cleanCost = Math.max(1, cost);
     const nowMs = this.nowFn();
     let bucket = this.p2pInputBuckets.get(senderSlot);
     if (bucket === undefined) {
+      if (cleanCost > P2P_INPUT_BUCKET_CAPACITY) {
+        return false;
+      }
       bucket = {
-        tokens: P2P_INPUT_BUCKET_CAPACITY - 1,
+        tokens: P2P_INPUT_BUCKET_CAPACITY - cleanCost,
         lastRefillMs: nowMs,
       };
       this.p2pInputBuckets.set(senderSlot, bucket);
@@ -2891,10 +2937,10 @@ export class LockstepClient<
       );
       bucket.lastRefillMs = nowMs;
     }
-    if (bucket.tokens < 1) {
+    if (bucket.tokens < cleanCost) {
       return false;
     }
-    bucket.tokens -= 1;
+    bucket.tokens -= cleanCost;
     return true;
   }
 
@@ -2902,6 +2948,10 @@ export class LockstepClient<
     this.p2pDemotedPeers.add(senderSlot);
     this.seenPeerHints.delete(senderSlot);
     this.p2pInputBuckets.delete(senderSlot);
+    if (this.resolveHostClockMode() === 'rollback' && this.rollbackHost !== null) {
+      this.rollbackHost.clearPeerInputHints?.(this.branchId, senderSlot);
+    }
+    this.onPeerDemoted?.(senderSlot);
     const sock = this.getActivePlayerSocket();
     if (sock !== null) {
       sock.send(
@@ -2933,7 +2983,12 @@ export class LockstepClient<
       return;
     }
 
-    if (!this.consumePeerInputToken(senderSlot)) {
+    if (
+      !this.consumePeerInputToken(
+        senderSlot,
+        this.computePeerBundleTokenCost(entries),
+      )
+    ) {
       this.demoteAbusiveP2pPeerToRelay(senderSlot);
       return;
     }
@@ -3028,6 +3083,16 @@ export class LockstepClient<
       return;
     }
 
+    if (
+      !this.consumePeerInputToken(
+        senderSlot,
+        this.computePeerBundleTokenCost(entries),
+      )
+    ) {
+      this.demoteAbusiveP2pPeerToRelay(senderSlot);
+      return;
+    }
+
     const isRollback = this.resolveHostClockMode() === 'rollback';
     let gossipFrontier = isRollback
       ? Math.max(this.highestWsVerifiedTick, this.getHighestPendingGossipTick())
@@ -3050,20 +3115,23 @@ export class LockstepClient<
         break;
       }
       const encodedBlob = this.encodeTickCommandsBlob(entry.commands);
-      this.p2pGossipPendingBlobs.set(uTick, encodedBlob);
+      this.p2pGossipPendingBlobs.set(uTick, {
+        blob: encodedBlob,
+        senderSlot,
+      });
       gossipFrontier = uTick;
 
       if (isRollback) {
-        if (this.rollbackHost?.pushPeerInputHints !== undefined) {
-          for (let slot = 1; slot <= this.adapter.protocol.maxPlayers; slot += 1) {
-            if (slot === this.slot || !hasSlotInMask(this.connectedMask, slot)) {
-              continue;
-            }
-            const slotCmds = entry.commands.filter(
-              (cmd) => (cmd.playerId >>> 0) === slot,
-            );
-            this.rollbackHost.pushPeerInputHints(this.branchId, slot, [
-              { tick: uTick, commands: slotCmds },
+        if (
+          this.rollbackHost?.pushPeerInputHints !== undefined &&
+          hasSlotInMask(this.connectedMask, senderSlot)
+        ) {
+          const senderCmds = entry.commands.filter(
+            (cmd) => (cmd.playerId >>> 0) === senderSlot,
+          );
+          if (senderCmds.length > 0) {
+            this.rollbackHost.pushPeerInputHints(this.branchId, senderSlot, [
+              { tick: uTick, commands: senderCmds },
             ]);
           }
         }

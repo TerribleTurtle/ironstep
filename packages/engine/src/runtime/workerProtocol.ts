@@ -26,11 +26,12 @@ export interface WorkerErrorEventLike {
   readonly message?: string;
 }
 
-export interface ConfirmedTickEvent {
+export interface ConfirmedTickEvent<THud = unknown> {
   readonly sessionId: number;
   readonly branchId: number;
   readonly tick: number;
   readonly hashes: StateDigest;
+  readonly hud?: THud;
 }
 
 export interface WorkerTelemetry {
@@ -161,6 +162,12 @@ export type HostToWorkerMessage<
       readonly entries: readonly PeerInputHintEntry<TCmd>[];
     }
   | {
+      readonly type: 'clearPeerInputHints';
+      readonly sessionId: number;
+      readonly branchId: number;
+      readonly senderSlot: number;
+    }
+  | {
       readonly type: 'seek';
       readonly sessionId: number;
       readonly targetTick: number;
@@ -217,13 +224,13 @@ export type WorkerToHostMessage<
       readonly unitBuf: ArrayBuffer;
       readonly telemetry: WorkerTelemetry;
       readonly frameKind: WorkerFrameKind;
-      readonly confirmedEvents?: readonly ConfirmedTickEvent[];
+      readonly confirmedEvents?: readonly ConfirmedTickEvent<THud>[];
     }
   | {
       readonly type: 'status';
       readonly sessionId: number;
       readonly telemetry: WorkerTelemetry;
-      readonly confirmedEvents?: readonly ConfirmedTickEvent[];
+      readonly confirmedEvents?: readonly ConfirmedTickEvent<THud>[];
     }
   | ({
       readonly type: 'exportedState';

@@ -632,6 +632,14 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       expect(nonDesignatedRes.accepted).toBe(false);
       expect(nonDesignatedRes.reason).toContain('Only designated uploader slot #1');
 
+      // Client 1 uploads a valid Snapshot v6 via exportState(), corroborated by connected Client 2 (>= 2 peer quorum!)
+      expect(await rig1.client.uploadSnapshotNow()).toBe(true);
+      await waitUntil(
+        async () => (await stub.getRoomInspection()).snapshotTicks.length === 1,
+      );
+      const snapTick = (await stub.getRoomInspection()).snapshotTicks[0] ?? 0;
+      expect(snapTick).toBe(preDisconnectTick);
+
       // Forced disconnect of Client 2 -> pins Safe-Spot at exact disconnect tick
       rig2.forceCloseSocket(1000, 'network drop');
       await waitUntil(
@@ -640,14 +648,6 @@ describe('RoomDO multi-client lockstep relay, SQLite ledger, catch-up & rewind',
       const afterDropInfo = await stub.getRoomInspection();
       expect(afterDropInfo.safeSpots[0]?.tick).toBe(preDisconnectTick);
       expect(afterDropInfo.safeSpots[0]?.reason).toBe('disconnect:slot-2');
-
-      // Client 1 uploads a valid Snapshot v6 via exportState()
-      expect(await rig1.client.uploadSnapshotNow()).toBe(true);
-      await waitUntil(
-        async () => (await stub.getRoomInspection()).snapshotTicks.length === 1,
-      );
-      const snapTick = (await stub.getRoomInspection()).snapshotTicks[0] ?? 0;
-      expect(snapTick).toBe(preDisconnectTick);
 
       // Tampered Snapshot v6 header upload (wrong seed / truncated bytes) must be rejected by inspectSnapshotHeader!
       const hostToken = rig1.client.getSessionToken() ?? '';

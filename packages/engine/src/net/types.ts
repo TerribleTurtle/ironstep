@@ -141,6 +141,8 @@ export interface RollbackSimHost<
     senderSlot: number,
     entries: readonly RtcInputBundleEntry<TCmd>[],
   ): void;
+  /** Optional purge of a demoted P2P peer's unconfirmed speculative hints. */
+  clearPeerInputHints?(branchId: number, senderSlot: number): void;
 }
 
 export function isRollbackSimHost<
@@ -359,6 +361,8 @@ export interface LockstepClientOptions<
   readonly onPeerInputHint?:
     | ((senderSlot: number, tick: number, commands: readonly TCmd[]) => void)
     | undefined;
+  /** Fires when an abusive or mismatched P2P peer is demoted back to WS relay so overlays can purge its pending hints. */
+  readonly onPeerDemoted?: ((senderSlot: number) => void) | undefined;
   /** Fires when a peer sends a game-defined `RTC_P2P_CUSTOM` (`0xd5`) frame over P2P. */
   readonly onCustomPeerFrame?:
     | ((

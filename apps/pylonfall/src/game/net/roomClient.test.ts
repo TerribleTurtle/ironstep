@@ -3316,5 +3316,29 @@ describe('RoomClient Wave 3B Lockstep+P2P (custom CURSOR, early ghosts, spectato
 
     c1.dispose();
     w1.host.dispose();
+
+    // RoomOverlays.clearPeerPendingBlueprints purges only the demoted peer's live hint ghosts
+    const overlays = new RoomOverlays({
+      resolvePlayerName: (s) => `P${s}`,
+      dispatchCursorFrame: () => false,
+    });
+    overlays.recordLocalTileAction('place', 10, 10, BUILDING_PYLON, 1, false, 5);
+    overlays.applyPeerInputHints(
+      2,
+      7,
+      [createPlaceBuildingCmd(7, 0, 2, 12, 12, BUILDING_WALL)],
+      1,
+      5,
+    );
+    overlays.applyPeerInputHints(
+      3,
+      7,
+      [createPlaceBuildingCmd(7, 0, 3, 14, 14, BUILDING_WALL)],
+      1,
+      5,
+    );
+    expect(overlays.getPendingBlueprints()).toHaveLength(3);
+    overlays.clearPeerPendingBlueprints(3);
+    expect(overlays.getPendingBlueprints().map((bp) => bp.playerId)).toEqual([1, 2]);
   });
 });

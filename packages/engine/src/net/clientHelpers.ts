@@ -34,10 +34,11 @@ export interface LockstepBridgeFrame<THud = unknown> {
 }
 
 /** Structural confirmed-tick event matching `ConfirmedTickEvent` without importing `/runtime`. */
-export interface LockstepBridgeConfirmedTick {
+export interface LockstepBridgeConfirmedTick<THud = unknown> {
   readonly tick: number;
   readonly branchId: number;
   readonly hashes: StateDigest;
+  readonly hud?: THud;
 }
 
 /** Structural telemetry view matching `WorkerTelemetry` without importing `/runtime`. */
@@ -88,7 +89,7 @@ export interface LockstepHostBridge<
     telemetry: LockstepBridgeTelemetry,
   ): void;
   onConfirmedTick(
-    event: LockstepBridgeConfirmedTick,
+    event: LockstepBridgeConfirmedTick<THud>,
     telemetry: LockstepBridgeTelemetry,
   ): void;
 }
@@ -118,11 +119,21 @@ export function createLockstepHostBridge<THud = unknown>(options?: {
   let target: LockstepFrameTarget<number> | null = null;
   let lastSessionId = -1;
   let lastMatchStatus = defaultMatchStatus;
+  const speculativeRing: (
+    | {
+        readonly branchId: number;
+        readonly tick: number;
+        readonly rootHash: number;
+        readonly status: number;
+      }
+    | null
+  )[] = new Array(128).fill(null);
 
   const syncSession = (sessionId: number): void => {
     if (sessionId !== lastSessionId) {
       lastSessionId = sessionId;
       lastMatchStatus = defaultMatchStatus;
+      speculativeRing.fill(null);
     }
   };
 
@@ -131,11 +142,13 @@ export function createLockstepHostBridge<THud = unknown>(options?: {
       target = nextTarget;
       lastSessionId = -1;
       lastMatchStatus = defaultMatchStatus;
+      speculativeRing.fill(null);
     },
     detach(): void {
       target = null;
       lastSessionId = -1;
       lastMatchStatus = defaultMatchStatus;
+      speculativeRing.fill(null);
     },
     getTarget(): LockstepFrameTarget<number> | null {
       return target;
@@ -145,15 +158,24 @@ export function createLockstepHostBridge<THud = unknown>(options?: {
       telemetry: LockstepBridgeTelemetry,
     ): void {
       syncSession(telemetry.sessionId);
+      const uTick = frame.meta.tick >>> 0;
+      const uBranch = frame.meta.branchId >>> 0;
       const status =
         resolveMatchStatus !== undefined
           ? resolveMatchStatus(frame.meta.hud, frame.meta.tick)
           : defaultMatchStatus;
       const isSpeculative =
         telemetry.confirmedTick !== undefined &&
-        (frame.meta.tick >>> 0) > (telemetry.confirmedTick >>> 0);
+        uTick > (telemetry.confirmedTick >>> 0);
       if (!isSpeculative) {
         lastMatchStatus = status;
+      } else {
+        speculativeRing[uTick % 128] = {
+          branchId: uBranch,
+          tick: uTick,
+          rootHash: frame.meta.hashes.root >>> 0,
+          status,
+        };
       }
       target?.notifySimFrame(
         telemetry.sessionId,
@@ -164,10 +186,26 @@ export function createLockstepHostBridge<THud = unknown>(options?: {
       );
     },
     onConfirmedTick(
-      event: LockstepBridgeConfirmedTick,
+      event: LockstepBridgeConfirmedTick<THud>,
       telemetry: LockstepBridgeTelemetry,
     ): void {
       syncSession(telemetry.sessionId);
+      const uTick = event.tick >>> 0;
+      const uBranch = event.branchId >>> 0;
+      if (event.hud !== undefined && resolveMatchStatus !== undefined) {
+        lastMatchStatus = resolveMatchStatus(event.hud, event.tick);
+      } else {
+        const cached = speculativeRing[uTick % 128];
+        if (
+          cached !== null &&
+          cached !== undefined &&
+          cached.branchId === uBranch &&
+          cached.tick === uTick &&
+          cached.rootHash === (event.hashes.root >>> 0)
+        ) {
+          lastMatchStatus = cached.status;
+        }
+      }
       target?.notifyConfirmedTick(
         telemetry.sessionId,
         event.tick,

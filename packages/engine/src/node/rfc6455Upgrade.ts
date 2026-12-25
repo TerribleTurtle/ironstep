@@ -47,6 +47,8 @@ export interface NodeHttpUpgradeOptions extends Rfc6455AdapterOptions {
   readonly expectedOrigin?: string;
   /** Trust `X-Forwarded-Proto` when deriving `expectedOrigin` behind TLS-terminating proxies (default `false`). */
   readonly trustProxyHeaders?: boolean;
+  /** Number of trusted reverse-proxy hops from the right of `X-Forwarded-Proto` when `trustProxyHeaders === true` (default `1`). */
+  readonly trustedProxyHops?: number;
   /**
    * When `true`, non-`/api/rooms/:id/ws` upgrade requests are left untouched so
    * another WebSocket handler can serve them. Defaults to `false` (responds `404`).
@@ -99,13 +101,26 @@ function sanitizeHostHeader(rawHost: string | null): string | null {
 function resolveUpgradeScheme(
   req: IncomingMessage,
   trustProxyHeaders: boolean,
+  trustedProxyHops: number,
 ): 'http' | 'https' {
   if (trustProxyHeaders) {
-    const forwarded = readSingleHeader(req.headers['x-forwarded-proto']);
-    if (forwarded !== null) {
-      const first = forwarded.split(',')[0]?.trim().toLowerCase();
-      if (first === 'https') return 'https';
-      if (first === 'http') return 'http';
+    const forwarded = readCommaJoinedHeader(req.headers['x-forwarded-proto']);
+    if (forwarded !== null && forwarded.trim().length > 0) {
+      const parts = forwarded.split(',');
+      const targetIdx = Math.max(0, parts.length - trustedProxyHops);
+      let chainValid = true;
+      for (let i = targetIdx; i < parts.length; i++) {
+        const hop = (parts[i] ?? '').trim().toLowerCase();
+        if (hop !== 'http' && hop !== 'https') {
+          chainValid = false;
+          break;
+        }
+      }
+      if (chainValid) {
+        const chosen = (parts[targetIdx] ?? '').trim().toLowerCase();
+        if (chosen === 'https') return 'https';
+        if (chosen === 'http') return 'http';
+      }
     }
   }
   const sock: object = req.socket;
@@ -733,6 +748,12 @@ export function attachNodeHttpUpgrade<
 ): () => void {
   const ignoreUnknownPaths = options.ignoreUnknownPaths === true;
   const trustProxyHeaders = options.trustProxyHeaders === true;
+  const trustedProxyHops =
+    options.trustedProxyHops !== undefined &&
+    Number.isInteger(options.trustedProxyHops) &&
+    options.trustedProxyHops >= 1
+      ? options.trustedProxyHops
+      : 1;
 
   const onUpgrade = (
     req: IncomingMessage,
@@ -767,7 +788,7 @@ export function attachNodeHttpUpgrade<
       rejectHttp('400 Bad Request');
       return;
     }
-    const scheme = resolveUpgradeScheme(req, trustProxyHeaders);
+    const scheme = resolveUpgradeScheme(req, trustProxyHeaders, trustedProxyHops);
     const derivedOrigin = `${scheme}://${safeHost}`;
 
     let baseOrigin: string;
@@ -871,6 +892,7 @@ export function attachNodeHttpUpgrade<
             ? { pingWindowMs: options.pingWindowMs }
             : {}),
         });
+        socket.off('error', onEarlyError);
         socket.off('close', onEarlyClose);
         roomServer.attachAuthenticatedWebSocket(wsAdapter, auth);
       } catch (err) {

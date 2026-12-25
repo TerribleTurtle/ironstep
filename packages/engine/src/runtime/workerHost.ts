@@ -71,7 +71,7 @@ export interface WorkerHostCallbacks<
     telemetry: WorkerTelemetry,
   ) => void;
   readonly onConfirmedTick?: (
-    event: ConfirmedTickEvent,
+    event: ConfirmedTickEvent<THud>,
     telemetry: WorkerTelemetry,
   ) => void;
   readonly onStatus?: (telemetry: WorkerTelemetry) => void;
@@ -140,7 +140,7 @@ export interface SimHost<
   getTelemetry(): WorkerTelemetry | null;
   getConfirmedTick(): number;
   getLastSyncTestReproBundle?(): SyncTestReproBundle<TCmd> | null;
-  drainConfirmedEvents(): readonly ConfirmedTickEvent[];
+  drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[];
   getInterpolationAlpha(nowMs?: number): number;
   init(seed: number, config: TConfig, options?: InitSessionOptions): number;
   initFromSnapshot(
@@ -170,6 +170,7 @@ export interface SimHost<
     senderSlot: number,
     entries: readonly PeerInputHintEntry<TCmd>[],
   ): void;
+  clearPeerInputHints(branchId: number, senderSlot: number): void;
   exportState(options?: ExportStateOptions): Promise<ExportedWorkerState<TCmd>>;
   query(request: TQueryReq): Promise<TQueryRes>;
   seek(targetTick: number, pause?: boolean): void;
@@ -270,7 +271,7 @@ export class WorkerHost<
     return this.core.getLastSyncTestReproBundle();
   }
 
-  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] {
     return this.core.drainConfirmedEvents();
   }
 
@@ -352,6 +353,10 @@ export class WorkerHost<
     entries: readonly PeerInputHintEntry<TCmd>[],
   ): void {
     this.core.pushPeerInputHints(branchId, senderSlot, entries);
+  }
+
+  public clearPeerInputHints(branchId: number, senderSlot: number): void {
+    this.core.clearPeerInputHints(branchId, senderSlot);
   }
 
   public exportState(

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { createConnection } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +44,7 @@ import {
   NODE_WS_READY_STATE_OPEN,
   NO_INDEX_ROBOTS_TAG,
   NodeRoomServer,
+  attachNodeHttpUpgrade,
   coerceNodeWsCloseReason,
   coerceNodeWsMessage,
   createDirectorySqliteRoomStorage,
@@ -1775,7 +1777,6 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       }
 
       // 3. handleNodeRequest rejects bad route / CSRF / wrong Content-Type BEFORE awaiting request body end!
-      const { request: httpRequest } = await import('node:http');
       const sendStalledPost = (
         path: string,
         headers: Record<string, string>,
@@ -1825,6 +1826,213 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
           'Content-Type': 'text/plain',
         }),
       ).toBe(415);
+    } finally {
+      httpServer.close();
+      await server.close();
+    }
+  });
+
+  it('prevents HTTP read polling from pinning idle rooms, seals requireAuthOnRead 401 parity, orders CSRF/method before checkRateLimit, parses rightmost X-Forwarded-Proto, and cleans up post-upgrade error listeners', async () => {
+    let nowMs = 10_000;
+    let rateLimitCalls = 0;
+
+    const server = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      nowMs: () => nowMs,
+      idleEvictMs: 5_000,
+      maxRooms: 2,
+      requireAuthOnRead: true,
+      trustProxyHeaders: true,
+      trustedProxyHops: 1,
+      checkRateLimit: () => {
+        rateLimitCalls += 1;
+        return { allowed: true };
+      },
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+    });
+
+    const upgradeErrors: unknown[] = [];
+    const httpServer = createServer((req, res) => {
+      void server.handleNodeRequest(req, res);
+    });
+    attachNodeHttpUpgrade(httpServer, server, {
+      trustProxyHeaders: true,
+      onUpgradeError: (err) => upgradeErrors.push(err),
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
+    const baseOrigin = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Finding #7b: Wrong method (GET /join), cross-origin Origin, cross-site Sec-Fetch-Site, and non-JSON Content-Type
+      //    MUST be rejected BEFORE invoking checkRateLimit!
+      rateLimitCalls = 0;
+      expect(
+        (
+          await server.handleFetch(
+            new Request(`${baseOrigin}/api/rooms/room1/join`, { method: 'GET' }),
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await server.handleFetch(
+            new Request(`${baseOrigin}/api/rooms/room1/join`, {
+              method: 'POST',
+              headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+              body: '{}',
+            }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await server.handleFetch(
+            new Request(`${baseOrigin}/api/rooms/room1/join`, {
+              method: 'POST',
+              headers: { 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' },
+              body: '{}',
+            }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await server.handleFetch(
+            new Request(`${baseOrigin}/api/rooms/room1/join`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain' },
+              body: '{}',
+            }),
+          )
+        ).status,
+      ).toBe(415);
+      expect(rateLimitCalls).toBe(0);
+
+      // 2. Finding #7a: Under requireAuthOnRead: true, dummy 64-hex token against a MISSING room returns 401 (never 404 or 400!)
+      const dummyBearer = `Bearer ${'f'.repeat(64)}`;
+      for (const path of [
+        '/api/rooms/missing-room/status',
+        '/api/rooms/missing-room/catchup?fromTick=not-a-number',
+        '/api/rooms/missing-room/bug-bundle',
+      ]) {
+        const res = await server.handleFetch(
+          new Request(`${baseOrigin}${path}`, { headers: { Authorization: dummyBearer } }),
+        );
+        expect(res.status).toBe(401);
+      }
+
+      // 3. Create room room1, poll HTTP read routes every 3s -> Finding #5: HTTP reads MUST NOT refresh lastActivityAtMs!
+      const joinRes = await server.handleFetch(
+        new Request(`${baseOrigin}/api/rooms/room1/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playerCount: 2 }),
+        }),
+      );
+      expect(joinRes.status).toBe(200);
+      const joined = COUNTER_PROTOCOL.parseJoinRoomResponse(await joinRes.json());
+      const validBearer = `Bearer ${joined.sessionToken}`;
+
+      nowMs += 3_000;
+      expect(
+        (
+          await server.handleFetch(
+            new Request(`${baseOrigin}/api/rooms/room1/status`, {
+              headers: { Authorization: validBearer },
+            }),
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await server.handleFetch(
+            new Request(`${baseOrigin}/api/rooms/room1/catchup`, {
+              headers: { Authorization: validBearer },
+            }),
+          )
+        ).status,
+      ).toBe(200);
+      nowMs += 3_000; // Total 6_000 ms >= idleEvictMs (5_000 ms) since last player join/socket activity!
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      expect(server.activeRoomCount).toBe(0);
+
+      // 4. Finding #11: X-Forwarded-Proto rightmost trusted hop ("http, https" -> https) rejects http:// Origin with 403!
+      const protoSpoofStatus = await new Promise<number>((resolveStatus, rejectErr) => {
+        const req = httpRequest(
+          `${baseOrigin}/api/rooms/room2/join`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Forwarded-Proto': 'http, https',
+              Origin: `http://127.0.0.1:${port}`,
+            },
+          },
+          (res) => {
+            res.resume();
+            resolveStatus(res.statusCode ?? 0);
+          },
+        );
+        req.on('error', rejectErr);
+        req.end('{}');
+      });
+      expect(protoSpoofStatus).toBe(403);
+
+      // 5. Finding #12: Missing Host header over raw TCP returns 400 Bad Request
+      const missingHostLine = await new Promise<string>((resolveLine, rejectErr) => {
+        const raw = createConnection({ host: '127.0.0.1', port }, () => {
+          raw.write('GET /api/rooms/room2/status HTTP/1.0\r\n\r\n');
+        });
+        let text = '';
+        raw.setEncoding('utf8');
+        raw.on('data', (chunk: string) => {
+          text += chunk;
+        });
+        raw.on('end', () => resolveLine(text.split('\r\n')[0] ?? ''));
+        raw.on('error', rejectErr);
+      });
+      expect(missingHostLine).toContain('400');
+
+      // 6. Finding #12: Post-upgrade socket error after 101 Switching Protocols MUST NOT fire onUpgradeError!
+      const j2Res = await server.handleFetch(
+        new Request(`${baseOrigin}/api/rooms/room2/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ playerCount: 2 }),
+        }),
+      );
+      const j2 = COUNTER_PROTOCOL.parseJoinRoomResponse(await j2Res.json());
+      await new Promise<void>((resolveDone, rejectErr) => {
+        const raw = createConnection({ host: '127.0.0.1', port }, () => {
+          const protocols = COUNTER_PROTOCOL.buildClientWsProtocols(j2.sessionToken).join(', ');
+          raw.write(
+            [
+              'GET /api/rooms/room2/ws HTTP/1.1',
+              `Host: 127.0.0.1:${port}`,
+              `Origin: ${baseOrigin}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              'Sec-WebSocket-Version: 13',
+              `Sec-WebSocket-Key: ${Buffer.alloc(16, 9).toString('base64')}`,
+              `Sec-WebSocket-Protocol: ${protocols}`,
+              '',
+              '',
+            ].join('\r\n'),
+          );
+        });
+        raw.once('data', (buf: Buffer) => {
+          expect(buf.toString('utf8')).toContain('101 Switching Protocols');
+          // Abrupt RST / destroy after 101 upgrade
+          raw.resetAndDestroy();
+          globalThis.setTimeout(resolveDone, 30);
+        });
+        raw.on('error', () => {});
+        globalThis.setTimeout(() => rejectErr(new Error('WS upgrade timed out')), 1500);
+      });
+      expect(upgradeErrors).toEqual([]);
     } finally {
       httpServer.close();
       await server.close();

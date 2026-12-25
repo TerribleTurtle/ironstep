@@ -698,6 +698,117 @@ export class RollbackDriver<
   }
 
   /**
+   * Purge all unconfirmed speculative peer hints for `senderSlot` (e.g. upon P2P abuse demotion),
+   * rolling back and resimulating `[firstChangedTick .. predictedTick]` if any speculative tick changed.
+   */
+  public clearPeerHintsForSlot(
+    senderSlot: number,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    nowMs: () => number,
+  ): PeerInputHintResult {
+    if (
+      !Number.isInteger(senderSlot) ||
+      senderSlot < 1 ||
+      senderSlot >= MAX_TRACKED_PLAYER_SLOTS ||
+      this.isLocalPlayerSlot(senderSlot)
+    ) {
+      return { acceptedCount: 0, didRollback: false, rollbackDepth: 0 };
+    }
+
+    const slotBase = senderSlot * this.ringCapacity;
+    let clearedCount = 0;
+    let earliestCandidate = -1;
+    for (let offset = 0; offset < this.ringCapacity; offset += 1) {
+      const idx = slotBase + offset;
+      const storedTick = this.peerHintTicks[idx] ?? -1;
+      if (storedTick !== -1) {
+        const uTick = storedTick >>> 0;
+        this.peerHintTicks[idx] = -1;
+        this.peerHintCmds[idx] = EMPTY_COMMANDS;
+        this.peerHintRevisions[idx] = 0;
+        clearedCount += 1;
+        if (
+          uTick > this.confirmedTick &&
+          uTick <= this.predictedTick &&
+          (earliestCandidate === -1 || uTick < earliestCandidate)
+        ) {
+          earliestCandidate = uTick;
+        }
+      }
+    }
+
+    if (clearedCount === 0 || earliestCandidate === -1) {
+      return { acceptedCount: clearedCount, didRollback: false, rollbackDepth: 0 };
+    }
+
+    let firstChangedTick = -1;
+    for (let t = earliestCandidate; t <= this.predictedTick; t += 1) {
+      const prevCmds = this.getExecutedCommandsForTick(t);
+      const nextCmds = this.buildSpeculativeCommandsForTick(t);
+      if (!commandListsEqual(prevCmds, nextCmds, this.comparator)) {
+        firstChangedTick = t;
+        break;
+      }
+    }
+    if (firstChangedTick === -1) {
+      return { acceptedCount: clearedCount, didRollback: false, rollbackDepth: 0 };
+    }
+
+    const rollbackBaseTick = (firstChangedTick - 1) >>> 0;
+    const t0 = nowMs();
+    if (!this.ring.restoreIntoSim(rollbackBaseTick, sim)) {
+      return { acceptedCount: clearedCount, didRollback: false, rollbackDepth: 0 };
+    }
+
+    const targetPredictedTick = this.predictedTick;
+    this.ring.invalidateAfter(rollbackBaseTick);
+    this.clearExecutedAfter(rollbackBaseTick);
+
+    for (let t = firstChangedTick; t <= targetPredictedTick; t += 1) {
+      const specCmds = this.buildSpeculativeCommandsForTick(t);
+      this.storeExecutedCommands(t, specCmds);
+      sim.step(t, specCmds);
+      this.saveRingSnapshot(t, sim, sim.hash());
+    }
+
+    const elapsedMs = Math.max(0, nowMs() - t0);
+    const rollbackDepth = Math.max(1, targetPredictedTick - rollbackBaseTick);
+    this.rollbackCount = (this.rollbackCount + 1) >>> 0;
+    this.totalResimulatedTicks = (this.totalResimulatedTicks + rollbackDepth) >>> 0;
+    this.lastRollbackDepth = rollbackDepth;
+    if (rollbackDepth > this.maxRollbackDepth) {
+      this.maxRollbackDepth = rollbackDepth;
+    }
+    this.lastRollbackMs = elapsedMs;
+
+    return { acceptedCount: clearedCount, didRollback: true, rollbackDepth };
+  }
+
+  /**
+   * Temporarily restore `targetTick` from the in-memory rollback snapshot ring into `sim`,
+   * run `fn()`, and restore `predictedTick` back into `sim` (returns `undefined` if either ring slot was evicted).
+   */
+  public withRestoredRingTick<T>(
+    targetTick: number,
+    sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
+    fn: () => T,
+  ): T | undefined {
+    const uTarget = targetTick >>> 0;
+    const currentTick = this.predictedTick;
+    if (uTarget === currentTick) {
+      return fn();
+    }
+    if (!this.ring.has(currentTick) || !this.ring.restoreIntoSim(uTarget, sim)) {
+      return undefined;
+    }
+    try {
+      return fn();
+    } finally {
+      this.ring.restoreIntoSim(currentTick, sim);
+    }
+  }
+
+  /**
    * Apply one or more server-authoritative ticks, reconciling 1-for-1 FIFO local
    * predictions, updating `Timeline` strictly with confirmed commands/snapshots,
    * and rolling back + resimulating whenever any predicted tick diverged.
@@ -709,7 +820,11 @@ export class RollbackDriver<
     timeline: Timeline<TCmd>,
     snapshotIntervalTicks: number,
     nowMs: () => number,
-    onConfirmedTick: (tick: number, hashes: StateDigest) => void,
+    onConfirmedTick: (
+      tick: number,
+      hashes: StateDigest,
+      simIsAtConfirmedTick?: boolean,
+    ) => void,
     restoreFromTimelineFallback: (targetTick: number) => void,
   ): AuthoritativeBatchResult {
     let targetConfirmedTick = this.confirmedTick;
@@ -769,7 +884,7 @@ export class RollbackDriver<
                 timeline,
                 snapshotIntervalTicks,
               );
-              onConfirmedTick(t, ringHashes);
+              onConfirmedTick(t, ringHashes, t === oldPredictedTick);
             }
           }
         }
@@ -808,7 +923,7 @@ export class RollbackDriver<
             timeline,
             snapshotIntervalTicks,
           );
-          onConfirmedTick(t, hashes);
+          onConfirmedTick(t, hashes, true);
         }
       }
       return {
@@ -844,7 +959,7 @@ export class RollbackDriver<
         timeline,
         snapshotIntervalTicks,
       );
-      onConfirmedTick(t, hashes);
+      onConfirmedTick(t, hashes, true);
     }
 
     // Phase C2: Speculatively resimulate [targetConfirmedTick + 1 .. resimTarget]

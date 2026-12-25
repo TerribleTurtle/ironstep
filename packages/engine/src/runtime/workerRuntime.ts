@@ -175,8 +175,18 @@ export class WorkerRuntime<
     TQueryReq,
     TQueryRes
   > | null = null;
-  private readonly pendingConfirmedEvents: ConfirmedTickEvent[] = [];
+  private readonly pendingConfirmedEvents: ConfirmedTickEvent<THud>[] = [];
   private lastEmittedConfirmedTick = -1;
+  private readonly speculativeHudRing: (
+    | {
+        readonly branchId: number;
+        readonly tick: number;
+        readonly rootHash: number;
+        readonly hud: THud | undefined;
+      }
+    | null
+  )[] = new Array(64).fill(null);
+  private scratchHudBuffer: ArrayBuffer | null = null;
 
   private sessionId = 0;
   private initialized = false;
@@ -198,6 +208,7 @@ export class WorkerRuntime<
         SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
       >;
       readonly snapshot: Uint8Array;
+      readonly hud: THud | undefined;
     }
   >();
   private activeUnits = 0;
@@ -386,6 +397,11 @@ export class WorkerRuntime<
           this.handlePeerInputHints(message.branchId, message.senderSlot, message.entries);
           return;
 
+        case 'clearPeerInputHints':
+          if (!this.isActiveSession(message.sessionId)) return;
+          this.handleClearPeerInputHints(message.branchId, message.senderSlot);
+          return;
+
         case 'seek':
           if (!this.isActiveSession(message.sessionId)) return;
           this.handleSeek(message.targetTick, message.pause ?? true);
@@ -452,6 +468,7 @@ export class WorkerRuntime<
     this.timeline.clear(0);
     this.rollbackDriver = null;
     this.pendingConfirmedEvents.length = 0;
+    this.speculativeHudRing.fill(null);
     this.unconfirmedRemoteStates.clear();
     this.initialized = false;
   }
@@ -671,6 +688,7 @@ export class WorkerRuntime<
     this.nextLocalSeq = 0;
     this.clockRateMultiplier = 1;
     this.pendingConfirmedEvents.length = 0;
+    this.speculativeHudRing.fill(null);
     this.lastEmittedConfirmedTick = tick;
     this.lastSimMs = 0;
     this.simEmaMs = 0;
@@ -912,6 +930,87 @@ export class WorkerRuntime<
     }
   }
 
+  private handleClearPeerInputHints(branchId: number, senderSlot: number): void {
+    if (
+      !this.timeline.isCurrentBranch(branchId) ||
+      this.clockMode !== 'rollback' ||
+      this.rollbackDriver === null
+    ) {
+      return;
+    }
+    const t0 = this.scheduler.now();
+    const result = this.rollbackDriver.clearPeerHintsForSlot(
+      senderSlot,
+      this.sim,
+      () => this.scheduler.now(),
+    );
+    if (result.didRollback) {
+      this.lastPackedWorldVersion = -1;
+      this.lastPackedTerrainVersion = -1;
+      const elapsed = Math.max(0, this.scheduler.now() - t0);
+      this.recordSimTiming(elapsed);
+      this.emitFrame('live');
+    }
+  }
+
+  private sampleCurrentHudSnapshot(): THud | undefined {
+    if (
+      this.scratchHudBuffer === null ||
+      this.scratchHudBuffer.byteLength !== this.unitBufferBytes
+    ) {
+      this.scratchHudBuffer = new ArrayBuffer(this.unitBufferBytes);
+    }
+    return this.sim.packRenderFrame(
+      this.scratchHudBuffer,
+      this.lastPackedWorldVersion,
+      this.lastPackedTerrainVersion,
+    ).hud;
+  }
+
+  private lookupCachedHud(
+    tick: number,
+    hashes: ReturnType<
+      SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+    >,
+  ): { readonly found: true; readonly hud: THud | undefined } | { readonly found: false } {
+    const uTick = tick >>> 0;
+    const cached = this.speculativeHudRing[uTick % 64];
+    if (
+      cached !== null &&
+      cached !== undefined &&
+      cached.branchId === this.timeline.branchId &&
+      cached.tick === uTick &&
+      cached.rootHash === (hashes.root >>> 0)
+    ) {
+      return { found: true, hud: cached.hud };
+    }
+    return { found: false };
+  }
+
+  private resolveConfirmedHud(
+    tick: number,
+    hashes: ReturnType<
+      SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+    >,
+    simIsAtConfirmedTick = true,
+  ): THud | undefined {
+    const hit = this.lookupCachedHud(tick, hashes);
+    if (hit.found) {
+      return hit.hud;
+    }
+    if (simIsAtConfirmedTick) {
+      return this.sampleCurrentHudSnapshot();
+    }
+    if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      return this.rollbackDriver.withRestoredRingTick(
+        tick >>> 0,
+        this.sim,
+        () => this.sampleCurrentHudSnapshot(),
+      );
+    }
+    return undefined;
+  }
+
   private handleRemoteTicks(
     branchId: number,
     entries: readonly RemoteTickEntry<TCmd>[],
@@ -938,9 +1037,17 @@ export class WorkerRuntime<
         this.timeline,
         this.snapshotIntervalTicks,
         () => this.scheduler.now(),
-        (confirmedTick, hashes) => {
+        (confirmedTick, hashes, simIsAtConfirmedTick) => {
           if (emitConfirmed) {
-            this.pushConfirmedEvent(confirmedTick, hashes);
+            this.pushConfirmedEvent(
+              confirmedTick,
+              hashes,
+              this.resolveConfirmedHud(
+                confirmedTick,
+                hashes,
+                simIsAtConfirmedTick ?? true,
+              ),
+            );
           }
         },
         (targetTick) => {
@@ -1030,7 +1137,11 @@ export class WorkerRuntime<
           const savedHash =
             saved?.hashes ?? (t === this.currentTick ? this.sim.hash() : undefined);
           if (savedHash !== undefined) {
-            this.pushConfirmedEvent(t, savedHash);
+            const savedHud =
+              saved !== undefined
+                ? saved.hud
+                : this.resolveConfirmedHud(t, savedHash, t === this.currentTick);
+            this.pushConfirmedEvent(t, savedHash, savedHud);
           }
         }
       } else if (
@@ -1135,6 +1246,7 @@ export class WorkerRuntime<
     this.unconfirmedRemoteStates.set(tick, {
       hashes: this.sim.hash(),
       snapshot: this.sim.serialize().slice(),
+      hud: this.sampleCurrentHudSnapshot(),
     });
   }
 
@@ -1232,6 +1344,7 @@ export class WorkerRuntime<
       this.rollbackDriver.resetOnBranch(targetTick, this.sim, this.sim.hash());
     }
     this.pendingConfirmedEvents.length = 0;
+    this.speculativeHudRing.fill(null);
     this.lastEmittedConfirmedTick = targetTick;
     if (pause !== undefined) {
       this.paused = pause;
@@ -1884,7 +1997,13 @@ export class WorkerRuntime<
           this.currentTick > this.lastEmittedConfirmedTick &&
           (this.clockMode !== 'remote' || this.currentTick <= this.confirmedRemoteTick)
         ) {
-          this.pushConfirmedEvent(this.currentTick, this.sim.hash());
+          const dropHashes = this.sim.hash();
+          const cachedHud = this.lookupCachedHud(this.currentTick, dropHashes);
+          this.pushConfirmedEvent(
+            this.currentTick,
+            dropHashes,
+            cachedHud.found ? cachedHud.hud : undefined,
+          );
         }
         this.emitStatus();
         return false;
@@ -1911,13 +2030,21 @@ export class WorkerRuntime<
         ? packed
         : { ...packed, branchId: activeBranch };
 
+    const uFrameTick = meta.tick >>> 0;
+    this.speculativeHudRing[uFrameTick % 64] = {
+      branchId: activeBranch,
+      tick: uFrameTick,
+      rootHash: meta.hashes.root >>> 0,
+      hud: meta.hud,
+    };
+
     if (
       this.clockMode !== 'rollback' &&
       frameKind === 'live' &&
       meta.tick > this.lastEmittedConfirmedTick &&
       (this.clockMode !== 'remote' || meta.tick <= this.confirmedRemoteTick)
     ) {
-      this.pushConfirmedEvent(meta.tick, meta.hashes);
+      this.pushConfirmedEvent(meta.tick, meta.hashes, meta.hud);
     }
 
     const confirmedEvents = this.drainPendingConfirmedEvents();
@@ -1952,6 +2079,7 @@ export class WorkerRuntime<
   private pushConfirmedEvent(
     tick: number,
     hashes: ReturnType<SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']>,
+    hud?: THud,
   ): void {
     const uTick = tick >>> 0;
     if (uTick <= this.lastEmittedConfirmedTick) {
@@ -1966,10 +2094,11 @@ export class WorkerRuntime<
       branchId: this.timeline.branchId,
       tick: uTick,
       hashes,
+      ...(hud !== undefined ? { hud } : {}),
     });
   }
 
-  private drainPendingConfirmedEvents(): readonly ConfirmedTickEvent[] | undefined {
+  private drainPendingConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] | undefined {
     if (this.pendingConfirmedEvents.length === 0) {
       return undefined;
     }
