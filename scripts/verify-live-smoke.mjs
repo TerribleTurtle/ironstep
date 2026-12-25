@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency post-deploy HTTPS contract & security smoke verifier for
- * Pylon Fall (https://pylonfall.terribleturtles.dev) and
  * Null Swarm (https://nullswarm.terribleturtles.dev).
  *
  * Usage:
@@ -10,31 +9,10 @@
  *   node scripts/verify-live-smoke.mjs --retries 5 --retry-delay-ms 4000
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '..');
-const DEFAULT_LOCAL_SIM_040_PATH = path.join(
-  REPO_ROOT,
-  'apps',
-  'pylonfall',
-  'dist',
-  'sim',
-  'v0.4.0.js',
-);
-const SIM_ARCHIVE_BUILDER_PATH = path.join(
-  REPO_ROOT,
-  'apps',
-  'pylonfall',
-  'scripts',
-  'build-sim-archive.mjs',
-);
-
-export const PYLONFALL_LIVE_ORIGIN = 'https://pylonfall.terribleturtles.dev';
 export const NULLSWARM_LIVE_ORIGIN = 'https://nullswarm.terribleturtles.dev';
 export const DEFAULT_CLI_RETRIES = 9;
 export const DEFAULT_CLI_MAX_ATTEMPTS = DEFAULT_CLI_RETRIES + 1;
@@ -42,7 +20,6 @@ export const DEFAULT_CLI_RETRY_DELAY_MS = 3000;
 export const DEFAULT_CLI_MAX_RETRY_DELAY_MS = 10_000;
 export const DEFAULT_TIMEOUT_MS = 15_000;
 
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const SCRIPT_TAG_RE = /<script\b[^>]*?\bsrc=["']([^"']+)["'][^>]*>/gi;
 const MODULEPRELOAD_TAG_RE = /<link\b[^>]*>/gi;
 const ROBOTS_META_NOINDEX_RE =
@@ -177,31 +154,6 @@ export function extractBundleScriptUrls(html, origin) {
   return scriptUrls;
 }
 
-async function resolveExpectedSim040Sha256(options) {
-  if (typeof options.expectedSim040Sha256 === 'string') {
-    const normalized = options.expectedSim040Sha256.trim().toLowerCase();
-    assertSmoke(
-      SHA256_HEX_RE.test(normalized),
-      `Invalid expectedSim040Sha256 digest: "${options.expectedSim040Sha256}"`,
-    );
-    return normalized;
-  }
-
-  const localPath = options.localSim040Path ?? DEFAULT_LOCAL_SIM_040_PATH;
-  if (existsSync(localPath)) {
-    const bytes = readFileSync(localPath);
-    return createHash('sha256').update(bytes).digest('hex');
-  }
-
-  const builderMod = await import(pathToFileURL(SIM_ARCHIVE_BUILDER_PATH).href);
-  const built = await builderMod.buildHeadlessSimArchive();
-  assertSmoke(
-    built && typeof built.sha256 === 'string' && SHA256_HEX_RE.test(built.sha256),
-    'Failed to compute local sim/v0.4.0.js SHA-256 digest',
-  );
-  return built.sha256.toLowerCase();
-}
-
 async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
   const method = (init?.method ?? 'GET').toUpperCase();
   const headers = new Headers(init?.headers);
@@ -330,7 +282,7 @@ async function verifyCommonAppContracts(
   fetchImpl,
   origin,
   expectedService,
-  { expectSimDisallow, timeoutMs, attempt = 1 },
+  { timeoutMs, attempt = 1 },
 ) {
   // 1. Root HTML + edge security headers + noindex
   const rootRes = await fetchWithTimeout(
@@ -402,12 +354,6 @@ async function verifyCommonAppContracts(
     robotsBody.includes('User-agent: *') && robotsBody.includes('Disallow: /api/'),
     `${origin}/robots.txt: missing expected crawler disallow rules`,
   );
-  if (expectSimDisallow) {
-    assertSmoke(
-      robotsBody.includes('Disallow: /sim/'),
-      `${origin}/robots.txt: missing Disallow: /sim/ rule`,
-    );
-  }
 
   // 4. /api/health
   const healthRes = await fetchWithTimeout(
@@ -475,100 +421,13 @@ async function verifyCommonAppContracts(
   return bundleUrls.length;
 }
 
-async function verifyPylonFallSpecificContracts(
-  fetchImpl,
-  pylonOrigin,
-  expectedSim040Sha256,
-  timeoutMs,
-  attempt = 1,
-) {
-  // 1. Parked leaderboards & challenges (ENABLE_LEADERBOARDS=false -> 404 JSON)
-  for (const parkedPath of [
-    '/api/challenges/active',
-    '/api/leaderboards/daily-2026-12-20',
-  ]) {
-    const parkedRes = await fetchWithTimeout(
-      fetchImpl,
-      `${pylonOrigin}${parkedPath}`,
-      { method: 'GET', headers: { Accept: 'application/json' } },
-      timeoutMs,
-    );
-    await expectJsonResponse(parkedRes, 404, `${pylonOrigin}${parkedPath}`);
-  }
-
-  // 2. Current immutable headless sim archive (/sim/v0.4.0.js) + exact SHA-256 parity
-  const sim040Res = await fetchWithTimeout(
-    fetchImpl,
-    withRetryCacheBust(`${pylonOrigin}/sim/v0.4.0.js`, attempt),
-    { method: 'GET', headers: { Accept: 'application/javascript' } },
-    timeoutMs,
-  );
-  assertSmoke(
-    sim040Res.status === 200,
-    `${pylonOrigin}/sim/v0.4.0.js: expected HTTP 200, got ${sim040Res.status}`,
-  );
-  const sim040Type = (sim040Res.headers.get('Content-Type') ?? '').toLowerCase();
-  const sim040Cache = (sim040Res.headers.get('Cache-Control') ?? '').toLowerCase();
-  const sim040Nosniff = (sim040Res.headers.get('X-Content-Type-Options') ?? '')
-    .trim()
-    .toLowerCase();
-  assertSmoke(
-    sim040Type.includes('javascript') &&
-      sim040Cache.includes('immutable') &&
-      sim040Nosniff === 'nosniff',
-    `${pylonOrigin}/sim/v0.4.0.js: expected immutable JavaScript with nosniff (Content-Type="${sim040Type}", Cache-Control="${sim040Cache}")`,
-  );
-  const sim040Bytes = Buffer.from(await sim040Res.arrayBuffer());
-  const actualSim040Sha256 = createHash('sha256').update(sim040Bytes).digest('hex');
-  assertSmoke(
-    actualSim040Sha256 === expectedSim040Sha256,
-    `${pylonOrigin}/sim/v0.4.0.js: SHA-256 digest mismatch (live=${actualSim040Sha256}, local=${expectedSim040Sha256})`,
-  );
-
-  // 3. Retired frozen R2 sim archive fallback (/sim/v0.3.0.js)
-  const sim030Res = await fetchWithTimeout(
-    fetchImpl,
-    withRetryCacheBust(`${pylonOrigin}/sim/v0.3.0.js`, attempt),
-    { method: 'GET', headers: { Accept: 'application/javascript' } },
-    timeoutMs,
-  );
-  assertSmoke(
-    sim030Res.status === 200,
-    `${pylonOrigin}/sim/v0.3.0.js: expected HTTP 200 from R2 archive, got ${sim030Res.status}`,
-  );
-  const sim030Type = (sim030Res.headers.get('Content-Type') ?? '').toLowerCase();
-  const sim030Cache = (sim030Res.headers.get('Cache-Control') ?? '').toLowerCase();
-  assertSmoke(
-    sim030Type.includes('javascript') && sim030Cache.includes('immutable'),
-    `${pylonOrigin}/sim/v0.3.0.js: expected immutable JavaScript headers (Content-Type="${sim030Type}", Cache-Control="${sim030Cache}")`,
-  );
-  const sim030Text = await sim030Res.text();
-  assertSmoke(
-    sim030Text.length > 512 &&
-      !sim030Text.trimStart().toLowerCase().startsWith('<!doctype html'),
-    `${pylonOrigin}/sim/v0.3.0.js: expected valid ES sim bundle, got ${sim030Text.length} chars`,
-  );
-
-  // 4. Non-existent SemVer sim archive (/sim/v0.0.0.js -> 404 JSON, never SPA HTML)
-  const sim000Res = await fetchWithTimeout(
-    fetchImpl,
-    withRetryCacheBust(`${pylonOrigin}/sim/v0.0.0.js`, attempt),
-    { method: 'GET', headers: { Accept: 'application/javascript' } },
-    timeoutMs,
-  );
-  await expectJsonResponse(sim000Res, 404, `${pylonOrigin}/sim/v0.0.0.js`);
-}
-
-async function runSingleSmokePass(options, expectedSim040Sha256, attempt = 1) {
+async function runSingleSmokePass(options, attempt = 1) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   assertSmoke(
     typeof fetchImpl === 'function',
     'No fetch implementation available for live smoke verification',
   );
 
-  const pylonOrigin = normalizeOrigin(
-    options.pylonfallOrigin ?? PYLONFALL_LIVE_ORIGIN,
-  );
   const nullswarmOrigin = normalizeOrigin(
     options.nullswarmOrigin ?? NULLSWARM_LIVE_ORIGIN,
   );
@@ -577,32 +436,17 @@ async function runSingleSmokePass(options, expectedSim040Sha256, attempt = 1) {
       ? options.timeoutMs
       : DEFAULT_TIMEOUT_MS;
 
-  const pylonBundles = await verifyCommonAppContracts(
-    fetchImpl,
-    pylonOrigin,
-    'pylonfall-relay',
-    { expectSimDisallow: true, timeoutMs, attempt },
-  );
-  await verifyPylonFallSpecificContracts(
-    fetchImpl,
-    pylonOrigin,
-    expectedSim040Sha256,
-    timeoutMs,
-    attempt,
-  );
-
   const nullswarmBundles = await verifyCommonAppContracts(
     fetchImpl,
     nullswarmOrigin,
     'nullswarm-relay',
-    { expectSimDisallow: false, timeoutMs, attempt },
+    { timeoutMs, attempt },
   );
 
   return {
     ok: true,
-    checkedOrigins: [pylonOrigin, nullswarmOrigin],
-    checkedScriptBundles: pylonBundles + nullswarmBundles,
-    sim040Sha256: expectedSim040Sha256,
+    checkedOrigins: [nullswarmOrigin],
+    checkedScriptBundles: nullswarmBundles,
   };
 }
 
@@ -626,16 +470,10 @@ export async function verifyLiveSmoke(options = {}) {
   const onRetry =
     typeof options.onRetry === 'function' ? options.onRetry : null;
 
-  const expectedSim040Sha256 = await resolveExpectedSim040Sha256(options);
-
   let lastError = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const result = await runSingleSmokePass(
-        options,
-        expectedSim040Sha256,
-        attempt,
-      );
+      const result = await runSingleSmokePass(options, attempt);
       return { ...result, attempts: attempt };
     } catch (err) {
       lastError = err;
@@ -730,6 +568,6 @@ if (isMainModule) {
     },
   });
   console.log(
-    `[live-smoke] Verified ${result.checkedOrigins.join(' & ')} (${result.checkedScriptBundles} JS bundles, 0 .js.map leaks, sim/v0.4.0.js sha256=${result.sim040Sha256.slice(0, 12)}, attempts=${result.attempts})`,
+    `[live-smoke] Verified ${result.checkedOrigins.join(' & ')} (${result.checkedScriptBundles} JS bundles, 0 .js.map leaks, attempts=${result.attempts})`,
   );
 }

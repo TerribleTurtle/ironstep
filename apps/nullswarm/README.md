@@ -16,7 +16,7 @@ Open the local Vite URL in your browser to pick a deployment sector and seed in 
 ### Verification & Build Gates
 
 ```bash
-npm run verify                                                     # full monorepo verify (engine + Pylon Fall + Null Swarm)
+npm run verify                                                     # full monorepo verify (engine + Null Swarm + Lab)
 npm run test:browser -w apps/nullswarm                             # real-Chrome WebGPU CDP gate (DPR 1.0/2.0, audio, 2P co-op stage sync, ~150 ms jitter & WebRTC P2P + WS fallback, landscape + portrait touch)
 npx vitest run --config vitest.unit.config.ts apps/nullswarm       # Null Swarm 30 Hz sim, neon atlas/FX, 14-voice audio, touch HUD & 40-min soak
 npx vitest run --config apps/nullswarm/vitest.workers.config.ts    # isolated Cloudflare workerd RoomDO (30 Hz) & QuotaDO (40k) tests
