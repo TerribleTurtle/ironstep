@@ -114,6 +114,10 @@ function verifyCompiledDistBoundaries(
       relativeTsSpecifierRe.test(dtsSource),
       `${relPath} must not contain relative .ts import/export specifiers`,
     ).toBe(false);
+    expect(
+      dtsSource,
+      `${relPath} must not emit TS 5.7+ TypedArray<ArrayBuffer...> generics`,
+    ).not.toContain('<ArrayBuffer');
   }
 
   const headlessDtsFiles = allDistFiles.filter(
@@ -624,7 +628,7 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         peerMeta['@cloudflare/workers-types']['optional'] === true,
     ).toBe(true);
     expect(
-      isPlainRecord(peerDeps) && typeof peerDeps['@types/node'] === 'string',
+      isPlainRecord(peerDeps) && peerDeps['@types/node'] === '>=20.0.0',
     ).toBe(true);
     expect(
       isPlainRecord(peerMeta) &&
@@ -651,7 +655,9 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     expect(
       isPlainRecord(rawPkg['scripts']) &&
         typeof rawPkg['scripts']['prepack'] === 'string' &&
-        typeof rawPkg['scripts']['postpack'] === 'string',
+        typeof rawPkg['scripts']['postpack'] === 'string' &&
+        typeof rawPkg['scripts']['prepublishOnly'] === 'string' &&
+        rawPkg['scripts']['prepare'] === undefined,
     ).toBe(true);
 
     const exportsMap = rawPkg['exports'];
@@ -766,6 +772,64 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         );
       }),
     ).toThrow();
+
+    // 6. TS 5.7+ TypedArray<ArrayBuffer...> generic leak in dist/**/*.d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'sim', 'fixed.d.ts'),
+          'export declare const DIR8_DX: Int8Array<ArrayBuffer>;\n',
+          'utf8',
+        );
+      }),
+    ).toThrow();
+  });
+
+  it('pack-manifest.mjs strips @terribleturtles/source and internal scripts on prepack and restores byte-for-byte on postpack', () => {
+    const scratchDir = mkdtempSync(join(tmpdir(), 'ironstep-pack-manifest-'));
+    try {
+      const targetPkgPath = join(scratchDir, 'package.json');
+      const originalRaw = readFileSync(join(ENGINE_PKG_ROOT, 'package.json'), 'utf8');
+      writeFileSync(targetPkgPath, originalRaw, 'utf8');
+
+      const scriptPath = join(ENGINE_PKG_ROOT, 'scripts', 'pack-manifest.mjs');
+      execFileSync(process.execPath, [scriptPath, 'strip', targetPkgPath], {
+        cwd: ENGINE_PKG_ROOT,
+        stdio: 'pipe',
+      });
+
+      const strippedRaw = readFileSync(targetPkgPath, 'utf8');
+      const strippedPkg: unknown = JSON.parse(strippedRaw);
+      expect(isPlainRecord(strippedPkg)).toBe(true);
+      if (isPlainRecord(strippedPkg)) {
+        expect(strippedPkg['scripts']).toBeUndefined();
+        expect(isPlainRecord(strippedPkg['exports'])).toBe(true);
+        if (isPlainRecord(strippedPkg['exports'])) {
+          for (const conds of Object.values(strippedPkg['exports'])) {
+            expect(isPlainRecord(conds) && SOURCE_CONDITION in conds).toBe(false);
+          }
+        }
+        expect(
+          isPlainRecord(strippedPkg['peerDependencies']) &&
+            strippedPkg['peerDependencies']['@types/node'] === '>=20.0.0',
+        ).toBe(true);
+      }
+
+      // Calling strip a second time must be idempotent and never clobber the backup.
+      execFileSync(process.execPath, [scriptPath, 'strip', targetPkgPath], {
+        cwd: ENGINE_PKG_ROOT,
+        stdio: 'pipe',
+      });
+      expect(readFileSync(targetPkgPath, 'utf8')).toBe(strippedRaw);
+
+      execFileSync(process.execPath, [scriptPath, 'restore', targetPkgPath], {
+        cwd: ENGINE_PKG_ROOT,
+        stdio: 'pipe',
+      });
+      expect(readFileSync(targetPkgPath, 'utf8')).toBe(originalRaw);
+    } finally {
+      rmSync(scratchDir, { recursive: true, force: true });
+    }
   });
 
   it('proves compiled dist/ subpaths execute in Node and typecheck for external NodeNext and Bundler consumers without @terribleturtles/source', async () => {
@@ -1030,9 +1094,18 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         JSON.stringify({ name: 'minimal-2p-isolated', type: 'module', private: true }),
         'utf8',
       );
+      const arenaSimSrc = readFileSync(
+        join(exampleDest, 'src', 'sim', 'arenaSim.ts'),
+        'utf8',
+      );
+      expect(
+        arenaSimSrc,
+        'examples/minimal-2p/src/sim/arenaSim.ts must stay pure /sim-only (no /protocol import)',
+      ).not.toContain('@terribleturtles/ironstep/protocol');
       const exampleProgram = ts.createProgram(
         [
           join(exampleDest, 'src', 'sim', 'arenaSim.ts'),
+          join(exampleDest, 'src', 'protocol.ts'),
           join(exampleDest, 'src', 'demo.ts'),
         ],
         {

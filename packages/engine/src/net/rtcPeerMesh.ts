@@ -675,6 +675,11 @@ export class RtcPeerMesh<
     entry.phase = nextPhase;
     entry.remoteDescriptionSet = false;
     entry.pendingIceCandidates.length = 0;
+    entry.hasRttSample = false;
+    entry.rttMs = 0;
+    entry.lastRawRttMs = 0;
+    entry.jitterMs = 0;
+    entry.lastActivityMs = 0;
 
     if (entry.cancelConnectTimeout !== null) {
       const cancel = entry.cancelConnectTimeout;

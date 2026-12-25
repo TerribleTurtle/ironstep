@@ -644,6 +644,9 @@ export class SimHostCore<
       return;
     }
     for (let i = 0; i < events.length; i += 1) {
+      if (this.disposed || this.sessionId !== expectedSession) {
+        return;
+      }
       const ev = events[i];
       if (ev === undefined) continue;
       if (this.confirmedEventsQueue.length >= this.maxConfirmedEvents) {

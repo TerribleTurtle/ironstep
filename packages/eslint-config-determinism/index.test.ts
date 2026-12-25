@@ -8,6 +8,7 @@ import determinism, {
   FORBIDDEN_ASYNC_TIMER_GLOBALS,
   FORBIDDEN_BROWSER_GLOBALS,
   FORBIDDEN_MATH_PROPERTIES,
+  FORBIDDEN_NONDETERMINISTIC_GLOBALS,
   createDeterminismConfig,
   createDeterminismRules,
 } from './index.js';
@@ -42,6 +43,16 @@ describe('@terribleturtles/eslint-config-determinism', () => {
     expect(FORBIDDEN_BROWSER_GLOBALS).toContain('window');
     expect(FORBIDDEN_ASYNC_TIMER_GLOBALS).toContain('setTimeout');
     expect(FORBIDDEN_ASYNC_TIMER_GLOBALS).toContain('queueMicrotask');
+    const nondetNames = FORBIDDEN_NONDETERMINISTIC_GLOBALS.map((g) => g.name);
+    expect(nondetNames).toContain('global');
+    expect(nondetNames).toContain('process');
+    expect(nondetNames).toContain('WeakRef');
+    expect(nondetNames).toContain('FinalizationRegistry');
+    expect(nondetNames).toContain('Temporal');
+    expect(Object.isFrozen(determinism)).toBe(true);
+    expect(Object.isFrozen(determinism.files)).toBe(true);
+    expect(Object.isFrozen(determinism.ignores)).toBe(true);
+    expect(Object.isFrozen(determinism.rules)).toBe(true);
   });
 
   it('catches all required non-deterministic patterns inside sim modules', async () => {
@@ -78,6 +89,16 @@ describe('@terribleturtles/eslint-config-determinism', () => {
       { label: 'queueMicrotask', code: 'queueMicrotask(() => {});\n' },
       { label: 'requestAnimationFrame', code: 'export const x = requestAnimationFrame(() => {});\n' },
       { label: 'globalThis.setTimeout', code: 'export const x = globalThis.setTimeout(() => {}, 1);\n' },
+      { label: 'global bare ref', code: 'export const x = global;\n' },
+      { label: 'global.Date', code: 'export const x = global.Date.now();\n' },
+      { label: 'global.setTimeout', code: 'export const x = global.setTimeout(() => {}, 1);\n' },
+      { label: 'global.fetch', code: 'export const x = global.fetch;\n' },
+      { label: 'process.hrtime', code: 'export const x = process.hrtime();\n' },
+      { label: 'globalThis.process', code: 'export const x = globalThis.process;\n' },
+      { label: 'WeakRef', code: 'export const x = new WeakRef({});\n' },
+      { label: 'FinalizationRegistry', code: 'export const x = new FinalizationRegistry(() => {});\n' },
+      { label: 'Temporal.Now', code: 'export const x = Temporal.Now.instant();\n' },
+      { label: 'globalThis.Temporal', code: 'export const x = globalThis.Temporal;\n' },
     ];
 
     for (const sample of badSamples) {

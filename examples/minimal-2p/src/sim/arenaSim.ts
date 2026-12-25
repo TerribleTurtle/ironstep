@@ -1,4 +1,3 @@
-import { createLockstepProtocolCodec } from '@terribleturtles/ironstep/protocol';
 import {
   FNV1A_OFFSET_BASIS, Prng, Q10_SCALE, clampInt, createCommandStreamCodec,
   createReplayCodec, createStateDigest, deriveSeed, fnv1aI32Array, fnv1aU32,
@@ -10,7 +9,8 @@ import type {
 export const ARENA_SIM_VERSION = '0.1.0' as const;
 export const ARENA_TICK_HZ = 30 as const;
 const ARENA_TILES = 32 as const;
-const MAX_PLAYERS = 2 as const;
+export const ARENA_MAX_PLAYERS = 2 as const;
+const MAX_PLAYERS = ARENA_MAX_PLAYERS;
 const MAX_COORD_Q10 = (ARENA_TILES - 1) * Q10_SCALE;
 const MOVE_STEP_Q10 = 192 as const;
 const CMD_INPUT = 1 as const;
@@ -115,23 +115,6 @@ export const ARENA_REPLAY_CODEC = createReplayCodec<ArenaConfig, ArenaCmd>({
   configsEqual: (a, b) => a.tickHz === b.tickHz && a.playerCount === b.playerCount,
   encodeCommandStream: ARENA_CMD_CODEC.encodeReplayCommandStream,
   decodeCommandStream: ARENA_CMD_CODEC.decodeReplayCommandStream,
-});
-
-export const ARENA_PROTOCOL = createLockstepProtocolCodec<ArenaConfig, ArenaCmd>({
-  maxPlayers: MAX_PLAYERS,
-  wsSubprotocol: 'ironstep-minimal.v1',
-  isValidMatchStatus: (raw): raw is number => raw === 0 || raw === 1,
-  encodeConfig: encodeArenaConfig,
-  decodeConfig: (bytes) => {
-    if (bytes.byteLength !== 2) {
-      throw new RangeError(`Expected 2-byte arena config, got ${bytes.byteLength}`);
-    }
-    return decodeArenaConfig(bytes, 0);
-  },
-  encodeCommandPacket: ARENA_CMD_CODEC.encodeCommandPacket,
-  decodeCommandPacket: ARENA_CMD_CODEC.decodeCommandPacket,
-  encodeTickCommands: ARENA_CMD_CODEC.encodeTickCommands,
-  decodeTickCommands: ARENA_CMD_CODEC.decodeTickCommands,
 });
 
 export function inspectArenaSnapshotHeader(

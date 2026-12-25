@@ -90,6 +90,31 @@ export const FORBIDDEN_NONDETERMINISTIC_GLOBALS = Object.freeze([
     message:
       'Deterministic simulation modules must use a seeded PRNG, never crypto.randomUUID() or crypto.getRandomValues().',
   },
+  {
+    name: 'global',
+    message:
+      'Deterministic simulation modules must remain pure and headless (never reference Node.js host global).',
+  },
+  {
+    name: 'process',
+    message:
+      'Deterministic simulation modules must not depend on Node.js process environment or clock APIs.',
+  },
+  {
+    name: 'WeakRef',
+    message:
+      'Deterministic simulation modules must never depend on garbage collection timing via WeakRef.',
+  },
+  {
+    name: 'FinalizationRegistry',
+    message:
+      'Deterministic simulation modules must never depend on garbage collection timing via FinalizationRegistry.',
+  },
+  {
+    name: 'Temporal',
+    message:
+      'Deterministic simulation modules must use tick counters, never wall-clock Temporal APIs.',
+  },
 ]);
 
 export const DEFAULT_DETERMINISM_FILES = Object.freeze([
@@ -101,7 +126,7 @@ export const DEFAULT_DETERMINISM_IGNORES = Object.freeze([
   '**/*.spec.{js,mjs,cjs,ts,mts,cts}',
 ]);
 
-const GLOBAL_HOSTS = Object.freeze(['globalThis', 'self']);
+const GLOBAL_HOSTS = Object.freeze(['globalThis', 'self', 'global']);
 
 function buildRestrictedGlobals(allowBrowserGlobals, extraRestrictedGlobals) {
   const entries = [
@@ -325,6 +350,13 @@ export function createDeterminismConfig(options = {}) {
 }
 
 /** Ready-to-use default flat-config entry targeting sim directories (excluding test files). */
-export const recommended = createDeterminismConfig();
+const recommendedConfig = createDeterminismConfig();
+Object.freeze(recommendedConfig.files);
+Object.freeze(recommendedConfig.ignores);
+for (const ruleEntry of Object.values(recommendedConfig.rules)) {
+  Object.freeze(ruleEntry);
+}
+Object.freeze(recommendedConfig.rules);
+export const recommended = Object.freeze(recommendedConfig);
 
 export default recommended;

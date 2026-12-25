@@ -80,7 +80,6 @@
     "build:client": "tsc -p tsconfig.client.json",
     "build": "npm run clean && npm run build:cloudflare && npm run build:node && npm run build:client && npm run build:room && node scripts/rewrite-dts-extensions.mjs",
     "typecheck": "tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.room.json --noEmit && tsc -p tsconfig.cloudflare.json --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "prepare": "npm run build",
     "prepack": "node scripts/pack-manifest.mjs strip",
     "postpack": "node scripts/pack-manifest.mjs restore",
     "prepublishOnly": "npm run build"

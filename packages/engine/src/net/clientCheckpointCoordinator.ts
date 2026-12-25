@@ -333,7 +333,11 @@ export class ClientCheckpointCoordinator<
       );
     }
 
-    if (dueForPeriodicSnapshot || this.deferredSnapshotUploadRequested) {
+    const isEligibleUploader =
+      this.deps.autoUploadSnapshots && slot === uploaderSlot;
+    if (!isEligibleUploader) {
+      this.deferredSnapshotUploadRequested = false;
+    } else if (dueForPeriodicSnapshot || this.deferredSnapshotUploadRequested) {
       if (this.uploadInFlight) {
         this.deferredSnapshotUploadRequested = true;
       } else {
@@ -368,14 +372,20 @@ export class ClientCheckpointCoordinator<
         }
       }
     }
-    if (
-      this.deferredSnapshotUploadRequested &&
-      highestVerified > 0 &&
-      highestVerified > this.lastUploadedSnapshotTick &&
-      !this.uploadInFlight
-    ) {
-      this.deferredSnapshotUploadRequested = false;
-      void this.executeSnapshotUpload(true);
+    if (this.deferredSnapshotUploadRequested) {
+      const isEligibleUploader =
+        this.deps.autoUploadSnapshots &&
+        this.deps.getSlot() === this.deps.getUploaderSlot();
+      if (!isEligibleUploader) {
+        this.deferredSnapshotUploadRequested = false;
+      } else if (
+        highestVerified > 0 &&
+        highestVerified > this.lastUploadedSnapshotTick &&
+        !this.uploadInFlight
+      ) {
+        this.deferredSnapshotUploadRequested = false;
+        void this.executeSnapshotUpload(true);
+      }
     }
   }
 
@@ -431,6 +441,7 @@ export class ClientCheckpointCoordinator<
 
     const verifiedAtStart = this.deps.getHighestWsVerifiedTick();
     let deferredByUnverifiedExport = false;
+    let failed = false;
     this.uploadInFlight = true;
     try {
       const exported = await this.deps.host.exportState();
@@ -480,12 +491,26 @@ export class ClientCheckpointCoordinator<
       );
       this.lastUploadedSnapshotTick = exported.tick;
       return true;
+    } catch (err: unknown) {
+      failed = true;
+      if (fromPeriodicSchedule) {
+        return false;
+      }
+      throw err;
     } finally {
       this.uploadInFlight = false;
+      const isEligibleUploader =
+        this.deps.autoUploadSnapshots &&
+        this.deps.getSlot() === this.deps.getUploaderSlot();
+      if (!isEligibleUploader) {
+        this.deferredSnapshotUploadRequested = false;
+      }
       const highestVerified = this.deps.getHighestWsVerifiedTick();
       const canAdvanceBeyondDefer =
         !deferredByUnverifiedExport || highestVerified > verifiedAtStart;
       if (
+        !failed &&
+        isEligibleUploader &&
         canAdvanceBeyondDefer &&
         this.deferredSnapshotUploadRequested &&
         highestVerified > 0 &&

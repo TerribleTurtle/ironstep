@@ -691,10 +691,14 @@ export class WorkerRuntime<
     this.droppedFrameCount = 0;
     this.lastSeekTicks = 0;
     this.lastSeekMs = 0;
-    this.lastPackedWorldVersion = -1;
-    this.lastPackedTerrainVersion = -1;
+    this.invalidatePackedVersions();
     this.pendingFrameFlush = false;
     this.pendingFrameKind = 'seek';
+  }
+
+  private invalidatePackedVersions(): void {
+    this.lastPackedWorldVersion = -1;
+    this.lastPackedTerrainVersion = -1;
   }
 
   private allocateBufferPool(): void {
@@ -801,7 +805,7 @@ export class WorkerRuntime<
       this.timeline.branchAt(this.currentTick);
       this.sim.setBranchId?.(this.timeline.branchId);
       this.maxRecordedTick = this.currentTick;
-      this.lastPackedWorldVersion = -1;
+      this.invalidatePackedVersions();
     }
   }
 
@@ -824,8 +828,7 @@ export class WorkerRuntime<
       if (paused && this.clockMode === 'rollback' && this.rollbackDriver !== null) {
         if (this.rollbackDriver.snapToConfirmed(this.sim)) {
           this.currentTick = this.rollbackDriver.getConfirmedTick();
-          this.lastPackedWorldVersion = -1;
-          this.lastPackedTerrainVersion = -1;
+          this.invalidatePackedVersions();
           this.emitFrame('seek');
           return;
         }
@@ -839,8 +842,7 @@ export class WorkerRuntime<
       this.syncLocalLoop();
       if (snapped) {
         this.currentTick = this.rollbackDriver.getConfirmedTick();
-        this.lastPackedWorldVersion = -1;
-        this.lastPackedTerrainVersion = -1;
+        this.invalidatePackedVersions();
         this.emitFrame('seek');
         return;
       }
@@ -918,8 +920,7 @@ export class WorkerRuntime<
       () => this.scheduler.now(),
     );
     if (result.didRollback) {
-      this.lastPackedWorldVersion = -1;
-      this.lastPackedTerrainVersion = -1;
+      this.invalidatePackedVersions();
       const elapsed = Math.max(0, this.scheduler.now() - t0);
       this.recordSimTiming(elapsed);
       this.emitFrame('live');
@@ -941,8 +942,7 @@ export class WorkerRuntime<
       () => this.scheduler.now(),
     );
     if (result.didRollback) {
-      this.lastPackedWorldVersion = -1;
-      this.lastPackedTerrainVersion = -1;
+      this.invalidatePackedVersions();
       const elapsed = Math.max(0, this.scheduler.now() - t0);
       this.recordSimTiming(elapsed);
       this.emitFrame('live');
@@ -1063,8 +1063,7 @@ export class WorkerRuntime<
       this.currentTick = this.rollbackDriver.getPredictedTick();
 
       if (result.didRollback) {
-        this.lastPackedWorldVersion = -1;
-        this.lastPackedTerrainVersion = -1;
+        this.invalidatePackedVersions();
         const elapsed = Math.max(0, this.scheduler.now() - t0);
         this.recordSimTiming(elapsed);
         if (this.budgetAdvisor.isActive()) {
@@ -1192,7 +1191,7 @@ export class WorkerRuntime<
         } else {
           this.restoreAndReplayHeadless(nearest, this.maxRecordedTick, false);
         }
-        this.lastPackedWorldVersion = -1;
+        this.invalidatePackedVersions();
       }
 
       for (let c = 0; c < entry.commands.length; c++) {
@@ -1303,7 +1302,7 @@ export class WorkerRuntime<
       this.paused = true;
     }
     this.syncLocalLoop();
-    this.lastPackedWorldVersion = -1;
+    this.invalidatePackedVersions();
     this.emitFrame('seek');
   }
 
@@ -1346,7 +1345,7 @@ export class WorkerRuntime<
       this.paused = pause;
     }
     this.syncLocalLoop();
-    this.lastPackedWorldVersion = -1;
+    this.invalidatePackedVersions();
     this.emitFrame('seek');
   }
 
@@ -1447,16 +1446,23 @@ export class WorkerRuntime<
           }
           const savedSimBytes = this.sim.serialize().slice();
           const savedTick = this.currentTick;
-          this.sim.deserialize(nearest.bytes);
-          this.sim.setBranchId?.(this.timeline.branchId);
-          for (let t = nearest.tick + 1; t <= uTarget; t += 1) {
-            this.sim.step(t, this.timeline.getCommandsForTick(t));
+          let targetSnap: Uint8Array;
+          let targetHashes: ReturnType<
+            SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+          >;
+          try {
+            this.sim.deserialize(nearest.bytes);
+            this.sim.setBranchId?.(this.timeline.branchId);
+            for (let t = nearest.tick + 1; t <= uTarget; t += 1) {
+              this.sim.step(t, this.timeline.getCommandsForTick(t));
+            }
+            targetSnap = this.sim.serialize().slice();
+            targetHashes = this.sim.hash();
+          } finally {
+            this.sim.deserialize(savedSimBytes);
+            this.sim.setBranchId?.(this.timeline.branchId);
+            this.currentTick = savedTick;
           }
-          const targetSnap = this.sim.serialize().slice();
-          const targetHashes = this.sim.hash();
-          this.sim.deserialize(savedSimBytes);
-          this.sim.setBranchId?.(this.timeline.branchId);
-          this.currentTick = savedTick;
           postHistorical(targetSnap, targetHashes);
           return;
         }
@@ -1519,11 +1525,7 @@ export class WorkerRuntime<
     }
 
     this.sim.setBranchId?.(this.timeline.branchId);
-    const rawBytes = this.sim.serialize();
-    const ownedBytes =
-      rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength
-        ? rawBytes
-        : rawBytes.slice();
+    const ownedBytes = this.sim.serialize().slice();
     const hashes = this.sim.hash();
 
     this.transport.postMessage(
@@ -1675,8 +1677,7 @@ export class WorkerRuntime<
         () => this.scheduler.now(),
       );
       if (ranSyncTest) {
-        this.lastPackedWorldVersion = -1;
-        this.lastPackedTerrainVersion = -1;
+        this.invalidatePackedVersions();
       }
       if (nextTick > 0 && nextTick % this.snapshotIntervalTicks === 0) {
         const snap = this.sim.serialize();
@@ -1707,8 +1708,7 @@ export class WorkerRuntime<
     const elapsed = Math.max(0, this.scheduler.now() - t0);
     this.currentTick = this.rollbackDriver.getPredictedTick();
     if (this.rollbackDriver.isSyncTestEnabled()) {
-      this.lastPackedWorldVersion = -1;
-      this.lastPackedTerrainVersion = -1;
+      this.invalidatePackedVersions();
     }
     this.recordSimTiming(elapsed);
     if (this.budgetAdvisor.isActive()) {

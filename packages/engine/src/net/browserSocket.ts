@@ -93,11 +93,12 @@ export function defaultOpenBrowserSocket(
     ws.binaryType = 'arraybuffer';
     let opened = false;
     let settled = false;
+    let closed = false;
     let inboundChain = Promise.resolve();
 
     const connection: RoomSocketConnection = {
       send(data) {
-        if (ws.readyState !== 1) {
+        if (closed || ws.readyState !== 1) {
           return;
         }
         if (typeof data === 'string') {
@@ -109,6 +110,7 @@ export function defaultOpenBrowserSocket(
         }
       },
       close(code, reason) {
+        closed = true;
         try {
           if (code !== undefined) {
             ws.close(code, reason);
@@ -122,6 +124,7 @@ export function defaultOpenBrowserSocket(
     };
 
     ws.addEventListener('message', (event: MessageEvent) => {
+      if (closed) return;
       const payload: unknown = event.data;
       if (typeof payload === 'string') {
         handlers.onMessage(payload);
@@ -131,10 +134,18 @@ export function defaultOpenBrowserSocket(
       if (binary !== null) {
         handlers.onMessage(binary);
       } else if (typeof Blob !== 'undefined' && payload instanceof Blob) {
-        inboundChain = inboundChain.then(async () => {
-          const buf = await payload.arrayBuffer();
-          handlers.onMessage(new Uint8Array(buf));
-        });
+        inboundChain = inboundChain
+          .then(async () => {
+            if (closed) return;
+            const buf = await payload.arrayBuffer();
+            if (closed) return;
+            handlers.onMessage(new Uint8Array(buf));
+          })
+          .catch((err: unknown) => {
+            if (closed) return;
+            const detail = err instanceof Error ? err.message : String(err);
+            handlers.onError(`Room WebSocket binary frame read failed: ${detail}`);
+          });
       }
     });
 
@@ -147,6 +158,7 @@ export function defaultOpenBrowserSocket(
     });
 
     ws.addEventListener('close', (event: CloseEvent) => {
+      closed = true;
       const code = typeof event.code === 'number' ? event.code : 1006;
       const reason = typeof event.reason === 'string' ? event.reason : '';
       if (!opened) {

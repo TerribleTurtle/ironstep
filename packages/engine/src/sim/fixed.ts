@@ -7,11 +7,11 @@ export const DIR_NONE = 255 as const;
  * Fixed 8-neighbor traversal order: N, E, S, W, NE, SE, SW, NW.
  * Opposite direction for any index d in 0..7 is (d ^ 2).
  */
-export const DIR8_DX = new Int8Array([0, 1, 0, -1, 1, 1, -1, -1]);
-export const DIR8_DY = new Int8Array([-1, 0, 1, 0, -1, 1, 1, -1]);
-export const DIR8_STEP_COST = new Uint8Array([10, 10, 10, 10, 14, 14, 14, 14]);
-export const DIR8_VX_Q10 = new Int16Array([0, 1024, 0, -1024, 724, 724, -724, -724]);
-export const DIR8_VY_Q10 = new Int16Array([-1024, 0, 1024, 0, -724, 724, 724, -724]);
+export const DIR8_DX: Int8Array = new Int8Array([0, 1, 0, -1, 1, 1, -1, -1]);
+export const DIR8_DY: Int8Array = new Int8Array([-1, 0, 1, 0, -1, 1, 1, -1]);
+export const DIR8_STEP_COST: Uint8Array = new Uint8Array([10, 10, 10, 10, 14, 14, 14, 14]);
+export const DIR8_VX_Q10: Int16Array = new Int16Array([0, 1024, 0, -1024, 724, 724, -724, -724]);
+export const DIR8_VY_Q10: Int16Array = new Int16Array([-1024, 0, 1024, 0, -724, 724, 724, -724]);
 
 /**
  * Precomputed quarter-wave Q10 sine values for angles 0..64 (0..90 degrees).
