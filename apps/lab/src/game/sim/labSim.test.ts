@@ -4,14 +4,17 @@ import {
   replayBugBundle,
   runDeterminismCheck,
 } from '@terribleturtles/ironstep/runtime';
+import { Q10_SCALE, digestsEqual } from '@terribleturtles/ironstep/sim';
 import {
   DEFAULT_LAB_CONFIG,
   INPUT_DOWN,
   INPUT_LEFT,
   INPUT_RIGHT,
   INPUT_UP,
+  LAB_ARENA_W,
   LAB_CMD_CODEC,
   LAB_SIM_VERSION,
+  LAB_SNAPSHOT_BYTES,
   LabSim,
   createLabInputCmd,
   decodeLabConfig,
@@ -93,5 +96,44 @@ describe('apps/lab LabSim determinism & replayBugBundle pinpoint', () => {
     expect(verdict.verdict).toBe('slotA_drifted');
     expect(verdict.driftedSlots).toEqual([1]);
     expect(verdict.driftedSubsystem).toBe('players');
+  });
+
+  it('mutates position and digest via injectLocalDrift() even at x === 30 * Q10_SCALE and x === 31 * Q10_SCALE boundaries', () => {
+    for (const boundaryTiles of [LAB_ARENA_W - 2, LAB_ARENA_W - 1]) {
+      const sim = new LabSim();
+      sim.init(1337, DEFAULT_LAB_CONFIG);
+      const snap = sim.serialize();
+      const dv = new DataView(snap.buffer, snap.byteOffset, snap.byteLength);
+      // Player 1 xQ10 sits at offset 12
+      dv.setInt32(12, boundaryTiles * Q10_SCALE, true);
+      sim.deserializeInPlace(snap);
+
+      const beforeHud = sim.packRenderFrame().hud;
+      const beforeHash = sim.hash();
+      expect(beforeHud?.players[0]?.xQ10).toBe(boundaryTiles * Q10_SCALE);
+
+      sim.injectLocalDrift(1);
+
+      const afterHud = sim.packRenderFrame().hud;
+      const afterHash = sim.hash();
+      expect(afterHud?.players[0]?.xQ10).not.toBe(boundaryTiles * Q10_SCALE);
+      expect(digestsEqual(beforeHash, afterHash)).toBe(false);
+    }
+  });
+
+  it('guards deserializeInPlace() and serializeInto() against truncated buffers while accepting padded snapshots', () => {
+    const sim = new LabSim();
+    sim.init(1337, DEFAULT_LAB_CONFIG);
+    const valid = sim.serialize();
+    expect(valid.byteLength).toBe(LAB_SNAPSHOT_BYTES);
+
+    expect(() => sim.deserializeInPlace(valid.subarray(0, LAB_SNAPSHOT_BYTES - 1))).toThrow(RangeError);
+    expect(() => sim.deserialize(new Uint8Array(12))).toThrow(RangeError);
+    expect(() => sim.serializeInto(new Uint8Array(LAB_SNAPSHOT_BYTES - 1))).toThrow(RangeError);
+
+    // Padded snapshots (e.g. Dev Budget Advisor spike) remain valid
+    const padded = new Uint8Array(LAB_SNAPSHOT_BYTES + 256);
+    padded.set(valid);
+    expect(() => sim.deserializeInPlace(padded)).not.toThrow();
   });
 });

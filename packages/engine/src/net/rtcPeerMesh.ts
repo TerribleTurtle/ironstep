@@ -4,9 +4,9 @@ import {
   RtcSlidingTickWindow,
   coerceBinaryPayload,
   hasSlotInMask,
-  isPlainRecord,
   validateRtcRedundancyK,
 } from '../protocol/index.ts';
+import { isPlainRecord } from './browserSocket.ts';
 import type {
   RtcFrameCodecs,
   RtcInputBundleEntry,

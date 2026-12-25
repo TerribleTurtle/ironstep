@@ -41,15 +41,14 @@ import {
   WS_TOKEN_PROTOCOL_PREFIX,
   coerceBinaryPayload,
   createLockstepProtocolCodec,
-  encodeClientLobbyReadyFrame,
-  encodeClientLobbyStartFrame,
-  encodeClientReturnToLobbyFrame,
-  encodeServerLobbyStateFrame,
-  isPlainRecord,
   isValidRoomId,
   parseBaseJoinRoomRequest,
   toUint8Array,
 } from '@terribleturtles/ironstep/protocol';
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 import type {
   BaseJoinRoomRequest,
   CatchupTickEntry,
@@ -146,11 +145,6 @@ export {
   WS_S2C_WELCOME,
   WS_TOKEN_PROTOCOL_PREFIX,
   coerceBinaryPayload,
-  encodeClientLobbyReadyFrame,
-  encodeClientLobbyStartFrame,
-  encodeClientReturnToLobbyFrame,
-  encodeServerLobbyStateFrame,
-  isPlainRecord,
   isValidRoomId,
   toUint8Array,
 };

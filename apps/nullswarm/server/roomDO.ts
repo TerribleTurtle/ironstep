@@ -2,8 +2,8 @@ import { LockstepRoomDO } from '@terribleturtles/ironstep/cloudflare';
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
-  GameLockstepAdapter,
   RoomInspectionSummary as EngineRoomInspectionSummary,
+  RoomLockstepAdapter,
   UploadSnapshotRpcResult,
 } from '@terribleturtles/ironstep/cloudflare';
 import { NULLSWARM_PROTOCOL_CODEC } from '../src/game/net/protocol.ts';
@@ -46,12 +46,14 @@ export type RoomInspectionSummary = EngineRoomInspectionSummary<
   MatchStatus
 >;
 
-export function createNullSwarmLockstepAdapter(): GameLockstepAdapter<
+export function createNullSwarmLockstepAdapter(): RoomLockstepAdapter<
   NullSwarmConfig,
   NullSwarmCommand,
   JoinRoomRequest,
   NullSwarmDigestSlotLabel,
-  MatchStatus
+  MatchStatus,
+  never,
+  WebSocket
 > {
   // Authoritative WeakSet of server-minted Lag-Shield commands so clients can never spoof CMD_LAG_SHIELD over WS.
   const serverMintedLagShieldCmds = new WeakSet<NullSwarmCommand>();

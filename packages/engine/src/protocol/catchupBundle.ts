@@ -11,6 +11,7 @@ import {
   encodePauseFlagCode,
   encodePlayerDirectoryRecords,
   encodeRewindReasonCode,
+  encodeTruncatedUtf8,
   readPlayerDirectoryRecords,
   writePlayerDirectoryRecords,
 } from './types.ts';
@@ -90,8 +91,8 @@ export function createCatchupBundleCodecs<
       for (let i = 0; i < bundle.safeSpots.length; i++) {
         const spot = bundle.safeSpots[i];
         if (spot === undefined) continue;
-        const reasonUtf8 = UTF8_ENCODER.encode(spot.reason).subarray(
-          0,
+        const reasonUtf8 = encodeTruncatedUtf8(
+          spot.reason,
           NET_TUNING.maxSafeSpotReasonBytes,
         );
         encodedReasons.push(reasonUtf8);

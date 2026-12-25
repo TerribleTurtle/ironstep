@@ -1,8 +1,11 @@
 import {
   createLockstepProtocolCodec,
-  isPlainRecord,
   parseBaseJoinRoomRequest,
 } from '@terribleturtles/ironstep/protocol';
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 import type {
   BaseJoinRoomRequest,
   CatchupTickEntry as EngineCatchupTickEntry,

@@ -6,14 +6,11 @@ import {
   WS_ERR_UNAUTHORIZED,
   WS_S2C_CLOCK_PONG,
   createLockstepProtocolCodec,
-  encodeClientClockPingFrame,
-  encodeClientLobbyStartFrame,
-  encodeClientPauseFrame,
 } from '../protocol/index.ts';
 import { BinaryReader, BinaryWriter, createCommandStreamCodec } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import { CLOCK_PING_COOLDOWN_MS, LockstepRoomDO } from './index.ts';
-import type { GameLockstepAdapter, LockstepRoomEnv } from './index.ts';
+import type { LockstepRoomEnv, RoomLockstepAdapter } from './index.ts';
 
 interface PingTestConfig extends BaseSimConfig {
   readonly tickHz: 20;
@@ -77,6 +74,12 @@ const PING_PROTOCOL = createLockstepProtocolCodec<
   decodeTickCommands: CMD_CODEC.decodeTickCommands,
 });
 
+const {
+  encodeClientClockPingFrame,
+  encodeClientLobbyStartFrame,
+  encodeClientPauseFrame,
+} = PING_PROTOCOL;
+
 class CapturingRoomDO extends LockstepRoomDO<
   LockstepRoomEnv,
   PingTestConfig,
@@ -112,12 +115,14 @@ describe('LockstepRoomDO gated & rate-limited CLOCK_PING -> CLOCK_PONG', () => {
 
     await runInDurableObject(stub, async (_instance, state) => {
       let fakeNowMs = 10_000;
-      const adapter: GameLockstepAdapter<
+      const adapter: RoomLockstepAdapter<
         PingTestConfig,
         PingTestCmd,
         PingJoinReq,
         'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
-        0 | 1
+        0 | 1,
+        never,
+        WebSocket
       > = {
         activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
         simVersion: '0.1.0-ping',

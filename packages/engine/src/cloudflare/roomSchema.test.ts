@@ -1,14 +1,17 @@
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
+import { parseSocketAttachment } from '../room/roomHelpers.ts';
 import {
-  DEFAULT_IP_HASH_SALT_PREFIX,
   ensureRoomMetaLobbyColumnsSync,
   ensureRoomSchema,
-  hashClientIp,
-  parseSocketAttachment,
   readRoomDesyncSync,
   upsertRoomDesyncSync,
+} from '../room/roomSchema.ts';
+import { createCloudflareSqlPort } from './cloudflareSqlPort.ts';
+import {
+  DEFAULT_IP_HASH_SALT_PREFIX,
+  hashClientIp,
 } from './index.ts';
 
 const CUSTOM_LABELS = ['alpha', 'beta', 'gamma', 'delta', 'omega'] as const;
@@ -19,6 +22,7 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
 
     await runInDurableObject(stub, async (_instance, state) => {
       const sql = state.storage.sql;
+      const sqlPort = createCloudflareSqlPort(sql);
 
       // Simulate a pre-Wave-2 hibernated DO table with legacy game-specific column names
       sql.exec(`
@@ -51,7 +55,7 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
          ) VALUES (1, 3, 180, 1, 2, 'gamma', 10, 20, 30, 40, 50, 60, 10, 20, 99, 40, 50, 77)`,
       );
 
-      const migrated = readRoomDesyncSync(sql, 3, CUSTOM_LABELS);
+      const migrated = readRoomDesyncSync(sqlPort, 3, CUSTOM_LABELS);
       expect(migrated).toEqual({
         branchId: 3,
         tick: 180,
@@ -63,8 +67,8 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
       });
 
       // Subsequent ensureRoomSchema + upsertRoomDesyncSync run cleanly on canonical slot0_a..slot4_b columns
-      ensureRoomSchema(sql);
-      upsertRoomDesyncSync(sql, {
+      ensureRoomSchema(sqlPort);
+      upsertRoomDesyncSync(sqlPort, {
         branchId: 4,
         tick: 240,
         slotA: 2,
@@ -73,7 +77,7 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
         hashesA: { root: 111, slots: [1, 2, 3, 4, 5] },
         hashesB: { root: 222, slots: [1, 2, 3, 4, 9] },
       });
-      expect(readRoomDesyncSync(sql, 4, CUSTOM_LABELS)?.subsystem).toBe('omega');
+      expect(readRoomDesyncSync(sqlPort, 4, CUSTOM_LABELS)?.subsystem).toBe('omega');
     });
   });
 
@@ -101,6 +105,7 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
 
     await runInDurableObject(stub, async (_instance, state) => {
       const sql = state.storage.sql;
+      const sqlPort = createCloudflareSqlPort(sql);
       sql.exec(`
         CREATE TABLE room_meta (
           id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -122,9 +127,9 @@ describe('@terribleturtles/ironstep/cloudflare generic SQLite schema & helpers',
          ) VALUES (1, '0.4.0', 999, X'0102', 2, 120, 1)`,
       );
 
-      ensureRoomMetaLobbyColumnsSync(sql);
+      ensureRoomMetaLobbyColumnsSync(sqlPort);
       // Idempotent second call
-      ensureRoomMetaLobbyColumnsSync(sql);
+      ensureRoomMetaLobbyColumnsSync(sqlPort);
 
       const row = sql
         .exec<{

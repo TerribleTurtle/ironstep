@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
 import {
   extractWsSessionToken,
   isValidRoomId,
@@ -12,7 +13,9 @@ import type { RoomLockstepAdapter } from '../room/hostPort.ts';
 import { LockstepRoomCore } from '../room/lockstepRoomCore.ts';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
+  createRoomNotInitializedError,
   extractBearerToken,
+  hasWsSubprotocol,
   hashClientIp,
   isSendableCloseCode,
   normalizeClientIpForRateLimit,
@@ -38,6 +41,19 @@ import {
 import type { NodeWebSocketLike } from './wsBridge.ts';
 
 const DEFAULT_MAX_ROOMS = 256 as const;
+const MAX_JOIN_JSON_BYTES_HARD_LIMIT = 16 * 1024 * 1024;
+
+function extractValidatedIpLiteral(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1);
+    return isIP(inner) === 6 ? inner : null;
+  }
+  return isIP(trimmed) !== 0 ? trimmed : null;
+}
 
 export interface NodeWsUpgradeHeaders {
   readonly protocolHeader?: string | null;
@@ -175,6 +191,10 @@ export interface NodeRoomServerOptions<
   readonly allowedOrigins?: readonly string[];
   /** Trust `X-Forwarded-For` header for client IP hashing (default `false`). */
   readonly trustProxyHeaders?: boolean;
+  /** Number of trusted reverse-proxy hops from the right of `X-Forwarded-For` when `trustProxyHeaders === true` (default `1`). */
+  readonly trustedProxyHops?: number;
+  /** Maximum concurrent connected spectator sockets per room (overrides adapter default when set). */
+  readonly maxConnectedSpectators?: number;
   /** Optional idle eviction threshold in milliseconds for `evictIdleRooms()`. */
   readonly idleEvictMs?: number;
   readonly nowMs?: () => number;
@@ -205,6 +225,8 @@ interface ManagedRoomEntry<
   readonly sockets: Set<NodeWebSocketLike>;
   readonly attachments: WeakMap<NodeWebSocketLike, SocketAttachment>;
   readonly closeSql: (() => void) | null;
+  readonly removeUninitializedSql: (() => void) | null;
+  activeJoins: number;
   lastActivityAtMs: number;
   disposed: boolean;
 }
@@ -246,6 +268,11 @@ async function readBoundedRequestBytes(
   request: Request,
   maxBytes: number,
 ): Promise<Uint8Array | 'too_large'> {
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError(
+      `readBoundedRequestBytes maxBytes must be an integer >= 0, got ${String(maxBytes)}`,
+    );
+  }
   const contentLenHeader = request.headers.get('content-length');
   if (contentLenHeader !== null && /^\d+$/.test(contentLenHeader)) {
     const declared = Number.parseInt(contentLenHeader, 10);
@@ -313,7 +340,7 @@ const FETCH_ALLOWED_METHODS = new Set([
 
 function sanitizeHostHeader(rawHost: string | null): string | null {
   if (rawHost === null) {
-    return 'localhost';
+    return null;
   }
   const trimmed = rawHost.trim();
   if (trimmed.length === 0 || !VALID_HOST_HEADER_RE.test(trimmed)) {
@@ -325,13 +352,26 @@ function sanitizeHostHeader(rawHost: string | null): string | null {
 function resolveNodeRequestScheme(
   req: IncomingMessage,
   trustProxyHeaders: boolean,
+  trustedProxyHops: number,
 ): 'http' | 'https' {
   if (trustProxyHeaders) {
     const xfProto = readHeaderSingle(req.headers['x-forwarded-proto']);
-    if (xfProto !== null) {
-      const first = xfProto.split(',', 1)[0]?.trim().toLowerCase();
-      if (first === 'https') return 'https';
-      if (first === 'http') return 'http';
+    if (xfProto !== null && xfProto.trim().length > 0) {
+      const parts = xfProto.split(',');
+      const targetIdx = Math.max(0, parts.length - trustedProxyHops);
+      let chainValid = true;
+      for (let i = targetIdx; i < parts.length; i++) {
+        const hop = (parts[i] ?? '').trim().toLowerCase();
+        if (hop !== 'http' && hop !== 'https') {
+          chainValid = false;
+          break;
+        }
+      }
+      if (chainValid) {
+        const chosen = (parts[targetIdx] ?? '').trim().toLowerCase();
+        if (chosen === 'https') return 'https';
+        if (chosen === 'http') return 'http';
+      }
     }
   }
   const sock = req.socket;
@@ -433,6 +473,8 @@ export class NodeRoomServer<
   >;
   private readonly maxRooms: number;
   private readonly maxJoinJsonBytes: number;
+  private readonly trustedProxyHops: number;
+  private readonly maxConnectedSpectators: number | undefined;
   private readonly rooms = new Map<
     string,
     ManagedRoomEntry<TConfig, TCmd, TJoinReq, TSlotLabel, TMatchStatus, TCustomC2S>
@@ -456,11 +498,41 @@ export class NodeRoomServer<
     >,
   ) {
     this.options = options;
-    this.maxRooms = Math.max(1, Math.trunc(options.maxRooms ?? DEFAULT_MAX_ROOMS));
-    this.maxJoinJsonBytes = Math.max(
-      256,
-      Math.trunc(options.maxJoinJsonBytes ?? MAX_JOIN_JSON_BYTES),
-    );
+    const rawMaxRooms = options.maxRooms ?? DEFAULT_MAX_ROOMS;
+    if (!Number.isInteger(rawMaxRooms) || rawMaxRooms < 1) {
+      throw new RangeError(
+        `NodeRoomServer maxRooms must be an integer >= 1, got ${options.maxRooms}`,
+      );
+    }
+    const rawMaxJoinBytes = options.maxJoinJsonBytes ?? MAX_JOIN_JSON_BYTES;
+    if (
+      !Number.isInteger(rawMaxJoinBytes) ||
+      rawMaxJoinBytes < 1 ||
+      rawMaxJoinBytes > MAX_JOIN_JSON_BYTES_HARD_LIMIT
+    ) {
+      throw new RangeError(
+        `NodeRoomServer maxJoinJsonBytes must be an integer in 1..${MAX_JOIN_JSON_BYTES_HARD_LIMIT}, got ${options.maxJoinJsonBytes}`,
+      );
+    }
+    const rawTrustedHops = options.trustedProxyHops ?? 1;
+    if (!Number.isInteger(rawTrustedHops) || rawTrustedHops < 1) {
+      throw new RangeError(
+        `NodeRoomServer trustedProxyHops must be an integer >= 1, got ${options.trustedProxyHops}`,
+      );
+    }
+    if (
+      options.maxConnectedSpectators !== undefined &&
+      (!Number.isInteger(options.maxConnectedSpectators) ||
+        options.maxConnectedSpectators < 0)
+    ) {
+      throw new RangeError(
+        `NodeRoomServer maxConnectedSpectators must be an integer >= 0, got ${options.maxConnectedSpectators}`,
+      );
+    }
+    this.maxRooms = rawMaxRooms;
+    this.maxJoinJsonBytes = rawMaxJoinBytes;
+    this.trustedProxyHops = rawTrustedHops;
+    this.maxConnectedSpectators = options.maxConnectedSpectators;
   }
 
   public get activeRoomCount(): number {
@@ -547,21 +619,14 @@ export class NodeRoomServer<
     }
 
     if (this.options.checkRateLimit !== undefined) {
-      let rawClientIp = headers.remoteIp ?? '127.0.0.1';
-      if (
-        this.options.trustProxyHeaders === true &&
-        headers.forwardedForHeader !== null &&
-        headers.forwardedForHeader !== undefined
-      ) {
-        const first = headers.forwardedForHeader.split(',', 1)[0]?.trim();
-        if (first !== undefined && first.length > 0) {
-          rawClientIp = first;
-        }
-      }
+      const clientIp = this.extractClientIp(
+        headers.forwardedForHeader ?? null,
+        headers.remoteIp ?? undefined,
+      );
       const decision = await this.options.checkRateLimit({
         action: 'ws',
         roomId,
-        clientIp: normalizeClientIpForRateLimit(rawClientIp),
+        clientIp,
         method: 'GET',
       });
       if (!decision.allowed) {
@@ -590,14 +655,26 @@ export class NodeRoomServer<
         error: 'Invalid room session token',
       };
     }
+    if (
+      !entry.core.canAcceptAuthenticatedPeer(
+        identity,
+        this.maxConnectedSpectators,
+      )
+    ) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Room spectator capacity reached',
+      };
+    }
 
     const expectedSubproto = this.options.adapter.protocol.wsSubprotocol;
-    const selectedProtocol =
-      headers.protocolHeader !== null &&
-      headers.protocolHeader !== undefined &&
-      headers.protocolHeader.includes(expectedSubproto)
-        ? expectedSubproto
-        : null;
+    const selectedProtocol = hasWsSubprotocol(
+      headers.protocolHeader,
+      expectedSubproto,
+    )
+      ? expectedSubproto
+      : null;
 
     return {
       ok: true,
@@ -699,7 +776,29 @@ export class NodeRoomServer<
       };
     }
 
-    entry.lastActivityAtMs = this.nowMs();
+    if (
+      !entry.core.canAcceptAuthenticatedPeer(
+        auth.identity,
+        this.maxConnectedSpectators,
+        socket,
+      )
+    ) {
+      try {
+        socket.close(1008, 'Room spectator capacity reached');
+      } catch {
+        // Ignore already-closed socket
+      }
+      return {
+        accepted: false,
+        status: 503,
+        error: 'Room spectator capacity reached',
+      };
+    }
+
+    const isPlayerSocket = auth.identity.role !== 'spectator';
+    if (isPlayerSocket) {
+      entry.lastActivityAtMs = this.nowMs();
+    }
     entry.sockets.add(socket);
 
     let closeHandled = false;
@@ -708,14 +807,18 @@ export class NodeRoomServer<
       closeHandled = true;
       entry.sockets.delete(socket);
       if (entry.disposed) return;
-      entry.lastActivityAtMs = this.nowMs();
+      if (isPlayerSocket) {
+        entry.lastActivityAtMs = this.nowMs();
+      }
       entry.core.handlePeerClose(socket, code, reason);
     };
 
     wireNodeWebSocketEvents(socket, {
       onMessage: (data) => {
         if (entry.disposed || closeHandled) return;
-        entry.lastActivityAtMs = this.nowMs();
+        if (isPlayerSocket) {
+          entry.lastActivityAtMs = this.nowMs();
+        }
         entry.core.handlePeerMessage(socket, data);
       },
       onClose: (code, reason) => {
@@ -758,6 +861,22 @@ export class NodeRoomServer<
     remoteIp?: string,
   ): Promise<Response | null> {
     const url = new URL(request.url);
+    return this.handleApiFetchInternal(
+      request.method.toUpperCase(),
+      url,
+      request.headers,
+      () => readBoundedRequestBytes(request, this.maxJoinJsonBytes),
+      remoteIp,
+    );
+  }
+
+  private async handleApiFetchInternal(
+    method: string,
+    url: URL,
+    headers: Headers,
+    readJoinBodyBytes: () => Promise<Uint8Array | 'too_large'>,
+    remoteIp?: string,
+  ): Promise<Response | null> {
     if (!url.pathname.startsWith('/api/rooms/')) {
       if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
         return jsonNoStoreResponse({ error: 'Not Found' }, 404);
@@ -777,7 +896,7 @@ export class NodeRoomServer<
     }
 
     if (parsed.action === 'ws') {
-      if (request.method !== 'GET') {
+      if (method !== 'GET') {
         return jsonNoStoreResponse({ error: 'Method Not Allowed' }, 405);
       }
       return jsonNoStoreResponse(
@@ -786,63 +905,71 @@ export class NodeRoomServer<
       );
     }
 
-    const clientIpKey = this.resolveClientIp(request.headers, remoteIp);
+    const isMatchedJoin = parsed.action === 'join' && method === 'POST';
+    const isMatchedRead =
+      (parsed.action === 'catchup' ||
+        parsed.action === 'status' ||
+        parsed.action === 'bug-bundle') &&
+      method === 'GET';
+    if (!isMatchedJoin && !isMatchedRead) {
+      return jsonNoStoreResponse({ error: 'Not Found' }, 404);
+    }
+
+    if (isMatchedJoin) {
+      const origin = headers.get('Origin');
+      if (!this.isOriginAllowed(origin, url.origin, false)) {
+        return jsonNoStoreResponse(
+          { error: 'Cross-origin join request rejected' },
+          403,
+        );
+      }
+      if (!isAllowedSecFetchSite(headers.get('Sec-Fetch-Site'))) {
+        return jsonNoStoreResponse(
+          { error: 'Cross-site join request rejected' },
+          403,
+        );
+      }
+      if (!isJsonContentType(headers.get('Content-Type'))) {
+        return jsonNoStoreResponse(
+          { error: 'Expected Content-Type: application/json' },
+          415,
+        );
+      }
+    }
+
+    const clientIpKey = this.resolveClientIp(headers, remoteIp);
 
     if (this.options.checkRateLimit !== undefined) {
-      const rateLimitAction: NodeRoomRateLimitAction | null =
-        parsed.action === 'join' ||
-        parsed.action === 'catchup' ||
-        parsed.action === 'status' ||
-        parsed.action === 'bug-bundle'
-          ? parsed.action
-          : null;
-      if (rateLimitAction !== null) {
-        const decision = await this.options.checkRateLimit({
-          action: rateLimitAction,
-          roomId: parsed.roomId,
-          clientIp: clientIpKey,
-          method: request.method,
-        });
-        if (!decision.allowed) {
-          const retryAfter =
-            decision.retryAfterSeconds !== undefined
-              ? String(Math.max(1, Math.trunc(decision.retryAfterSeconds)))
-              : String(secondsUntilNextUtcDay());
-          return jsonNoStoreResponse(
-            { error: decision.message ?? 'Rate limit exceeded' },
-            decision.status ?? 429,
-            { 'Retry-After': retryAfter },
-          );
-        }
+      const rateLimitAction: NodeRoomRateLimitAction =
+        parsed.action === 'join'
+          ? 'join'
+          : parsed.action === 'catchup'
+            ? 'catchup'
+            : parsed.action === 'status'
+              ? 'status'
+              : 'bug-bundle';
+      const decision = await this.options.checkRateLimit({
+        action: rateLimitAction,
+        roomId: parsed.roomId,
+        clientIp: clientIpKey,
+        method,
+      });
+      if (!decision.allowed) {
+        const retryAfter =
+          decision.retryAfterSeconds !== undefined
+            ? String(Math.max(1, Math.trunc(decision.retryAfterSeconds)))
+            : String(secondsUntilNextUtcDay());
+        return jsonNoStoreResponse(
+          { error: decision.message ?? 'Rate limit exceeded' },
+          decision.status ?? 429,
+          { 'Retry-After': retryAfter },
+        );
       }
     }
 
     try {
-      if (parsed.action === 'join' && request.method === 'POST') {
-        const origin = request.headers.get('Origin');
-        if (!this.isOriginAllowed(origin, url.origin, false)) {
-          return jsonNoStoreResponse(
-            { error: 'Cross-origin join request rejected' },
-            403,
-          );
-        }
-        if (!isAllowedSecFetchSite(request.headers.get('Sec-Fetch-Site'))) {
-          return jsonNoStoreResponse(
-            { error: 'Cross-site join request rejected' },
-            403,
-          );
-        }
-        if (!isJsonContentType(request.headers.get('Content-Type'))) {
-          return jsonNoStoreResponse(
-            { error: 'Expected Content-Type: application/json' },
-            415,
-          );
-        }
-
-        const joinBytes = await readBoundedRequestBytes(
-          request,
-          this.maxJoinJsonBytes,
-        );
+      if (isMatchedJoin) {
+        const joinBytes = await readJoinBodyBytes();
         if (joinBytes === 'too_large') {
           return jsonNoStoreResponse(
             { error: 'Join request payload too large' },
@@ -858,11 +985,46 @@ export class NodeRoomServer<
           }
         }
         const joinReq = this.options.parseJoinRequest(body);
+        if (joinReq.spectator === true) {
+          const existingEntry = await this.getExistingEntry(parsed.roomId, true);
+          if (existingEntry === null) {
+            throw createRoomNotInitializedError(
+              `Room "${parsed.roomId}" has not been initialized yet; a player must create it first`,
+            );
+          }
+          try {
+            const joinedSpec = await existingEntry.core.createOrJoinRoom(
+              parsed.roomId,
+              joinReq,
+            );
+            return jsonNoStoreResponse(joinedSpec);
+          } finally {
+            existingEntry.activeJoins = Math.max(0, existingEntry.activeJoins - 1);
+          }
+        }
+
         const ipHash = await hashClientIp(
           clientIpKey,
           this.options.ipHashSaltPrefix ?? DEFAULT_IP_HASH_SALT_PREFIX,
         );
-        const entry = await this.getOrOpenEntry(parsed.roomId);
+        let entry = await this.openExistingOrProbeEntry(parsed.roomId, true);
+        if (entry === null) {
+          // Pre-validate brand-new room config before creating any SQLite file on disk
+          const previewCfg = this.options.adapter.createRoomConfig(joinReq);
+          const previewPlayers = this.options.adapter.getPlayerCount(previewCfg);
+          const maxPlayers = this.options.adapter.protocol.maxPlayers;
+          if (
+            !Number.isInteger(previewPlayers) ||
+            previewPlayers < 1 ||
+            previewPlayers > maxPlayers
+          ) {
+            throw new RangeError(
+              `Invalid room playerCount ${previewPlayers} (expected integer in 1..${maxPlayers})`,
+            );
+          }
+          this.options.adapter.protocol.encodeConfig(previewCfg);
+          entry = await this.getOrOpenEntry(parsed.roomId, true);
+        }
         entry.lastActivityAtMs = this.nowMs();
         try {
           const joined = await entry.core.createOrJoinRoom(
@@ -871,64 +1033,71 @@ export class NodeRoomServer<
             { creatorIpHash: ipHash },
           );
           return jsonNoStoreResponse(joined);
-        } catch (err: unknown) {
+        } finally {
+          entry.activeJoins = Math.max(0, entry.activeJoins - 1);
           this.releaseIfUninitialized(parsed.roomId, entry);
-          throw err;
         }
       }
 
-      if (parsed.action === 'catchup' && request.method === 'GET') {
-        const readToken = this.extractRequiredReadToken(request);
+      if (parsed.action === 'catchup' && method === 'GET') {
+        const readToken = this.extractRequiredReadToken(headers);
         if (readToken === 'missing') {
           return jsonNoStoreResponse(
             { error: 'Missing or malformed session token' },
             401,
           );
         }
-        const catchupOptions = parseCatchupQueryParams(
-          url.searchParams.get('ignoreSnapshots'),
-          url.searchParams.get('fromTick'),
-        );
-        const entry = await this.getExistingEntry(parsed.roomId);
+        const entry = await this.getExistingEntry(parsed.roomId, true);
         if (entry === null) {
-          return jsonNoStoreResponse(
-            { error: 'Room has not been initialized yet; POST /join first' },
-            404,
+          return readToken !== null
+            ? jsonNoStoreResponse({ error: 'Invalid room session token' }, 401)
+            : jsonNoStoreResponse(
+                { error: 'Room has not been initialized yet; POST /join first' },
+                404,
+              );
+        }
+        try {
+          const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
+          if (authErr !== null) {
+            return authErr;
+          }
+          const catchupOptions = parseCatchupQueryParams(
+            url.searchParams.get('ignoreSnapshots'),
+            url.searchParams.get('fromTick'),
           );
+          const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          return withNodeSecurityHeaders(
+            new Response(copy, {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'Cache-Control': 'no-store',
+              },
+            }),
+          );
+        } finally {
+          entry.activeJoins = Math.max(0, entry.activeJoins - 1);
         }
-        const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
-        if (authErr !== null) {
-          return authErr;
-        }
-        entry.lastActivityAtMs = this.nowMs();
-        const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        return withNodeSecurityHeaders(
-          new Response(copy, {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Cache-Control': 'no-store',
-            },
-          }),
-        );
       }
 
-      if (parsed.action === 'status' && request.method === 'GET') {
-        const readToken = this.extractRequiredReadToken(request);
+      if (parsed.action === 'status' && method === 'GET') {
+        const readToken = this.extractRequiredReadToken(headers);
         if (readToken === 'missing') {
           return jsonNoStoreResponse(
             { error: 'Missing or malformed session token' },
             401,
           );
         }
-        const entry = await this.openExistingOrProbeEntry(parsed.roomId);
+        const entry = await this.openExistingOrProbeEntry(parsed.roomId, true);
         if (entry === null) {
-          return jsonNoStoreResponse(
-            { error: 'Room has not been initialized yet; POST /join first' },
-            404,
-          );
+          return readToken !== null
+            ? jsonNoStoreResponse({ error: 'Invalid room session token' }, 401)
+            : jsonNoStoreResponse(
+                { error: 'Room has not been initialized yet; POST /join first' },
+                404,
+              );
         }
         try {
           if (entry.core.isInitialized()) {
@@ -941,40 +1110,45 @@ export class NodeRoomServer<
             }
           } else if (readToken !== null) {
             return jsonNoStoreResponse(
-              { error: 'Room has not been initialized yet; POST /join first' },
-              404,
+              { error: 'Invalid room session token' },
+              401,
             );
           }
-          entry.lastActivityAtMs = this.nowMs();
           const summary = await entry.core.getRoomInspection();
           return jsonNoStoreResponse(summary);
         } finally {
+          entry.activeJoins = Math.max(0, entry.activeJoins - 1);
           this.releaseIfUninitialized(parsed.roomId, entry);
         }
       }
 
-      if (parsed.action === 'bug-bundle' && request.method === 'GET') {
-        const readToken = this.extractRequiredReadToken(request);
+      if (parsed.action === 'bug-bundle' && method === 'GET') {
+        const readToken = this.extractRequiredReadToken(headers);
         if (readToken === 'missing') {
           return jsonNoStoreResponse(
             { error: 'Missing or malformed session token' },
             401,
           );
         }
-        const entry = await this.getExistingEntry(parsed.roomId);
+        const entry = await this.getExistingEntry(parsed.roomId, true);
         if (entry === null) {
-          return jsonNoStoreResponse(
-            { error: 'Room has not been initialized yet; POST /join first' },
-            404,
-          );
+          return readToken !== null
+            ? jsonNoStoreResponse({ error: 'Invalid room session token' }, 401)
+            : jsonNoStoreResponse(
+                { error: 'Room has not been initialized yet; POST /join first' },
+                404,
+              );
         }
-        const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
-        if (authErr !== null) {
-          return authErr;
+        try {
+          const authErr = await this.verifyReadTokenIfRequired(readToken, entry);
+          if (authErr !== null) {
+            return authErr;
+          }
+          const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
+          return jsonNoStoreResponse(bugBundle);
+        } finally {
+          entry.activeJoins = Math.max(0, entry.activeJoins - 1);
         }
-        entry.lastActivityAtMs = this.nowMs();
-        const bugBundle = await entry.core.exportBugBundle(parsed.roomId);
-        return jsonNoStoreResponse(bugBundle);
       }
 
       return jsonNoStoreResponse({ error: 'Not Found' }, 404);
@@ -1015,48 +1189,48 @@ export class NodeRoomServer<
           const scheme = resolveNodeRequestScheme(
             req,
             this.options.trustProxyHeaders === true,
+            this.trustedProxyHops,
           );
           const rawUrl = req.url ?? '/';
-          const fullUrl = `${scheme}://${safeHost}${rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`}`;
-
-          const headers = new Headers();
-          for (const [key, value] of Object.entries(req.headers)) {
-            const single = readHeaderSingle(value);
-            if (single !== null) {
-              headers.set(key, single);
+          const fullUrl = new URL(
+            rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`,
+            `${scheme}://${safeHost}`,
+          );
+          if (fullUrl.origin !== new URL(`${scheme}://${safeHost}`).origin) {
+            forceCloseConnection = true;
+            response = jsonNoStoreResponse({ error: 'Malformed HTTP request' }, 400);
+          } else {
+            const headers = new Headers();
+            for (const [key, value] of Object.entries(req.headers)) {
+              const single = readHeaderSingle(value);
+              if (single !== null) {
+                headers.set(key, single);
+              }
             }
-          }
 
-          if (method === 'GET' || method === 'HEAD') {
-            const fetchReq = new Request(fullUrl, { method, headers });
-            response = await this.handleFetch(
-              fetchReq,
+            let bodyConsumed = method === 'GET' || method === 'HEAD';
+            const routed = await this.handleApiFetchInternal(
+              method,
+              fullUrl,
+              headers,
+              async () => {
+                bodyConsumed = true;
+                const bodyBytes = await readNodeIncomingBody(
+                  req,
+                  this.maxJoinJsonBytes,
+                );
+                if (bodyBytes === 'too_large') {
+                  forceCloseConnection = true;
+                }
+                return bodyBytes;
+              },
               req.socket.remoteAddress ?? undefined,
             );
-          } else {
-            const bodyBytes = await readNodeIncomingBody(
-              req,
-              this.maxJoinJsonBytes,
-            );
-            if (bodyBytes === 'too_large') {
+            if (!bodyConsumed) {
               forceCloseConnection = true;
-              response = jsonNoStoreResponse(
-                { error: 'Join request payload too large' },
-                413,
-              );
-            } else {
-              const bodyCopy = new Uint8Array(bodyBytes.byteLength);
-              bodyCopy.set(bodyBytes);
-              const fetchReq = new Request(fullUrl, {
-                method,
-                headers,
-                body: bodyCopy,
-              });
-              response = await this.handleFetch(
-                fetchReq,
-                req.socket.remoteAddress ?? undefined,
-              );
+              req.resume();
             }
+            response = routed ?? jsonNoStoreResponse({ error: 'Not Found' }, 404);
           }
         }
       }
@@ -1104,9 +1278,18 @@ export class NodeRoomServer<
     let evicted = 0;
     for (const [roomId, entry] of this.rooms.entries()) {
       if (
-        entry.core.getOpenPeerCount() === 0 &&
+        entry.activeJoins === 0 &&
+        entry.core.getConnectedPlayerCount() === 0 &&
         nowMs - entry.lastActivityAtMs >= threshold
       ) {
+        for (const socket of [...entry.sockets]) {
+          try {
+            socket.close(1001, 'Idle room evicted');
+          } catch {
+            // Ignore closing socket errors
+          }
+        }
+        entry.sockets.clear();
         this.disposeEntry(roomId, entry);
         evicted++;
       }
@@ -1145,17 +1328,14 @@ export class NodeRoomServer<
   private isOriginAllowed(
     originHeader: string | null,
     expectedOrigin: string | null,
-    requireOriginWhenAllowListed: boolean,
+    requireOrigin: boolean,
   ): boolean {
+    if (originHeader === null) {
+      return !requireOrigin;
+    }
     const allowList = this.options.allowedOrigins;
     if (allowList !== undefined && allowList.length > 0) {
-      if (originHeader === null) {
-        return !requireOriginWhenAllowListed;
-      }
       return allowList.includes(originHeader);
-    }
-    if (originHeader === null) {
-      return true;
     }
     if (expectedOrigin === null) {
       return false;
@@ -1164,26 +1344,47 @@ export class NodeRoomServer<
   }
 
   private resolveClientIp(headers: Headers, remoteIp?: string): string {
-    if (this.options.trustProxyHeaders === true) {
-      const xff = headers.get('x-forwarded-for');
-      if (xff !== null) {
-        const first = xff.split(',', 1)[0]?.trim();
-        if (first !== undefined && first.length > 0) {
-          return normalizeClientIpForRateLimit(first);
+    return this.extractClientIp(headers.get('x-forwarded-for'), remoteIp);
+  }
+
+  private extractClientIp(
+    forwardedForHeader: string | null | undefined,
+    remoteIp?: string,
+  ): string {
+    if (
+      this.options.trustProxyHeaders === true &&
+      forwardedForHeader !== null &&
+      forwardedForHeader !== undefined &&
+      forwardedForHeader.trim().length > 0
+    ) {
+      const parts = forwardedForHeader.split(',');
+      const targetIdx = Math.max(0, parts.length - this.trustedProxyHops);
+      let chainValid = true;
+      for (let i = targetIdx; i < parts.length; i++) {
+        if (extractValidatedIpLiteral(parts[i] ?? '') === null) {
+          chainValid = false;
+          break;
+        }
+      }
+      if (chainValid) {
+        const chosen = extractValidatedIpLiteral(parts[targetIdx] ?? '');
+        if (chosen !== null) {
+          return normalizeClientIpForRateLimit(chosen);
         }
       }
     }
     if (remoteIp !== undefined && remoteIp.trim().length > 0) {
-      return normalizeClientIpForRateLimit(remoteIp);
+      const validRemote = extractValidatedIpLiteral(remoteIp);
+      return normalizeClientIpForRateLimit(validRemote ?? remoteIp);
     }
     return '127.0.0.1';
   }
 
-  private extractRequiredReadToken(request: Request): string | null | 'missing' {
+  private extractRequiredReadToken(headers: Headers): string | null | 'missing' {
     if (this.options.requireAuthOnRead !== true) {
       return null;
     }
-    return extractBearerToken(request.headers.get('Authorization')) ?? 'missing';
+    return extractBearerToken(headers.get('Authorization')) ?? 'missing';
   }
 
   private async verifyReadTokenIfRequired(
@@ -1209,6 +1410,7 @@ export class NodeRoomServer<
 
   private async openExistingOrProbeEntry(
     roomId: string,
+    acquireJoinRef = false,
   ): Promise<
     ManagedRoomEntry<
       TConfig,
@@ -1224,6 +1426,9 @@ export class NodeRoomServer<
     }
     const existing = this.rooms.get(roomId);
     if (existing !== undefined) {
+      if (acquireJoinRef) {
+        existing.activeJoins += 1;
+      }
       return existing;
     }
     if (this.options.roomExists !== undefined) {
@@ -1232,11 +1437,12 @@ export class NodeRoomServer<
         return null;
       }
     }
-    return this.openEntryInternal(roomId, false);
+    return this.openEntryInternal(roomId, false, acquireJoinRef);
   }
 
   private async getExistingEntry(
     roomId: string,
+    acquireJoinRef = false,
   ): Promise<
     ManagedRoomEntry<
       TConfig,
@@ -1247,11 +1453,14 @@ export class NodeRoomServer<
       TCustomC2S
     > | null
   > {
-    const opened = await this.openExistingOrProbeEntry(roomId);
+    const opened = await this.openExistingOrProbeEntry(roomId, acquireJoinRef);
     if (opened === null) {
       return null;
     }
     if (!opened.core.isInitialized()) {
+      if (acquireJoinRef) {
+        opened.activeJoins = Math.max(0, opened.activeJoins - 1);
+      }
       this.releaseIfUninitialized(roomId, opened);
       return null;
     }
@@ -1260,6 +1469,7 @@ export class NodeRoomServer<
 
   private async getOrOpenEntry(
     roomId: string,
+    acquireJoinRef = false,
   ): Promise<
     ManagedRoomEntry<
       TConfig,
@@ -1270,7 +1480,7 @@ export class NodeRoomServer<
       TCustomC2S
     >
   > {
-    const opened = await this.openEntryInternal(roomId, true);
+    const opened = await this.openEntryInternal(roomId, true, acquireJoinRef);
     if (opened === null) {
       throw new Error(
         `openRoomSql returned null for room "${roomId}" with createIfMissing=true`,
@@ -1282,6 +1492,7 @@ export class NodeRoomServer<
   private async openEntryInternal(
     roomId: string,
     createIfMissing: boolean,
+    acquireJoinRef = false,
   ): Promise<
     ManagedRoomEntry<
       TConfig,
@@ -1298,13 +1509,22 @@ export class NodeRoomServer<
       }
       const existing = this.rooms.get(roomId);
       if (existing !== undefined) {
+        if (acquireJoinRef) {
+          existing.activeJoins += 1;
+        }
         return existing;
       }
       const inflight = this.pendingOpens.get(roomId);
       if (inflight !== undefined) {
         const resolved = await inflight;
-        if (resolved !== null || !createIfMissing) {
+        if (resolved !== null && !resolved.disposed) {
+          if (acquireJoinRef) {
+            resolved.activeJoins += 1;
+          }
           return resolved;
+        }
+        if (!createIfMissing) {
+          return null;
         }
         continue;
       }
@@ -1333,9 +1553,20 @@ export class NodeRoomServer<
       const closeSql = isManagedRoomSqlPort(openedSql)
         ? () => openedSql.close()
         : null;
+      const removeUninitializedRef = isManagedRoomSqlPort(openedSql)
+        ? openedSql.removeUninitialized
+        : undefined;
+      const removeUninitializedSql =
+        removeUninitializedRef !== undefined
+          ? () => removeUninitializedRef.call(openedSql)
+          : null;
 
       if (this.closed) {
-        closeSql?.();
+        if (removeUninitializedSql !== null) {
+          removeUninitializedSql();
+        } else {
+          closeSql?.();
+        }
         throw new Error('NodeRoomServer has been closed');
       }
 
@@ -1431,7 +1662,11 @@ export class NodeRoomServer<
         core.rehydrateFromStorageSync();
       } catch (err: unknown) {
         try {
-          closeSql?.();
+          if (createIfMissing && removeUninitializedSql !== null) {
+            removeUninitializedSql();
+          } else {
+            closeSql?.();
+          }
         } catch {
           // Preserve rehydrate error
         }
@@ -1451,6 +1686,8 @@ export class NodeRoomServer<
         sockets,
         attachments,
         closeSql,
+        removeUninitializedSql,
+        activeJoins: acquireJoinRef ? 1 : 0,
         lastActivityAtMs: this.nowMs(),
         disposed: false,
       };
@@ -1481,11 +1718,12 @@ export class NodeRoomServer<
   ): void {
     if (
       !entry.disposed &&
+      entry.activeJoins === 0 &&
       !entry.core.isInitialized() &&
       entry.sockets.size === 0 &&
       this.rooms.get(roomId) === entry
     ) {
-      this.disposeEntry(roomId, entry);
+      this.disposeEntry(roomId, entry, true);
     }
   }
 
@@ -1499,12 +1737,21 @@ export class NodeRoomServer<
       TMatchStatus,
       TCustomC2S
     >,
+    unlinkUninitialized = false,
   ): void {
     entry.disposed = true;
     this.rooms.delete(roomId);
     entry.core.dispose();
     try {
-      entry.closeSql?.();
+      if (
+        unlinkUninitialized &&
+        !entry.core.isInitialized() &&
+        entry.removeUninitializedSql !== null
+      ) {
+        entry.removeUninitializedSql();
+      } else {
+        entry.closeSql?.();
+      }
     } catch {
       // Continue cleanup of remaining rooms during shutdown/eviction
     }

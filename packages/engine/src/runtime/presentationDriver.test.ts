@@ -425,8 +425,18 @@ describe('PresentationDriver', () => {
     }
     type StubCmd = BaseSimCommand;
 
+    let onMsg:
+      | ((event: {
+          readonly data: WorkerToHostMessage<MockWorldDelta, MockHud, StubCmd>;
+        }) => void)
+      | null = null;
     const fakeWorker: WorkerLike<StubCfg, StubCmd, MockWorldDelta, MockHud> = {
-      onmessage: null,
+      get onmessage() {
+        return onMsg;
+      },
+      set onmessage(fn) {
+        onMsg = fn;
+      },
       onerror: null,
       postMessage(_msg: HostToWorkerMessage<StubCfg, StubCmd>) {},
       terminate() {},
@@ -446,7 +456,7 @@ describe('PresentationDriver', () => {
         meta: makeFrame(tick).meta,
         telemetry: makeTelemetry(sessionId, tick, 0, paused),
       };
-      fakeWorker.onmessage?.(new MessageEvent('message', { data: msg }));
+      onMsg?.({ data: msg });
     };
 
     const host = new WorkerHost<StubCfg, StubCmd, MockWorldDelta, MockHud>(fakeWorker, {

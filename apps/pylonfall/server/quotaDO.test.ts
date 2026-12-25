@@ -15,17 +15,29 @@ import {
   createRoomCapacityLimitedError,
   createRoomRateLimitedError,
   formatUtcDay,
-  hasRoomMetaTable,
   normalizeClientIpForRateLimit,
   parseRoomRpcError,
   secondsUntilNextUtcDay,
 } from '@terribleturtles/ironstep/cloudflare';
-import { isPlainRecord } from '@terribleturtles/ironstep/protocol';
 import { parseJoinRoomResponse } from '../src/game/net/protocol.ts';
 import { QuotaDO } from './quotaDO.ts';
 import { hashClientIp } from './roomHelpers.ts';
 
 const BASE_ORIGIN = 'http://relay.pylonfall.test';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasRoomMetaTable(sql: SqlStorage): boolean {
+  return (
+    sql
+      .exec(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_meta' LIMIT 1",
+      )
+      .toArray().length > 0
+  );
+}
 
 async function readErrorField(res: Response): Promise<string> {
   const raw: unknown = await res.json();

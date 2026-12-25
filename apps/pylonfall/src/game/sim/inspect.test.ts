@@ -541,6 +541,16 @@ describe('SwarmSim query() RPC proof via DirectSimHost & WorkerHost', () => {
       SwarmQueryResponse
     > | null = null;
 
+    let onMsg:
+      | ((event: {
+          readonly data: WorkerToHostMessage<
+            SwarmWorldDelta,
+            SwarmHudTelemetry,
+            SwarmCommand,
+            SwarmQueryResponse
+          >;
+        }) => void)
+      | null = null;
     const workerLike: WorkerLike<
       SwarmSimConfig,
       SwarmCommand,
@@ -549,7 +559,12 @@ describe('SwarmSim query() RPC proof via DirectSimHost & WorkerHost', () => {
       SwarmQueryRequest,
       SwarmQueryResponse
     > = {
-      onmessage: null,
+      get onmessage() {
+        return onMsg;
+      },
+      set onmessage(fn) {
+        onMsg = fn;
+      },
       onerror: null,
       postMessage(
         message: HostToWorkerMessage<SwarmSimConfig, SwarmCommand, SwarmQueryRequest>,
@@ -574,7 +589,7 @@ describe('SwarmSim query() RPC proof via DirectSimHost & WorkerHost', () => {
         >,
       ) {
         if (!terminated) {
-          workerLike.onmessage?.(new MessageEvent('message', { data: message }));
+          onMsg?.({ data: message });
         }
       },
     });

@@ -24,10 +24,19 @@ const INVALID_HOST_RE = /[\s/\\@]/;
 const BASE64_WS_KEY_RE = /^[A-Za-z0-9+/]{22}==$/;
 
 export const DEFAULT_RFC6455_MAX_PAYLOAD_BYTES = 1_048_576 as const;
+export const DEFAULT_RFC6455_MAX_SEND_BUFFER_BYTES = 4_194_304 as const;
+export const DEFAULT_RFC6455_MAX_PINGS_PER_WINDOW = 32 as const;
+export const DEFAULT_RFC6455_PING_WINDOW_MS = 5_000 as const;
 
 export interface Rfc6455AdapterOptions {
   /** Maximum accepted inbound message byte length (defaults to `1,048,576` = 1 MiB). */
   readonly maxPayloadBytes?: number;
+  /** Maximum buffered outbound TCP byte length before closing a slow peer (defaults to `4,194,304` = 4 MiB). */
+  readonly maxSendBufferBytes?: number;
+  /** Maximum inbound RFC 6455 Ping (`0x09`) frames accepted per window (defaults to `32`). */
+  readonly maxPingsPerWindow?: number;
+  /** Sliding window duration in milliseconds for `maxPingsPerWindow` (defaults to `5,000`). */
+  readonly pingWindowMs?: number;
 }
 
 export interface NodeHttpUpgradeOptions extends Rfc6455AdapterOptions {
@@ -38,6 +47,8 @@ export interface NodeHttpUpgradeOptions extends Rfc6455AdapterOptions {
   readonly expectedOrigin?: string;
   /** Trust `X-Forwarded-Proto` when deriving `expectedOrigin` behind TLS-terminating proxies (default `false`). */
   readonly trustProxyHeaders?: boolean;
+  /** Number of trusted reverse-proxy hops from the right of `X-Forwarded-Proto` when `trustProxyHeaders === true` (default `1`). */
+  readonly trustedProxyHops?: number;
   /**
    * When `true`, non-`/api/rooms/:id/ws` upgrade requests are left untouched so
    * another WebSocket handler can serve them. Defaults to `false` (responds `404`).
@@ -90,13 +101,26 @@ function sanitizeHostHeader(rawHost: string | null): string | null {
 function resolveUpgradeScheme(
   req: IncomingMessage,
   trustProxyHeaders: boolean,
+  trustedProxyHops: number,
 ): 'http' | 'https' {
   if (trustProxyHeaders) {
-    const forwarded = readSingleHeader(req.headers['x-forwarded-proto']);
-    if (forwarded !== null) {
-      const first = forwarded.split(',')[0]?.trim().toLowerCase();
-      if (first === 'https') return 'https';
-      if (first === 'http') return 'http';
+    const forwarded = readCommaJoinedHeader(req.headers['x-forwarded-proto']);
+    if (forwarded !== null && forwarded.trim().length > 0) {
+      const parts = forwarded.split(',');
+      const targetIdx = Math.max(0, parts.length - trustedProxyHops);
+      let chainValid = true;
+      for (let i = targetIdx; i < parts.length; i++) {
+        const hop = (parts[i] ?? '').trim().toLowerCase();
+        if (hop !== 'http' && hop !== 'https') {
+          chainValid = false;
+          break;
+        }
+      }
+      if (chainValid) {
+        const chosen = (parts[targetIdx] ?? '').trim().toLowerCase();
+        if (chosen === 'https') return 'https';
+        if (chosen === 'http') return 'http';
+      }
     }
   }
   const sock: object = req.socket;
@@ -287,6 +311,21 @@ export function createRfc6455WebSocketAdapter(
     typeof rawMax === 'number' && Number.isFinite(rawMax)
       ? Math.max(1024, Math.trunc(rawMax))
       : DEFAULT_RFC6455_MAX_PAYLOAD_BYTES;
+  const rawMaxSendBuf = options.maxSendBufferBytes;
+  const maxSendBufferBytes =
+    typeof rawMaxSendBuf === 'number' && Number.isFinite(rawMaxSendBuf)
+      ? Math.max(1024, Math.trunc(rawMaxSendBuf))
+      : DEFAULT_RFC6455_MAX_SEND_BUFFER_BYTES;
+  const rawMaxPings = options.maxPingsPerWindow;
+  const maxPingsPerWindow =
+    typeof rawMaxPings === 'number' && Number.isFinite(rawMaxPings)
+      ? Math.max(1, Math.trunc(rawMaxPings))
+      : DEFAULT_RFC6455_MAX_PINGS_PER_WINDOW;
+  const rawPingWindow = options.pingWindowMs;
+  const pingWindowMs =
+    typeof rawPingWindow === 'number' && Number.isFinite(rawPingWindow)
+      ? Math.max(100, Math.trunc(rawPingWindow))
+      : DEFAULT_RFC6455_PING_WINDOW_MS;
   const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
   let readyState: number =
@@ -314,6 +353,7 @@ export function createRfc6455WebSocketAdapter(
   let fragBytes = 0;
   let fragCount = 0;
   let destroyTimer: ReturnType<typeof setTimeout> | null = null;
+  const pingTimestamps: number[] = [];
 
   const clearDestroyTimer = (): void => {
     if (destroyTimer !== null) {
@@ -330,11 +370,46 @@ export function createRfc6455WebSocketAdapter(
     }
   };
 
-  const writeFrame = (opcode: number, payload: Uint8Array): void => {
+  const abortOnBackpressure = (deferCloseEmit: boolean): void => {
+    if (readyState === NODE_WS_READY_STATE_CLOSED) {
+      return;
+    }
+    clearDestroyTimer();
+    readyState = NODE_WS_READY_STATE_CLOSED;
+    rxQueue.clear();
+    fragOpcode = null;
+    fragChunks = [];
+    fragBytes = 0;
+    fragCount = 0;
+    pingTimestamps.length = 0;
+    if (!tcpSocket.destroyed) {
+      tcpSocket.destroy();
+    }
+    if (deferCloseEmit) {
+      queueMicrotask(() => {
+        emit('close', 1008, 'Outbound send buffer exceeded');
+      });
+    } else {
+      emit('close', 1008, 'Outbound send buffer exceeded');
+    }
+  };
+
+  const writeFrame = (
+    opcode: number,
+    payload: Uint8Array,
+    fromInboundData = false,
+  ): void => {
     if (readyState !== NODE_WS_READY_STATE_OPEN || tcpSocket.destroyed) {
       return;
     }
     const len = payload.byteLength;
+    if (
+      opcode !== 0x08 &&
+      tcpSocket.writableLength + len > maxSendBufferBytes
+    ) {
+      abortOnBackpressure(!fromInboundData);
+      return;
+    }
     let header: Buffer;
     if (len < 126) {
       header = Buffer.allocUnsafe(2);
@@ -353,12 +428,16 @@ export function createRfc6455WebSocketAdapter(
     }
     const body = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
     tcpSocket.write(Buffer.concat([header, body]));
+    if (opcode !== 0x08 && tcpSocket.writableLength > maxSendBufferBytes) {
+      abortOnBackpressure(!fromInboundData);
+    }
   };
 
   const closeWithCode = (
     code: number,
     reason: string,
     hardDestroyAfterFlush = false,
+    deferCloseEmit = false,
   ): void => {
     if (readyState === NODE_WS_READY_STATE_CLOSED) {
       return;
@@ -368,7 +447,7 @@ export function createRfc6455WebSocketAdapter(
     const payload = Buffer.allocUnsafe(2 + reasonBuf.byteLength);
     payload.writeUInt16BE(wireCode, 0);
     reasonBuf.copy(payload, 2);
-    writeFrame(0x08, payload);
+    writeFrame(0x08, payload, !deferCloseEmit);
 
     readyState = NODE_WS_READY_STATE_CLOSED;
     rxQueue.clear();
@@ -376,6 +455,7 @@ export function createRfc6455WebSocketAdapter(
     fragChunks = [];
     fragBytes = 0;
     fragCount = 0;
+    pingTimestamps.length = 0;
 
     if (!tcpSocket.destroyed) {
       tcpSocket.end(() => {
@@ -391,7 +471,14 @@ export function createRfc6455WebSocketAdapter(
       }, CLOSE_DESTROY_FALLBACK_MS);
       destroyTimer.unref?.();
     }
-    emit('close', wireCode, reasonBuf.toString('utf8'));
+    const reasonStr = reasonBuf.toString('utf8');
+    if (deferCloseEmit) {
+      queueMicrotask(() => {
+        emit('close', wireCode, reasonStr);
+      });
+    } else {
+      emit('close', wireCode, reasonStr);
+    }
   };
 
   const deliverDataMessage = (opcode: 1 | 2, bytes: Uint8Array): void => {
@@ -501,7 +588,24 @@ export function createRfc6455WebSocketAdapter(
         return;
       }
       if (opcode === 0x09) {
-        writeFrame(0x0a, unmasked);
+        const now = Date.now();
+        const cutoff = now - pingWindowMs;
+        let dropCount = 0;
+        while (
+          dropCount < pingTimestamps.length &&
+          (pingTimestamps[dropCount] ?? 0) <= cutoff
+        ) {
+          dropCount += 1;
+        }
+        if (dropCount > 0) {
+          pingTimestamps.splice(0, dropCount);
+        }
+        if (pingTimestamps.length >= maxPingsPerWindow) {
+          closeWithCode(1008, 'Ping rate limit exceeded', true);
+          return;
+        }
+        pingTimestamps.push(now);
+        writeFrame(0x0a, unmasked, true);
         continue;
       }
       if (opcode === 0x0a) {
@@ -602,7 +706,7 @@ export function createRfc6455WebSocketAdapter(
       }
     },
     close(code = 1000, reason = ''): void {
-      closeWithCode(code, reason, false);
+      closeWithCode(code, reason, false, true);
     },
     on(event: string, listener: (...args: readonly unknown[]) => void): void {
       let set = listeners.get(event);
@@ -644,6 +748,12 @@ export function attachNodeHttpUpgrade<
 ): () => void {
   const ignoreUnknownPaths = options.ignoreUnknownPaths === true;
   const trustProxyHeaders = options.trustProxyHeaders === true;
+  const trustedProxyHops =
+    options.trustedProxyHops !== undefined &&
+    Number.isInteger(options.trustedProxyHops) &&
+    options.trustedProxyHops >= 1
+      ? options.trustedProxyHops
+      : 1;
 
   const onUpgrade = (
     req: IncomingMessage,
@@ -673,18 +783,24 @@ export function attachNodeHttpUpgrade<
       return;
     }
 
-    const safeHost = sanitizeHostHeader(readSingleHeader(req.headers.host)) ?? '127.0.0.1';
-    const scheme = resolveUpgradeScheme(req, trustProxyHeaders);
+    const safeHost = sanitizeHostHeader(readSingleHeader(req.headers.host));
+    if (safeHost === null) {
+      rejectHttp('400 Bad Request');
+      return;
+    }
+    const scheme = resolveUpgradeScheme(req, trustProxyHeaders, trustedProxyHops);
     const derivedOrigin = `${scheme}://${safeHost}`;
 
+    let baseOrigin: string;
     let url: URL;
     try {
+      baseOrigin = new URL(derivedOrigin).origin;
       url = new URL(rawUrl, derivedOrigin);
     } catch {
       rejectHttp('400 Bad Request');
       return;
     }
-    if (url.origin !== derivedOrigin) {
+    if (baseOrigin === 'null' || url.origin !== baseOrigin) {
       rejectHttp('400 Bad Request');
       return;
     }
@@ -737,7 +853,7 @@ export function attachNodeHttpUpgrade<
           protocolHeader,
           authorizationHeader,
           originHeader,
-          expectedOrigin: options.expectedOrigin ?? derivedOrigin,
+          expectedOrigin: options.expectedOrigin ?? baseOrigin,
           remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
           forwardedForHeader,
         });
@@ -762,13 +878,21 @@ export function attachNodeHttpUpgrade<
         }
         socket.write(`${responseHeaders.join('\r\n')}\r\n\r\n`);
 
-        const wsAdapter = createRfc6455WebSocketAdapter(
-          socket,
-          head,
-          options.maxPayloadBytes !== undefined
+        const wsAdapter = createRfc6455WebSocketAdapter(socket, head, {
+          ...(options.maxPayloadBytes !== undefined
             ? { maxPayloadBytes: options.maxPayloadBytes }
-            : {},
-        );
+            : {}),
+          ...(options.maxSendBufferBytes !== undefined
+            ? { maxSendBufferBytes: options.maxSendBufferBytes }
+            : {}),
+          ...(options.maxPingsPerWindow !== undefined
+            ? { maxPingsPerWindow: options.maxPingsPerWindow }
+            : {}),
+          ...(options.pingWindowMs !== undefined
+            ? { pingWindowMs: options.pingWindowMs }
+            : {}),
+        });
+        socket.off('error', onEarlyError);
         socket.off('close', onEarlyClose);
         roomServer.attachAuthenticatedWebSocket(wsAdapter, auth);
       } catch (err) {

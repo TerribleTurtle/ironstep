@@ -894,7 +894,9 @@ export function mountApp(mountEl: HTMLElement): () => void {
       }
     },
     onConfirmedTick: (event) => {
-      const matchStatus = latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE;
+      const matchStatus = isCoopActive()
+        ? (event.hud?.matchStatus ?? MATCH_STATUS_ACTIVE)
+        : (event.hud?.matchStatus ?? latestHud?.matchStatus ?? MATCH_STATUS_ACTIVE);
       const targetMatchEndTick =
         matchStatus !== MATCH_STATUS_ACTIVE && pendingMatchEndTick >= 0
           ? pendingMatchEndTick

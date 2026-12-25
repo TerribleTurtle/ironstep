@@ -3,8 +3,8 @@ import type { BaseSimConfig } from '../sim/types.ts';
 import {
   DEFAULT_LOBBY_POLICY,
   evaluateLobbyLaunchPolicy,
-} from './lobbyPolicy.ts';
-import type { LobbyLaunchPolicy, LobbyPolicyContext } from './lobbyPolicy.ts';
+} from './index.ts';
+import type { LobbyLaunchPolicy, LobbyPolicyContext } from './index.ts';
 
 function makeCtx(
   overrides: Partial<LobbyPolicyContext<BaseSimConfig>> = {},

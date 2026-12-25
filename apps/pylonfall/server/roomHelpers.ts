@@ -1,6 +1,5 @@
 import {
   MAX_PENDING_COMMANDS_BLOB_BYTES,
-  encodeBoundedPendingCommandsBlob as encodeEngineBoundedPendingCommandsBlob,
   hashClientIp as hashEngineClientIp,
 } from '@terribleturtles/ironstep/cloudflare';
 import { encodeTickCommands } from '../src/game/sim/codec.ts';
@@ -34,12 +33,13 @@ export function encodeBoundedPendingCommandsBlob(
   config: SwarmSimConfig,
   maxBytes: number = MAX_PENDING_COMMANDS_BLOB_BYTES,
 ): Uint8Array {
-  return encodeEngineBoundedPendingCommandsBlob(
-    commands,
-    config,
-    (cmds, cfg) => encodeTickCommands(cmds, cfg),
-    maxBytes,
-  );
+  const blob = encodeTickCommands(commands, config);
+  if (blob.byteLength > maxBytes) {
+    throw new RangeError(
+      `Pending tick commands (${blob.byteLength} B) exceed max byte budget (${maxBytes} B)`,
+    );
+  }
+  return blob;
 }
 
 export function assertValidIngressCommand(

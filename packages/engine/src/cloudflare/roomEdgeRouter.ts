@@ -1,6 +1,14 @@
 import { extractWsSessionToken } from '../protocol/index.ts';
 import type { BaseJoinRoomRequest } from '../protocol/index.ts';
 import {
+  DEFAULT_IP_HASH_SALT_PREFIX,
+  extractBearerToken,
+  hashClientIp,
+  normalizeClientIpForRateLimit,
+  parseRoomRpcError,
+} from '../room/roomHelpers.ts';
+import type { SocketAttachment } from '../room/roomHelpers.ts';
+import {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
   MAX_JOIN_JSON_BYTES,
   NO_INDEX_ROBOTS_TAG,
@@ -15,13 +23,8 @@ import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
 } from './lockstepRoomDO.ts';
-import {
-  DEFAULT_IP_HASH_SALT_PREFIX,
-  extractBearerToken,
-  hashClientIp,
-  normalizeClientIpForRateLimit,
-  parseRoomRpcError,
-} from './roomHelpers.ts';
+
+const MAX_BOUNDED_REQUEST_BYTES_LIMIT = 16 * 1024 * 1024;
 
 export {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
@@ -51,6 +54,9 @@ export interface RoomEdgeStubLike<
   getCatchupBundleBytes(options?: CatchupQueryOptions): Promise<Uint8Array>;
   getRoomInspection(): Promise<TInspection>;
   exportBugBundle(roomId: string): Promise<TBugBundle>;
+  authenticateSessionToken?(
+    sessionToken: string,
+  ): Promise<SocketAttachment | null>;
 }
 
 export interface RoomEdgeRouteOptions<
@@ -69,6 +75,11 @@ export interface RoomEdgeRouteOptions<
   readonly maxJoinJsonBytes?: number;
   readonly rateLimitRetryAfterSec?: string;
   readonly extractWsToken?: (request: Request) => string | null;
+  /**
+   * Require a valid room session `Authorization: Bearer <token>` on read endpoints
+   * (`GET /catchup`, `/status`, `/bug-bundle`). Defaults to `false` (public-by-roomId).
+   */
+  readonly requireAuthOnRead?: boolean;
 }
 
 /**
@@ -156,6 +167,11 @@ export async function readBoundedBytes(
   request: Request,
   maxBytes: number,
 ): Promise<Uint8Array | 'too_large'> {
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError(
+      `readBoundedBytes maxBytes must be an integer >= 0, got ${String(maxBytes)}`,
+    );
+  }
   const contentLenHeader = request.headers.get('content-length');
   if (contentLenHeader !== null && /^\d+$/.test(contentLenHeader)) {
     const declared = Number.parseInt(contentLenHeader, 10);
@@ -220,6 +236,17 @@ export async function handleRoomEdgeRoute<
   url: URL,
   options: RoomEdgeRouteOptions<TJoinReq, TJoinRes, TInspection, TBugBundle>,
 ): Promise<Response | null> {
+  const maxJoinBytes = options.maxJoinJsonBytes ?? MAX_JOIN_JSON_BYTES;
+  if (
+    !Number.isInteger(maxJoinBytes) ||
+    maxJoinBytes < 1 ||
+    maxJoinBytes > MAX_BOUNDED_REQUEST_BYTES_LIMIT
+  ) {
+    throw new RangeError(
+      `RoomEdgeRouteOptions maxJoinJsonBytes must be an integer in 1..${MAX_BOUNDED_REQUEST_BYTES_LIMIT}, got ${String(options.maxJoinJsonBytes)}`,
+    );
+  }
+
   if (!url.pathname.startsWith('/api/rooms/')) {
     return null;
   }
@@ -318,10 +345,7 @@ export async function handleRoomEdgeRoute<
       }
 
       let body: unknown = {};
-      const joinBytes = await readBoundedBytes(
-        request,
-        options.maxJoinJsonBytes ?? MAX_JOIN_JSON_BYTES,
-      );
+      const joinBytes = await readBoundedBytes(request, maxJoinBytes);
       if (joinBytes === 'too_large') {
         return jsonNoStore(
           { error: 'Join request payload too large' },
@@ -364,32 +388,52 @@ export async function handleRoomEdgeRoute<
           { 'Retry-After': retryAfterSec },
         );
       }
-    }
 
-    if (parsed.action === 'catchup' && request.method === 'GET') {
-      const catchupOptions: CatchupQueryOptions = parseCatchupQueryParams(
-        url.searchParams.get('ignoreSnapshots'),
-        url.searchParams.get('fromTick'),
-      );
-      const stub = options.getRoomStub(parsed.roomId);
-      const bytes = await stub.getCatchupBundleBytes(catchupOptions);
-      return new Response(bytes, {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Cache-Control': 'no-store',
-        },
-      });
-    }
+      let readToken: string | null = null;
+      if (options.requireAuthOnRead === true) {
+        readToken = extractBearerToken(request.headers.get('Authorization'));
+        if (readToken === null) {
+          return jsonNoStore(
+            { error: 'Missing or malformed session token' },
+            401,
+          );
+        }
+      }
 
-    if (parsed.action === 'status' && request.method === 'GET') {
       const stub = options.getRoomStub(parsed.roomId);
-      const summary = await stub.getRoomInspection();
-      return jsonNoStore(summary);
-    }
+      if (readToken !== null) {
+        if (stub.authenticateSessionToken === undefined) {
+          return jsonNoStore(
+            { error: 'Room stub does not support read authentication' },
+            500,
+          );
+        }
+        const identity = await stub.authenticateSessionToken(readToken);
+        if (identity === null) {
+          return jsonNoStore({ error: 'Invalid room session token' }, 401);
+        }
+      }
 
-    if (parsed.action === 'bug-bundle' && request.method === 'GET') {
-      const stub = options.getRoomStub(parsed.roomId);
+      if (parsed.action === 'catchup') {
+        const catchupOptions: CatchupQueryOptions = parseCatchupQueryParams(
+          url.searchParams.get('ignoreSnapshots'),
+          url.searchParams.get('fromTick'),
+        );
+        const bytes = await stub.getCatchupBundleBytes(catchupOptions);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+
+      if (parsed.action === 'status') {
+        const summary = await stub.getRoomInspection();
+        return jsonNoStore(summary);
+      }
+
       const bugBundle = await stub.exportBugBundle(parsed.roomId);
       return jsonNoStore(bugBundle);
     }

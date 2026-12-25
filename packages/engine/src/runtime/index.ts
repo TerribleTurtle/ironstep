@@ -4,9 +4,12 @@ export type {
   HostToWorkerMessage,
   PeerInputHintEntry,
   RemoteTickEntry,
+  WorkerErrorEventLike,
   WorkerFrameKind,
+  WorkerMessageEventLike,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
   WorkerTransport,
 } from './workerProtocol.ts';
 
@@ -169,6 +172,7 @@ export type {
   ResizeObserverFactory,
   ResizeObserverInstanceLike,
   ViewportDocumentLike,
+  ViewportElementLike,
   ViewportLifecycleHandle,
   ViewportLifecycleOptions,
   ViewportOrientation,

@@ -65,7 +65,7 @@ export interface PresentationFrameSource<TWorldDelta, THud = undefined> {
   getInterpolationAlpha(nowMs?: number): number;
   getLastFrameKind?(): WorkerFrameKind | null;
   getTelemetry?(): WorkerTelemetry | null;
-  drainConfirmedEvents?(): readonly ConfirmedTickEvent[];
+  drainConfirmedEvents?(): readonly ConfirmedTickEvent<THud>[];
 }
 
 /** Timing metadata passed to presentation hooks on each animation frame. */
@@ -94,7 +94,7 @@ export interface PresentationDriverOptions<TWorldDelta, THud = undefined> {
    * Ideal for irreversible audio, scoring, and progression cues in rollback games.
    */
   readonly onConfirmedTick?: (
-    event: ConfirmedTickEvent,
+    event: ConfirmedTickEvent<THud>,
     telemetry: WorkerTelemetry | null,
   ) => void;
   readonly onBeforeRender?: (info: PresentationStepInfo) => void;

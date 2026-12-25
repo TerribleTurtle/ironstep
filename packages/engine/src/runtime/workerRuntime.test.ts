@@ -277,12 +277,14 @@ function createCmd(tick: number, kind: number, delta: number, seq = 0): TestComm
 class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWorldDelta> {
   public terminated = false;
   public recycledBuffers: ArrayBuffer[] = [];
-  public hostToWorkerTransfers: Transferable[][] = [];
-  public workerToHostTransfers: Transferable[][] = [];
+  public hostToWorkerTransfers: ArrayBuffer[][] = [];
+  public workerToHostTransfers: ArrayBuffer[][] = [];
   public onmessage:
-    | ((event: MessageEvent<WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>>) => void)
+    | ((event: {
+        readonly data: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>;
+      }) => void)
     | null = null;
-  public onerror: ((event: ErrorEvent) => void) | null = null;
+  public onerror: ((event: { readonly message?: string }) => void) | null = null;
   private readonly runtime: WorkerRuntime<TestConfig, TestCommand, TestWorldDelta>;
 
   public constructor(
@@ -297,12 +299,7 @@ class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWo
         if (transfer !== undefined && transfer.length > 0) {
           this.workerToHostTransfers.push(transfer.slice());
         }
-        const event = new MessageEvent<
-          WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>
-        >('message', {
-          data: message,
-        });
-        this.onmessage?.(event);
+        this.onmessage?.({ data: message });
       },
     };
     this.runtime = new WorkerRuntime(sim, transport, {
@@ -314,7 +311,7 @@ class PairedInMemoryWorker implements WorkerLike<TestConfig, TestCommand, TestWo
 
   public postMessage(
     message: HostToWorkerMessage<TestConfig, TestCommand>,
-    transfer?: Transferable[],
+    transfer?: ArrayBuffer[],
   ): void {
     if (this.terminated) return;
     if (transfer !== undefined && transfer.length > 0) {
@@ -1231,5 +1228,59 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
     }
     expect(runtime.getTelemetry().tick).toBeGreaterThanOrEqual(240);
     expect(runtime.getTelemetry().snapshotCount).toBe(2);
+  });
+
+  it('holds ConfirmedTickEvent and telemetry.confirmedTick on unconfirmed remote ticks until canonical WS confirmation arrives', () => {
+    const sim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const confirmedEvents: number[] = [];
+    let runtimeRef: WorkerRuntime<TestConfig, TestCommand, TestWorldDelta> | null = null;
+    let onMsg:
+      | ((event: {
+          readonly data: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand>;
+        }) => void)
+      | null = null;
+    const worker: WorkerLike<TestConfig, TestCommand, TestWorldDelta> = {
+      get onmessage() {
+        return onMsg;
+      },
+      set onmessage(fn) {
+        onMsg = fn;
+      },
+      onerror: null,
+      postMessage(msg) {
+        runtimeRef?.handleMessage(msg);
+      },
+      terminate() {},
+    };
+    runtimeRef = new WorkerRuntime(
+      sim,
+      {
+        postMessage(message) {
+          onMsg?.({ data: message });
+        },
+      },
+      { scheduler },
+    );
+
+    const host = new WorkerHost(worker, {
+      onConfirmedTick: (ev) => confirmedEvents.push(ev.tick),
+    });
+    host.init(42, createConfig(8), { clockMode: 'remote', paused: false });
+
+    // Unverified P2P gossip tick 1 steps rendered frame, but MUST NOT advance confirmedTick or emit onConfirmedTick
+    host.pushRemoteTick(0, 1, [createCmd(1, CMD_ADD_VALUE, 5)], { confirmed: false });
+    expect(host.getFrontFrame()?.meta.tick).toBe(1);
+    expect(host.getConfirmedTick()).toBe(0);
+    expect(host.getTelemetry()?.confirmedTick).toBe(0);
+    expect(confirmedEvents).toEqual([]);
+
+    // Canonical WS confirmation for tick 1 advances confirmedTick and flushes ConfirmedTickEvent
+    host.pushRemoteTick(0, 1, [createCmd(1, CMD_ADD_VALUE, 5)], { confirmed: true });
+    expect(host.getConfirmedTick()).toBe(1);
+    expect(host.getTelemetry()?.confirmedTick).toBe(1);
+    expect(confirmedEvents).toEqual([1]);
+
+    host.dispose();
   });
 });

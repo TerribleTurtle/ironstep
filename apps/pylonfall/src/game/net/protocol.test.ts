@@ -25,7 +25,6 @@ import {
   formatDefaultPlayerName,
   formatDisconnectSafeSpotReason,
   hasSlotInMask,
-  isPlainRecord,
   isValidRoomId,
   parseDisconnectSafeSpotSlot,
   sanitizeDisplayName,
@@ -39,6 +38,7 @@ import {
   encodeClientCursorFrame,
   encodeClientHostResetFrame,
   encodeServerPeerCursorFrame,
+  isPlainRecord,
   parseJoinRoomRequest,
 } from './protocol.ts';
 import { writeSwarmConfigLE } from '../sim/codec.ts';

@@ -395,6 +395,9 @@ export class RoomClient {
           this.client.getAppliedTick(),
         );
       },
+      onPeerDemoted: (senderSlot) => {
+        this.overlays.clearPeerPendingBlueprints(senderSlot);
+      },
       onCustomPeerFrame: (senderSlot, customOpcode, payload, state) => {
         if (customOpcode !== WS_C2S_CURSOR) {
           return;

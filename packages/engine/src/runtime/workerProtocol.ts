@@ -13,11 +13,25 @@ import type {
 
 export type WorkerFrameKind = 'live' | 'seek' | 'catchup';
 
-export interface ConfirmedTickEvent {
+/** Structural transferable buffer contract (satisfied by `ArrayBuffer` across ES2022, Node, Workers, and DOM). */
+export type WorkerTransferableLike = ArrayBuffer;
+
+/** Minimal message-event envelope satisfied by DOM/Worker `MessageEvent<TData>` and headless test stubs. */
+export interface WorkerMessageEventLike<TData = unknown> {
+  readonly data: TData;
+}
+
+/** Minimal error-event envelope satisfied by DOM/Worker `ErrorEvent` and headless test stubs. */
+export interface WorkerErrorEventLike {
+  readonly message?: string;
+}
+
+export interface ConfirmedTickEvent<THud = unknown> {
   readonly sessionId: number;
   readonly branchId: number;
   readonly tick: number;
   readonly hashes: StateDigest;
+  readonly hud?: THud;
 }
 
 export interface WorkerTelemetry {
@@ -125,6 +139,7 @@ export type HostToWorkerMessage<
       readonly branchId: number;
       readonly tick: number;
       readonly commands: readonly TCmd[];
+      readonly confirmed?: boolean;
     }
   | {
       readonly type: 'remoteCatchup';
@@ -147,6 +162,12 @@ export type HostToWorkerMessage<
       readonly entries: readonly PeerInputHintEntry<TCmd>[];
     }
   | {
+      readonly type: 'clearPeerInputHints';
+      readonly sessionId: number;
+      readonly branchId: number;
+      readonly senderSlot: number;
+    }
+  | {
       readonly type: 'seek';
       readonly sessionId: number;
       readonly targetTick: number;
@@ -163,6 +184,7 @@ export type HostToWorkerMessage<
       readonly sessionId: number;
       readonly requestId: number;
       readonly includeCommands?: boolean;
+      readonly targetTick?: number;
     }
   | {
       readonly type: 'query';
@@ -202,13 +224,13 @@ export type WorkerToHostMessage<
       readonly unitBuf: ArrayBuffer;
       readonly telemetry: WorkerTelemetry;
       readonly frameKind: WorkerFrameKind;
-      readonly confirmedEvents?: readonly ConfirmedTickEvent[];
+      readonly confirmedEvents?: readonly ConfirmedTickEvent<THud>[];
     }
   | {
       readonly type: 'status';
       readonly sessionId: number;
       readonly telemetry: WorkerTelemetry;
-      readonly confirmedEvents?: readonly ConfirmedTickEvent[];
+      readonly confirmedEvents?: readonly ConfirmedTickEvent<THud>[];
     }
   | ({
       readonly type: 'exportedState';
@@ -245,6 +267,6 @@ export interface WorkerTransport<
 > {
   postMessage(
     message: WorkerToHostMessage<TWorldDelta, THud, TCmd, TQueryRes>,
-    transfer?: Transferable[],
+    transfer?: WorkerTransferableLike[],
   ): void;
 }

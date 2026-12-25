@@ -5,11 +5,18 @@ import {
 } from 'cloudflare:test';
 import { env, exports as workerExports } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
-import {
-  hasRoomMetaTable,
-  hashClientIp,
-} from '@terribleturtles/ironstep/cloudflare';
+import { hashClientIp } from '@terribleturtles/ironstep/cloudflare';
 import { hexToBytes } from '@terribleturtles/ironstep/protocol';
+
+function hasRoomMetaTable(sql: SqlStorage): boolean {
+  return (
+    sql
+      .exec(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_meta' LIMIT 1",
+      )
+      .toArray().length > 0
+  );
+}
 import {
   NULLSWARM_PROTOCOL_CODEC,
   WS_ERR_BAD_FRAME,

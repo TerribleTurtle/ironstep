@@ -4,18 +4,12 @@ import type {
   BaseJoinRoomRequest,
   DefaultDigestSlotLabel,
   JoinRoomResponse,
-  LockstepProtocolCodec,
   RoomBugBundle,
 } from '../protocol/index.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
-  PeerLinkStatus,
 } from '../sim/types.ts';
-import type {
-  LobbyConfigValidationContext,
-  LobbyLaunchPolicy,
-} from '../room/lobbyPolicy.ts';
 import {
   CLOCK_PING_COOLDOWN_MS,
   LockstepRoomCore,
@@ -23,20 +17,22 @@ import {
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
+  FrameDeliveryMode,
   LockstepSnapshotHeaderView,
+  RoomCustomFrameContext,
   RoomInspectionSummary,
   RoomLockstepAdapter,
+  RoomPeerDisconnectContext,
+  RoomQuotaPort,
   UploadSnapshotRpcResult,
 } from '../room/hostPort.ts';
-import type {
-  PeerLinkRoomPolicy,
-  PeerLinkThresholds,
-} from '../room/peerLinkTracker.ts';
 import {
   extractBearerToken,
+  hasWsSubprotocol,
   isSendableCloseCode,
 } from '../room/roomHelpers.ts';
 import type { SocketAttachment } from '../room/roomHelpers.ts';
+import { RoomQuotaTracker } from '../room/roomQuotaTracker.ts';
 import type {
   QuotaNamespaceBinding,
   QuotaStubLike,
@@ -49,262 +45,20 @@ export { CLOCK_PING_COOLDOWN_MS };
 export type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
+  FrameDeliveryMode,
   LockstepSnapshotHeaderView,
   QuotaNamespaceBinding,
   QuotaStubLike,
+  RoomCustomFrameContext,
   RoomInspectionSummary,
+  RoomLockstepAdapter,
+  RoomPeerDisconnectContext,
+  RoomQuotaPort,
   UploadSnapshotRpcResult,
 };
 
 export interface LockstepRoomEnv {
   readonly QUOTA_DO?: QuotaNamespaceBinding | undefined;
-}
-
-export interface LockstepCustomFrameContext<
-  TConfig extends BaseSimConfig,
-  TMatchStatus extends number = number,
-> {
-  readonly ws: WebSocket;
-  readonly attachment: SocketAttachment;
-  readonly roomId: string;
-  readonly seed: number;
-  readonly config: TConfig;
-  readonly branchId: number;
-  readonly currentTick: number;
-  readonly paused: boolean;
-  readonly matchStatus: TMatchStatus;
-  readonly endedMatchContinueEnabled: boolean;
-  readonly hasActiveDesync: boolean;
-  requirePlayerRole(unauthorizedMessage: string): boolean;
-  sendBinary(targetWs: WebSocket, bytes: Uint8Array): void;
-  sendError(errorCode: number, message: string): void;
-  broadcastBinary(bytes: Uint8Array, excludeWs?: WebSocket): void;
-  setPausedStateSync(nextPaused: boolean, actorSlot: number): void;
-  enableEndedMatchContinueSync(actorSlot: number): void;
-  resetRoomSync(input: {
-    readonly actorSlot: number;
-    readonly seed: number;
-    readonly config: TConfig;
-    readonly paused: boolean;
-    readonly enterLobby?: boolean;
-  }): void;
-}
-
-export interface LockstepPeerDisconnectContext<TConfig extends BaseSimConfig> {
-  readonly ws: WebSocket;
-  readonly slot: number;
-  readonly config: TConfig;
-  readonly branchId: number;
-  readonly currentTick: number;
-  broadcastBinary(bytes: Uint8Array, excludeWs?: WebSocket): void;
-}
-
-export interface GameLockstepAdapter<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TJoinReq extends BaseJoinRoomRequest = BaseJoinRoomRequest,
-  TSlotLabel extends string = DefaultDigestSlotLabel,
-  TMatchStatus extends number = number,
-  TCustomC2S = never,
-> {
-  readonly simVersion: string;
-  readonly activeMatchStatus: TMatchStatus;
-  readonly defaultTickHz?: number;
-  readonly metaPersistIntervalTicks?: number;
-  readonly defaultWaitingRoom?: boolean;
-  readonly lobbyPolicy?: LobbyLaunchPolicy<TConfig>;
-  readonly peerLinkPolicy?: PeerLinkRoomPolicy;
-  readonly peerLinkThresholds?: Partial<PeerLinkThresholds>;
-  readonly nowMs?: () => number;
-  readonly protocol: LockstepProtocolCodec<
-    TConfig,
-    TCmd,
-    TSlotLabel,
-    TMatchStatus,
-    TCustomC2S,
-    unknown
-  >;
-  createDefaultConfig(): TConfig;
-  createRoomConfig(request: TJoinReq): TConfig;
-  validateLobbyConfig?(
-    nextConfig: TConfig,
-    ctx: LobbyConfigValidationContext<TConfig>,
-  ): TConfig;
-  getPlayerCount(config: TConfig): number;
-  configsEqual(a: TConfig, b: TConfig): boolean;
-  stampIngressCommand(
-    cmd: TCmd,
-    tick: number,
-    seq: number,
-    playerSlot: number,
-    config: TConfig,
-  ): TCmd;
-  inspectSnapshotHeader(
-    stateBlob: Uint8Array,
-    expectedSimVersion: string,
-  ): LockstepSnapshotHeaderView<TConfig>;
-  encodeReplayCommandStream(
-    commands: readonly TCmd[],
-    config: TConfig,
-  ): Uint8Array;
-  mergePausedCommands?(
-    existingPending: readonly TCmd[],
-    incomingStamped: readonly TCmd[],
-    config: TConfig,
-  ): { readonly nextPending: readonly TCmd[]; readonly changed: boolean };
-  handleCustomFrame?(
-    frame: TCustomC2S,
-    ctx: LockstepCustomFrameContext<TConfig, TMatchStatus>,
-  ): void;
-  onPeerDisconnect?(ctx: LockstepPeerDisconnectContext<TConfig>): void;
-  onPeerLinkTransition?(
-    slot: number,
-    nextState: PeerLinkStatus,
-    tick: number,
-    config: TConfig,
-  ): readonly TCmd[] | null;
-  onRoomReset?(config: TConfig): void;
-}
-
-function adaptCloudflareLockstepAdapter<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TJoinReq extends BaseJoinRoomRequest,
-  TSlotLabel extends string,
-  TMatchStatus extends number,
-  TCustomC2S,
->(
-  adapter: GameLockstepAdapter<
-    TConfig,
-    TCmd,
-    TJoinReq,
-    TSlotLabel,
-    TMatchStatus,
-    TCustomC2S
-  >,
-): RoomLockstepAdapter<
-  TConfig,
-  TCmd,
-  TJoinReq,
-  TSlotLabel,
-  TMatchStatus,
-  TCustomC2S,
-  WebSocket
-> {
-  const validateLobbyConfig = adapter.validateLobbyConfig;
-  const mergePausedCommands = adapter.mergePausedCommands;
-  const handleCustomFrame = adapter.handleCustomFrame;
-  const onPeerDisconnect = adapter.onPeerDisconnect;
-  const onPeerLinkTransition = adapter.onPeerLinkTransition;
-  const onRoomReset = adapter.onRoomReset;
-  const nowMs = adapter.nowMs;
-
-  return {
-    simVersion: adapter.simVersion,
-    activeMatchStatus: adapter.activeMatchStatus,
-    ...(adapter.defaultTickHz !== undefined
-      ? { defaultTickHz: adapter.defaultTickHz }
-      : {}),
-    ...(adapter.metaPersistIntervalTicks !== undefined
-      ? { metaPersistIntervalTicks: adapter.metaPersistIntervalTicks }
-      : {}),
-    ...(adapter.defaultWaitingRoom !== undefined
-      ? { defaultWaitingRoom: adapter.defaultWaitingRoom }
-      : {}),
-    ...(adapter.lobbyPolicy !== undefined
-      ? { lobbyPolicy: adapter.lobbyPolicy }
-      : {}),
-    ...(adapter.peerLinkPolicy !== undefined
-      ? { peerLinkPolicy: adapter.peerLinkPolicy }
-      : {}),
-    ...(adapter.peerLinkThresholds !== undefined
-      ? { peerLinkThresholds: adapter.peerLinkThresholds }
-      : {}),
-    ...(nowMs !== undefined ? { nowMs: () => nowMs.call(adapter) } : {}),
-    protocol: adapter.protocol,
-    createDefaultConfig: () => adapter.createDefaultConfig(),
-    createRoomConfig: (request) => adapter.createRoomConfig(request),
-    ...(validateLobbyConfig !== undefined
-      ? {
-          validateLobbyConfig: (nextConfig, ctx) =>
-            validateLobbyConfig.call(adapter, nextConfig, ctx),
-        }
-      : {}),
-    getPlayerCount: (config) => adapter.getPlayerCount(config),
-    configsEqual: (a, b) => adapter.configsEqual(a, b),
-    stampIngressCommand: (cmd, tick, seq, playerSlot, config) =>
-      adapter.stampIngressCommand(cmd, tick, seq, playerSlot, config),
-    inspectSnapshotHeader: (stateBlob, expectedSimVersion) =>
-      adapter.inspectSnapshotHeader(stateBlob, expectedSimVersion),
-    encodeReplayCommandStream: (commands, config) =>
-      adapter.encodeReplayCommandStream(commands, config),
-    ...(mergePausedCommands !== undefined
-      ? {
-          mergePausedCommands: (existingPending, incomingStamped, config) =>
-            mergePausedCommands.call(
-              adapter,
-              existingPending,
-              incomingStamped,
-              config,
-            ),
-        }
-      : {}),
-    ...(handleCustomFrame !== undefined
-      ? {
-          handleCustomFrame: (frame, coreCtx) => {
-            handleCustomFrame.call(adapter, frame, {
-              ws: coreCtx.peer,
-              attachment: coreCtx.attachment,
-              roomId: coreCtx.roomId,
-              seed: coreCtx.seed,
-              config: coreCtx.config,
-              branchId: coreCtx.branchId,
-              currentTick: coreCtx.currentTick,
-              paused: coreCtx.paused,
-              matchStatus: coreCtx.matchStatus,
-              endedMatchContinueEnabled: coreCtx.endedMatchContinueEnabled,
-              hasActiveDesync: coreCtx.hasActiveDesync,
-              requirePlayerRole: (msg) => coreCtx.requirePlayerRole(msg),
-              sendBinary: (targetWs, bytes) => coreCtx.sendBinary(targetWs, bytes),
-              sendError: (code, msg) => coreCtx.sendError(code, msg),
-              broadcastBinary: (bytes, excludeWs) =>
-                coreCtx.broadcastBinary(bytes, excludeWs),
-              setPausedStateSync: (nextPaused, actorSlot) =>
-                coreCtx.setPausedStateSync(nextPaused, actorSlot),
-              enableEndedMatchContinueSync: (actorSlot) =>
-                coreCtx.enableEndedMatchContinueSync(actorSlot),
-              resetRoomSync: (input) => coreCtx.resetRoomSync(input),
-            });
-          },
-        }
-      : {}),
-    ...(onPeerDisconnect !== undefined
-      ? {
-          onPeerDisconnect: (coreCtx) => {
-            onPeerDisconnect.call(adapter, {
-              ws: coreCtx.peer,
-              slot: coreCtx.slot,
-              config: coreCtx.config,
-              branchId: coreCtx.branchId,
-              currentTick: coreCtx.currentTick,
-              broadcastBinary: (bytes, excludeWs) =>
-                coreCtx.broadcastBinary(bytes, excludeWs),
-            });
-          },
-        }
-      : {}),
-    ...(onPeerLinkTransition !== undefined
-      ? {
-          onPeerLinkTransition: (slot, nextState, tick, config) =>
-            onPeerLinkTransition.call(adapter, slot, nextState, tick, config),
-        }
-      : {}),
-    ...(onRoomReset !== undefined
-      ? {
-          onRoomReset: (config) => onRoomReset.call(adapter, config),
-        }
-      : {}),
-  };
 }
 
 /**
@@ -323,13 +77,14 @@ export class LockstepRoomDO<
   TMatchStatus extends number = number,
   TCustomC2S = never,
 > extends DurableObject<TEnv> {
-  protected readonly adapter: GameLockstepAdapter<
+  protected readonly adapter: RoomLockstepAdapter<
     TConfig,
     TCmd,
     TJoinReq,
     TSlotLabel,
     TMatchStatus,
-    TCustomC2S
+    TCustomC2S,
+    WebSocket
   >;
 
   private readonly core: LockstepRoomCore<
@@ -345,13 +100,14 @@ export class LockstepRoomDO<
   public constructor(
     ctx: DurableObjectState,
     env: TEnv,
-    adapter: GameLockstepAdapter<
+    adapter: RoomLockstepAdapter<
       TConfig,
       TCmd,
       TJoinReq,
       TSlotLabel,
       TMatchStatus,
-      TCustomC2S
+      TCustomC2S,
+      WebSocket
     >,
   ) {
     super(ctx, env);
@@ -360,10 +116,24 @@ export class LockstepRoomDO<
     const sqlPort = createCloudflareSqlPort(this.ctx.storage.sql, (fn) =>
       this.ctx.storage.transactionSync(fn),
     );
-    this.core = new LockstepRoomCore({
-      adapter: adaptCloudflareLockstepAdapter(adapter),
-      sql: sqlPort,
+    let coreRef: LockstepRoomCore<
+      TConfig,
+      TCmd,
+      TJoinReq,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S,
+      WebSocket
+    > | null = null;
+    const quotaTracker = new RoomQuotaTracker({
       getQuotaBinding: () => this.env.QUOTA_DO,
+      getRoomIdLabel: () => coreRef?.getRoomIdLabel() ?? 'room',
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+    });
+    const core = new LockstepRoomCore({
+      adapter,
+      sql: sqlPort,
+      quota: quotaTracker,
       host: {
         getOpenPeers: () => {
           const all = this.ctx.getWebSockets();
@@ -408,6 +178,8 @@ export class LockstepRoomDO<
         waitUntil: (promise) => this.ctx.waitUntil(promise),
       },
     });
+    coreRef = core;
+    this.core = core;
 
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(
@@ -466,6 +238,12 @@ export class LockstepRoomDO<
     return this.core.stepAuthoritativeTicks(count);
   }
 
+  public async authenticateSessionToken(
+    sessionToken: string,
+  ): Promise<SocketAttachment | null> {
+    return this.core.authenticateSessionToken(sessionToken);
+  }
+
   public override async fetch(request: Request): Promise<Response> {
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return Response.json(
@@ -495,8 +273,12 @@ export class LockstepRoomDO<
     if (identity === null) {
       return Response.json({ error: 'Invalid room session token' }, { status: 401 });
     }
-
-    this.core.supersedeExistingPeersForUid(identity.playerUid);
+    if (!this.core.canAcceptAuthenticatedPeer(identity)) {
+      return Response.json(
+        { error: 'Room spectator capacity reached' },
+        { status: 503 },
+      );
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -507,7 +289,7 @@ export class LockstepRoomDO<
 
     const responseHeaders = new Headers();
     const expectedSubproto = this.adapter.protocol.wsSubprotocol;
-    if (protoHeader !== null && protoHeader.includes(expectedSubproto)) {
+    if (hasWsSubprotocol(protoHeader, expectedSubproto)) {
       responseHeaders.set('Sec-WebSocket-Protocol', expectedSubproto);
     }
 

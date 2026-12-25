@@ -25,6 +25,7 @@ import type {
   WorkerFrameKind,
   WorkerTelemetry,
   WorkerToHostMessage,
+  WorkerTransferableLike,
 } from './workerProtocol.ts';
 import {
   MAX_CLOCK_DILATION_RATE,
@@ -53,7 +54,7 @@ export interface HostMessageSender<
 > {
   postMessage(
     message: HostToWorkerMessage<TConfig, TCmd, TQueryReq>,
-    transfer?: Transferable[],
+    transfer?: WorkerTransferableLike[],
   ): void;
   dispose(): void;
 }
@@ -101,7 +102,7 @@ export class SimHostCore<
   private telemetry: WorkerTelemetry | null = null;
   private lastFrameReceivedMs = 0;
   private lastSyncTestReproBundle: SyncTestReproBundle<TCmd> | null = null;
-  private readonly confirmedEventsQueue: ConfirmedTickEvent[] = [];
+  private readonly confirmedEventsQueue: ConfirmedTickEvent<THud>[] = [];
   private readonly pendingExports = new Map<number, PendingExportRequest<TCmd>>();
   private readonly pendingQueries = new Map<number, PendingQueryRequest<TQueryRes>>();
 
@@ -159,7 +160,7 @@ export class SimHostCore<
     return this.lastSyncTestReproBundle;
   }
 
-  public drainConfirmedEvents(): readonly ConfirmedTickEvent[] {
+  public drainConfirmedEvents(): readonly ConfirmedTickEvent<THud>[] {
     if (this.confirmedEventsQueue.length === 0) {
       return [];
     }
@@ -239,6 +240,7 @@ export class SimHostCore<
 
     if (
       options.transferSnapshot === true &&
+      snap.buffer instanceof ArrayBuffer &&
       snap.byteOffset === 0 &&
       snap.byteLength === snap.buffer.byteLength
     ) {
@@ -317,6 +319,7 @@ export class SimHostCore<
     branchId: number,
     tick: number,
     commands: readonly TCmd[],
+    options?: { readonly confirmed?: boolean },
   ): void {
     this.assertNotDisposed();
     this.sender.postMessage({
@@ -325,6 +328,7 @@ export class SimHostCore<
       branchId,
       tick,
       commands,
+      ...(options?.confirmed !== undefined ? { confirmed: options.confirmed } : {}),
     });
   }
 
@@ -373,6 +377,16 @@ export class SimHostCore<
     });
   }
 
+  public clearPeerInputHints(branchId: number, senderSlot: number): void {
+    this.assertNotDisposed();
+    this.sender.postMessage({
+      type: 'clearPeerInputHints',
+      sessionId: this.sessionId,
+      branchId: branchId >>> 0,
+      senderSlot: senderSlot >>> 0,
+    });
+  }
+
   public exportState(
     options: ExportStateOptions = {},
   ): Promise<ExportedWorkerState<TCmd>> {
@@ -401,6 +415,9 @@ export class SimHostCore<
           sessionId: activeSession,
           requestId,
           ...(options.includeCommands === true ? { includeCommands: true } : {}),
+          ...(options.targetTick !== undefined
+            ? { targetTick: options.targetTick }
+            : {}),
         });
       } catch (err: unknown) {
         this.pendingExports.delete(requestId);
@@ -591,31 +608,41 @@ export class SimHostCore<
       unitBuf: message.unitBuf,
     };
     const frameKind: WorkerFrameKind = message.frameKind;
+    const expectedSession = this.sessionId;
     this.frontFrame = nextFrame;
     this.lastFrameKind = frameKind;
     this.telemetry = message.telemetry;
     this.lastFrameReceivedMs = this.now();
-    this.processConfirmedEvents(message.confirmedEvents, message.telemetry);
-    if (!this.disposed && (message.sessionId >>> 0) === this.sessionId) {
+    if (
+      !this.disposed &&
+      this.sessionId === expectedSession &&
+      (message.sessionId >>> 0) === expectedSession
+    ) {
       this.onFrame?.(nextFrame, message.telemetry, frameKind);
     }
+    this.processConfirmedEvents(
+      message.confirmedEvents,
+      message.telemetry,
+      expectedSession,
+    );
     if (
       frameKind === 'live' &&
       !this.disposed &&
-      (message.sessionId >>> 0) === this.sessionId
+      this.sessionId === expectedSession &&
+      (message.sessionId >>> 0) === expectedSession
     ) {
       this.onLiveTick?.(nextFrame, message.telemetry);
     }
   }
 
   private processConfirmedEvents(
-    events: readonly ConfirmedTickEvent[] | undefined,
+    events: readonly ConfirmedTickEvent<THud>[] | undefined,
     telemetry: WorkerTelemetry,
+    expectedSession: number = this.sessionId,
   ): void {
     if (events === undefined || events.length === 0) {
       return;
     }
-    const expectedSession = this.sessionId;
     for (let i = 0; i < events.length; i += 1) {
       const ev = events[i];
       if (ev === undefined) continue;

@@ -5,6 +5,7 @@ import {
   createCommandStreamCodec,
 } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
+import * as protocolBarrel from './index.ts';
 import {
   CATCHUP_BUNDLE_VERSION,
   DEFAULT_DIGEST_SLOT_LABELS,
@@ -19,11 +20,13 @@ import {
   WS_C2S_RTC_SIGNAL,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
+  createRtcFrameCodecs,
   extractWsSessionToken,
   isValidRoomId,
   parseBaseJoinRoomRequest,
   parseRoomBugBundle,
   resolveLockstepTickIntervals,
+  sha256Bytes,
 } from './index.ts';
 
 interface VarArenaConfig extends BaseSimConfig {
@@ -575,5 +578,159 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
     badS2C[3] = 0x80;
     expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badS2C)).toThrow(RangeError);
     expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badS2C.subarray(0, 9))).toThrow(RangeError);
+  });
+
+  it('computes RFC 6234 SHA-256 digests and round-trips optional 32-byte snapshotSha256 on WS_C2S_HEARTBEAT', async () => {
+    const samples = [
+      new Uint8Array(0),
+      new TextEncoder().encode('abc'),
+      new TextEncoder().encode(
+        'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq',
+      ),
+      new Uint8Array(317).map((_, idx) => (idx * 37 + 13) & 0xff),
+    ];
+    for (const sample of samples) {
+      const expected = new Uint8Array(
+        await crypto.subtle.digest('SHA-256', sample),
+      );
+      expect(sha256Bytes(sample)).toEqual(expected);
+    }
+
+    const digest = sha256Bytes(new Uint8Array([1, 2, 3, 4, 5]));
+    const plainHb = ARENA_PROTOCOL.encodeClientHeartbeatFrame({
+      branchId: 1,
+      tick: 40,
+      matchStatus: 0,
+      hashes: { root: 0x11223344, slots: [1, 2, 3, 4, 5] },
+    });
+    expect(plainHb.byteLength).toBe(34);
+    expect(ARENA_PROTOCOL.decodeClientWsFrame(plainHb)).toEqual({
+      type: 'heartbeat',
+      branchId: 1,
+      tick: 40,
+      matchStatus: 0,
+      hashes: { root: 0x11223344, slots: [1, 2, 3, 4, 5] },
+    });
+
+    const snapHb = ARENA_PROTOCOL.encodeClientHeartbeatFrame({
+      branchId: 1,
+      tick: 40,
+      matchStatus: 0,
+      hashes: { root: 0x11223344, slots: [1, 2, 3, 4, 5] },
+      snapshotSha256: digest,
+    });
+    expect(snapHb.byteLength).toBe(66);
+    expect(ARENA_PROTOCOL.decodeClientWsFrame(snapHb)).toEqual({
+      type: 'heartbeat',
+      branchId: 1,
+      tick: 40,
+      matchStatus: 0,
+      hashes: { root: 0x11223344, slots: [1, 2, 3, 4, 5] },
+      snapshotSha256: digest,
+    });
+
+    expect(() =>
+      ARENA_PROTOCOL.encodeClientHeartbeatFrame({
+        branchId: 1,
+        tick: 40,
+        matchStatus: 0,
+        hashes: { root: 0x11223344, slots: [1, 2, 3, 4, 5] },
+        snapshotSha256: new Uint8Array(31),
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      ARENA_PROTOCOL.decodeClientWsFrame(snapHb.subarray(0, 50)),
+    ).toThrow(RangeError);
+  });
+
+  it('truncates multi-byte UTF-8 on codepoint boundaries in encodeServerErrorFrame, encodeCatchupBundle, and playerDirectory', () => {
+    // 1. encodeServerErrorFrame at 256-byte boundary with 4-byte emoji ('🚀') starting at byte 255
+    const errBytes = ARENA_PROTOCOL.encodeServerErrorFrame(
+      1,
+      `${'a'.repeat(255)}🚀`,
+    );
+    const decodedErr = ARENA_PROTOCOL.decodeServerWsFrame(errBytes);
+    expect(decodedErr).toEqual({
+      type: 'error',
+      errorCode: 1,
+      message: 'a'.repeat(255),
+    });
+
+    // 2. encodeCatchupBundle safeSpot.reason at 128-byte boundary with 2-byte 'é' starting at byte 127
+    //    and multi-byte displayName truncation at 128 bytes
+    const cfg: VarArenaConfig = {
+      tickHz: 20,
+      playerCount: 2,
+      mapName: 'utf8-arena',
+    };
+    const catchupBytes = ARENA_PROTOCOL.encodeCatchupBundle({
+      simVersion: '1.0.0',
+      seed: 7,
+      config: cfg,
+      branchId: 0,
+      currentTick: 5,
+      paused: false,
+      matchStatus: 0,
+      snapshot: null,
+      tickCommands: [],
+      safeSpots: [
+        {
+          id: 1,
+          branchId: 0,
+          tick: 3,
+          reason: `${'b'.repeat(127)}é`,
+          createdAt: 1000,
+        },
+      ],
+      players: [
+        {
+          slot: 1,
+          role: 'host',
+          connected: true,
+          displayName: `x${'🔥'.repeat(31)}z`,
+        },
+      ],
+      spectatorCount: 0,
+    });
+    const decodedCatchup = ARENA_PROTOCOL.decodeCatchupBundle(catchupBytes);
+    expect(decodedCatchup.safeSpots[0]?.reason).toBe('b'.repeat(127));
+  });
+
+  it('validates maxPlayers and catchupMagic strictly and omits standalone encode*Frame / isPlainRecord exports', () => {
+    const baseSpec = {
+      isValidMatchStatus: (s: number): s is 0 | 1 => s === 0 || s === 1,
+      encodeConfig: encodeVarArenaConfig,
+      decodeConfig: decodeVarArenaConfig,
+      encodeCommandPacket: CMD_CODEC.encodeCommandPacket,
+      decodeCommandPacket: CMD_CODEC.decodeCommandPacket,
+      encodeTickCommands: CMD_CODEC.encodeTickCommands,
+      decodeTickCommands: CMD_CODEC.decodeTickCommands,
+    };
+
+    for (const badMaxPlayers of [0, -1, 9, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        createLockstepProtocolCodec({ ...baseSpec, maxPlayers: badMaxPlayers }),
+      ).toThrow(RangeError);
+      expect(() =>
+        createRtcFrameCodecs({
+          maxPlayers: badMaxPlayers,
+          encodeTickCommands: CMD_CODEC.encodeTickCommands,
+          decodeTickCommands: CMD_CODEC.decodeTickCommands,
+        }),
+      ).toThrow(RangeError);
+    }
+
+    for (const badMagic of [0, -1, 0x1_0000_0000, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        createLockstepProtocolCodec({ ...baseSpec, catchupMagic: badMagic }),
+      ).toThrow(RangeError);
+    }
+
+    const barrelKeys = Object.keys(protocolBarrel);
+    expect(barrelKeys).not.toContain('isPlainRecord');
+    const leakedFrameEncoders = barrelKeys.filter(
+      (k) => k.startsWith('encode') && k.endsWith('Frame'),
+    );
+    expect(leakedFrameEncoders).toEqual([]);
   });
 });
