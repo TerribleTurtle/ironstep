@@ -56,6 +56,81 @@ const PYLONFALL_SRC_ROOT = join(PYLONFALL_ROOT, 'src');
 const PYLONFALL_SERVER_ROOT = join(PYLONFALL_ROOT, 'server');
 
 const ENGINE_SIM_ROOT = join(ENGINE_SRC_ROOT, 'sim');
+
+function verifyCompiledDistBoundaries(
+  distDir: string,
+  ciEnv: string | undefined = process.env.CI,
+): void {
+  const hasDistDir = existsSync(distDir) && statSync(distDir).isDirectory();
+  if (ciEnv === 'true') {
+    expect(
+      hasDistDir,
+      `compiled dist/ directory must exist at ${distDir} when CI=true`,
+    ).toBe(true);
+  }
+  if (!hasDistDir) {
+    return;
+  }
+
+  const allDistFiles = globSync('**/*', { cwd: distDir })
+    .map((p) => p.replace(/\\/g, '/'))
+    .filter((relPath) => statSync(join(distDir, relPath)).isFile());
+  expect(allDistFiles.length).toBeGreaterThan(0);
+
+  const leakedDistFiles = allDistFiles.filter(
+    (relPath) =>
+      relPath.endsWith('.map') ||
+      relPath.includes('.test.') ||
+      relPath.includes('boundary.') ||
+      (relPath.endsWith('.ts') && !relPath.endsWith('.d.ts')),
+  );
+  expect(leakedDistFiles).toEqual([]);
+
+  const nonCfDtsFiles = allDistFiles.filter(
+    (relPath) => relPath.endsWith('.d.ts') && !relPath.startsWith('cloudflare/'),
+  );
+  expect(nonCfDtsFiles.length).toBeGreaterThan(0);
+  for (const relPath of nonCfDtsFiles) {
+    const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+    expect(dtsSource, `${relPath} must not reference @cloudflare/workers-types`).not.toContain(
+      '@cloudflare/workers-types',
+    );
+    expect(dtsSource, `${relPath} must not import cloudflare:*`).not.toContain('cloudflare:');
+    if (!relPath.startsWith('node/')) {
+      expect(dtsSource, `${relPath} must not reference @types/node`).not.toContain(
+        '@types/node',
+      );
+      expect(dtsSource, `${relPath} must not import node:*`).not.toContain('node:');
+    }
+  }
+
+  const allDtsFiles = allDistFiles.filter((relPath) => relPath.endsWith('.d.ts'));
+  expect(allDtsFiles.length).toBeGreaterThan(0);
+  const relativeTsSpecifierRe =
+    /(?:from|import)\s*\(?\s*['"]\.\.?\/[^'"]+?\.ts['"]/;
+  for (const relPath of allDtsFiles) {
+    const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+    expect(
+      relativeTsSpecifierRe.test(dtsSource),
+      `${relPath} must not contain relative .ts import/export specifiers`,
+    ).toBe(false);
+  }
+
+  const headlessDtsFiles = allDistFiles.filter(
+    (relPath) =>
+      relPath.endsWith('.d.ts') &&
+      !relPath.startsWith('net/') &&
+      !relPath.startsWith('runtime/'),
+  );
+  expect(headlessDtsFiles.length).toBeGreaterThan(0);
+  for (const relPath of headlessDtsFiles) {
+    const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
+    expect(
+      findPatternViolations(dtsSource, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS),
+      `${relPath} must not reference DOM RTC* types`,
+    ).toEqual([]);
+  }
+}
 const ENGINE_SPATIAL_ROOT = join(ENGINE_SRC_ROOT, 'spatial');
 const ENGINE_PROTOCOL_ROOT = join(ENGINE_SRC_ROOT, 'protocol');
 const ENGINE_NET_ROOT = join(ENGINE_SRC_ROOT, 'net');
@@ -600,76 +675,109 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
     }
 
     const distDir = join(ENGINE_PKG_ROOT, 'dist');
-    try {
-      const distStat = statSync(distDir);
-      if (distStat.isDirectory()) {
-        const allDistFiles = globSync('**/*', { cwd: distDir })
-          .map((p) => p.replace(/\\/g, '/'))
-          .filter((relPath) => statSync(join(distDir, relPath)).isFile());
-        expect(allDistFiles.length).toBeGreaterThan(0);
+    verifyCompiledDistBoundaries(distDir, process.env.CI);
+  });
 
-        const leakedDistFiles = allDistFiles.filter(
-          (relPath) =>
-            relPath.endsWith('.map') ||
-            relPath.includes('.test.') ||
-            relPath.includes('boundary.') ||
-            (relPath.endsWith('.ts') && !relPath.endsWith('.d.ts')),
-        );
-        expect(leakedDistFiles).toEqual([]);
+  it('fails hard when compiled dist/ violates any of the 5 boundary gates or is missing when CI=true', () => {
+    const missingDir = join(tmpdir(), `ironstep-missing-dist-${process.pid}-none`);
+    expect(() => verifyCompiledDistBoundaries(missingDir, undefined)).not.toThrow();
+    expect(() => verifyCompiledDistBoundaries(missingDir, 'true')).toThrow();
 
-        const nonCfDtsFiles = allDistFiles.filter(
-          (relPath) => relPath.endsWith('.d.ts') && !relPath.startsWith('cloudflare/'),
-        );
-        expect(nonCfDtsFiles.length).toBeGreaterThan(0);
-        for (const relPath of nonCfDtsFiles) {
-          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
-          expect(dtsSource, `${relPath} must not reference @cloudflare/workers-types`).not.toContain(
-            '@cloudflare/workers-types',
-          );
-          expect(dtsSource, `${relPath} must not import cloudflare:*`).not.toContain('cloudflare:');
-          if (!relPath.startsWith('node/')) {
-            expect(dtsSource, `${relPath} must not reference @types/node`).not.toContain(
-              '@types/node',
-            );
-            expect(dtsSource, `${relPath} must not import node:*`).not.toContain('node:');
-          }
-        }
+    const makeValidFixture = (root: string): void => {
+      mkdirSync(join(root, 'sim'), { recursive: true });
+      mkdirSync(join(root, 'net'), { recursive: true });
+      mkdirSync(join(root, 'cloudflare'), { recursive: true });
+      mkdirSync(join(root, 'node'), { recursive: true });
+      writeFileSync(join(root, 'sim', 'index.js'), 'export const x = 1;\n', 'utf8');
+      writeFileSync(join(root, 'sim', 'index.d.ts'), 'export declare const x = 1;\n', 'utf8');
+      writeFileSync(join(root, 'net', 'index.d.ts'), 'export declare const n = 1;\n', 'utf8');
+      writeFileSync(
+        join(root, 'cloudflare', 'index.d.ts'),
+        "import type { DurableObjectState } from '@cloudflare/workers-types';\nexport type S = DurableObjectState;\n",
+        'utf8',
+      );
+      writeFileSync(
+        join(root, 'node', 'index.d.ts'),
+        "import type { IncomingMessage } from 'node:http';\nexport type M = IncomingMessage;\n",
+        'utf8',
+      );
+    };
 
-        const allDtsFiles = allDistFiles.filter((relPath) => relPath.endsWith('.d.ts'));
-        expect(allDtsFiles.length).toBeGreaterThan(0);
-        const relativeTsSpecifierRe =
-          /(?:from|import)\s*\(?\s*['"]\.\.?\/[^'"]+?\.ts['"]/;
-        for (const relPath of allDtsFiles) {
-          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
-          expect(
-            relativeTsSpecifierRe.test(dtsSource),
-            `${relPath} must not contain relative .ts import/export specifiers`,
-          ).toBe(false);
-        }
-
-        const headlessDtsFiles = allDistFiles.filter(
-          (relPath) =>
-            relPath.endsWith('.d.ts') &&
-            !relPath.startsWith('net/') &&
-            !relPath.startsWith('runtime/'),
-        );
-        expect(headlessDtsFiles.length).toBeGreaterThan(0);
-        for (const relPath of headlessDtsFiles) {
-          const dtsSource = readFileSync(join(distDir, relPath), 'utf8');
-          expect(
-            findPatternViolations(dtsSource, FORBIDDEN_HEADLESS_DOM_RTC_PATTERNS),
-            `${relPath} must not reference DOM RTC* types`,
-          ).toEqual([]);
-        }
+    const runIsolated = (mutate: (dir: string) => void): void => {
+      const dir = mkdtempSync(join(tmpdir(), 'ironstep-dist-gate-'));
+      try {
+        makeValidFixture(dir);
+        mutate(dir);
+        verifyCompiledDistBoundaries(dir, 'true');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
-    } catch {
-      // dist/ is optional during unbuilt live-source TDD runs
-    }
+    };
+
+    expect(() => runIsolated(() => {})).not.toThrow();
+
+    // 1. Leaked .map / .test. / boundary. / raw .ts files
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(join(dir, 'sim', 'index.js.map'), '{}', 'utf8');
+      }),
+    ).toThrow();
+
+    // 2. @cloudflare/workers-types or cloudflare:* in non-CF .d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'sim', 'index.d.ts'),
+          "import 'cloudflare:workers';\nexport declare const x = 1;\n",
+          'utf8',
+        );
+      }),
+    ).toThrow();
+
+    // 3. @types/node or node:* in browser .d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'net', 'index.d.ts'),
+          "import 'node:fs';\nexport declare const n = 1;\n",
+          'utf8',
+        );
+      }),
+    ).toThrow();
+
+    // 4. Unrewritten relative .ts specifier in .d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'sim', 'index.d.ts'),
+          "export { x } from './other.ts';\n",
+          'utf8',
+        );
+      }),
+    ).toThrow();
+
+    // 5. DOM RTC* leak in headless dist/{sim,spatial,protocol,room,cloudflare,node}/*.d.ts
+    expect(() =>
+      runIsolated((dir) => {
+        writeFileSync(
+          join(dir, 'sim', 'index.d.ts'),
+          'export type Leak = RTCPeerConnection;\n',
+          'utf8',
+        );
+      }),
+    ).toThrow();
   });
 
   it('proves compiled dist/ subpaths execute in Node and typecheck for external NodeNext and Bundler consumers without @terribleturtles/source', async () => {
     const distDir = join(ENGINE_PKG_ROOT, 'dist');
-    if (!existsSync(distDir) || !statSync(distDir).isDirectory()) {
+    const hasDistDir = existsSync(distDir) && statSync(distDir).isDirectory();
+    if (process.env.CI === 'true') {
+      expect(
+        hasDistDir,
+        `compiled dist/ directory must exist at ${distDir} when CI=true`,
+      ).toBe(true);
+    }
+    if (!hasDistDir) {
       return;
     }
 

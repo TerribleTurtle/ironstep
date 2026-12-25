@@ -88,6 +88,7 @@ export interface LockstepSimHost<
     branchId: number,
     tick: number,
     commands: readonly TCmd[],
+    options?: { readonly confirmed?: boolean },
   ): void;
   pushRemoteCatchup(branchId: number, ticks: readonly CatchupTickEntry<TCmd>[]): void;
   pushRemoteBranch(branchId: number, targetTick: number, pause?: boolean): void;

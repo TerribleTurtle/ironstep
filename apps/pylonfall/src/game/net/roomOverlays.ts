@@ -19,6 +19,9 @@ import type {
 } from './overlayTypes.ts';
 
 export const DEFAULT_CURSOR_THROTTLE_MS = 165 as const;
+export const MAX_PEER_HINT_BLUEPRINT_LEAD_TICKS: number =
+  NET_TUNING.pendingOverlayTtlTicks * 2;
+export const MAX_PEER_HINT_BLUEPRINTS_PER_SLOT = 32 as const;
 
 export function coercePlaceableBuildingId(raw: number): PlaceableBuildingId {
   return PLACEABLE_BUILDING_IDS.find((id) => id === raw) ?? BUILDING_WALL;
@@ -237,7 +240,14 @@ export class RoomOverlays {
     selfSlot: number,
     appliedTick: number,
   ): void {
-    if (senderSlot < 1 || senderSlot === selfSlot || commands.length === 0) {
+    if (
+      senderSlot < 1 ||
+      senderSlot === selfSlot ||
+      commands.length === 0 ||
+      !Number.isInteger(hintTick) ||
+      hintTick <= appliedTick ||
+      hintTick > appliedTick + MAX_PEER_HINT_BLUEPRINT_LEAD_TICKS
+    ) {
       return;
     }
     const baseTick = Math.min(
@@ -256,6 +266,27 @@ export class RoomOverlays {
       if (cmd.kind !== CMD_PLACE_BUILDING && cmd.kind !== CMD_REMOVE_BUILDING) {
         continue;
       }
+      if (
+        !Number.isInteger(cmd.tileX) ||
+        !Number.isInteger(cmd.tileY) ||
+        cmd.tileX < 0 ||
+        cmd.tileY < 0
+      ) {
+        continue;
+      }
+      const existingIdx = next.findIndex(
+        (item) => item.tileX === cmd.tileX && item.tileY === cmd.tileY,
+      );
+      const existing = existingIdx !== -1 ? next[existingIdx] : undefined;
+      if (
+        existing !== undefined &&
+        (existing.paused || existing.playerId !== senderSlot)
+      ) {
+        // Remote P2P hints must never overwrite local pending blueprints, paused authoritative
+        // blueprints, or another teammate's pending blueprint on the same tile.
+        continue;
+      }
+
       const tool: BlueprintToolMode =
         cmd.kind === CMD_PLACE_BUILDING ? 'place' : 'remove';
       const buildingId =
@@ -267,9 +298,6 @@ export class RoomOverlays {
         next = this.pendingBlueprints.slice();
         changed = true;
       }
-      const filteredIdx = next.findIndex(
-        (item) => item.tileX === cmd.tileX && item.tileY === cmd.tileY,
-      );
       const bp: PendingBlueprint = {
         tileX: cmd.tileX,
         tileY: cmd.tileY,
@@ -281,9 +309,26 @@ export class RoomOverlays {
         createdTick: appliedTick,
         expiresAtTick,
       };
-      if (filteredIdx !== -1) {
-        next[filteredIdx] = bp;
+      if (existingIdx !== -1) {
+        next[existingIdx] = bp;
       } else {
+        let senderCount = 0;
+        let oldestSenderIdx = -1;
+        for (let j = 0; j < next.length; j++) {
+          const item = next[j];
+          if (item !== undefined && !item.paused && item.playerId === senderSlot) {
+            senderCount += 1;
+            if (oldestSenderIdx === -1) {
+              oldestSenderIdx = j;
+            }
+          }
+        }
+        if (
+          senderCount >= MAX_PEER_HINT_BLUEPRINTS_PER_SLOT &&
+          oldestSenderIdx !== -1
+        ) {
+          next.splice(oldestSenderIdx, 1);
+        }
         next.push(bp);
       }
     }

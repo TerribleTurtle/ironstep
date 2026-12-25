@@ -16,6 +16,7 @@ import type {
 import {
   FNV1A_OFFSET_BASIS,
   createStateDigest,
+  fnv1aBytes,
   fnv1aI32,
   fnv1aU32,
 } from '../sim/hash.ts';
@@ -1261,12 +1262,11 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
     expect(host1.getTelemetry()?.rollback?.rollbackCount).toBe(0);
     expect(host1.getConfirmedTick()).toBe(1);
 
-    // Slot 2 ALREADY received and applied tick 1 via Slot 1's verified 0xd2 gossip before WS tick 1 arrived!
-    expect(host2.getConfirmedTick()).toBe(1);
-    const tickCountBeforeCanonicalWs = host2.getConfirmedTick();
-    // Now canonical WS tick 1 arrives at Slot 2 -> verified hash match, ZERO double-apply!
+    // Slot 2 received Slot 1's 0xd2 gossip before WS tick 1 arrived: in rollback mode 0xd2 is strictly speculative!
+    expect(host2.getConfirmedTick()).toBe(0);
+    // Now canonical WS tick 1 arrives at Slot 2 -> verified byte match, commits tick 1 cleanly!
     sockets.get(2)?.onMessage(tick1Frame);
-    expect(host2.getConfirmedTick()).toBe(tickCountBeforeCanonicalWs);
+    expect(host2.getConfirmedTick()).toBe(1);
     expect(errors2).toEqual([]);
 
     // remoteBranch flushes sliding windows WITHOUT tearing down healthy open RTCPeerConnections
@@ -1296,7 +1296,7 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
     );
     const pc2 = allPcs.find((p) => p.dc !== null && !p.closed && p.id === 2);
     pc2?.dc?.onmessage?.({ data: forgedTick1 });
-    expect(host2.getConfirmedTick()).toBe(1);
+    expect(host2.getConfirmedTick()).toBe(0);
 
     // Canonical WS tick 1 (empty commands) arrives -> detects mismatch vs forged gossip -> tears down P2P + rehydrates!
     const canonicalEmptyTick1 = ARENA_PROTOCOL.encodeServerTickFrame(1, 1, [], arenaCfg).frame;
@@ -1618,5 +1618,1329 @@ describe('LockstepClient 60 Hz non-TD map-free adapter & length-prefixed framing
 
     client.dispose();
     host.dispose();
+  });
+
+  it('catches 32-bit FNV-1a colliding 0xd2 tick gossip via exact canonical commandsBlob byte comparison', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 200,
+      maxPlayers: 2,
+      turbo: false,
+    };
+    // Deterministic birthday search for two distinct ArenaCommand lists with the EXACT same 32-bit fnv1aBytes
+    const seen = new Map<number, ArenaCommand>();
+    let collidingPair: readonly [ArenaCommand, ArenaCommand] | null = null;
+    for (let i = 1; i <= 150000; i += 1) {
+      const candidate: ArenaCommand = {
+        tick: 1,
+        seq: 0,
+        playerId: 1,
+        kind: 1,
+        dx: i,
+        dy: (i * 2654435761) | 0,
+      };
+      const blob = ARENA_PROTOCOL.encodeTickCommands([candidate], arenaCfg);
+      const h = fnv1aBytes(blob);
+      const prev = seen.get(h);
+      if (prev !== undefined && prev.dx !== candidate.dx) {
+        collidingPair = [prev, candidate];
+        break;
+      }
+      seen.set(h, candidate);
+    }
+    expect(collidingPair).not.toBeNull();
+    const [forgedCmd, canonicalCmd] = collidingPair!;
+    const forgedBlob = ARENA_PROTOCOL.encodeTickCommands([forgedCmd], arenaCfg);
+    const canonicalBlob = ARENA_PROTOCOL.encodeTickCommands([canonicalCmd], arenaCfg);
+    expect(fnv1aBytes(forgedBlob)).toBe(fnv1aBytes(canonicalBlob));
+    expect(forgedBlob).not.toEqual(canonicalBlob);
+
+    const cfgHex = bytesToHex(encodeArenaConfig(arenaCfg));
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+    const sched: RuntimeScheduler = {
+      now: () => 1000,
+      setTimeout: () => ({ id: 1 }),
+      clearTimeout: () => {},
+    };
+    const sim = new ArenaSim();
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      Record<string, never>,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > | null = null;
+    const host = new DirectSimHost(sim, {
+      tickHz: 60,
+      scheduler: sched,
+      onFrame: (f, tel) => {
+        clientRef?.notifySimFrame(
+          tel.sessionId,
+          f.meta.tick,
+          f.meta.branchId,
+          f.meta.hashes,
+          LOCKSTEP_MATCH_ACTIVE,
+        );
+      },
+    });
+    const dcBox: { dc: RtcDataChannelLike | null } = { dc: null };
+    const createPc: CreateRtcPeerConnectionFn = () => {
+      const pc: RtcPeerConnectionLike = {
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        onicecandidate: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        createDataChannel(label) {
+          return {
+            label,
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {},
+          };
+        },
+        async createOffer() {
+          return { type: 'offer', sdp: 'offer:1' };
+        },
+        async createAnswer() {
+          return { type: 'answer', sdp: 'answer:2' };
+        },
+        async setLocalDescription() {},
+        async setRemoteDescription() {
+          const dc: RtcDataChannelLike = {
+            label: 'ironstep.p2p',
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {},
+          };
+          dcBox.dc = dc;
+          pc.ondatachannel?.({ channel: dc });
+          dc.onopen?.();
+        },
+        async addIceCandidate() {},
+        close() {},
+      };
+      return pc;
+    };
+
+    const wsBox: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    let catchupFetches = 0;
+    const errors: string[] = [];
+    const client = new LockstepClient(host, adapter, {
+      syncMode: 'lockstep',
+      jitterBufferTicks: 0,
+      p2p: { enabled: true, createPeerConnection: createPc },
+      now: () => 1000,
+      scheduleInterval: () => () => {},
+      onError: (msg) => errors.push(msg),
+      fetchFn: async (input) => {
+        if (input.endsWith('/join')) {
+          return new Response(
+            JSON.stringify({
+              roomId: 'collision-arena',
+              slot: 2,
+              playerUid: 'uid-2',
+              sessionToken: '2'.repeat(64),
+              role: 'guest',
+              simVersion: '1.0.0',
+              seed: 4242,
+              configHex: cfgHex,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: LOCKSTEP_MATCH_ACTIVE,
+              inLobby: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        catchupFetches += 1;
+        return new Response(
+          new Uint8Array(
+            ARENA_PROTOCOL.encodeCatchupBundle({
+              simVersion: '1.0.0',
+              seed: 4242,
+              config: arenaCfg,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: LOCKSTEP_MATCH_ACTIVE,
+              snapshot: null,
+              tickCommands: [],
+              safeSpots: [],
+              players: [
+                { slot: 1, role: 'host', displayName: 'Host', connected: true },
+                { slot: 2, role: 'guest', displayName: 'Guest', connected: true },
+              ],
+              spectatorCount: 0,
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        wsBox.handlers = handlers;
+        handlers.onOpen();
+        return { send() {}, close() {} };
+      },
+    });
+    clientRef = client;
+    await client.connect('collision-arena');
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 2,
+        role: 'guest',
+        paused: false,
+        matchStatus: LOCKSTEP_MATCH_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed: 4242,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 1,
+        signalKind: 'offer',
+        payload: new TextEncoder().encode('offer:1'),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+
+    // Peer 1 injects forgedCmd over 0xd2; server delivers FNV-1a-colliding canonicalCmd over WS!
+    dcBox.dc?.onmessage?.({
+      data: ARENA_PROTOCOL.encodeRtcTickBundleFrame(
+        { branchId: 0, senderSlot: 1, entries: [{ tick: 1, commands: [forgedCmd] }] },
+        arenaCfg,
+      ),
+    });
+    const fetchesBefore = catchupFetches;
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerTickFrame(0, 1, [canonicalCmd], arenaCfg).frame,
+    );
+    for (let i = 0; i < 32; i += 1) {
+      await Promise.resolve();
+    }
+
+    expect(errors.some((e) => e.includes('P2P tick gossip mismatch at tick 1'))).toBe(true);
+    expect(client.isP2pEnabled()).toBe(false);
+    expect(catchupFetches).toBeGreaterThan(fetchesBefore);
+
+    client.dispose();
+    host.dispose();
+  });
+
+  it('gates heartbeats, snapshot uploads, hashCheck replies, matchStatus, and onConfirmedTick behind highestWsVerifiedTick and flushes on WS confirmation', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 200,
+      maxPlayers: 2,
+      turbo: false,
+    };
+    const cfgHex = bytesToHex(encodeArenaConfig(arenaCfg));
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: 0,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+    const sched: RuntimeScheduler = {
+      now: () => 1000,
+      setTimeout: () => ({ id: 1 }),
+      clearTimeout: () => {},
+    };
+
+    const confirmedEvents: number[] = [];
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      Record<string, never>,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > | null = null;
+    const host = new DirectSimHost(new ArenaSim(), {
+      tickHz: 60,
+      scheduler: sched,
+      onConfirmedTick: (ev) => {
+        confirmedEvents.push(ev.tick);
+        clientRef?.notifyConfirmedTick(
+          ev.sessionId,
+          ev.tick,
+          ev.branchId,
+          ev.hashes,
+          ev.tick >= 2 ? 1 : 0,
+        );
+      },
+      onFrame: (f, tel) => {
+        clientRef?.notifySimFrame(
+          tel.sessionId,
+          f.meta.tick,
+          f.meta.branchId,
+          f.meta.hashes,
+          f.meta.tick >= 2 ? 1 : 0,
+        );
+      },
+    });
+
+    const dcBox: { dc: RtcDataChannelLike | null } = { dc: null };
+    const createPc: CreateRtcPeerConnectionFn = () => {
+      const pc: RtcPeerConnectionLike = {
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        onicecandidate: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        createDataChannel(label) {
+          const dc: RtcDataChannelLike = {
+            label,
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {},
+          };
+          dcBox.dc = dc;
+          return dc;
+        },
+        async createOffer() {
+          return { type: 'offer', sdp: 'offer:1' };
+        },
+        async createAnswer() {
+          return { type: 'answer', sdp: 'answer:2' };
+        },
+        async setLocalDescription() {},
+        async setRemoteDescription() {
+          dcBox.dc?.onopen?.();
+        },
+        async addIceCandidate() {},
+        close() {},
+      };
+      return pc;
+    };
+
+    const sentWsFrames: ReturnType<typeof ARENA_PROTOCOL.decodeClientWsFrameTagged>[] = [];
+    const wsBox: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    const client = new LockstepClient(host, adapter, {
+      syncMode: 'lockstep',
+      jitterBufferTicks: 0,
+      heartbeatIntervalTicks: 2,
+      snapshotUploadIntervalTicks: 2,
+      autoUploadSnapshots: true,
+      p2p: { enabled: true, createPeerConnection: createPc },
+      now: () => 1000,
+      scheduleInterval: () => () => {},
+      fetchFn: async (input) => {
+        if (input.endsWith('/join')) {
+          return new Response(
+            JSON.stringify({
+              roomId: 'gated-arena',
+              slot: 1,
+              playerUid: 'uid-1',
+              sessionToken: '1'.repeat(64),
+              role: 'host',
+              simVersion: '1.0.0',
+              seed: 4242,
+              configHex: cfgHex,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: 0,
+              inLobby: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          new Uint8Array(
+            ARENA_PROTOCOL.encodeCatchupBundle({
+              simVersion: '1.0.0',
+              seed: 4242,
+              config: arenaCfg,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: 0,
+              snapshot: null,
+              tickCommands: [],
+              safeSpots: [],
+              players: [
+                { slot: 1, role: 'host', displayName: 'Host', connected: true },
+                { slot: 2, role: 'guest', displayName: 'Guest', connected: true },
+              ],
+              spectatorCount: 0,
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        wsBox.handlers = handlers;
+        handlers.onOpen();
+        return {
+          send(data) {
+            if (typeof data !== 'string') {
+              sentWsFrames.push(
+                ARENA_PROTOCOL.decodeClientWsFrameTagged(
+                  data instanceof Uint8Array ? data : new Uint8Array(data),
+                  arenaCfg,
+                ),
+              );
+            }
+          },
+          close() {},
+        };
+      },
+    });
+    clientRef = client;
+    await client.connect('gated-arena');
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 1,
+        role: 'host',
+        paused: false,
+        matchStatus: 0,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed: 4242,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 2,
+        signalKind: 'ready',
+        payload: new Uint8Array(0),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 2,
+        signalKind: 'answer',
+        payload: new TextEncoder().encode('answer:2'),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+    expect(dcBox.dc).not.toBeNull();
+    sentWsFrames.length = 0;
+
+    // Peer 2 sends unverified 0xd2 gossip for ticks 1, 2, AND 3 (continuous gossip lead: tick 3 stays unverified!)
+    const cmd1: ArenaCommand = { tick: 1, seq: 0, playerId: 2, kind: 1, dx: 5, dy: 0 };
+    const cmd3: ArenaCommand = { tick: 3, seq: 0, playerId: 2, kind: 1, dx: 7, dy: 0 };
+    dcBox.dc?.onmessage?.({
+      data: ARENA_PROTOCOL.encodeRtcTickBundleFrame(
+        {
+          branchId: 0,
+          senderSlot: 2,
+          entries: [
+            { tick: 1, commands: [cmd1] },
+            { tick: 2, commands: [] },
+            { tick: 3, commands: [cmd3] },
+          ],
+        },
+        arenaCfg,
+      ),
+    });
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+
+    // Server sends hashCheck for unverified tick 2 AND caller explicitly invokes uploadSnapshotNow() while highestWsVerifiedTick === 0
+    wsBox.handlers?.onMessage(ARENA_PROTOCOL.encodeServerHashCheckFrame(0, 2));
+    const manualUploadWhileUnverified = await client.uploadSnapshotNow();
+    expect(manualUploadWhileUnverified).toBe(false);
+
+    // ZERO heartbeats, snapshot uploads, hashCheck replies, matchStatus transitions, or onConfirmedTick before WS!
+    expect(confirmedEvents).toEqual([]);
+    expect(host.getConfirmedTick()).toBe(0);
+    expect(client.getState().matchStatus).toBe(0);
+    expect(
+      sentWsFrames.filter(
+        (f) =>
+          f.kind === 'core' &&
+          (f.frame.type === 'heartbeat' || f.frame.type === 'snapshotUpload'),
+      ),
+    ).toEqual([]);
+
+    // Now canonical WS ticks 1 & 2 arrive WHILE tick 3 is STILL unverified in flight (continuous 0xd2 lead: p2pGossipPendingBlobs.size === 1)!
+    // Deferred confirmed events, matchStatus, heartbeat & snapshot upload for verified tick 2 MUST still flush without starvation!
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerTickFrame(0, 1, [cmd1], arenaCfg).frame,
+    );
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerTickFrame(0, 2, [], arenaCfg).frame,
+    );
+    for (let i = 0; i < 24; i += 1) {
+      await Promise.resolve();
+    }
+
+    expect(confirmedEvents).toEqual([1, 2]);
+    expect(host.getConfirmedTick()).toBe(2);
+    expect(client.getState().matchStatus).toBe(1);
+    const heartbeats = sentWsFrames.filter(
+      (f) => f.kind === 'core' && f.frame.type === 'heartbeat',
+    );
+    const uploads = sentWsFrames.filter(
+      (f) => f.kind === 'core' && f.frame.type === 'snapshotUpload',
+    );
+    expect(heartbeats.length).toBeGreaterThanOrEqual(1);
+    expect(uploads).toHaveLength(1);
+    if (uploads[0]?.kind === 'core' && uploads[0].frame.type === 'snapshotUpload') {
+      expect(uploads[0].frame.tick).toBe(2);
+    }
+
+    // Subsequent hashCheck for verified tick 2 now succeeds immediately
+    const hbBeforeCheck = sentWsFrames.filter(
+      (f) => f.kind === 'core' && f.frame.type === 'heartbeat',
+    ).length;
+    wsBox.handlers?.onMessage(ARENA_PROTOCOL.encodeServerHashCheckFrame(0, 2));
+    const hbAfterCheck = sentWsFrames.filter(
+      (f) => f.kind === 'core' && f.frame.type === 'heartbeat',
+    ).length;
+    expect(hbAfterCheck).toBe(hbBeforeCheck + 1);
+
+    client.dispose();
+    host.dispose();
+  });
+
+  it('enforces P2P 0xd1 hint tick window bounds, <= 2 revisions per tick, and per-peer token-bucket relay fallback', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 200,
+      maxPlayers: 3,
+      turbo: false,
+    };
+    const cfgHex = bytesToHex(encodeArenaConfig(arenaCfg));
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+    const nowMs = 5000;
+    const sched: RuntimeScheduler = {
+      now: () => nowMs,
+      setTimeout: () => ({ id: 1 }),
+      clearTimeout: () => {},
+    };
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      Record<string, never>,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > | null = null;
+    const host = new DirectSimHost(new ArenaSim(), {
+      tickHz: 60,
+      scheduler: sched,
+      onFrame: (f, tel) => {
+        clientRef?.notifySimFrame(
+          tel.sessionId,
+          f.meta.tick,
+          f.meta.branchId,
+          f.meta.hashes,
+          LOCKSTEP_MATCH_ACTIVE,
+        );
+      },
+    });
+    interface MockHintDc {
+      label: string;
+      binaryType: string;
+      readyState: 'connecting' | 'open' | 'closing' | 'closed';
+      closed: boolean;
+      onopen: (() => void) | null;
+      onclose: (() => void) | null;
+      onerror: ((event: unknown) => void) | null;
+      onmessage: ((event: { readonly data: unknown }) => void) | null;
+      send: (data: Uint8Array) => void;
+      close: () => void;
+    }
+
+    const dcsByRemoteSlot = new Map<number, MockHintDc>();
+    let nextCreatedSlot = 2;
+
+    const createPc: CreateRtcPeerConnectionFn = () => {
+      const assignedRemoteSlot = nextCreatedSlot++;
+      let localDc: MockHintDc | null = null;
+      const pc: RtcPeerConnectionLike = {
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        onicecandidate: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        createDataChannel(label) {
+          const dc: MockHintDc = {
+            label,
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            closed: false,
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {
+              dc.closed = true;
+              dc.readyState = 'closed';
+            },
+          };
+          localDc = dc;
+          dcsByRemoteSlot.set(assignedRemoteSlot, dc);
+          return dc;
+        },
+        async createOffer() {
+          return { type: 'offer', sdp: `offer:${assignedRemoteSlot}` };
+        },
+        async createAnswer() {
+          return { type: 'answer', sdp: `answer:${assignedRemoteSlot}` };
+        },
+        async setLocalDescription() {},
+        async setRemoteDescription() {
+          localDc?.onopen?.();
+        },
+        async addIceCandidate() {},
+        close() {
+          localDc?.close();
+        },
+      };
+      return pc;
+    };
+
+    const observedHints: { senderSlot: number; tick: number; dx: number }[] = [];
+    const wsBox: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    const client = new LockstepClient(host, adapter, {
+      syncMode: 'rollback',
+      rollback: { maxRollbackFrames: 8, inputDelayTicks: 0 },
+      p2p: { enabled: true, createPeerConnection: createPc },
+      now: () => nowMs,
+      scheduleInterval: () => () => {},
+      onPeerInputHint: (senderSlot, tick, cmds) => {
+        observedHints.push({ senderSlot, tick, dx: cmds[0]?.dx ?? 0 });
+      },
+      fetchFn: async (input) => {
+        if (input.endsWith('/join')) {
+          return new Response(
+            JSON.stringify({
+              roomId: 'hint-bounds-arena',
+              slot: 1,
+              playerUid: 'uid-1',
+              sessionToken: '1'.repeat(64),
+              role: 'host',
+              simVersion: '1.0.0',
+              seed: 4242,
+              configHex: cfgHex,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: LOCKSTEP_MATCH_ACTIVE,
+              inLobby: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          new Uint8Array(
+            ARENA_PROTOCOL.encodeCatchupBundle({
+              simVersion: '1.0.0',
+              seed: 4242,
+              config: arenaCfg,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: LOCKSTEP_MATCH_ACTIVE,
+              snapshot: null,
+              tickCommands: [],
+              safeSpots: [],
+              players: [
+                { slot: 1, role: 'host', displayName: 'P1', connected: true },
+                { slot: 2, role: 'guest', displayName: 'P2', connected: true },
+                { slot: 3, role: 'guest', displayName: 'P3', connected: true },
+              ],
+              spectatorCount: 0,
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        wsBox.handlers = handlers;
+        handlers.onOpen();
+        return { send() {}, close() {} };
+      },
+    });
+    clientRef = client;
+    await client.connect('hint-bounds-arena');
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 1,
+        role: 'host',
+        paused: false,
+        matchStatus: LOCKSTEP_MATCH_ACTIVE,
+        connectedMask: 0b111,
+        uploaderSlot: 1,
+        seed: 4242,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+    for (const remoteSlot of [2, 3]) {
+      wsBox.handlers?.onMessage(
+        ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+          branchId: 0,
+          fromSlot: remoteSlot,
+          signalKind: 'ready',
+          payload: new Uint8Array(0),
+        }),
+      );
+    }
+    for (let i = 0; i < 24; i += 1) {
+      await Promise.resolve();
+    }
+    for (const remoteSlot of [2, 3]) {
+      wsBox.handlers?.onMessage(
+        ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+          branchId: 0,
+          fromSlot: remoteSlot,
+          signalKind: 'answer',
+          payload: new TextEncoder().encode(`answer:${remoteSlot}`),
+        }),
+      );
+    }
+    for (let i = 0; i < 24; i += 1) {
+      await Promise.resolve();
+    }
+    expect(client.hasFullP2pCoverage()).toBe(true);
+    const dc2 = dcsByRemoteSlot.get(2)!;
+    const dc3 = dcsByRemoteSlot.get(3)!;
+    expect(dc2).toBeDefined();
+    expect(dc3).toBeDefined();
+
+    // 1. Out-of-window far-future 0xd1 entries (tick 50,000) MUST be rejected
+    dc2.onmessage?.({
+      data: ARENA_PROTOCOL.encodeRtcInputBundleFrame(
+        {
+          branchId: 0,
+          senderSlot: 2,
+          entries: [
+            {
+              tick: 50000,
+              commands: [{ tick: 50000, seq: 0, playerId: 2, kind: 1, dx: 9, dy: 0 }],
+            },
+          ],
+        },
+        arenaCfg,
+      ),
+    });
+    expect(observedHints).toEqual([]);
+
+    // 2. Oscillating A -> B -> A -> B on (slot 2, tick 1) MUST be capped at <= 2 revisions
+    for (const dx of [10, 20, 10, 20]) {
+      dc2.onmessage?.({
+        data: ARENA_PROTOCOL.encodeRtcInputBundleFrame(
+          {
+            branchId: 0,
+            senderSlot: 2,
+            entries: [
+              { tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: 1, dx, dy: 0 }] },
+            ],
+          },
+          arenaCfg,
+        ),
+      });
+    }
+    expect(observedHints).toEqual([
+      { senderSlot: 2, tick: 1, dx: 10 },
+      { senderSlot: 2, tick: 1, dx: 20 },
+    ]);
+
+    // 3. Flooding 0xd1 bundles from Slot 2 exhausts Slot 2's token bucket and falls ONLY Slot 2 back to WS relay!
+    for (let burst = 0; burst < 80; burst += 1) {
+      dc2.onmessage?.({
+        data: ARENA_PROTOCOL.encodeRtcInputBundleFrame(
+          {
+            branchId: 0,
+            senderSlot: 2,
+            entries: [
+              {
+                tick: 2,
+                commands: [{ tick: 2, seq: 0, playerId: 2, kind: 1, dx: burst + 1, dy: 0 }],
+              },
+            ],
+          },
+          arenaCfg,
+        ),
+      });
+    }
+    expect(dc2.closed).toBe(true);
+    expect(client.getPeerLinkStates().find((p) => p.slot === 2)?.transport).toBe('relay');
+    // Honest Slot 3 stays on P2P undisturbed!
+    expect(dc3.closed).toBe(false);
+    expect(client.getPeerLinkStates().find((p) => p.slot === 3)?.transport).toBe('p2p');
+
+    // Immediate 'ready' spam from demoted Slot 2 must NOT reopen P2P in the active session
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 2,
+        signalKind: 'ready',
+        payload: new Uint8Array(0),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+    expect(client.getPeerLinkStates().find((p) => p.slot === 2)?.transport).toBe('relay');
+
+    client.dispose();
+    host.dispose();
+  });
+
+  it('transitions cleanly to error state and closes socket when canonical rehydration fails after a forged 0xd2 mismatch', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 200,
+      maxPlayers: 2,
+      turbo: false,
+    };
+    const cfgHex = bytesToHex(encodeArenaConfig(arenaCfg));
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+    const sched: RuntimeScheduler = {
+      now: () => 1000,
+      setTimeout: () => ({ id: 1 }),
+      clearTimeout: () => {},
+    };
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      Record<string, never>,
+      ArenaSlotLabel,
+      number,
+      ArenaCustomS2C
+    > | null = null;
+    const host = new DirectSimHost(new ArenaSim(), {
+      tickHz: 60,
+      scheduler: sched,
+      onFrame: (f, tel) => {
+        clientRef?.notifySimFrame(
+          tel.sessionId,
+          f.meta.tick,
+          f.meta.branchId,
+          f.meta.hashes,
+          LOCKSTEP_MATCH_ACTIVE,
+        );
+      },
+    });
+
+    const dcBox: { dc: RtcDataChannelLike | null } = { dc: null };
+    const createPc: CreateRtcPeerConnectionFn = () => {
+      const pc: RtcPeerConnectionLike = {
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        onicecandidate: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        createDataChannel(label) {
+          return {
+            label,
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {},
+          };
+        },
+        async createOffer() {
+          return { type: 'offer', sdp: 'offer:1' };
+        },
+        async createAnswer() {
+          return { type: 'answer', sdp: 'answer:2' };
+        },
+        async setLocalDescription() {},
+        async setRemoteDescription() {
+          const dc: RtcDataChannelLike = {
+            label: 'ironstep.p2p',
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {},
+          };
+          dcBox.dc = dc;
+          pc.ondatachannel?.({ channel: dc });
+          dc.onopen?.();
+        },
+        async addIceCandidate() {},
+        close() {},
+      };
+      return pc;
+    };
+
+    let failNextCatchup = false;
+    let wsClosed = false;
+    const wsBox: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    const client = new LockstepClient(host, adapter, {
+      syncMode: 'lockstep',
+      jitterBufferTicks: 0,
+      p2p: { enabled: true, createPeerConnection: createPc },
+      now: () => 1000,
+      scheduleInterval: () => () => {},
+      fetchFn: async (input) => {
+        if (input.endsWith('/join')) {
+          return new Response(
+            JSON.stringify({
+              roomId: 'rehydrate-fail-arena',
+              slot: 2,
+              playerUid: 'uid-2',
+              sessionToken: '2'.repeat(64),
+              role: 'guest',
+              simVersion: '1.0.0',
+              seed: 4242,
+              configHex: cfgHex,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: LOCKSTEP_MATCH_ACTIVE,
+              inLobby: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (failNextCatchup) {
+          return new Response('Upstream 503', { status: 503 });
+        }
+        return new Response(
+          new Uint8Array(
+            ARENA_PROTOCOL.encodeCatchupBundle({
+              simVersion: '1.0.0',
+              seed: 4242,
+              config: arenaCfg,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: LOCKSTEP_MATCH_ACTIVE,
+              snapshot: null,
+              tickCommands: [],
+              safeSpots: [],
+              players: [
+                { slot: 1, role: 'host', displayName: 'Host', connected: true },
+                { slot: 2, role: 'guest', displayName: 'Guest', connected: true },
+              ],
+              spectatorCount: 0,
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        wsBox.handlers = handlers;
+        handlers.onOpen();
+        return {
+          send() {},
+          close() {
+            wsClosed = true;
+          },
+        };
+      },
+    });
+    clientRef = client;
+    await client.connect('rehydrate-fail-arena');
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 2,
+        role: 'guest',
+        paused: false,
+        matchStatus: LOCKSTEP_MATCH_ACTIVE,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed: 4242,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 1,
+        signalKind: 'offer',
+        payload: new TextEncoder().encode('offer:1'),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+
+    failNextCatchup = true;
+    dcBox.dc?.onmessage?.({
+      data: ARENA_PROTOCOL.encodeRtcTickBundleFrame(
+        {
+          branchId: 0,
+          senderSlot: 1,
+          entries: [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 1, kind: 1, dx: 9, dy: 0 }] }],
+        },
+        arenaCfg,
+      ),
+    });
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerTickFrame(0, 1, [], arenaCfg).frame,
+    );
+    for (let i = 0; i < 32; i += 1) {
+      await Promise.resolve();
+    }
+
+    expect(wsClosed).toBe(true);
+    expect(client.getState().phase).toBe('error');
+    expect(client.getState().lastError).toContain('Canonical re-hydration failed');
+
+    client.dispose();
+    host.dispose();
+  });
+
+  it('does not self-retrigger exportState in a tight loop when a custom LockstepSimHost exports an unverified gossip tick', async () => {
+    const arenaCfg: ArenaConfig = {
+      tickHz: 60,
+      arenaRadius: 200,
+      maxPlayers: 2,
+      turbo: false,
+    };
+    const cfgHex = bytesToHex(encodeArenaConfig(arenaCfg));
+    const adapter: LockstepClientAdapter<
+      ArenaConfig,
+      ArenaCommand,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > = {
+      protocol: ARENA_PROTOCOL,
+      activeMatchStatus: 0,
+      simVersion: '1.0.0',
+      defaultTickHz: 60,
+      replayCodec: ARENA_REPLAY_CODEC,
+      createDefaultConfig: () => arenaCfg,
+    };
+
+    let latestSteppedTick = 0;
+    let exportCalls = 0;
+    let clientRef: LockstepClient<
+      ArenaConfig,
+      ArenaCommand,
+      Record<string, never>,
+      ArenaSlotLabel,
+      0 | 1,
+      ArenaCustomS2C
+    > | null = null;
+    const digest = createStateDigest(1, 2, 3, 4, 5);
+    const customHost = {
+      init() {
+        latestSteppedTick = 0;
+        queueMicrotask(() => {
+          clientRef?.notifySimFrame(1, 0, 0, digest, 0);
+        });
+        return 1;
+      },
+      initFromSnapshot() {
+        return 1;
+      },
+      setPaused() {},
+      pushRemoteTick(_branchId: number, tick: number) {
+        if (tick > latestSteppedTick) {
+          latestSteppedTick = tick;
+        }
+        clientRef?.notifySimFrame(1, tick, 0, digest, 0);
+      },
+      pushRemoteCatchup() {},
+      pushRemoteBranch() {},
+      async exportState() {
+        exportCalls += 1;
+        if (exportCalls > 4) {
+          throw new Error('Infinite self-retriggering exportState loop');
+        }
+        return {
+          sessionId: 1,
+          requestId: exportCalls,
+          tick: latestSteppedTick,
+          branchId: 0,
+          minReplayableTick: 0,
+          maxRecordedTick: latestSteppedTick,
+          hashes: digest,
+          snapshot: new Uint8Array([1, 2, 3, 4]),
+        };
+      },
+      getTelemetry() {
+        return null;
+      },
+    };
+
+    const dcBox: { dc: RtcDataChannelLike | null } = { dc: null };
+    const createPc: CreateRtcPeerConnectionFn = () => {
+      const pc: RtcPeerConnectionLike = {
+        connectionState: 'connected',
+        iceConnectionState: 'connected',
+        onicecandidate: null,
+        ondatachannel: null,
+        onconnectionstatechange: null,
+        oniceconnectionstatechange: null,
+        createDataChannel(label) {
+          const dc: RtcDataChannelLike = {
+            label,
+            binaryType: 'arraybuffer',
+            readyState: 'open',
+            onopen: null,
+            onclose: null,
+            onerror: null,
+            onmessage: null,
+            send() {},
+            close() {},
+          };
+          dcBox.dc = dc;
+          return dc;
+        },
+        async createOffer() {
+          return { type: 'offer', sdp: 'offer:1' };
+        },
+        async createAnswer() {
+          return { type: 'answer', sdp: 'answer:2' };
+        },
+        async setLocalDescription() {},
+        async setRemoteDescription() {
+          dcBox.dc?.onopen?.();
+        },
+        async addIceCandidate() {},
+        close() {},
+      };
+      return pc;
+    };
+
+    const sentUploads: number[] = [];
+    const wsBox: { handlers: RoomSocketHandlers | null } = { handlers: null };
+    const client = new LockstepClient(customHost, adapter, {
+      syncMode: 'lockstep',
+      jitterBufferTicks: 0,
+      heartbeatIntervalTicks: 2,
+      snapshotUploadIntervalTicks: 2,
+      autoUploadSnapshots: true,
+      p2p: { enabled: true, createPeerConnection: createPc },
+      now: () => 1000,
+      scheduleInterval: () => () => {},
+      fetchFn: async (input) => {
+        if (input.endsWith('/join')) {
+          return new Response(
+            JSON.stringify({
+              roomId: 'custom-host-arena',
+              slot: 1,
+              playerUid: 'uid-1',
+              sessionToken: '1'.repeat(64),
+              role: 'host',
+              simVersion: '1.0.0',
+              seed: 4242,
+              configHex: cfgHex,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: 0,
+              inLobby: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          new Uint8Array(
+            ARENA_PROTOCOL.encodeCatchupBundle({
+              simVersion: '1.0.0',
+              seed: 4242,
+              config: arenaCfg,
+              branchId: 0,
+              currentTick: 0,
+              paused: false,
+              matchStatus: 0,
+              snapshot: null,
+              tickCommands: [],
+              safeSpots: [],
+              players: [
+                { slot: 1, role: 'host', displayName: 'Host', connected: true },
+                { slot: 2, role: 'guest', displayName: 'Guest', connected: true },
+              ],
+              spectatorCount: 0,
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        wsBox.handlers = handlers;
+        handlers.onOpen();
+        return {
+          send(data) {
+            if (typeof data !== 'string') {
+              const decoded = ARENA_PROTOCOL.decodeClientWsFrameTagged(
+                data instanceof Uint8Array ? data : new Uint8Array(data),
+                arenaCfg,
+              );
+              if (decoded.kind === 'core' && decoded.frame.type === 'snapshotUpload') {
+                sentUploads.push(decoded.frame.tick);
+              }
+            }
+          },
+          close() {},
+        };
+      },
+    });
+    clientRef = client;
+    await client.connect('custom-host-arena');
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerWelcomeFrame({
+        slot: 1,
+        role: 'host',
+        paused: false,
+        matchStatus: 0,
+        connectedMask: 0b11,
+        uploaderSlot: 1,
+        seed: 4242,
+        branchId: 0,
+        currentTick: 0,
+        config: arenaCfg,
+      }),
+    );
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 2,
+        signalKind: 'ready',
+        payload: new Uint8Array(0),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+    wsBox.handlers?.onMessage(
+      ARENA_PROTOCOL.encodeServerRtcSignalFrame({
+        branchId: 0,
+        fromSlot: 2,
+        signalKind: 'answer',
+        payload: new TextEncoder().encode('answer:2'),
+      }),
+    );
+    for (let i = 0; i < 16; i += 1) {
+      await Promise.resolve();
+    }
+
+    // Peer 2 gossips ticks 1..3 -> customHost steps to tick 3
+    dcBox.dc?.onmessage?.({
+      data: ARENA_PROTOCOL.encodeRtcTickBundleFrame(
+        {
+          branchId: 0,
+          senderSlot: 2,
+          entries: [
+            { tick: 1, commands: [] },
+            { tick: 2, commands: [] },
+            { tick: 3, commands: [] },
+          ],
+        },
+        arenaCfg,
+      ),
+    });
+
+    // WS confirms ticks 1 & 2 while customHost.exportState() still returns tick 3 (> highestWsVerifiedTick = 2)
+    wsBox.handlers?.onMessage(ARENA_PROTOCOL.encodeServerTickFrame(0, 1, [], arenaCfg).frame);
+    wsBox.handlers?.onMessage(ARENA_PROTOCOL.encodeServerTickFrame(0, 2, [], arenaCfg).frame);
+    for (let i = 0; i < 24; i += 1) {
+      await Promise.resolve();
+    }
+
+    // Must probe exportState ONCE, see tick 3 > highestWsVerifiedTick (2), and wait quietly for WS tick 3!
+    expect(exportCalls).toBe(1);
+    expect(sentUploads).toEqual([]);
+
+    // Once WS confirms tick 3, deferred upload flushes cleanly with 1 more exportState call!
+    wsBox.handlers?.onMessage(ARENA_PROTOCOL.encodeServerTickFrame(0, 3, [], arenaCfg).frame);
+    for (let i = 0; i < 24; i += 1) {
+      await Promise.resolve();
+    }
+    expect(exportCalls).toBe(2);
+    expect(sentUploads).toEqual([3]);
+
+    client.dispose();
   });
 });

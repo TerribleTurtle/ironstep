@@ -1232,4 +1232,48 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
     expect(runtime.getTelemetry().tick).toBeGreaterThanOrEqual(240);
     expect(runtime.getTelemetry().snapshotCount).toBe(2);
   });
+
+  it('holds ConfirmedTickEvent and telemetry.confirmedTick on unconfirmed remote ticks until canonical WS confirmation arrives', () => {
+    const sim = new DeterministicMockSim();
+    const scheduler = new FakeScheduler();
+    const confirmedEvents: number[] = [];
+    let runtimeRef: WorkerRuntime<TestConfig, TestCommand, TestWorldDelta> | null = null;
+    const worker: WorkerLike<TestConfig, TestCommand, TestWorldDelta> = {
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) {
+        runtimeRef?.handleMessage(msg);
+      },
+      terminate() {},
+    };
+    runtimeRef = new WorkerRuntime(
+      sim,
+      {
+        postMessage(message) {
+          worker.onmessage?.(new MessageEvent('message', { data: message }));
+        },
+      },
+      { scheduler },
+    );
+
+    const host = new WorkerHost(worker, {
+      onConfirmedTick: (ev) => confirmedEvents.push(ev.tick),
+    });
+    host.init(42, createConfig(8), { clockMode: 'remote', paused: false });
+
+    // Unverified P2P gossip tick 1 steps rendered frame, but MUST NOT advance confirmedTick or emit onConfirmedTick
+    host.pushRemoteTick(0, 1, [createCmd(1, CMD_ADD_VALUE, 5)], { confirmed: false });
+    expect(host.getFrontFrame()?.meta.tick).toBe(1);
+    expect(host.getConfirmedTick()).toBe(0);
+    expect(host.getTelemetry()?.confirmedTick).toBe(0);
+    expect(confirmedEvents).toEqual([]);
+
+    // Canonical WS confirmation for tick 1 advances confirmedTick and flushes ConfirmedTickEvent
+    host.pushRemoteTick(0, 1, [createCmd(1, CMD_ADD_VALUE, 5)], { confirmed: true });
+    expect(host.getConfirmedTick()).toBe(1);
+    expect(host.getTelemetry()?.confirmedTick).toBe(1);
+    expect(confirmedEvents).toEqual([1]);
+
+    host.dispose();
+  });
 });

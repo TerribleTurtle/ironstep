@@ -185,6 +185,16 @@ export class WorkerRuntime<
   private paused = false;
   private currentTick = 0;
   private maxRecordedTick = 0;
+  private confirmedRemoteTick = 0;
+  private readonly unconfirmedRemoteStates = new Map<
+    number,
+    {
+      readonly hashes: ReturnType<
+        SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>['hash']
+      >;
+      readonly snapshot: Uint8Array;
+    }
+  >();
   private activeUnits = 0;
   private nextLocalSeq = 0;
 
@@ -276,7 +286,9 @@ export class WorkerRuntime<
     const confirmedTick =
       this.clockMode === 'rollback' && this.rollbackDriver !== null
         ? this.rollbackDriver.getConfirmedTick()
-        : this.currentTick;
+        : this.clockMode === 'remote'
+          ? this.confirmedRemoteTick
+          : this.currentTick;
     const rollback =
       this.rollbackDriver !== null ? this.rollbackDriver.getTelemetry() : undefined;
 
@@ -350,12 +362,13 @@ export class WorkerRuntime<
             message.branchId,
             [{ tick: message.tick, commands: message.commands }],
             'live',
+            message.confirmed !== false,
           );
           return;
 
         case 'remoteCatchup':
           if (!this.isActiveSession(message.sessionId)) return;
-          this.handleRemoteTicks(message.branchId, message.ticks, 'catchup');
+          this.handleRemoteTicks(message.branchId, message.ticks, 'catchup', true);
           return;
 
         case 'remoteBranch':
@@ -433,6 +446,7 @@ export class WorkerRuntime<
     this.timeline.clear(0);
     this.rollbackDriver = null;
     this.pendingConfirmedEvents.length = 0;
+    this.unconfirmedRemoteStates.clear();
     this.initialized = false;
   }
 
@@ -618,7 +632,7 @@ export class WorkerRuntime<
     const catchupTicks = message.catchupTicks;
     if (catchupTicks !== undefined && catchupTicks.length > 0) {
       const t0 = this.scheduler.now();
-      const advanced = this.advanceRemoteTickEntries(nextBranchId, catchupTicks);
+      const advanced = this.advanceRemoteTickEntries(nextBranchId, catchupTicks, true);
       const elapsed = Math.max(0, this.scheduler.now() - t0);
       this.lastSeekTicks = advanced;
       this.lastSeekMs = elapsed;
@@ -626,6 +640,8 @@ export class WorkerRuntime<
         this.recordSimTiming(elapsed / advanced);
       }
     }
+    this.confirmedRemoteTick = this.currentTick;
+    this.lastEmittedConfirmedTick = this.currentTick;
 
     const hydratedHashes = this.currentTick === snapshotTick ? hashes : this.sim.hash();
     this.setupRollbackDriver(
@@ -643,6 +659,8 @@ export class WorkerRuntime<
   private resetSessionCounters(tick: number): void {
     this.currentTick = tick;
     this.maxRecordedTick = tick;
+    this.confirmedRemoteTick = tick;
+    this.unconfirmedRemoteStates.clear();
     this.activeUnits = 0;
     this.nextLocalSeq = 0;
     this.clockRateMultiplier = 1;
@@ -892,6 +910,7 @@ export class WorkerRuntime<
     branchId: number,
     entries: readonly RemoteTickEntry<TCmd>[],
     requestedKind: WorkerFrameKind,
+    isConfirmed = true,
   ): void {
     if (!this.timeline.isCurrentBranch(branchId)) {
       return;
@@ -901,6 +920,9 @@ export class WorkerRuntime<
     }
 
     if (this.clockMode === 'rollback' && this.rollbackDriver !== null) {
+      if (!isConfirmed) {
+        return;
+      }
       const t0 = this.scheduler.now();
       const emitConfirmed = requestedKind === 'live';
       const result = this.rollbackDriver.applyAuthoritativeTicks(
@@ -971,8 +993,56 @@ export class WorkerRuntime<
     }
 
     const wasPreviewing = this.currentTick < this.maxRecordedTick;
+    const prevConfirmedRemoteTick = this.confirmedRemoteTick;
     const t0 = this.scheduler.now();
-    const advanced = this.advanceRemoteTickEntries(branchId, entries);
+    const advanced = this.advanceRemoteTickEntries(branchId, entries, isConfirmed);
+
+    let maxIncomingTick = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry !== undefined && entry.tick > maxIncomingTick) {
+        maxIncomingTick = entry.tick >>> 0;
+      }
+    }
+
+    if (isConfirmed) {
+      const confirmedTarget = Math.min(this.currentTick, maxIncomingTick);
+      if (confirmedTarget > this.confirmedRemoteTick) {
+        this.confirmedRemoteTick = confirmedTarget;
+      }
+      if (requestedKind === 'live' && this.confirmedRemoteTick > prevConfirmedRemoteTick) {
+        const deferCurrentToEmitFrame =
+          advanced === 1 &&
+          !wasPreviewing &&
+          this.confirmedRemoteTick === this.currentTick &&
+          !this.unconfirmedRemoteStates.has(this.currentTick);
+        const flushEnd = deferCurrentToEmitFrame
+          ? this.confirmedRemoteTick - 1
+          : this.confirmedRemoteTick;
+        for (let t = prevConfirmedRemoteTick + 1; t <= flushEnd; t += 1) {
+          const saved = this.unconfirmedRemoteStates.get(t);
+          const savedHash =
+            saved?.hashes ?? (t === this.currentTick ? this.sim.hash() : undefined);
+          if (savedHash !== undefined) {
+            this.pushConfirmedEvent(t, savedHash);
+          }
+        }
+      } else if (
+        this.confirmedRemoteTick > prevConfirmedRemoteTick &&
+        this.confirmedRemoteTick > this.lastEmittedConfirmedTick
+      ) {
+        this.lastEmittedConfirmedTick = this.confirmedRemoteTick;
+      }
+      if (this.confirmedRemoteTick >= this.currentTick) {
+        this.unconfirmedRemoteStates.clear();
+      } else {
+        for (const tick of this.unconfirmedRemoteStates.keys()) {
+          if (tick < this.confirmedRemoteTick) {
+            this.unconfirmedRemoteStates.delete(tick);
+          }
+        }
+      }
+    }
 
     if (advanced > 0) {
       const elapsed = Math.max(0, this.scheduler.now() - t0);
@@ -980,12 +1050,15 @@ export class WorkerRuntime<
       const resolvedKind: WorkerFrameKind =
         requestedKind === 'live' && advanced === 1 && !wasPreviewing ? 'live' : 'catchup';
       this.emitFrame(resolvedKind);
+    } else if (isConfirmed && this.confirmedRemoteTick > prevConfirmedRemoteTick) {
+      this.emitStatus();
     }
   }
 
   private advanceRemoteTickEntries(
     branchId: number,
     entries: readonly RemoteTickEntry<TCmd>[],
+    isConfirmed = true,
   ): number {
     let advanced = 0;
     for (let i = 0; i < entries.length; i++) {
@@ -1018,6 +1091,13 @@ export class WorkerRuntime<
 
       // Catch up linearly if the remote packet skipped empty ticks.
       while (this.currentTick < entry.tick) {
+        if (
+          !isConfirmed &&
+          this.currentTick === this.confirmedRemoteTick &&
+          !this.unconfirmedRemoteStates.has(this.confirmedRemoteTick)
+        ) {
+          this.recordUnconfirmedRemoteState(this.confirmedRemoteTick);
+        }
         const nextTick = this.currentTick + 1;
         const cmds = this.timeline.getCommandsForTick(nextTick);
         this.sim.step(nextTick, cmds);
@@ -1026,10 +1106,30 @@ export class WorkerRuntime<
           this.maxRecordedTick = this.currentTick;
         }
         this.maybeSaveSnapshot(nextTick);
+        if (isConfirmed) {
+          this.confirmedRemoteTick = nextTick;
+        } else {
+          this.recordUnconfirmedRemoteState(nextTick);
+        }
         advanced++;
       }
     }
     return advanced;
+  }
+
+  private recordUnconfirmedRemoteState(tick: number): void {
+    if (this.unconfirmedRemoteStates.size >= 32) {
+      for (const existingTick of this.unconfirmedRemoteStates.keys()) {
+        if (existingTick !== this.confirmedRemoteTick) {
+          this.unconfirmedRemoteStates.delete(existingTick);
+          break;
+        }
+      }
+    }
+    this.unconfirmedRemoteStates.set(tick, {
+      hashes: this.sim.hash(),
+      snapshot: this.sim.serialize().slice(),
+    });
   }
 
   private handleRemoteBranch(
@@ -1117,6 +1217,8 @@ export class WorkerRuntime<
     this.sim.setBranchId?.(plan.branchId);
 
     this.maxRecordedTick = targetTick;
+    this.confirmedRemoteTick = targetTick;
+    this.unconfirmedRemoteStates.clear();
     this.lastSeekTicks = ticksReplayed;
     this.lastSeekMs = Math.max(0, this.scheduler.now() - t0);
     this.lastStepBudgetWarnTick = -1;
@@ -1166,6 +1268,37 @@ export class WorkerRuntime<
         [confirmed.snapshot.buffer],
       );
       return;
+    }
+
+    if (this.clockMode === 'remote' && this.confirmedRemoteTick !== this.currentTick) {
+      const confirmedState = this.unconfirmedRemoteStates.get(
+        this.confirmedRemoteTick,
+      );
+      if (confirmedState !== undefined) {
+        const snapshotCopy = confirmedState.snapshot.slice();
+        this.transport.postMessage(
+          {
+            type: 'exportedState',
+            sessionId: this.sessionId,
+            requestId,
+            tick: this.confirmedRemoteTick,
+            branchId: this.timeline.branchId,
+            minReplayableTick: this.timeline.minReplayableTick,
+            maxRecordedTick: this.confirmedRemoteTick,
+            hashes: confirmedState.hashes,
+            snapshot: snapshotCopy,
+            ...(includeCommands
+              ? {
+                  commands: this.timeline
+                    .getAllCommands()
+                    .filter((c) => (c.tick >>> 0) <= this.confirmedRemoteTick),
+                }
+              : {}),
+          },
+          [snapshotCopy.buffer],
+        );
+        return;
+      }
     }
 
     this.sim.setBranchId?.(this.timeline.branchId);
@@ -1637,6 +1770,14 @@ export class WorkerRuntime<
         this.droppedFrameCount = (this.droppedFrameCount + 1) >>> 0;
         this.pendingFrameFlush = true;
         this.pendingFrameKind = frameKind;
+        if (
+          this.clockMode !== 'rollback' &&
+          frameKind === 'live' &&
+          this.currentTick > this.lastEmittedConfirmedTick &&
+          (this.clockMode !== 'remote' || this.currentTick <= this.confirmedRemoteTick)
+        ) {
+          this.pushConfirmedEvent(this.currentTick, this.sim.hash());
+        }
         this.emitStatus();
         return false;
       }
@@ -1665,7 +1806,8 @@ export class WorkerRuntime<
     if (
       this.clockMode !== 'rollback' &&
       frameKind === 'live' &&
-      meta.tick > this.lastEmittedConfirmedTick
+      meta.tick > this.lastEmittedConfirmedTick &&
+      (this.clockMode !== 'remote' || meta.tick <= this.confirmedRemoteTick)
     ) {
       this.pushConfirmedEvent(meta.tick, meta.hashes);
     }

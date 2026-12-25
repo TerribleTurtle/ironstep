@@ -145,6 +145,7 @@ export interface SimHost<
     branchId: number,
     tick: number,
     commands: readonly TCmd[],
+    options?: { readonly confirmed?: boolean },
   ): void;
   pushRemoteCatchup(
     branchId: number,
@@ -312,8 +313,9 @@ export class WorkerHost<
     branchId: number,
     tick: number,
     commands: readonly TCmd[],
+    options?: { readonly confirmed?: boolean },
   ): void {
-    this.core.pushRemoteTick(branchId, tick, commands);
+    this.core.pushRemoteTick(branchId, tick, commands, options);
   }
 
   public pushRemoteCatchup(

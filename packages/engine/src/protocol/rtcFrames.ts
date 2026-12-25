@@ -331,6 +331,14 @@ export interface RtcFrameCodecs<TConfig, TCmd extends BaseSimCommand> {
 
 const EMPTY_TICK_COMMANDS_BLOB = new Uint8Array([0]);
 
+function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export function createRtcFrameCodecs<TConfig, TCmd extends BaseSimCommand>(
   deps: RtcFramesCodecDeps<TConfig, TCmd>,
 ): RtcFrameCodecs<TConfig, TCmd> {
@@ -589,6 +597,15 @@ export function createRtcFrameCodecs<TConfig, TCmd extends BaseSimCommand>(
               );
             }
             const commands = deps.decodeTickCommands(blob, tick, config);
+            const canonicalBlob =
+              commands.length === 0
+                ? EMPTY_TICK_COMMANDS_BLOB
+                : deps.encodeTickCommands(commands, config);
+            if (!byteArraysEqual(blob, canonicalBlob)) {
+              throw new RangeError(
+                `rtcTickBundle entry at tick ${tick} is not canonically encoded`,
+              );
+            }
             entries.push({ tick, commands, commandsBlobHash: actualBlobHash });
           }
           if (reader.remaining() !== 0) {

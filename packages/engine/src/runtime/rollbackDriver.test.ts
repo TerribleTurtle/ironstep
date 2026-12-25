@@ -942,4 +942,61 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     expect(workerSim.getPositions()).toEqual({ p1x: 0, p2x: 19 });
     workerHost.dispose();
   });
+
+  it('caps distinct P2P input hint revisions per (senderSlot, tick) at <= 2 to block oscillation CPU storms', () => {
+    const sim = new RollbackFixtureSim();
+    const cfg: RbConfig = { maxUnits: 8, tickHz: 20 };
+    sim.init(919, cfg);
+    const timeline = new Timeline<RbCmd>();
+    timeline.saveSnapshot(0, sim.serialize(), sim.hash());
+
+    const driver = new RollbackDriver<RbConfig, RbCmd, RbWorldDelta>({
+      config: { maxRollbackFrames: 8, inputDelayTicks: 0, localPlayerSlot: 1 },
+    });
+    driver.reset(0, sim, sim.hash());
+
+    // Step speculatively to tick 3
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 10)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 20)).toBe(true);
+    expect(driver.stepSpeculativeTick(sim, timeline, () => 30)).toBe(true);
+    expect(driver.getPredictedTick()).toBe(3);
+
+    // Revision 1 for (slot 2, tick 1): accepted and rolls back once
+    const rev1 = driver.applyPeerInputHints(
+      2,
+      [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 10, dy: 0 }] }],
+      sim,
+      () => 31,
+    );
+    expect(rev1).toEqual({ acceptedCount: 1, didRollback: true, rollbackDepth: 3 });
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 10 });
+
+    // Revision 2 for (slot 2, tick 1): legitimate same-tick merge/amendment accepted
+    const rev2 = driver.applyPeerInputHints(
+      2,
+      [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 20, dy: 0 }] }],
+      sim,
+      () => 32,
+    );
+    expect(rev2).toEqual({ acceptedCount: 1, didRollback: true, rollbackDepth: 3 });
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 20 });
+
+    // Revision 3 and Revision 4 (toggling back to 10) for (slot 2, tick 1) MUST be rejected with 0 rollbacks
+    const rev3 = driver.applyPeerInputHints(
+      2,
+      [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 30, dy: 0 }] }],
+      sim,
+      () => 33,
+    );
+    expect(rev3).toEqual({ acceptedCount: 0, didRollback: false, rollbackDepth: 0 });
+    const rev4 = driver.applyPeerInputHints(
+      2,
+      [{ tick: 1, commands: [{ tick: 1, seq: 0, playerId: 2, kind: CMD_MOVE, dx: 10, dy: 0 }] }],
+      sim,
+      () => 34,
+    );
+    expect(rev4).toEqual({ acceptedCount: 0, didRollback: false, rollbackDepth: 0 });
+    expect(sim.getPositions()).toEqual({ p1x: 0, p2x: 20 });
+    expect(driver.getTelemetry().rollbackCount).toBe(2);
+  });
 });

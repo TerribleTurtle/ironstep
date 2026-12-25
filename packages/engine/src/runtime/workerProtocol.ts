@@ -125,6 +125,7 @@ export type HostToWorkerMessage<
       readonly branchId: number;
       readonly tick: number;
       readonly commands: readonly TCmd[];
+      readonly confirmed?: boolean;
     }
   | {
       readonly type: 'remoteCatchup';

@@ -302,6 +302,32 @@ describe('RTC DataChannel codecs (0xd1..0xd5) & RtcSlidingTickWindow', () => {
     expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(forgedInner, cfg)).toThrow(
       /entry hash mismatch/,
     );
+
+    // Non-canonical overlong varint commandsBlob (0x80, 0x00 decodes to 0 commands vs canonical 0x00)
+    // with valid inner and outer fnv1aBytes MUST still be rejected on decode.
+    const overlongEmptyBlob = new Uint8Array([0x80, 0x00]);
+    const overlongHash = fnv1aBytes(overlongEmptyBlob);
+    const body = new Uint8Array(8 + 1 + 4 + 1 + overlongEmptyBlob.byteLength);
+    const bodyView = new DataView(body.buffer);
+    body[0] = RTC_P2P_TICK_BUNDLE;
+    body[1] = 1;
+    body[2] = 1;
+    body[3] = 0;
+    bodyView.setUint32(4, 5, true);
+    body[8] = 100; // tick varint
+    bodyView.setUint32(9, overlongHash, true);
+    body[13] = overlongEmptyBlob.byteLength;
+    body.set(overlongEmptyBlob, 14);
+    const nonCanonicalFrame = new Uint8Array(body.byteLength + 4);
+    nonCanonicalFrame.set(body, 0);
+    new DataView(nonCanonicalFrame.buffer).setUint32(
+      body.byteLength,
+      fnv1aBytes(body),
+      true,
+    );
+    expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(nonCanonicalFrame, cfg)).toThrow(
+      /canonical/,
+    );
   });
 
   it('roundtrips RTC_P2P_PING (0xd3), RTC_P2P_PONG (0xd4), and RTC_P2P_CUSTOM (0xd5) with strict bounds', () => {

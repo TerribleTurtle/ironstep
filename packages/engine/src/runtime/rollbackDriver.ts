@@ -194,6 +194,7 @@ export class RollbackDriver<
    */
   private readonly peerHintTicks: Int32Array;
   private readonly peerHintCmds: (readonly TCmd[])[];
+  private readonly peerHintRevisions: Uint8Array;
 
   // Telemetry counters
   private rollbackCount = 0;
@@ -269,6 +270,7 @@ export class RollbackDriver<
     const hintRingSize = MAX_TRACKED_PLAYER_SLOTS * this.ringCapacity;
     this.peerHintTicks = new Int32Array(hintRingSize).fill(-1);
     this.peerHintCmds = new Array<readonly TCmd[]>(hintRingSize).fill(EMPTY_COMMANDS);
+    this.peerHintRevisions = new Uint8Array(hintRingSize);
   }
 
   public isSyncTestEnabled(): boolean {
@@ -599,7 +601,13 @@ export class RollbackDriver<
         continue;
       }
 
-      this.storePeerHint(senderSlot, uTick, normalized);
+      const prevRevisions =
+        existing !== null ? this.getPeerHintRevisionsForTick(senderSlot, uTick) : 0;
+      if (prevRevisions >= 2) {
+        continue;
+      }
+
+      this.storePeerHint(senderSlot, uTick, normalized, prevRevisions + 1);
       acceptedCount += 1;
       if (
         uTick <= this.predictedTick &&
@@ -1039,10 +1047,24 @@ export class RollbackDriver<
     }
   }
 
-  private storePeerHint(slot: number, tick: number, cmds: readonly TCmd[]): void {
+  private storePeerHint(
+    slot: number,
+    tick: number,
+    cmds: readonly TCmd[],
+    revisions: number,
+  ): void {
     const idx = slot * this.ringCapacity + ((tick >>> 0) % this.ringCapacity);
     this.peerHintTicks[idx] = tick | 0;
     this.peerHintCmds[idx] = cmds;
+    this.peerHintRevisions[idx] = revisions;
+  }
+
+  private getPeerHintRevisionsForTick(slot: number, tick: number): number {
+    const idx = slot * this.ringCapacity + ((tick >>> 0) % this.ringCapacity);
+    if (this.peerHintTicks[idx] === (tick | 0)) {
+      return this.peerHintRevisions[idx] ?? 0;
+    }
+    return 0;
   }
 
   private getPeerHintForTick(slot: number, tick: number): readonly TCmd[] | null {
@@ -1061,6 +1083,7 @@ export class RollbackDriver<
       if (stored !== -1 && (stored >>> 0) <= uLimit) {
         this.peerHintTicks[i] = -1;
         this.peerHintCmds[i] = EMPTY_COMMANDS;
+        this.peerHintRevisions[i] = 0;
       }
     }
   }
@@ -1068,6 +1091,7 @@ export class RollbackDriver<
   private clearAllPeerHints(): void {
     this.peerHintTicks.fill(-1);
     this.peerHintCmds.fill(EMPTY_COMMANDS);
+    this.peerHintRevisions.fill(0);
   }
 
   private collectReproCommandsUpTo(

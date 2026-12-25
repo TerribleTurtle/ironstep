@@ -317,6 +317,7 @@ export class SimHostCore<
     branchId: number,
     tick: number,
     commands: readonly TCmd[],
+    options?: { readonly confirmed?: boolean },
   ): void {
     this.assertNotDisposed();
     this.sender.postMessage({
@@ -325,6 +326,7 @@ export class SimHostCore<
       branchId,
       tick,
       commands,
+      ...(options?.confirmed !== undefined ? { confirmed: options.confirmed } : {}),
     });
   }
 
