@@ -39,14 +39,15 @@ export {
   MAX_CLOCK_DILATION_RATE,
   MIN_CLOCK_DILATION_RATE,
   WorkerRuntime,
-  startSimWorker,
 } from './workerRuntime.ts';
 export type {
-  DedicatedWorkerScopeLike,
   RuntimeScheduler,
   RuntimeTimerHandle,
   WorkerRuntimeOptions,
 } from './workerRuntime.ts';
+
+export { startSimWorker } from './startSimWorker.ts';
+export type { DedicatedWorkerScopeLike } from './startSimWorker.ts';
 
 export {
   DEFAULT_CHAOS_MAX_FRAMES,

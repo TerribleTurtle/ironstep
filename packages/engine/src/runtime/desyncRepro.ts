@@ -17,6 +17,7 @@ import type {
 } from '../sim/types.ts';
 import { DirectSimHost } from './directSimHost.ts';
 import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
+import { bytesToLowerHex } from './runtimeHex.ts';
 import type { RemoteTickEntry } from './workerProtocol.ts';
 
 const DEFAULT_SLOT_LABELS: readonly [string, string, string, string, string] = [
@@ -28,14 +29,6 @@ const DEFAULT_SLOT_LABELS: readonly [string, string, string, string, string] = [
 ];
 const EVEN_HEX_RE = /^(?:[0-9a-f]{2})*$/;
 const EMPTY_COMMANDS: readonly never[] = Object.freeze([]);
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
-}
 
 function hexToBytes(hex: string, label: string): Uint8Array {
   const normalized = hex.trim().toLowerCase();
@@ -184,10 +177,10 @@ export function createLocalReproBundle<
     roomId: options.roomId ?? 'local-repro',
     simVersion: options.simVersion,
     seed: options.seed >>> 0,
-    configHex: bytesToHex(configBytes),
+    configHex: bytesToLowerHex(configBytes),
     branchId: (options.branchId ?? 0) >>> 0,
     currentTick: options.currentTick >>> 0,
-    replayStreamHex: bytesToHex(streamBytes),
+    replayStreamHex: bytesToLowerHex(streamBytes),
     desync: null,
     safeSpots: [],
     hashes: cloneStateDigest(options.hashes),
@@ -1018,7 +1011,7 @@ export function runDeterminismCheck<
     );
     const configHex =
       options.encodeConfig !== undefined
-        ? bytesToHex(options.encodeConfig(options.config))
+        ? bytesToLowerHex(options.encodeConfig(options.config))
         : '';
     const streamEncoder = options.encodeReplayCommandStream;
     const driver = new RollbackDriver<

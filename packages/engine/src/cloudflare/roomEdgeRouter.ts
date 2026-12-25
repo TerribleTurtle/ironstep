@@ -1,30 +1,32 @@
-import { extractWsSessionToken } from '../protocol/index.ts';
 import type { BaseJoinRoomRequest } from '../protocol/index.ts';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
   extractBearerToken,
   hashClientIp,
   normalizeClientIpForRateLimit,
-  parseRoomRpcError,
 } from '../room/roomHelpers.ts';
 import type { SocketAttachment } from '../room/roomHelpers.ts';
 import {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+  MAX_BOUNDED_REQUEST_BYTES_LIMIT,
   MAX_JOIN_JSON_BYTES,
   NO_INDEX_ROBOTS_TAG,
-  isAllowedSecFetchSite,
+  applyRoomSecurityHeaders,
+  extractWsAuthToken,
+  formatRoomRpcHttpError,
   isJsonContentType,
+  isNullBodyHttpStatus,
+  isOriginAllowed,
   parseCatchupQueryParams,
   parseRoomApiRoute,
+  readBoundedStreamBytes,
+  validateJoinRequestHeaders,
 } from '../room/roomHttpCore.ts';
 import type { ParsedRoomApiRoute } from '../room/roomHttpCore.ts';
-import { secondsUntilNextUtcDay } from '../room/roomTime.ts';
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
 } from './lockstepRoomDO.ts';
-
-const MAX_BOUNDED_REQUEST_BYTES_LIMIT = 16 * 1024 * 1024;
 
 export {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
@@ -92,14 +94,8 @@ export function withEdgeSecurityHeaders(response: Response): Response {
     return response;
   }
   const headers = new Headers(response.headers);
-  headers.set('X-Robots-Tag', NO_INDEX_ROBOTS_TAG);
-  headers.set('X-Content-Type-Options', 'nosniff');
-  const body =
-    response.status === 204 ||
-    response.status === 205 ||
-    response.status === 304
-      ? null
-      : response.body;
+  applyRoomSecurityHeaders(headers);
+  const body = isNullBodyHttpStatus(response.status) ? null : response.body;
   return new Response(body, {
     status: response.status,
     statusText: response.statusText,
@@ -167,56 +163,7 @@ export async function readBoundedBytes(
   request: Request,
   maxBytes: number,
 ): Promise<Uint8Array | 'too_large'> {
-  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
-    throw new RangeError(
-      `readBoundedBytes maxBytes must be an integer >= 0, got ${String(maxBytes)}`,
-    );
-  }
-  const contentLenHeader = request.headers.get('content-length');
-  if (contentLenHeader !== null && /^\d+$/.test(contentLenHeader)) {
-    const declared = Number.parseInt(contentLenHeader, 10);
-    if (declared > maxBytes) {
-      return 'too_large';
-    }
-  }
-  if (request.body === null) {
-    return new Uint8Array(0);
-  }
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value !== undefined) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel('Payload exceeds maximum allowed byte length');
-          return 'too_large';
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (chunks.length === 1 && chunks[0] !== undefined) {
-    return chunks[0];
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
-    if (chunk !== undefined) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-  }
-  return merged;
+  return readBoundedStreamBytes(request, maxBytes, 'readBoundedBytes');
 }
 
 /**
@@ -277,7 +224,7 @@ export async function handleRoomEdgeRoute<
         426,
       );
     }
-    if (request.headers.get('Origin') !== url.origin) {
+    if (!isOriginAllowed(request.headers.get('Origin'), url.origin, true)) {
       return jsonNoStore(
         { error: 'Cross-origin WebSocket upgrade rejected' },
         403,
@@ -286,9 +233,10 @@ export async function handleRoomEdgeRoute<
     const sessionToken =
       options.extractWsToken !== undefined
         ? options.extractWsToken(request)
-        : (extractWsSessionToken(
+        : extractWsAuthToken(
             request.headers.get('Sec-WebSocket-Protocol'),
-          ) ?? extractBearerToken(request.headers.get('Authorization')));
+            request.headers.get('Authorization'),
+          );
     if (sessionToken === null) {
       return jsonNoStore(
         { error: 'Missing or malformed session token' },
@@ -312,24 +260,9 @@ export async function handleRoomEdgeRoute<
 
   try {
     if (parsed.action === 'join' && request.method === 'POST') {
-      const origin = request.headers.get('Origin');
-      if (origin !== null && origin !== url.origin) {
-        return jsonNoStore(
-          { error: 'Cross-origin join request rejected' },
-          403,
-        );
-      }
-      if (!isAllowedSecFetchSite(request.headers.get('Sec-Fetch-Site'))) {
-        return jsonNoStore(
-          { error: 'Cross-site join request rejected' },
-          403,
-        );
-      }
-      if (!isJsonContentType(request.headers.get('Content-Type'))) {
-        return jsonNoStore(
-          { error: 'Expected Content-Type: application/json' },
-          415,
-        );
+      const headerErr = validateJoinRequestHeaders(request.headers, url.origin);
+      if (headerErr !== null) {
+        return jsonNoStore({ error: headerErr.error }, headerErr.status);
       }
 
       const joinAllowed = await checkEdgeRateLimit(
@@ -440,7 +373,7 @@ export async function handleRoomEdgeRoute<
 
     return jsonNoStore({ error: 'Not Found' }, 404);
   } catch (err: unknown) {
-    const rpcErr = parseRoomRpcError(err);
+    const rpcErr = formatRoomRpcHttpError(err);
     console.error({
       event: 'room_do_rpc_error',
       roomId: parsed.roomId,
@@ -448,10 +381,10 @@ export async function handleRoomEdgeRoute<
       code: rpcErr.code,
       error: rpcErr.message,
     });
-    const extraHeaders =
-      rpcErr.status === 429 || rpcErr.status === 503
-        ? { 'Retry-After': String(secondsUntilNextUtcDay()) }
-        : undefined;
-    return jsonNoStore({ error: rpcErr.message }, rpcErr.status, extraHeaders);
+    return jsonNoStore(
+      { error: rpcErr.message },
+      rpcErr.status,
+      rpcErr.extraHeaders,
+    );
   }
 }

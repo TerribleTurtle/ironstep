@@ -6,8 +6,14 @@ import type {
   DefaultDigestSlotLabel,
 } from '../protocol/index.ts';
 import { isSendableCloseCode } from '../room/roomHelpers.ts';
-import { parseRoomApiRoute } from '../room/roomHttpCore.ts';
+import { concatUint8Arrays, parseRoomApiRoute } from '../room/roomHttpCore.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
+import {
+  readCommaJoinedHeader,
+  readSingleHeader,
+  resolveNodeRequestScheme,
+  sanitizeHostHeader,
+} from './nodeHttpUtil.ts';
 import type { NodeRoomServer } from './nodeRoomServer.ts';
 import {
   NODE_WS_READY_STATE_CLOSED,
@@ -20,7 +26,6 @@ const MAX_CONTROL_FRAME_BYTES = 125 as const;
 const MAX_CLOSE_REASON_BYTES = 123 as const;
 const MAX_FRAGMENT_COUNT = 1024 as const;
 const CLOSE_DESTROY_FALLBACK_MS = 1000 as const;
-const INVALID_HOST_RE = /[\s/\\@]/;
 const BASE64_WS_KEY_RE = /^[A-Za-z0-9+/]{22}==$/;
 
 export const DEFAULT_RFC6455_MAX_PAYLOAD_BYTES = 1_048_576 as const;
@@ -58,78 +63,6 @@ export interface NodeHttpUpgradeOptions extends Rfc6455AdapterOptions {
   readonly onUpgradeError?: (error: unknown) => void;
 }
 
-function readSingleHeader(
-  value: string | readonly string[] | undefined,
-): string | null {
-  if (typeof value === 'string') {
-    return value;
-  }
-  if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'string') {
-    return value[0];
-  }
-  return null;
-}
-
-function readCommaJoinedHeader(
-  value: string | readonly string[] | undefined,
-): string | null {
-  if (typeof value === 'string') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    const parts = value.filter((item): item is string => typeof item === 'string');
-    return parts.length > 0 ? parts.join(', ') : null;
-  }
-  return null;
-}
-
-function sanitizeHostHeader(rawHost: string | null): string | null {
-  if (rawHost === null) return null;
-  const trimmed = rawHost.trim();
-  if (trimmed.length === 0 || INVALID_HOST_RE.test(trimmed)) {
-    return null;
-  }
-  for (let i = 0; i < trimmed.length; i++) {
-    const code = trimmed.charCodeAt(i);
-    if (code < 0x21 || code > 0x7e) {
-      return null;
-    }
-  }
-  return trimmed;
-}
-
-function resolveUpgradeScheme(
-  req: IncomingMessage,
-  trustProxyHeaders: boolean,
-  trustedProxyHops: number,
-): 'http' | 'https' {
-  if (trustProxyHeaders) {
-    const forwarded = readCommaJoinedHeader(req.headers['x-forwarded-proto']);
-    if (forwarded !== null && forwarded.trim().length > 0) {
-      const parts = forwarded.split(',');
-      const targetIdx = Math.max(0, parts.length - trustedProxyHops);
-      let chainValid = true;
-      for (let i = targetIdx; i < parts.length; i++) {
-        const hop = (parts[i] ?? '').trim().toLowerCase();
-        if (hop !== 'http' && hop !== 'https') {
-          chainValid = false;
-          break;
-        }
-      }
-      if (chainValid) {
-        const chosen = (parts[targetIdx] ?? '').trim().toLowerCase();
-        if (chosen === 'https') return 'https';
-        if (chosen === 'http') return 'http';
-      }
-    }
-  }
-  const sock: object = req.socket;
-  if ('encrypted' in sock && sock.encrypted === true) {
-    return 'https';
-  }
-  return 'http';
-}
-
 function headerHasToken(rawHeader: string | null, tokenLower: string): boolean {
   if (rawHeader === null) return false;
   const parts = rawHeader.split(',');
@@ -164,19 +97,6 @@ function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
   }
   // If the leading byte at `end` starts a multi-byte sequence that overflows maxBytes, drop it too
   return full.subarray(0, end);
-}
-
-function concatBytes(chunks: readonly Uint8Array[], totalLength: number): Uint8Array {
-  const out = new Uint8Array(totalLength);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
-    if (chunk !== undefined) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-  }
-  return out;
 }
 
 /**
@@ -647,7 +567,7 @@ export function createRfc6455WebSocketAdapter(
           fragChunks.push(unmasked);
         }
         if (fin) {
-          const full = concatBytes(fragChunks, fragBytes);
+          const full = concatUint8Arrays(fragChunks, fragBytes);
           const completedOpcode = fragOpcode;
           fragOpcode = null;
           fragChunks = [];
@@ -788,7 +708,7 @@ export function attachNodeHttpUpgrade<
       rejectHttp('400 Bad Request');
       return;
     }
-    const scheme = resolveUpgradeScheme(req, trustProxyHeaders, trustedProxyHops);
+    const scheme = resolveNodeRequestScheme(req, trustProxyHeaders, trustedProxyHops);
     const derivedOrigin = `${scheme}://${safeHost}`;
 
     let baseOrigin: string;

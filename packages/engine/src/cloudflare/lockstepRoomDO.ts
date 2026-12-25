@@ -1,5 +1,4 @@
 import { DurableObject } from 'cloudflare:workers';
-import { extractWsSessionToken } from '../protocol/index.ts';
 import type {
   BaseJoinRoomRequest,
   DefaultDigestSlotLabel,
@@ -26,12 +25,12 @@ import type {
   RoomQuotaPort,
   UploadSnapshotRpcResult,
 } from '../room/hostPort.ts';
-import {
-  extractBearerToken,
-  hasWsSubprotocol,
-  isSendableCloseCode,
-} from '../room/roomHelpers.ts';
+import { isSendableCloseCode } from '../room/roomHelpers.ts';
 import type { SocketAttachment } from '../room/roomHelpers.ts';
+import {
+  extractWsAuthToken,
+  selectWsSubprotocol,
+} from '../room/roomHttpCore.ts';
 import { RoomQuotaTracker } from '../room/roomQuotaTracker.ts';
 import type {
   QuotaNamespaceBinding,
@@ -259,9 +258,10 @@ export class LockstepRoomDO<
     }
 
     const protoHeader = request.headers.get('Sec-WebSocket-Protocol');
-    const wsToken =
-      extractWsSessionToken(protoHeader) ??
-      extractBearerToken(request.headers.get('Authorization'));
+    const wsToken = extractWsAuthToken(
+      protoHeader,
+      request.headers.get('Authorization'),
+    );
     if (wsToken === null) {
       return Response.json(
         { error: 'Missing session token in Sec-WebSocket-Protocol or Authorization' },
@@ -288,9 +288,12 @@ export class LockstepRoomDO<
     this.core.attachAuthenticatedPeer(server, identity);
 
     const responseHeaders = new Headers();
-    const expectedSubproto = this.adapter.protocol.wsSubprotocol;
-    if (hasWsSubprotocol(protoHeader, expectedSubproto)) {
-      responseHeaders.set('Sec-WebSocket-Protocol', expectedSubproto);
+    const selectedSubproto = selectWsSubprotocol(
+      protoHeader,
+      this.adapter.protocol.wsSubprotocol,
+    );
+    if (selectedSubproto !== null) {
+      responseHeaders.set('Sec-WebSocket-Protocol', selectedSubproto);
     }
 
     return new Response(null, {
