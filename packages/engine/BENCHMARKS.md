@@ -3,6 +3,11 @@
 > Test-verified headless Node benchmarks generated directly from `packages/engine/benchmarks/step6cBenchmarks.ts` (`npm run bench:step6c`).
 >
 > **Reference Environment:** Node `v22.24.0` · `win32/x64` · zero browser/GPU dependencies.
+>
+> **Measurement Caveats:**
+> - **Desktop JIT baseline:** These timings reflect a single desktop x64 Node V8 process with no concurrent rendering workload. Mid-tier mobile browsers and power-throttled tabs commonly run `2–4x` slower, so budget desktop `step()` well below the frame ceiling.
+> - **Rollback burst CPU (`(D + 1)x`):** Table 1 reports steady-state single-tick `step()` mean and p95 (`1x`). On a rollback misprediction of depth `D` (typically `2–8` frames), one render frame executes `1` `deserializeInPlace()` plus `D + 1` sequential `step()` calls (`(D + 1)x` CPU burst).
+> - **Uncompressed wire snapshots:** Table 1 lists both raw and gzipped snapshot sizes for planning, while the engine currently transmits **raw uncompressed snapshots** on the wire (gzip compression remains demand-gated under Step `7b` below).
 
 ## 1. Simulation Tick CPU, Snapshot Size & 4G Catchup Matrix (`64x64` Spatial Arena)
 

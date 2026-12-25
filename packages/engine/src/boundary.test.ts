@@ -1183,6 +1183,24 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         const oobGoalSnap = validSnap.slice();
         new DataView(oobGoalSnap.buffer).setInt32(12 + 4 * 4, 999_999, true);
         expect(() => simInstance.deserializeInPlace(oobGoalSnap)).toThrow(RangeError);
+
+        // ArenaSim.hash() must incorporate all 4 xoshiro128** PRNG words (not only s0)
+        const simWithHash: {
+          init: (seed: number, cfg: { tickHz: 30; playerCount: number }) => void;
+          serialize: () => Uint8Array;
+          deserializeInPlace: (bytes: Uint8Array) => void;
+          hash: () => { readonly root: number; readonly slots: readonly number[] };
+        } = Reflect.construct(ArenaSimCtor, []);
+        simWithHash.init(42, { tickHz: 30, playerCount: 2 });
+        const snapBase = simWithHash.serialize();
+        const baseHash = simWithHash.hash();
+        const mutatedS1 = snapBase.slice();
+        const viewS1 = new DataView(mutatedS1.buffer);
+        viewS1.setUint32(44, (viewS1.getUint32(44, true) ^ 0x12345678) >>> 0, true);
+        simWithHash.deserializeInPlace(mutatedS1);
+        const s1Hash = simWithHash.hash();
+        expect(s1Hash.slots[2]).not.toBe(baseHash.slots[2]);
+        expect(s1Hash.root).not.toBe(baseHash.root);
       }
 
       const demoEntryJs = join(exampleDest, 'dist', 'demo.js');

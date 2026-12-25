@@ -288,6 +288,10 @@ export class NullSwarmRoomClient {
     this.client.notifyConfirmedTick(sessionId, tick, branchId, hashes, matchStatus);
   }
 
+  public notifySimError(message: string): boolean {
+    return this.client.notifySimError(message);
+  }
+
   public sendInputByte(inputByte: number): boolean {
     if (!this.client.hasActivePlayerSocket()) {
       return false;

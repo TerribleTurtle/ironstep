@@ -12,6 +12,7 @@ function shallowCommandPayloadEqual<TCmd extends BaseSimCommand>(
   b: TCmd,
 ): boolean {
   let aExtraKeys = 0;
+  // eslint-disable-next-line no-restricted-syntax -- order-independent equality check avoids Object.keys allocation on rollback hot path
   for (const key in a) {
     if (!Object.prototype.hasOwnProperty.call(a, key)) continue;
     if (key === 'tick' || key === 'seq' || key === 'playerId' || key === 'kind') {
@@ -26,6 +27,7 @@ function shallowCommandPayloadEqual<TCmd extends BaseSimCommand>(
   }
 
   let bExtraKeys = 0;
+  // eslint-disable-next-line no-restricted-syntax -- order-independent key count avoids Object.keys allocation on rollback hot path
   for (const key in b) {
     if (!Object.prototype.hasOwnProperty.call(b, key)) continue;
     if (key === 'tick' || key === 'seq' || key === 'playerId' || key === 'kind') {

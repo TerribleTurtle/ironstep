@@ -761,6 +761,7 @@ export function verifyCompetitiveReplaySync(
  * Async competitive leaderboard verifier supporting dynamic resolution of archived
  * `dist/sim/v<semver>.js` headless ES bundles.
  */
+// eslint-disable-next-line no-restricted-syntax -- async archive-bundle loader invoked outside deterministic SimModule.step()
 export async function verifyCompetitiveReplay(
   replayBytes: Uint8Array,
   options: VerifyCompetitiveReplayOptions = {},

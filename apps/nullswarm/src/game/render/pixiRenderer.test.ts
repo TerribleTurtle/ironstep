@@ -1,6 +1,10 @@
 import { TextureSource } from 'pixi.js';
 import { describe, expect, it } from 'vitest';
-import { FX_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
+import { FX_STRIDE_I32, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
+import {
+  PixiNullSwarmRenderer,
+  computeSafeRenderUnitCount,
+} from './pixiRenderer.ts';
 import {
   FX_KIND_BEAM,
   FX_KIND_BOMB_BLAST,
@@ -213,5 +217,55 @@ describe('Null Swarm PixiJS v8 neon atlas, ParticleContainer pools & combat juic
     expect(390 / (TILE_PX * portraitZoom)).toBeGreaterThanOrEqual(
       CAMERA_MIN_SHORT_AXIS_TILES - 1e-6,
     );
+  });
+
+  it('clamps renderable unit count to unitBuf capacity and handles empty/misaligned buffers', () => {
+    const unitBytes = UNIT_STRIDE_I32 * Int32Array.BYTES_PER_ELEMENT;
+    expect(computeSafeRenderUnitCount(10, 0)).toBe(0);
+    expect(computeSafeRenderUnitCount(-3, unitBytes * 4)).toBe(0);
+    expect(computeSafeRenderUnitCount(10, unitBytes * 2 + 3)).toBe(2);
+    expect(computeSafeRenderUnitCount(3, unitBytes * 8)).toBe(3);
+  });
+
+  it('detaches reducedMotionQuery immediately on dispose even when app.init rejects', async () => {
+    const added: unknown[] = [];
+    const removed: unknown[] = [];
+    const fakeMq = {
+      matches: false,
+      addEventListener: (_type: string, fn: unknown) => {
+        added.push(fn);
+      },
+      removeEventListener: (_type: string, fn: unknown) => {
+        removed.push(fn);
+      },
+    };
+    const prevWindow = globalThis.window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        matchMedia: () => fakeMq,
+      },
+    });
+    try {
+      const fakeHost = { parentElement: null };
+      const renderer: PixiNullSwarmRenderer = Reflect.construct(
+        PixiNullSwarmRenderer,
+        [fakeHost],
+      );
+      expect(added.length).toBe(1);
+      renderer.dispose();
+      // Must detach immediately on dispose without waiting for initPromise resolution
+      expect(removed.length).toBe(1);
+      expect(removed[0]).toBe(added[0]);
+      // whenReady() settles cleanly (rejects in headless Node without unhandled rejection)
+      await expect(renderer.whenReady()).rejects.toThrow();
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        writable: true,
+        value: prevWindow,
+      });
+    }
   });
 });

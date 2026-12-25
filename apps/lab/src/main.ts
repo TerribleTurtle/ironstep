@@ -10,16 +10,21 @@ import type { LabDigestSlot } from './game/net/protocol.ts';
 import type { VirtualNetProfile } from './game/net/virtualRelay.ts';
 import { LAB_TICK_HZ } from './game/sim/labSim.ts';
 import type { LabConfig } from './game/sim/labSim.ts';
-import { LabSessionController } from './sessionController.ts';
+import {
+  LabSessionController,
+  applyDemoPresetSettings,
+  applyTopologyChangeSettings,
+  buildTab2LinkHref,
+} from './sessionController.ts';
 import type {
+  DemoPresetId,
+  LabControlSettings,
   LabDiagnosticSnapshot,
   TopologyMode,
 } from './sessionController.ts';
 import { ArenaRenderer } from './ui/arenaRenderer.ts';
 import { SparklineChart } from './ui/sparkline.ts';
 import { initToggletips } from './ui/toggletips.ts';
-
-type DemoPresetId = 'wifi' | 'ocean-rollback' | 'ocean-lockstep' | 'desync' | 'overload' | 'custom';
 
 interface LabDiagnosticApi {
   getSnapshot(): LabDiagnosticSnapshot;
@@ -304,8 +309,14 @@ function updateLabels(): void {
   elLblLoss.textContent = `${profile.lossPct}%`;
   elLossHint.hidden = p2pEnabled || profile.lossPct <= 0;
   elLiveRow.hidden = topology !== 'live';
-  const room = encodeURIComponent(elInpRoom.value.trim() || 'lab-room');
-  elLinkTab2.href = `?mode=live&room=${room}&sync=${syncMode}&p2p=${p2pEnabled ? '1' : '0'}&autoDelay=${autoInputDelay ? '1' : '0'}`;
+  elLinkTab2.href = buildTab2LinkHref({
+    roomId: elInpRoom.value,
+    syncMode,
+    p2pEnabled,
+    autoInputDelay,
+    profile,
+    iceTestMode,
+  });
   elPillMode.textContent = topology === 'live' ? `LIVE · ${elInpRoom.value.trim()}` : 'SANDBOX 2P';
   elPillSync.textContent = syncMode.toUpperCase();
   syncViewButtons();
@@ -561,6 +572,28 @@ function renderArenaAndTelemetry(): void {
   });
 }
 
+function readControlSettings(): LabControlSettings {
+  return {
+    topology,
+    syncMode,
+    autoInputDelay,
+    p2pEnabled,
+    autopilot,
+    profile: { ...profile },
+  };
+}
+
+function writeControlSettings(next: LabControlSettings): void {
+  topology = next.topology;
+  syncMode = next.syncMode;
+  autoInputDelay = next.autoInputDelay;
+  p2pEnabled = next.p2pEnabled;
+  autopilot = next.autopilot;
+  profile.rttMs = next.profile.rttMs;
+  profile.jitterMs = next.profile.jitterMs;
+  profile.lossPct = next.profile.lossPct;
+}
+
 function applySlidersToDom(): void {
   elRngRtt.value = String(profile.rttMs);
   elRngJitter.value = String(profile.jitterMs);
@@ -568,53 +601,25 @@ function applySlidersToDom(): void {
   elSelSession.value = topology;
   elSelSync.value = syncMode;
   elChkAutoDelay.checked = autoInputDelay;
+  elChkP2p.checked = p2pEnabled;
   elChkAutopilot.checked = autopilot;
 }
 
 async function applyDemoPreset(preset: Exclude<DemoPresetId, 'custom'>): Promise<void> {
   const myPresetSeq = ++presetSeq;
   activePreset = preset;
-  if (preset === 'wifi') {
-    topology = 'sandbox';
-    syncMode = 'rollback';
-    autoInputDelay = true;
-    autopilot = true;
-    profile.rttMs = 25;
-    profile.jitterMs = 5;
-    profile.lossPct = 0;
-    applySlidersToDom();
-    await startCurrentSession();
-    return;
-  }
-  if (preset === 'ocean-rollback') {
-    topology = 'sandbox';
-    syncMode = 'rollback';
-    autoInputDelay = false;
-    profile.rttMs = 220;
-    profile.jitterMs = 35;
-    profile.lossPct = 0;
-    applySlidersToDom();
-    await startCurrentSession();
-    return;
-  }
-  if (preset === 'ocean-lockstep') {
-    topology = 'sandbox';
-    syncMode = 'lockstep';
-    autoInputDelay = false;
-    profile.rttMs = 220;
-    profile.jitterMs = 35;
-    profile.lossPct = 0;
+  const needsReset = session.needsResetForDemo();
+  const next = applyDemoPresetSettings(readControlSettings(), preset, needsReset);
+
+  if (preset === 'wifi' || preset === 'ocean-rollback' || preset === 'ocean-lockstep') {
+    writeControlSettings(next);
     applySlidersToDom();
     await startCurrentSession();
     return;
   }
   if (preset === 'desync') {
-    if (topology !== 'sandbox' || session.needsResetForDemo()) {
-      topology = 'sandbox';
-      syncMode = 'rollback';
-      profile.rttMs = 40;
-      profile.jitterMs = 10;
-      profile.lossPct = 0;
+    if (topology !== 'sandbox' || needsReset) {
+      writeControlSettings(next);
       applySlidersToDom();
       const ok = await startCurrentSession();
       if (!ok || myPresetSeq !== presetSeq) return;
@@ -624,11 +629,9 @@ async function applyDemoPreset(preset: Exclude<DemoPresetId, 'custom'>): Promise
     return;
   }
   if (preset === 'overload') {
-    if (session.needsResetForDemo()) {
-      if (topology !== 'sandbox') {
-        topology = 'sandbox';
-        applySlidersToDom();
-      }
+    if (needsReset) {
+      writeControlSettings(next);
+      applySlidersToDom();
       const ok = await startCurrentSession();
       if (!ok || myPresetSeq !== presetSeq) return;
     }
@@ -687,17 +690,13 @@ elBtnViewSingle.addEventListener('click', () => {
 
 elSelSession.addEventListener('change', () => {
   activePreset = 'custom';
-  topology = elSelSession.value === 'live' ? 'live' : 'sandbox';
+  const nextTopology: TopologyMode = elSelSession.value === 'live' ? 'live' : 'sandbox';
+  writeControlSettings(applyTopologyChangeSettings(readControlSettings(), nextTopology));
   if (topology === 'live') {
     if (!userCustomizedRoom) {
       elInpRoom.value = generateFreshRoomId();
     }
-    if (profile.rttMs === 25) {
-      profile.rttMs = 0;
-      profile.jitterMs = 0;
-      elRngRtt.value = '0';
-      elRngJitter.value = '0';
-    }
+    applySlidersToDom();
   }
   void startCurrentSession();
 }, { signal });

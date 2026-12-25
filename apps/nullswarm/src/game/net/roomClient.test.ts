@@ -526,4 +526,138 @@ describe('NullSwarmRoomClient opt-in P2P preferences and transport summary', () 
     host1.dispose();
     host2.dispose();
   });
+
+  it('forwards notifySimError to LockstepClient so corrupt hydration falls back cleanly instead of hanging', async () => {
+    const seed = 777;
+    const cfg = createDefaultNullSwarmConfig({
+      playerCount: 2,
+      stageLayout: STAGE_LAYOUT_CORRIDOR_H,
+    });
+    const badSnap = new Uint8Array(16);
+    const catchupBytes = NULLSWARM_PROTOCOL_CODEC.encodeCatchupBundle({
+      simVersion: SIM_VERSION,
+      seed,
+      config: cfg,
+      branchId: 0,
+      currentTick: 5,
+      paused: false,
+      matchStatus: MATCH_STATUS_ACTIVE,
+      snapshot: {
+        tick: 2,
+        branchId: 0,
+        rootHash: 0xdeadbeef,
+        stateBlob: badSnap,
+      },
+      tickCommands: [],
+      safeSpots: [],
+    });
+
+    let clientRef: NullSwarmRoomClient | null = null;
+    const simErrors: string[] = [];
+    const sched = new SyncFakeScheduler();
+    const host = new DirectSimHost(createNullSwarmSim(), {
+      tickHz: SIM_TICK_HZ,
+      scheduler: sched,
+      onFrame: (frame, tel) => {
+        clientRef?.notifySimFrame(
+          tel.sessionId,
+          frame.meta.tick,
+          frame.meta.branchId,
+          frame.meta.hashes,
+          frame.meta.hud?.matchStatus ?? MATCH_STATUS_ACTIVE,
+        );
+      },
+      onError: (msg) => {
+        if (clientRef?.notifySimError(msg) === true) {
+          return;
+        }
+        simErrors.push(msg);
+      },
+    });
+
+    let catchupCalls = 0;
+    const client = new NullSwarmRoomClient(host, {
+      baseOrigin: 'http://nullswarm.test',
+      syncMode: 'rollback',
+      autoInputDelay: false,
+      fetchFn: async (url) => {
+        if (url.endsWith('/join')) {
+          return Response.json({
+            roomId: 'ns-err-fallback',
+            slot: 1,
+            role: 'host',
+            sessionToken: 'ab'.repeat(32),
+            playerUid: 'uid-host',
+            simVersion: SIM_VERSION,
+            seed,
+            configHex: bytesToHex(writeNullSwarmConfigLE(cfg)),
+            branchId: 0,
+            currentTick: 5,
+            paused: false,
+            matchStatus: MATCH_STATUS_ACTIVE,
+            inLobby: false,
+          });
+        }
+        if (url.includes('/catchup')) {
+          catchupCalls++;
+          const body =
+            catchupCalls === 1
+              ? catchupBytes
+              : NULLSWARM_PROTOCOL_CODEC.encodeCatchupBundle({
+                  simVersion: SIM_VERSION,
+                  seed,
+                  config: cfg,
+                  branchId: 0,
+                  currentTick: 5,
+                  paused: false,
+                  matchStatus: MATCH_STATUS_ACTIVE,
+                  snapshot: null,
+                  tickCommands: [],
+                  safeSpots: [],
+                });
+          return new Response(new Uint8Array(body), {
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream' },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+      openSocketFn: async (_url, _protocols, handlers) => {
+        queueMicrotask(() => {
+          handlers.onOpen();
+          handlers.onMessage(
+            NULLSWARM_PROTOCOL_CODEC.encodeServerWelcomeFrame({
+              slot: 1,
+              role: 'host',
+              paused: false,
+              matchStatus: MATCH_STATUS_ACTIVE,
+              connectedMask: 0b01,
+              uploaderSlot: 1,
+              seed,
+              branchId: 0,
+              currentTick: 5,
+              config: cfg,
+            }),
+          );
+        });
+        return {
+          send: () => {},
+          close: () => {},
+        };
+      },
+    });
+    clientRef = client;
+
+    // Disconnected notifySimError returns false
+    expect(client.notifySimError('not hydrating')).toBe(false);
+
+    // Corrupt snapshot fails hydration -> notifySimError triggers automatic tick-0 fallback
+    const connected = await client.connect('ns-err-fallback', { playerCount: 2 });
+    expect(connected.phase).toBe('connected');
+    expect(catchupCalls).toBe(2);
+    expect(simErrors).toEqual([]);
+
+    client.dispose();
+    host.dispose();
+  });
 });

@@ -115,10 +115,26 @@ export const FORBIDDEN_NONDETERMINISTIC_GLOBALS = Object.freeze([
     message:
       'Deterministic simulation modules must use tick counters, never wall-clock Temporal APIs.',
   },
+  {
+    name: 'Float32Array',
+    message:
+      'Deterministic simulation modules must use fixed-point integer typed arrays (Int32Array/Uint32Array), never Float32Array.',
+  },
+  {
+    name: 'Float64Array',
+    message:
+      'Deterministic simulation modules must use fixed-point integer typed arrays (Int32Array/Uint32Array), never Float64Array.',
+  },
+  {
+    name: 'Promise',
+    message:
+      'Deterministic simulation modules must be synchronous and tick-driven (never use Promise).',
+  },
 ]);
 
 export const DEFAULT_DETERMINISM_FILES = Object.freeze([
   '**/sim/**/*.{js,mjs,cjs,ts,mts,cts}',
+  '**/spatial/**/*.{js,mjs,cjs,ts,mts,cts}',
 ]);
 
 export const DEFAULT_DETERMINISM_IGNORES = Object.freeze([
@@ -291,6 +307,27 @@ function buildRestrictedSyntax(extraRestrictedSyntax) {
         'CallExpression[callee.type="MemberExpression"][callee.computed=false][callee.property.name=/^(?:toLocaleString|toLocaleDateString|toLocaleTimeString|toLocaleLowerCase|toLocaleUpperCase|localeCompare)$/]',
       message:
         'Deterministic simulation modules must not call locale-dependent toLocale*() or localeCompare() methods.',
+    },
+    {
+      selector:
+        ':matches(FunctionDeclaration, FunctionExpression, ArrowFunctionExpression)[async=true]',
+      message:
+        'Deterministic simulation modules must be synchronous and tick-driven (never use async functions).',
+    },
+    {
+      selector: 'ForOfStatement[await=true]',
+      message:
+        'Deterministic simulation modules must be synchronous and tick-driven (never use for-await loops).',
+    },
+    {
+      selector: 'ForInStatement',
+      message:
+        'Deterministic simulation modules must not use for..in loops (property enumeration order depends on insertion history and prototype chains).',
+    },
+    {
+      selector: 'MemberExpression[object.name="Math"][computed=true]',
+      message:
+        'Deterministic simulation modules must not use computed Math[...] property access; call allowed integer Math.* methods directly.',
     },
   ];
 

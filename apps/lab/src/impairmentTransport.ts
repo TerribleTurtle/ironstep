@@ -13,6 +13,9 @@ import type {
 import { FifoDelayQueue } from './game/net/fifoDelayQueue.ts';
 import { LAB_PROTOCOL } from './game/net/protocol.ts';
 import type { VirtualNetProfile } from './game/net/virtualRelay.ts';
+import type {
+  LabConfig,
+} from './game/sim/labSim.ts';
 import {
   DEFAULT_LAB_CONFIG,
   INPUT_DOWN,
@@ -26,7 +29,51 @@ export interface LiveRtcFactoryOptions {
   readonly profile: VirtualNetProfile;
   readonly iceTestMode: IceTestMode;
   readonly tamperGossipOnce: boolean;
+  readonly getSessionConfig?: () => LabConfig;
   readonly onResolvedIceUrl: (url: string) => void;
+}
+
+/**
+ * Decode a `0xd2` P2P tick-bundle frame using the active session `LabConfig` and
+ * forge its latest tick entry so gossip-tamper recovery tests exercise the real codec.
+ */
+export function tamperTickBundleFrame(
+  data: Uint8Array,
+  config: LabConfig,
+): Uint8Array | null {
+  if (data[0] !== 0xd2) {
+    return null;
+  }
+  try {
+    const decoded = LAB_PROTOCOL.decodeRtcPeerFrame(data, config);
+    if (decoded.type !== 'tickBundle' || decoded.entries.length === 0) {
+      return null;
+    }
+    const targetSlot =
+      decoded.senderSlot >= 1 && decoded.senderSlot <= config.playerCount
+        ? decoded.senderSlot
+        : 1;
+    const forged = decoded.entries.map((entry, idx) =>
+      idx === decoded.entries.length - 1
+        ? {
+            tick: entry.tick,
+            commands: [
+              createLabInputCmd(targetSlot, INPUT_RIGHT | INPUT_DOWN, entry.tick),
+            ],
+          }
+        : { tick: entry.tick, commands: entry.commands },
+    );
+    return LAB_PROTOCOL.encodeRtcTickBundleFrame(
+      {
+        branchId: decoded.branchId,
+        senderSlot: decoded.senderSlot,
+        entries: forged,
+      },
+      config,
+    );
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -162,29 +209,11 @@ export function createLiveRtcPeerConnectionFactory(
         if (closed) return;
         let outbound = data;
         if (options.tamperGossipOnce && !tampered && data[0] === 0xd2) {
-          try {
-            const decoded = LAB_PROTOCOL.decodeRtcPeerFrame(data, DEFAULT_LAB_CONFIG);
-            if (decoded.type === 'tickBundle' && decoded.entries.length > 0) {
-              tampered = true;
-              const forged = decoded.entries.map((entry, idx) =>
-                idx === decoded.entries.length - 1
-                  ? {
-                      tick: entry.tick,
-                      commands: [createLabInputCmd(1, INPUT_RIGHT | INPUT_DOWN, entry.tick)],
-                    }
-                  : { tick: entry.tick, commands: entry.commands },
-              );
-              outbound = LAB_PROTOCOL.encodeRtcTickBundleFrame(
-                {
-                  branchId: decoded.branchId,
-                  senderSlot: decoded.senderSlot,
-                  entries: forged,
-                },
-                DEFAULT_LAB_CONFIG,
-              );
-            }
-          } catch {
-            // Fall through to unmodified frame
+          const activeConfig = options.getSessionConfig?.() ?? DEFAULT_LAB_CONFIG;
+          const forged = tamperTickBundleFrame(data, activeConfig);
+          if (forged !== null) {
+            tampered = true;
+            outbound = forged;
           }
         }
         if (shouldDropP2p()) {

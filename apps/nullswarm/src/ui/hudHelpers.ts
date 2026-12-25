@@ -1,4 +1,9 @@
+import type { InputDeltaTracker } from '@terribleturtles/ironstep/sim';
 import {
+  INPUT_DOWN,
+  INPUT_LEFT,
+  INPUT_RIGHT,
+  INPUT_UP,
   PASSIVE_METADATA,
   STAGE_LAYOUT_CORRIDOR_H,
   STAGE_LAYOUT_CORRIDOR_V,
@@ -395,4 +400,131 @@ export function createGearIconSvg(): SVGSVGElement {
     'stroke-linecap': 'round',
   });
   return svg;
+}
+
+export function mapKeyToMoveBit(code: string): number {
+  switch (code) {
+    case 'KeyW':
+    case 'ArrowUp':
+      return INPUT_UP;
+    case 'KeyS':
+    case 'ArrowDown':
+      return INPUT_DOWN;
+    case 'KeyA':
+    case 'ArrowLeft':
+      return INPUT_LEFT;
+    case 'KeyD':
+    case 'ArrowRight':
+      return INPUT_RIGHT;
+    default:
+      return 0;
+  }
+}
+
+export interface NullSwarmInputFlushTarget {
+  readonly isCoopActive: boolean;
+  readonly isInCoopLobby: boolean;
+  readonly isCoopConnected: boolean;
+  readonly sendCoopInputByte: (byte: number) => void;
+  readonly enqueueSoloInputByte: (byte: number) => void;
+}
+
+/**
+ * Flush pending held/edge input bits ONLY when the target session can accept input.
+ * Checking co-op lobby/connection readiness BEFORE `tracker.flush()` preserves pending
+ * held/edge deltas instead of silently consuming and dropping them.
+ */
+export function flushNullSwarmInputDelta(
+  tracker: InputDeltaTracker,
+  target: NullSwarmInputFlushTarget,
+): boolean {
+  if (target.isCoopActive) {
+    if (target.isInCoopLobby || !target.isCoopConnected) {
+      return false;
+    }
+    const byte = tracker.flush();
+    if (byte === null) return false;
+    target.sendCoopInputByte(byte);
+    return true;
+  }
+  const byte = tracker.flush();
+  if (byte === null) return false;
+  target.enqueueSoloInputByte(byte);
+  return true;
+}
+
+export type NullSwarmHotkeyAction =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'open_pause_menu' }
+  | { readonly kind: 'toggle_mute' }
+  | { readonly kind: 'draft_pick'; readonly choice: 1 | 2 | 3 }
+  | { readonly kind: 'move'; readonly moveBit: number }
+  | { readonly kind: 'dash' }
+  | { readonly kind: 'reboot' }
+  | { readonly kind: 'toggle_pause' };
+
+export interface NullSwarmHotkeyContext {
+  readonly code: string;
+  readonly repeat: boolean;
+  readonly isEditableTarget: boolean;
+  readonly isAnyModalOpen: boolean;
+  readonly isBlockingModalOpen: boolean;
+  readonly isSoloDraftOpen: boolean;
+  readonly paused: boolean;
+}
+
+/**
+ * Priority-ordered hotkey classifier for Null Swarm keyboard events.
+ * Gates gameplay inputs (WASD/Arrows, Dash, Reboot, non-solo-draft Digit1-3) when `paused`,
+ * while preserving `Escape`, `KeyM`, `Space` (co-op unpause / solo pause menu), and solo draft picks.
+ */
+export function classifyNullSwarmHotkey(
+  ctx: NullSwarmHotkeyContext,
+): NullSwarmHotkeyAction {
+  if (ctx.code === 'Escape') {
+    return ctx.isAnyModalOpen ? { kind: 'none' } : { kind: 'open_pause_menu' };
+  }
+  if (ctx.isEditableTarget) {
+    return { kind: 'none' };
+  }
+  if (!ctx.repeat && ctx.code === 'KeyM') {
+    return { kind: 'toggle_mute' };
+  }
+  if (ctx.isBlockingModalOpen) {
+    return { kind: 'none' };
+  }
+  if (
+    !ctx.repeat &&
+    (ctx.code === 'Digit1' || ctx.code === 'Digit2' || ctx.code === 'Digit3')
+  ) {
+    if (ctx.paused && !ctx.isSoloDraftOpen) {
+      return { kind: 'none' };
+    }
+    const choice: 1 | 2 | 3 =
+      ctx.code === 'Digit1' ? 1 : ctx.code === 'Digit2' ? 2 : 3;
+    return { kind: 'draft_pick', choice };
+  }
+  if (ctx.isSoloDraftOpen) {
+    return { kind: 'none' };
+  }
+  if (!ctx.repeat && ctx.code === 'Space') {
+    return { kind: 'toggle_pause' };
+  }
+  if (ctx.paused) {
+    return { kind: 'none' };
+  }
+  const moveBit = mapKeyToMoveBit(ctx.code);
+  if (moveBit !== 0) {
+    return { kind: 'move', moveBit };
+  }
+  if (ctx.repeat) {
+    return { kind: 'none' };
+  }
+  if (ctx.code === 'ShiftLeft' || ctx.code === 'ShiftRight') {
+    return { kind: 'dash' };
+  }
+  if (ctx.code === 'KeyR') {
+    return { kind: 'reboot' };
+  }
+  return { kind: 'none' };
 }
