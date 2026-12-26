@@ -25,7 +25,11 @@ import {
   createLockstepProtocolCodec,
   parseBaseJoinRoomRequest,
 } from '../src/protocol/index.ts';
-import type { BaseJoinRoomRequest, RoomBugBundle } from '../src/protocol/index.ts';
+import type {
+  BaseJoinRoomRequest,
+  CatchupSnapshotCompression,
+  RoomBugBundle,
+} from '../src/protocol/index.ts';
 import { DirectSimHost } from '../src/runtime/index.ts';
 import type { RuntimeScheduler, RuntimeTimerHandle } from '../src/runtime/index.ts';
 import {
@@ -100,6 +104,57 @@ export interface ArenaFaultHookContext {
   readonly posY: Int32Array;
   readonly playerScore: Int32Array;
 }
+
+export interface LargeGridScalingProfile {
+  readonly label: string;
+  readonly tickHz: ArenaTickHz;
+  readonly gridSize: number;
+  readonly entityCount: number;
+  readonly obstaclePercent: number;
+}
+
+/**
+ * Deterministic large-grid (`256x256`–`512x512`) and high-entity scaling
+ * profiles run on `BenchmarkArenaSim` to measure tick CPU, raw vs. opt-in LZ4
+ * catch-up snapshot sizes, and 10 Mbps 4G transfer times.
+ */
+export const LARGE_GRID_SCALING_PROFILES: readonly LargeGridScalingProfile[] = [
+  {
+    label: '256x256 · 10k entities @ 20 Hz',
+    tickHz: 20,
+    gridSize: 256,
+    entityCount: 10_000,
+    obstaclePercent: 12,
+  },
+  {
+    label: '256x256 · 20k entities @ 20 Hz',
+    tickHz: 20,
+    gridSize: 256,
+    entityCount: 20_000,
+    obstaclePercent: 12,
+  },
+  {
+    label: '512x512 · 10k entities @ 20 Hz',
+    tickHz: 20,
+    gridSize: 512,
+    entityCount: 10_000,
+    obstaclePercent: 12,
+  },
+  {
+    label: '512x512 · 25k entities @ 20 Hz',
+    tickHz: 20,
+    gridSize: 512,
+    entityCount: 25_000,
+    obstaclePercent: 12,
+  },
+  {
+    label: '512x512 · 25k entities @ 30 Hz',
+    tickHz: 30,
+    gridSize: 512,
+    entityCount: 25_000,
+    obstaclePercent: 12,
+  },
+] as const;
 
 function isArenaTickHz(hz: number): hz is ArenaTickHz {
   return hz === 20 || hz === 30 || hz === 60;
@@ -305,6 +360,24 @@ export class BenchmarkArenaSim
     }
     ff.compute([this.goalCellIndex]);
     this.flowDirty = false;
+  }
+
+  /**
+   * Deterministically scatter `obstaclePercent` (0..100) obstacles across the
+   * spatial wall mask (leaving the center goal cell unobstructed) and rebuild
+   * the `FlowField`.
+   */
+  public seedObstacleMask(obstaclePercent: number): void {
+    if (this.flowField === null) {
+      return;
+    }
+    const pct = clampInt(obstaclePercent, 0, 100);
+    const rng = new Prng((this.seed ^ 0x4f425354) >>> 0);
+    const mask = this.wallMask;
+    for (let i = 0; i < mask.byteLength; i += 1) {
+      mask[i] = i !== this.goalCellIndex && rng.nextRange(0, 100) < pct ? 1 : 0;
+    }
+    this.rebuildFlowField();
   }
 
   public setBranchId(branchId: number): void {
@@ -626,7 +699,7 @@ export function parseArenaJoinRequest(rawBody: unknown): ArenaJoinRequest {
     ...base,
     ...(typeof rawHz === 'number' && isArenaTickHz(rawHz) ? { tickHz: rawHz } : {}),
     ...(typeof rawEntities === 'number' && Number.isInteger(rawEntities)
-      ? { entityCount: clampInt(rawEntities, 1, 10_000) }
+      ? { entityCount: clampInt(rawEntities, 1, 50_000) }
       : {}),
     ...(typeof rawW === 'number' && Number.isInteger(rawW)
       ? { gridWidth: clampInt(rawW, 8, 512) }
@@ -1398,6 +1471,7 @@ export interface ChaosPeerOptions {
   readonly p2p?: boolean;
   readonly autoInputDelay?: boolean;
   readonly maxRollbackFrames?: number;
+  readonly catchupSnapshotCompression?: CatchupSnapshotCompression;
   readonly heartbeatIntervalTicks?: number;
   readonly snapshotUploadIntervalTicks?: number;
   readonly maxTotalSnapshotBytes?: number;
@@ -1569,6 +1643,9 @@ export class ChaosCluster {
           }
         : {}),
       p2p: p2pOpt,
+      ...(opts.catchupSnapshotCompression !== undefined
+        ? { catchupSnapshotCompression: opts.catchupSnapshotCompression }
+        : {}),
       ...(opts.heartbeatIntervalTicks !== undefined
         ? { heartbeatIntervalTicks: opts.heartbeatIntervalTicks }
         : {}),

@@ -15,6 +15,8 @@ import {
   LOCKSTEP_CATCHUP_MAGIC,
   LOCKSTEP_MATCH_ACTIVE,
   MAX_RTC_SIGNAL_BYTES,
+  NET_TUNING,
+  SNAPSHOT_MODE_INLINE_LZ4,
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
   WS_C2S_RTC_SIGNAL,
@@ -861,5 +863,103 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
     expect(() => ARENA_PROTOCOL.decodeServerWsFrame(badSafeSpot3)).toThrow(
       RangeError,
     );
+  });
+
+  it('encodes opt-in LZ4 catch-up snapshots only when requested and smaller, falls back to raw on incompressible blobs, and rejects zip-bomb lengths', () => {
+    const cfg: VarArenaConfig = { tickHz: 30, playerCount: 2, mapName: 'lz4-arena' };
+    const compressibleBlob = new Uint8Array(4096);
+    for (let i = 0; i < compressibleBlob.byteLength; i += 1) {
+      compressibleBlob[i] = i % 17 === 0 ? 1 : 0;
+    }
+
+    const baseBundle = {
+      simVersion: '0.4.0',
+      seed: 0x2468ace0,
+      config: cfg,
+      branchId: 2,
+      currentTick: 120,
+      paused: false,
+      matchStatus: 0 as const,
+      snapshot: {
+        tick: 100,
+        branchId: 2,
+        rootHash: 0x13579bdf,
+        stateBlob: compressibleBlob,
+      },
+      tickCommands: [],
+      safeSpots: [],
+    };
+
+    // Default (omitted or 'none') MUST emit SNAPSHOT_MODE_INLINE_RAW for older-client compatibility
+    const rawBytes = ARENA_PROTOCOL.encodeCatchupBundle(baseBundle);
+    const noneBytes = ARENA_PROTOCOL.encodeCatchupBundle(baseBundle, {
+      snapshotCompression: 'none',
+    });
+    expect(noneBytes).toEqual(rawBytes);
+
+    const verLen = new DataView(rawBytes.buffer, rawBytes.byteOffset).getUint16(6, true);
+    const modeOffset = 8 + verLen + 14;
+    expect(rawBytes[modeOffset]).toBe(SNAPSHOT_MODE_INLINE_RAW);
+
+    // Opt-in LZ4 shrinks compressible snapshots and roundtrips byte-for-byte
+    const lz4Bytes = ARENA_PROTOCOL.encodeCatchupBundle(baseBundle, {
+      snapshotCompression: 'lz4',
+    });
+    expect(lz4Bytes[modeOffset]).toBe(SNAPSHOT_MODE_INLINE_LZ4);
+    expect(lz4Bytes.byteLength).toBeLessThan(rawBytes.byteLength);
+
+    const decodedLz4 = ARENA_PROTOCOL.decodeCatchupBundle(lz4Bytes);
+    expect(decodedLz4.snapshot?.tick).toBe(100);
+    expect(decodedLz4.snapshot?.branchId).toBe(2);
+    expect(decodedLz4.snapshot?.rootHash).toBe(0x13579bdf);
+    expect(decodedLz4.snapshot?.stateBlob).toEqual(compressibleBlob);
+
+    // Tiny/incompressible snapshot falls back automatically to SNAPSHOT_MODE_INLINE_RAW (never inflates wire bytes)
+    const tinyBundle = {
+      ...baseBundle,
+      snapshot: {
+        tick: 100,
+        branchId: 2,
+        rootHash: 0x13579bdf,
+        stateBlob: new Uint8Array([9, 8, 7, 6, 5]),
+      },
+    };
+    const tinyRaw = ARENA_PROTOCOL.encodeCatchupBundle(tinyBundle);
+    const tinyOpt = ARENA_PROTOCOL.encodeCatchupBundle(tinyBundle, {
+      snapshotCompression: 'lz4',
+    });
+    expect(tinyOpt[modeOffset]).toBe(SNAPSHOT_MODE_INLINE_RAW);
+    expect(tinyOpt).toEqual(tinyRaw);
+
+    // Null snapshot stays SNAPSHOT_MODE_NONE even when LZ4 is requested
+    const noSnapBytes = ARENA_PROTOCOL.encodeCatchupBundle(
+      { ...baseBundle, snapshot: null },
+      { snapshotCompression: 'lz4' },
+    );
+    expect(noSnapBytes[modeOffset]).toBe(SNAPSHOT_MODE_NONE);
+
+    // Reject zip-bomb uncompressedLen > NET_TUNING.maxSnapshotBytes before allocation
+    const cfgLen = new DataView(lz4Bytes.buffer, lz4Bytes.byteOffset).getUint16(
+      modeOffset + 2,
+      true,
+    );
+    const snapHeaderOffset = modeOffset + 4 + cfgLen;
+    const zipBomb = lz4Bytes.slice();
+    new DataView(zipBomb.buffer).setUint32(
+      snapHeaderOffset + 16,
+      NET_TUNING.maxSnapshotBytes + 1,
+      true,
+    );
+    expect(() => ARENA_PROTOCOL.decodeCatchupBundle(zipBomb)).toThrow(RangeError);
+
+    // Reject zero uncompressedLen and corrupted LZ4 payload
+    const zeroUncompressed = lz4Bytes.slice();
+    new DataView(zeroUncompressed.buffer).setUint32(snapHeaderOffset + 16, 0, true);
+    expect(() => ARENA_PROTOCOL.decodeCatchupBundle(zeroUncompressed)).toThrow(RangeError);
+
+    const corruptedPayload = lz4Bytes.slice();
+    corruptedPayload[snapHeaderOffset + 20] = 0xff;
+    corruptedPayload[snapHeaderOffset + 21] = 0xff;
+    expect(() => ARENA_PROTOCOL.decodeCatchupBundle(corruptedPayload)).toThrow(RangeError);
   });
 });

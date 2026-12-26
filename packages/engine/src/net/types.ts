@@ -1,4 +1,5 @@
 import type {
+  CatchupSnapshotCompression,
   CatchupTickEntry,
   DefaultDigestSlotLabel,
   DigestSubsystemName,
@@ -310,6 +311,8 @@ export interface LockstepClientOptions<
     | undefined;
   /** Opt-in sync mode (`'lockstep'` default; `'rollback'` requires a `RollbackSimHost`). */
   readonly syncMode?: LockstepSyncMode | undefined;
+  /** Opt-in server-to-client catch-up snapshot compression (`'none'` default; `'lz4'` requests LZ4-compressed snapshots on `GET /catchup`). */
+  readonly catchupSnapshotCompression?: CatchupSnapshotCompression | undefined;
   /** Rollback tuning forwarded when `syncMode === 'rollback'`. */
   readonly rollback?: RollbackConfig | undefined;
   /** Opt-in `2–4P` WebRTC DataChannel P2P transport (defaults to `false` — pure WS relay). */

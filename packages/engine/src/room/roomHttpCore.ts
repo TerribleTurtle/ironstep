@@ -373,19 +373,23 @@ export function parseRoomApiRoute(pathname: string): ParsedRoomApiRoute | null {
   return { roomId, action };
 }
 
-/** Parse `ignoreSnapshots=1` and `fromTick=<u32>` query parameters for `/catchup`. */
+/** Parse `ignoreSnapshots=1`, `fromTick=<u32>`, and opt-in `snapshotCompression=lz4` query parameters for `/catchup`. */
 export function parseCatchupQueryParams(
   ignoreSnapshotsParam: string | null,
   fromTickParam: string | null,
+  snapshotCompressionParam?: string | null,
 ): CatchupQueryOptions {
   const ignoreSnapshots = ignoreSnapshotsParam === '1';
   const parsedFrom =
     fromTickParam !== null && /^\d+$/.test(fromTickParam)
       ? Number.parseInt(fromTickParam, 10)
       : undefined;
+  const snapshotCompression =
+    snapshotCompressionParam === 'lz4' ? 'lz4' : undefined;
   return {
     ...(ignoreSnapshots ? { ignoreSnapshots: true } : {}),
     ...(parsedFrom !== undefined ? { fromTick: parsedFrom } : {}),
+    ...(snapshotCompression !== undefined ? { snapshotCompression } : {}),
   };
 }
 

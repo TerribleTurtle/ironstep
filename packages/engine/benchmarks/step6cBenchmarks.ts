@@ -12,6 +12,10 @@ import {
   openNodeSqliteRoomPort,
 } from '../src/node/index.ts';
 import type { NodeWebSocketLike } from '../src/node/index.ts';
+import {
+  lz4CompressBlock,
+  lz4DecompressBlock,
+} from '../src/protocol/index.ts';
 import { Prng, Q10_SCALE, clampInt, tickHzToMs } from '../src/sim/index.ts';
 import { COST_OPEN, COST_WALL, FlowField, SpatialGrid } from '../src/spatial/index.ts';
 import {
@@ -19,6 +23,7 @@ import {
   ARENA_CMD_IMPULSE,
   BenchmarkArenaSim,
   ChaosCluster,
+  LARGE_GRID_SCALING_PROFILES,
   createArenaServerAdapter,
 } from './chaosHarness.ts';
 import type { ArenaCmd, ArenaConfig, ArenaTickHz } from './chaosHarness.ts';
@@ -57,8 +62,34 @@ export interface SimTickSnapshotRow {
   readonly deserializeMs: number;
   readonly hashMs: number;
   readonly rawSnapshotBytes: number;
+  readonly lz4SnapshotBytes: number;
   readonly gzipSnapshotBytes: number;
   readonly rawCatchup4gMs: number;
+  readonly lz4Catchup4gMs: number;
+  readonly gzipCatchup4gMs: number;
+}
+
+export interface LargeGridScalingRow {
+  readonly label: string;
+  readonly tickHz: ArenaTickHz;
+  readonly budgetMs: number;
+  readonly gridSize: number;
+  readonly entityCount: number;
+  readonly obstaclePercent: number;
+  readonly stepMeanMs: number;
+  readonly stepP95Ms: number;
+  readonly budgetPct: number;
+  readonly serializeMs: number;
+  readonly deserializeMs: number;
+  readonly hashMs: number;
+  readonly rawSnapshotBytes: number;
+  readonly lz4SnapshotBytes: number;
+  readonly lz4SavingsPct: number;
+  readonly lz4CompressMs: number;
+  readonly lz4DecompressMs: number;
+  readonly gzipSnapshotBytes: number;
+  readonly rawCatchup4gMs: number;
+  readonly lz4Catchup4gMs: number;
   readonly gzipCatchup4gMs: number;
 }
 
@@ -117,6 +148,7 @@ export interface Step6cBenchmarkReport {
   readonly arch: string;
   readonly bugBundleScaling: readonly BugBundleScalingRow[];
   readonly simAndSnapshots: readonly SimTickSnapshotRow[];
+  readonly largeGridScaling: readonly LargeGridScalingRow[];
   readonly spatialScaling: readonly SpatialScaleRow[];
   readonly bandwidth: readonly BandwidthBenchmarkRow[];
   readonly cloudflareEconomics: readonly CloudflareEconomicsRow[];
@@ -352,9 +384,11 @@ export function runSimAndSnapshotBenchmarks(): SimTickSnapshotRow[] {
       }
       const hashMs = (performance.now() - hashStart) / serIters;
 
+      const lz4SnapshotBytes = lz4CompressBlock(snapView).byteLength;
       const gzipSnapshotBytes = gzipSync(snapView, { level: 6 }).byteLength;
       // 10 Mbps = 10,000 bits/ms -> bytes * 8 / 10,000 ms
       const rawCatchup4gMs = (rawSnapshotBytes * 8) / 10_000;
+      const lz4Catchup4gMs = (lz4SnapshotBytes * 8) / 10_000;
       const gzipCatchup4gMs = (gzipSnapshotBytes * 8) / 10_000;
 
       rows.push({
@@ -368,11 +402,145 @@ export function runSimAndSnapshotBenchmarks(): SimTickSnapshotRow[] {
         deserializeMs: round2(deserializeMs),
         hashMs: round2(hashMs),
         rawSnapshotBytes,
+        lz4SnapshotBytes,
         gzipSnapshotBytes,
         rawCatchup4gMs: round1(rawCatchup4gMs),
+        lz4Catchup4gMs: round1(lz4Catchup4gMs),
         gzipCatchup4gMs: round1(gzipCatchup4gMs),
       });
     }
+  }
+
+  return rows;
+}
+
+/**
+ * Measure large-grid (`256x256`–`512x512`) and high-entity (`10k–25k`)
+ * `BenchmarkArenaSim` scaling rows from `LARGE_GRID_SCALING_PROFILES`,
+ * recording raw vs. opt-in LZ4-block compressed catch-up sizes, codec CPU,
+ * and 10 Mbps 4G transfer times.
+ */
+export function runLargeGridScalingBenchmarks(): LargeGridScalingRow[] {
+  const rows: LargeGridScalingRow[] = [];
+
+  for (let idx = 0; idx < LARGE_GRID_SCALING_PROFILES.length; idx += 1) {
+    const profile = LARGE_GRID_SCALING_PROFILES[idx];
+    if (profile === undefined) continue;
+
+    const budgetMs = tickHzToMs(profile.tickHz);
+    const cfg: ArenaConfig = {
+      tickHz: profile.tickHz,
+      playerCount: 4,
+      entityCount: profile.entityCount,
+      gridWidth: profile.gridSize,
+      gridHeight: profile.gridSize,
+      enableSpatial: true,
+    };
+    const sim = new BenchmarkArenaSim();
+    sim.init(0x90000000 + idx * 977 + profile.gridSize + profile.entityCount, cfg);
+    sim.seedObstacleMask(profile.obstaclePercent);
+
+    const sampleCmds: readonly ArenaCmd[] = [
+      { tick: 1, seq: 0, playerId: 1, kind: ARENA_CMD_IMPULSE, argA: 12, argB: -8 },
+      { tick: 1, seq: 1, playerId: 2, kind: ARENA_CMD_IMPULSE, argA: -6, argB: 14 },
+    ];
+
+    for (let w = 1; w <= 4; w += 1) {
+      sim.step(w, sampleCmds);
+    }
+
+    const stepIters = 8;
+    const stepTimes: number[] = [];
+    for (let i = 0; i < stepIters; i += 1) {
+      const t0 = performance.now();
+      sim.step(5 + i, sampleCmds);
+      stepTimes.push(performance.now() - t0);
+    }
+    stepTimes.sort((a, b) => a - b);
+    const stepMeanMs =
+      stepTimes.reduce((acc, v) => acc + v, 0) / stepTimes.length;
+    const stepP95Ms = computePercentile(stepTimes, 0.95);
+
+    const snapBuf = new Uint8Array(sim.getMaxSnapshotByteLength());
+    for (let w = 0; w < 3; w += 1) {
+      const len = sim.serializeInto(snapBuf);
+      sim.deserializeInPlace(snapBuf.subarray(0, len));
+      sim.hash();
+    }
+
+    const serIters = 5;
+    let rawSnapshotBytes = 0;
+    const serStart = performance.now();
+    for (let i = 0; i < serIters; i += 1) {
+      rawSnapshotBytes = sim.serializeInto(snapBuf);
+    }
+    const serializeMs = (performance.now() - serStart) / serIters;
+
+    const snapView = snapBuf.subarray(0, rawSnapshotBytes);
+    const deserStart = performance.now();
+    for (let i = 0; i < serIters; i += 1) {
+      sim.deserializeInPlace(snapView);
+    }
+    const deserializeMs = (performance.now() - deserStart) / serIters;
+
+    const hashStart = performance.now();
+    for (let i = 0; i < serIters; i += 1) {
+      sim.hash();
+    }
+    const hashMs = (performance.now() - hashStart) / serIters;
+
+    // Warm up and measure deterministic pure-TS LZ4-block encode/decode
+    let lz4Blob = lz4CompressBlock(snapView);
+    const roundtrip = lz4DecompressBlock(lz4Blob, rawSnapshotBytes);
+    if (roundtrip.byteLength !== rawSnapshotBytes) {
+      throw new Error(`LZ4 roundtrip length mismatch on ${profile.label}`);
+    }
+    const lz4Iters = 5;
+    const compStart = performance.now();
+    for (let i = 0; i < lz4Iters; i += 1) {
+      lz4Blob = lz4CompressBlock(snapView);
+    }
+    const lz4CompressMs = (performance.now() - compStart) / lz4Iters;
+
+    const decompStart = performance.now();
+    for (let i = 0; i < lz4Iters; i += 1) {
+      lz4DecompressBlock(lz4Blob, rawSnapshotBytes);
+    }
+    const lz4DecompressMs = (performance.now() - decompStart) / lz4Iters;
+
+    const lz4SnapshotBytes = lz4Blob.byteLength;
+    const lz4SavingsPct =
+      rawSnapshotBytes > 0
+        ? ((rawSnapshotBytes - lz4SnapshotBytes) / rawSnapshotBytes) * 100
+        : 0;
+    const gzipSnapshotBytes = gzipSync(snapView, { level: 6 }).byteLength;
+    const rawCatchup4gMs = (rawSnapshotBytes * 8) / 10_000;
+    const lz4Catchup4gMs = (lz4SnapshotBytes * 8) / 10_000;
+    const gzipCatchup4gMs = (gzipSnapshotBytes * 8) / 10_000;
+
+    rows.push({
+      label: profile.label,
+      tickHz: profile.tickHz,
+      budgetMs: round2(budgetMs),
+      gridSize: profile.gridSize,
+      entityCount: profile.entityCount,
+      obstaclePercent: profile.obstaclePercent,
+      stepMeanMs: round2(stepMeanMs),
+      stepP95Ms: round2(stepP95Ms),
+      budgetPct: round1((stepMeanMs / budgetMs) * 100),
+      serializeMs: round2(serializeMs),
+      deserializeMs: round2(deserializeMs),
+      hashMs: round2(hashMs),
+      rawSnapshotBytes,
+      lz4SnapshotBytes,
+      lz4SavingsPct: round1(lz4SavingsPct),
+      lz4CompressMs: round2(lz4CompressMs),
+      lz4DecompressMs: round2(lz4DecompressMs),
+      gzipSnapshotBytes,
+      rawCatchup4gMs: round1(rawCatchup4gMs),
+      lz4Catchup4gMs: round1(lz4Catchup4gMs),
+      gzipCatchup4gMs: round1(gzipCatchup4gMs),
+    });
   }
 
   return rows;
@@ -695,6 +863,7 @@ export function computeCloudflareFreeTierEconomics(
 export async function runAllStep6cBenchmarks(): Promise<Step6cBenchmarkReport> {
   const bugBundleScaling = await runExportBugBundleBenchmarks();
   const simAndSnapshots = runSimAndSnapshotBenchmarks();
+  const largeGridScaling = runLargeGridScalingBenchmarks();
   const spatialScaling = runSpatialScaleBenchmarks();
   const bandwidth = await runBandwidthBenchmarks();
   const cloudflareEconomics = computeCloudflareFreeTierEconomics(bandwidth);
@@ -705,6 +874,7 @@ export async function runAllStep6cBenchmarks(): Promise<Step6cBenchmarkReport> {
     arch: process.arch,
     bugBundleScaling,
     simAndSnapshots,
+    largeGridScaling,
     spatialScaling,
     bandwidth,
     cloudflareEconomics,
@@ -722,18 +892,39 @@ export function formatStep6cMarkdownReport(report: Step6cBenchmarkReport): strin
     '> Test-verified headless Node benchmarks generated directly from `packages/engine/benchmarks/step6cBenchmarks.ts` (`npm run bench:step6c`).',
     '>',
     `> **Reference Environment:** Node \`${report.nodeVersion}\` · \`${report.platform}/${report.arch}\` · zero browser/GPU dependencies.`,
+    '>',
+    '> **Measurement Caveats:**',
+    '> - **Desktop JIT baseline:** These timings reflect a single desktop x64 Node V8 process with no concurrent rendering workload. Mid-tier mobile browsers and power-throttled tabs commonly run `2–4x` slower, so budget desktop `step()` well below the frame ceiling.',
+    '> - **Rollback burst CPU (`(D + 1)x`):** Table 1 reports steady-state single-tick `step()` mean and p95 (`1x`). On a rollback misprediction of depth `D` (typically `2–8` frames), one render frame executes `1` `deserializeInPlace()` plus `D + 1` sequential `step()` calls (`(D + 1)x` CPU burst).',
+    '> - **Opt-in catch-up snapshot compression:** Stored snapshots and client-to-server uploads (`WS_C2S_SNAPSHOT_UPLOAD` + `snapshotSha256` consensus) always remain raw uncompressed bytes. Server-to-client `GET /catchup` responses default to raw (`SNAPSHOT_MODE_INLINE_RAW = 1`) for older-client compatibility and support opt-in pure-TS LZ4-block compression (`?snapshotCompression=lz4`, `SNAPSHOT_MODE_INLINE_LZ4 = 2`, automatically falling back to raw if compression does not shrink wire bytes).',
     '',
     '## 1. Simulation Tick CPU, Snapshot Size & 4G Catchup Matrix (`64x64` Spatial Arena)',
     '',
     'Measures a deterministic Q10 SoA simulation (`FlowField` steering + `SpatialGrid.rebuild()` + per-entity `queryRadius()` across all active entities + `serializeInto` / same-map hot `deserializeInPlace` + 5-slot `StateDigest` hashing) across `20 / 30 / 60 Hz` and `100 -> 2,000 -> 10,000` active entities. Cold late-join or wall-mutating rewinds add one `FlowField.compute()` from Table 2.',
     '',
-    '| Cadence | Budget | Entities | `step()` Mean | `step()` p95 | Budget Used | `serializeInto` | `deserialize` (hot) | `hash()` | Raw Snapshot | Gzip Snapshot | 4G 10 Mbps Raw | 4G 10 Mbps Gzip |',
-    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+    '| Cadence | Budget | Entities | `step()` Mean | `step()` p95 | Budget Used | `serializeInto` | `deserialize` (hot) | `hash()` | Raw Snapshot | LZ4 Snapshot | Gzip Snapshot | 4G 10 Mbps Raw | 4G 10 Mbps LZ4 | 4G 10 Mbps Gzip |',
+    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
   ];
 
   for (const r of report.simAndSnapshots) {
     lines.push(
-      `| ${r.tickHz} Hz | ${r.budgetMs.toFixed(2)} ms | ${r.entityCount.toLocaleString('en-US')} | ${r.stepMeanMs.toFixed(2)} ms | ${r.stepP95Ms.toFixed(2)} ms | ${r.budgetPct.toFixed(1)}% | ${r.serializeMs.toFixed(2)} ms | ${r.deserializeMs.toFixed(2)} ms | ${r.hashMs.toFixed(2)} ms | ${(r.rawSnapshotBytes / 1024).toFixed(1)} KB | ${(r.gzipSnapshotBytes / 1024).toFixed(1)} KB | ${r.rawCatchup4gMs.toFixed(1)} ms | ${r.gzipCatchup4gMs.toFixed(1)} ms |`,
+      `| ${r.tickHz} Hz | ${r.budgetMs.toFixed(2)} ms | ${r.entityCount.toLocaleString('en-US')} | ${r.stepMeanMs.toFixed(2)} ms | ${r.stepP95Ms.toFixed(2)} ms | ${r.budgetPct.toFixed(1)}% | ${r.serializeMs.toFixed(2)} ms | ${r.deserializeMs.toFixed(2)} ms | ${r.hashMs.toFixed(2)} ms | ${(r.rawSnapshotBytes / 1024).toFixed(1)} KB | ${(r.lz4SnapshotBytes / 1024).toFixed(1)} KB | ${(r.gzipSnapshotBytes / 1024).toFixed(1)} KB | ${r.rawCatchup4gMs.toFixed(1)} ms | ${r.lz4Catchup4gMs.toFixed(1)} ms | ${r.gzipCatchup4gMs.toFixed(1)} ms |`,
+    );
+  }
+
+  lines.push(
+    '',
+    '## 1b. Large-Grid & High-Entity Scaling Matrix (`256x256 -> 512x512`, Opt-In LZ4 Catch-Up)',
+    '',
+    'Measures `BenchmarkArenaSim` (`packages/engine/benchmarks/chaosHarness.ts`) across `256x256` and `512x512` grids (`12%` deterministic obstacle mask) and `10,000 -> 25,000` entities, comparing baseline raw snapshots against opt-in pure-TS LZ4-block server-to-client catch-up compression (`?snapshotCompression=lz4`) and gzip reference sizes.',
+    '',
+    '| Profile | `step()` Mean | `step()` p95 | Budget Used | Raw Snapshot | LZ4 Snapshot | LZ4 Savings | LZ4 Enc / Dec | Gzip Ref | 4G 10 Mbps Raw | 4G 10 Mbps LZ4 | 4G 10 Mbps Gzip |',
+    '| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+  );
+
+  for (const r of report.largeGridScaling) {
+    lines.push(
+      `| ${r.label} | ${r.stepMeanMs.toFixed(2)} ms | ${r.stepP95Ms.toFixed(2)} ms | ${r.budgetPct.toFixed(1)}% | ${(r.rawSnapshotBytes / 1024).toFixed(1)} KB | ${(r.lz4SnapshotBytes / 1024).toFixed(1)} KB | ${r.lz4SavingsPct.toFixed(1)}% | ${r.lz4CompressMs.toFixed(2)} / ${r.lz4DecompressMs.toFixed(2)} ms | ${(r.gzipSnapshotBytes / 1024).toFixed(1)} KB | ${r.rawCatchup4gMs.toFixed(1)} ms | ${r.lz4Catchup4gMs.toFixed(1)} ms | ${r.gzipCatchup4gMs.toFixed(1)} ms |`,
     );
   }
 
@@ -806,9 +997,22 @@ export function formatStep6cMarkdownReport(report: Step6cBenchmarkReport): strin
   const snap10k = report.simAndSnapshots.find(
     (r) => r.tickHz === 60 && r.entityCount === 10_000,
   );
+  const largePeak = report.largeGridScaling.find(
+    (r) => r.gridSize === 512 && r.entityCount === 25_000 && r.tickHz === 20,
+  );
   const peakBundle = report.bugBundleScaling[report.bugBundleScaling.length - 1];
   const snap10kKb = snap10k !== undefined ? (snap10k.rawSnapshotBytes / 1024).toFixed(1) : '0.0';
   const snap10k4gMs = snap10k !== undefined ? snap10k.rawCatchup4gMs.toFixed(1) : '0.0';
+  const largePeakRawKb =
+    largePeak !== undefined ? (largePeak.rawSnapshotBytes / 1024).toFixed(1) : '0.0';
+  const largePeakLz4Kb =
+    largePeak !== undefined ? (largePeak.lz4SnapshotBytes / 1024).toFixed(1) : '0.0';
+  const largePeakRaw4gMs =
+    largePeak !== undefined ? largePeak.rawCatchup4gMs.toFixed(1) : '0.0';
+  const largePeakLz44gMs =
+    largePeak !== undefined ? largePeak.lz4Catchup4gMs.toFixed(1) : '0.0';
+  const largePeakSavingsPct =
+    largePeak !== undefined ? largePeak.lz4SavingsPct.toFixed(1) : '0.0';
   const peakBundleMb =
     peakBundle !== undefined
       ? (peakBundle.estimatedDoWorkingSetKb / 1024).toFixed(2)
@@ -818,9 +1022,9 @@ export function formatStep6cMarkdownReport(report: Step6cBenchmarkReport): strin
     '',
     '## 6. Demand-Triggered Gate Evaluation (Steps 7a–7d)',
     '',
-    `- **7b Wire Snapshot Compression Gate (\`>= 512 KB\` raw or \`> 500 ms\` on 10 Mbps 4G):** At \`10,000\` entities on \`64x64\`, raw snapshots are \`${snap10kKb} KB\` (\`${snap10k4gMs} ms\` on 10 Mbps 4G) — **below** the \`512 KB\` / \`500 ms\` threshold; keep inline raw snapshots as default.`,
+    `- **7b Wire Snapshot Compression Gate (\`>= 512 KB\` raw or \`> 500 ms\` on 10 Mbps 4G):** At \`10,000\` entities on \`64x64\`, raw snapshots are \`${snap10kKb} KB\` (\`${snap10k4gMs} ms\` on 10 Mbps 4G) — **below** the threshold, so raw inline snapshots remain the default. At large-grid scale (\`512x512 · 25k entities\`), raw snapshots reach \`${largePeakRawKb} KB\` (\`${largePeakRaw4gMs} ms\` on 4G), crossing the gate; opt-in server-to-client LZ4 catch-up compression (\`?snapshotCompression=lz4\`) shrinks that payload to \`${largePeakLz4Kb} KB\` (\`${largePeakLz44gMs} ms\` on 4G, \`${largePeakSavingsPct}%\` savings) with \`0\` runtime dependencies and full older-client compatibility.`,
     `- **7c R2 Snapshot Offload / DO RSS Gate (\`> 1.5–2 MB\` compressed snapshot or \`> 50 MB\` DO isolate RSS):** Even at \`50,000\` commands (\`~60 min\` intense play), \`exportBugBundle()\` estimated DO working set is \`${peakBundleMb} MB\` — **well below** the \`50 MB\` DO RSS gate (\`${CF_DO_ISOLATE_RAM_MIB} MiB\` isolate ceiling).`,
-    '- **7d Rust/WASM Core Gate (`> 20k–25k` agents AND `step() > 60%` budget AND `> 10–20 MB` snapshots):** Evaluate against the `10,000`-entity row above; `SpatialGrid.rebuild()` prefix sum scales `O(cellCount)` at `512x512` (`262,144` cells), making sparse cell clearing the first JS optimization before native/WASM.',
+    '- **7d Rust/WASM Core Gate (`> 20k–25k` agents AND `step() > 60%` budget AND `> 10–20 MB` snapshots):** Evaluate against the `512x512 · 25k`-entity rows in Table 1b; `SpatialGrid.rebuild()` prefix sum scales `O(cellCount)` at `512x512` (`262,144` cells), making sparse cell clearing and opt-in WASM parity benchmarking (Wave 6) the next targeted levers.',
     '',
   );
 

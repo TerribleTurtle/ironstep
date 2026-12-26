@@ -1,5 +1,10 @@
 import type { BaseSimCommand } from '../sim/types.ts';
 import {
+  lz4CompressBlock,
+  lz4DecompressBlock,
+  lz4MaxCompressedSize,
+} from './lz4Block.ts';
+import {
   MAX_CONFIG_WIRE_BYTES,
   NET_TUNING,
   UTF8_DECODER,
@@ -33,6 +38,13 @@ export const CATCHUP_BUNDLE_VERSION = 3 as const;
 /** Snapshot transport mode byte (`u8`) in catch-up header (0 extra wire bytes). */
 export const SNAPSHOT_MODE_NONE = 0 as const;
 export const SNAPSHOT_MODE_INLINE_RAW = 1 as const;
+export const SNAPSHOT_MODE_INLINE_LZ4 = 2 as const;
+
+export type CatchupSnapshotCompression = 'none' | 'lz4';
+
+export interface EncodeCatchupBundleOptions {
+  readonly snapshotCompression?: CatchupSnapshotCompression;
+}
 
 export interface CatchupCodecDeps<
   TConfig,
@@ -63,6 +75,7 @@ export function createCatchupBundleCodecs<
   return {
     encodeCatchupBundle(
       bundle: RoomCatchupBundle<TConfig, TCmd, TMatchStatus>,
+      options?: EncodeCatchupBundleOptions,
     ): Uint8Array {
       assertU32(bundle.seed, 'catchup.seed');
       assertU32(bundle.branchId, 'catchup.branchId');
@@ -110,7 +123,28 @@ export function createCatchupBundleCodecs<
       assertByteRange(pausedBySlot, 0, deps.maxPlayers, 'catchup.pausedBySlot');
 
       const snap = bundle.snapshot;
-      const snapBytesLen = snap !== null ? 16 + snap.stateBlob.byteLength : 0;
+      let snapshotMode:
+        | typeof SNAPSHOT_MODE_NONE
+        | typeof SNAPSHOT_MODE_INLINE_RAW
+        | typeof SNAPSHOT_MODE_INLINE_LZ4 = SNAPSHOT_MODE_NONE;
+      let compressedSnapshotBlob: Uint8Array | null = null;
+      let snapBytesLen = 0;
+      if (snap !== null) {
+        if (options?.snapshotCompression === 'lz4') {
+          const compressed = lz4CompressBlock(snap.stateBlob);
+          if (compressed.byteLength + 4 < snap.stateBlob.byteLength) {
+            snapshotMode = SNAPSHOT_MODE_INLINE_LZ4;
+            compressedSnapshotBlob = compressed;
+            snapBytesLen = 20 + compressed.byteLength;
+          } else {
+            snapshotMode = SNAPSHOT_MODE_INLINE_RAW;
+            snapBytesLen = 16 + snap.stateBlob.byteLength;
+          }
+        } else {
+          snapshotMode = SNAPSHOT_MODE_INLINE_RAW;
+          snapBytesLen = 16 + snap.stateBlob.byteLength;
+        }
+      }
 
       const rewindProp = bundle.rewindProposal ?? null;
       if (rewindProp !== null) {
@@ -201,7 +235,7 @@ export function createCatchupBundleCodecs<
 
       out[off] = bundle.paused ? 1 : 0;
       out[off + 1] = bundle.matchStatus & 0xff;
-      out[off + 2] = snap !== null ? SNAPSHOT_MODE_INLINE_RAW : SNAPSHOT_MODE_NONE;
+      out[off + 2] = snapshotMode;
       out[off + 3] = pausedBySlot & 0xff;
       off += 4;
 
@@ -217,10 +251,21 @@ export function createCatchupBundleCodecs<
         view.setUint32(off, snap.tick >>> 0, true);
         view.setUint32(off + 4, snap.branchId >>> 0, true);
         view.setUint32(off + 8, snap.rootHash >>> 0, true);
-        view.setUint32(off + 12, snap.stateBlob.byteLength >>> 0, true);
-        off += 16;
-        out.set(snap.stateBlob, off);
-        off += snap.stateBlob.byteLength;
+        if (
+          snapshotMode === SNAPSHOT_MODE_INLINE_LZ4 &&
+          compressedSnapshotBlob !== null
+        ) {
+          view.setUint32(off + 12, compressedSnapshotBlob.byteLength >>> 0, true);
+          view.setUint32(off + 16, snap.stateBlob.byteLength >>> 0, true);
+          off += 20;
+          out.set(compressedSnapshotBlob, off);
+          off += compressedSnapshotBlob.byteLength;
+        } else {
+          view.setUint32(off + 12, snap.stateBlob.byteLength >>> 0, true);
+          off += 16;
+          out.set(snap.stateBlob, off);
+          off += snap.stateBlob.byteLength;
+        }
       }
 
       view.setUint32(off, bundle.tickCommands.length >>> 0, true);
@@ -340,7 +385,8 @@ export function createCatchupBundleCodecs<
       const snapshotMode = bytes[off + 2] ?? 0;
       if (
         snapshotMode !== SNAPSHOT_MODE_NONE &&
-        snapshotMode !== SNAPSHOT_MODE_INLINE_RAW
+        snapshotMode !== SNAPSHOT_MODE_INLINE_RAW &&
+        snapshotMode !== SNAPSHOT_MODE_INLINE_LZ4
       ) {
         throw new RangeError(`Invalid catch-up snapshotMode: ${snapshotMode}`);
       }
@@ -388,6 +434,46 @@ export function createCatchupBundleCodecs<
           stateBlob: bytes.slice(off, off + blobLen),
         };
         off += blobLen;
+      } else if (snapshotMode === SNAPSHOT_MODE_INLINE_LZ4) {
+        if (off + 20 > bytes.byteLength) {
+          throw new RangeError('Truncated catch-up LZ4 snapshot header');
+        }
+        const snapTick = view.getUint32(off, true);
+        const snapBranchId = view.getUint32(off + 4, true);
+        const rootHash = view.getUint32(off + 8, true);
+        const compressedLen = view.getUint32(off + 12, true);
+        const uncompressedLen = view.getUint32(off + 16, true);
+        off += 20;
+        if (
+          uncompressedLen === 0 ||
+          uncompressedLen > NET_TUNING.maxSnapshotBytes
+        ) {
+          throw new RangeError(
+            `Invalid catch-up LZ4 uncompressed snapshot length: ${uncompressedLen}`,
+          );
+        }
+        if (
+          compressedLen === 0 ||
+          compressedLen > NET_TUNING.maxSnapshotBytes ||
+          compressedLen > lz4MaxCompressedSize(uncompressedLen) ||
+          off + compressedLen > bytes.byteLength
+        ) {
+          throw new RangeError(
+            `Invalid catch-up LZ4 compressed snapshot length: ${compressedLen}`,
+          );
+        }
+        const stateBlob = lz4DecompressBlock(
+          bytes.subarray(off, off + compressedLen),
+          uncompressedLen,
+          NET_TUNING.maxSnapshotBytes,
+        );
+        snapshot = {
+          tick: snapTick,
+          branchId: snapBranchId,
+          rootHash,
+          stateBlob,
+        };
+        off += compressedLen;
       }
 
       if (off + 4 > bytes.byteLength) {

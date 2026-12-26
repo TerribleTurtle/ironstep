@@ -4,6 +4,7 @@ import {
   LOCKSTEP_CATCHUP_MAGIC,
   createCatchupBundleCodecs,
 } from './catchupBundle.ts';
+import type { EncodeCatchupBundleOptions } from './catchupBundle.ts';
 import {
   parseJoinRoomResponse,
   parseRoomBugBundle,
@@ -223,6 +224,7 @@ export interface LockstepProtocolCodec<
   decodeRtcPeerFrame(bytes: Uint8Array, config?: TConfig): RtcPeerFrame<TCmd>;
   encodeCatchupBundle(
     bundle: RoomCatchupBundle<TConfig, TCmd, TMatchStatus>,
+    options?: EncodeCatchupBundleOptions,
   ): Uint8Array;
   decodeCatchupBundle(
     bytes: Uint8Array,

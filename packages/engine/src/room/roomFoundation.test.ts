@@ -162,6 +162,16 @@ describe('host-agnostic room foundation (packages/engine/src/room)', () => {
       fromTick: 42,
     });
     expect(parseCatchupQueryParams('0', 'nope')).toEqual({});
+    expect(parseCatchupQueryParams('0', '42', 'lz4')).toEqual({
+      fromTick: 42,
+      snapshotCompression: 'lz4',
+    });
+    expect(parseCatchupQueryParams('1', null, 'lz4')).toEqual({
+      ignoreSnapshots: true,
+      snapshotCompression: 'lz4',
+    });
+    expect(parseCatchupQueryParams(null, null, 'none')).toEqual({});
+    expect(parseCatchupQueryParams(null, null, 'gzip')).toEqual({});
 
     expect(formatUtcDay(Date.UTC(2026, 11, 22, 18, 0, 0))).toBe('2026-12-22');
     expect(secondsUntilNextUtcDay(Date.UTC(2026, 11, 22, 23, 59, 30))).toBe(30);

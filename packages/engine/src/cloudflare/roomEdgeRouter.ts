@@ -385,6 +385,7 @@ export async function handleRoomEdgeRoute<
         const catchupOptions: CatchupQueryOptions = parseCatchupQueryParams(
           url.searchParams.get('ignoreSnapshots'),
           url.searchParams.get('fromTick'),
+          url.searchParams.get('snapshotCompression'),
         );
         const bytes = await stub.getCatchupBundleBytes(catchupOptions);
         return new Response(bytes, {
