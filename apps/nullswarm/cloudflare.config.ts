@@ -60,7 +60,7 @@ export default defineConfig({
           period: 60,
         },
       }),
-      DAILY_BILLED_REQUEST_CAP: bindings.json<number>(40000),
+      DAILY_BILLED_REQUEST_CAP: bindings.json<number>(80000),
       DAILY_ROOMS_PER_IP_CAP: bindings.json<number>(20),
     },
   },

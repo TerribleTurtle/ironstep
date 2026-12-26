@@ -40,7 +40,7 @@ scripts/
 └── verify-live-smoke.mjs # Post-deploy HTTPS security, CSP, CSRF & 0-.js.map smoke verifier for Null Swarm
 apps/
 ├── nullswarm/        # 30 Hz 1–4P Co-op Cyber Survivor consuming @terribleturtles/ironstep/* by package name
-│   ├── cloudflare.config.ts     # cf 1.0 Worker + isolated SQLite RoomDO & QuotaDO (40k/day, rate limits '2001'/'2002')
+│   ├── cloudflare.config.ts     # cf 1.0 Worker + isolated SQLite RoomDO & QuotaDO (80k/day, rate limits '2001'/'2002')
 │   ├── vite.config.ts           # Vite 8 Rolldown build (PixiJS chunk split, 0 client .js.map leaks)
 │   ├── vitest.workers.config.ts # Isolated workerd Vitest project (workers:nullswarm) wired into root vitest.config.ts
 │   ├── scripts/                 # Real-Chrome CDP verification wrapper (DPR 1.0/2.0, 2P co-op stage sync & ~150 ms jitter, audio, portrait + landscape touch)

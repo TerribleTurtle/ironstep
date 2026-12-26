@@ -114,7 +114,7 @@ async function openRoomSocket(
   return ws;
 }
 
-describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () => {
+describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (80k cap)', () => {
   it('serves /api/health with security headers and seals unmatched /api/* routes', async () => {
     const health = await workerExports.default.fetch(`${BASE_ORIGIN}/api/health`);
     expect(health.status).toBe(200);
@@ -730,8 +730,8 @@ describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () 
     ws2Re.close(1000, 'done');
   });
 
-  it('enforces 40,000/day QuotaDO cap with 0 RoomDO SQLite tables on 503 reject and 0 setAlarm()', async () => {
-    expect(env.DAILY_BILLED_REQUEST_CAP).toBe(40_000);
+  it('enforces 80,000/day QuotaDO cap with 0 RoomDO SQLite tables on 503 reject and 0 setAlarm()', async () => {
+    expect(env.DAILY_BILLED_REQUEST_CAP).toBe(80_000);
     const quotaStub = env.QUOTA_DO.getByName('global');
 
     const activeJoin = await postJoin('ns-quota-active', '198.51.100.10', {
@@ -745,7 +745,7 @@ describe('Null Swarm Cloudflare Worker, RoomDO (30 Hz) & QuotaDO (40k cap)', () 
     );
 
     const summary = await quotaStub.getQuotaSummary();
-    expect(summary.dailyBilledCap).toBe(40_000);
+    expect(summary.dailyBilledCap).toBe(80_000);
     expect(summary.globalBudgetExhausted).toBe(true);
 
     const rejected = await postJoin('ns-quota-blocked', '198.51.100.11', {
