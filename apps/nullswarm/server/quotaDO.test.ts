@@ -208,10 +208,10 @@ describe('Null Swarm Cloudflare edge rate limits & QuotaDO circuit breaker', () 
     expect(await runDurableObjectAlarm(quotaStub)).toBe(false);
   });
 
-  it('trips global daily circuit breaker (503) at configured 40k billed cap while keeping active rooms & reconnects alive, and resets cleanly on UTC day rollover', async () => {
+  it('trips global daily circuit breaker (503) at configured 80k billed cap while keeping active rooms & reconnects alive, and resets cleanly on UTC day rollover', async () => {
     const dailyBilledCap =
       env.DAILY_BILLED_REQUEST_CAP ?? DEFAULT_DAILY_BILLED_REQUEST_CAP;
-    expect(dailyBilledCap).toBe(40_000);
+    expect(dailyBilledCap).toBe(80_000);
     const hostIp = '203.0.113.30';
     const newPlayerIp = '203.0.113.31';
     const quotaStub = env.QUOTA_DO.getByName('global');
