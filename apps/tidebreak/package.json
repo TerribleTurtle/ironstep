@@ -1,0 +1,28 @@
+{
+  "name": "tidebreak",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build:engine": "npm --prefix ../../packages/engine run build",
+    "build:vite": "vite build",
+    "build": "npm run build:engine && npm run build:vite",
+    "preview": "vite preview",
+    "typecheck:only": "tsc --noEmit",
+    "typecheck": "npm run build:engine && npm run typecheck:only",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "check:rust": "cargo fmt --manifest-path rust/Cargo.toml --check && cargo clippy --manifest-path rust/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings && cargo test --manifest-path rust/Cargo.toml",
+    "test:wasm": "npm run build:wasm && node -e \"import('node:child_process').then((cp) => { const r = cp.spawnSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.unit.config.ts', 'apps/tidebreak/src/game/wasm/tidebreakParity.test.ts'], { cwd: '../..', stdio: 'inherit', env: { ...process.env, REQUIRE_TIDEBREAK_WASM: '1' } }); process.exit(r.status ?? 1); })\""
+  },
+  "dependencies": {
+    "@terribleturtles/ironstep": "^0.1.0",
+    "pixi.js": "^8.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

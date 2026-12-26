@@ -1,0 +1,23 @@
+import { defaultClientConditions, defineConfig } from 'vite';
+
+const SOURCE_CONDITION = '@terribleturtles/source';
+
+export default defineConfig(({ command }) => {
+  const isServe = command === 'serve';
+  return {
+    ...(isServe
+      ? {
+          resolve: {
+            conditions: [SOURCE_CONDITION, ...defaultClientConditions],
+          },
+        }
+      : {}),
+    worker: {
+      format: 'es',
+    },
+    build: {
+      target: 'es2022',
+      sourcemap: false,
+    },
+  };
+});
