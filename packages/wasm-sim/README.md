@@ -4,6 +4,11 @@ Isolated, private, opt-in Rust/WASM simulation workspace proving bit-exact cross
 
 > **Zero coupling to `@terribleturtles/ironstep` or Node-only CI:** Standard `npm run verify` and `@terribleturtles/ironstep`'s pure-TS `0`-dependency build never invoke `cargo` or require a Rust toolchain. All Rust build artifacts live in gitignored `target/` and `dist/`.
 
+## When & How to Use This
+
+- **When to use it:** Only when a real game hits a CPU ceiling in pure TypeScript—typically `20,000+` active units, large (`256x256`–`512x512`) pathfinding grids rebuilt frequently, or `60 Hz` simulations exceeding ~50–60% of frame budget (especially on mobile). Smaller games like Null Swarm stay in pure TypeScript with zero Rust tooling.
+- **How to use it:** This package is a working blueprint rather than an automatic JS-to-Rust translator. Copy its Rust crate layout and `WasmArenaSim` `SimModule` wrapper for a new heavy simulation, write your deterministic `step()`/spatial math in Rust over `WebAssembly.Memory`, keep UI/rendering/networking in TypeScript, and verify cross-runtime determinism with `runCrossSimParityCheck()`.
+
 ## Toolchain & Deterministic Privacy-Safe Build
 
 - **Pinned toolchain (`rust-toolchain.toml`):** Rust `1.101.0`, `profile = "minimal"`, `components = ["rustfmt", "clippy"]`, `targets = ["wasm32-unknown-unknown"]`.
