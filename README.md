@@ -1,6 +1,6 @@
 # Ironstep — Deterministic Lockstep Engine & Showcase Monorepo
 
-Engine-first TypeScript workspace monorepo housing **[`@terribleturtles/ironstep`](packages/engine/README.md)** (a MIT-licensed, genre-agnostic deterministic-lockstep and rollback simulation engine for browsers, Cloudflare Durable Objects, and self-hosted Node.js / Bun servers), **[Null Swarm](apps/nullswarm/README.md)** (live at **https://nullswarm.terribleturtles.dev**, currently in a **live playtest and feedback phase**), and the **[Network, Rollback & Desync Lab](apps/lab/README.md)**.
+Engine-first TypeScript workspace monorepo housing **[`@terribleturtles/ironstep`](packages/engine/README.md)** (a MIT-licensed, genre-agnostic deterministic-lockstep and rollback simulation engine for browsers, Cloudflare Durable Objects, and self-hosted Node.js / Bun servers), **[Null Swarm](apps/nullswarm/README.md)** (live at **https://nullswarm.terribleturtles.dev**, currently in a **live playtest and feedback phase**), **[Tidebreak](apps/tidebreak/README.md)** (a `512x512`, `50,000`-to-`100,000`-unit extreme-scale co-op swarm defense showcase proving mixed Rust/WASM + Pure-TS sync on `/node`), and the **[Network, Rollback & Desync Lab](apps/lab/README.md)**.
 
 ## Monorepo Layout
 
@@ -15,9 +15,9 @@ packages/
 │       ├── sim/              # Pure deterministic Q10 math, PRNG + deriveSeed, 24 B StateDigest, 20–60 Hz BaseSimConfig,
 │       │                     # SimModule.query?, u32 entityHandle, 1 B InputDeltaTracker, RollbackSnapshotRing,
 │       │                     # InputPredictor, SyncTestReproBundle, DevBudgetWarning types, Timeline & ReplayCodec
-│       ├── spatial/          # Optional deterministic octile FlowField & 0-GC SpatialGrid (/sim only)
-│       ├── protocol/         # Headless binary WS, Catchup v3, protocolCodec & WebRTC signaling/DataChannel K-tick bundle codecs (0 DOM RTC*)
-│       ├── runtime/          # Shared SimHost/SimHostCore base, WorkerHost/WorkerRuntime (query() RPC, RuntimeBudgetAdvisor, startSimWorker),
+│       ├── spatial/          # Optional deterministic octile FlowField (with dirty-region updateDirty()) & hybrid sparse/dense 0-GC SpatialGrid (/sim only)
+│       ├── protocol/         # Headless binary WS, Catchup v3 (opt-in LZ4), LZ4/chunked >4 MiB snapshot uploads, protocolCodec & WebRTC codecs (0 DOM RTC*)
+│       ├── runtime/          # Shared SimHost/SimHostCore base, WorkerHost/WorkerRuntime (query() RPC, RuntimeBudgetAdvisor, startSimWorker/startAsyncSimWorker),
 │       │                     # DirectSimHost, PresentationDriver, RollbackDriver (early peer hints) + VisualErrorSmoother,
 │       │                     # ProceduralSoundEngine, desync repro/determinism kit (replayBugBundle, runDeterminismCheck),
 │       │                     # 3-buffer Transferable bridge & mobile input (/sim only)
@@ -52,31 +52,41 @@ apps/
     ├── server/                  # Local /node NodeRoomServer + :memory: SQLite + RFC 6455 WS server for 2-tab live P2P mode
     ├── scripts/                 # Fast Chrome smoke & 2-tab throttled/TURN WebRTC verification runner (smoke-lab.mjs)
     └── src/                     # Pure 20/30 Hz LabSim, FIFO VirtualLabRelay, sparklines, Dev Budget Advisor & in-page replayBugBundle() inspector
+└── tidebreak/        # 20 Hz 512x512 50k–100k-unit extreme-scale swarm defense proving /node SQLite co-op & mixed JS+WASM sync
+    ├── BENCHMARKS.md            # Reproducible 10k -> 100k before/after FlowField, SpatialGrid & LZ4/chunked snapshot breaking-point matrix
+    ├── rust/                    # Opt-in zero-crate Rust/WASM sim mirror (bit-exact with Pure-TS fallback when .wasm is absent)
+    ├── server/                  # Local /node NodeRoomServer + directory/:memory: SQLite + 8 MiB chunked snapshot co-op server
+    ├── scripts/                 # WASM builder (build-wasm.mjs) & fast 6 s Chrome CDP smoke gate (smoke-tidebreak.mjs)
+    └── src/                     # Pure-TS TidebreakSim, WASM bridge, PixiJS v8 ParticleContainer renderer, ProceduralSoundEngine & Breaking-Point HUD
 ```
 
 ## Quick Start
 
 ```bash
 npm install
-npm run dev                   # Null Swarm (apps/nullswarm)
-npm run dev -w apps/lab       # Network, Rollback & Desync Lab (apps/lab)
-npm run server -w apps/lab    # Optional local /node server for 2-tab live P2P rooms
+npm run dev                        # Null Swarm (apps/nullswarm)
+npm run dev -w apps/tidebreak      # Tidebreak 50k-unit solo / co-op UI (apps/tidebreak)
+npm run server -w apps/tidebreak   # Local /node + SQLite co-op server for Tidebreak (port 8790)
+npm run dev -w apps/lab            # Network, Rollback & Desync Lab (apps/lab)
+npm run server -w apps/lab         # Optional local /node server for 2-tab live P2P rooms
 ```
 
 ### Verification, Packaging & Build Gates
 
-All workspace verification commands run from the monorepo root (and app-level equivalents also run directly inside `apps/nullswarm/` or `apps/lab/`):
+All workspace verification commands run from the monorepo root (and app-level equivalents also run directly inside `apps/nullswarm/`, `apps/tidebreak/`, or `apps/lab/`):
 
 ```bash
 npm run build -w packages/engine       # clean 4-tsconfig (client + room + cloudflare + node) dist/ emit for @terribleturtles/ironstep
 npm pack --dry-run -w packages/engine  # verify published tarball contains strictly dist/ + package metadata/docs (0 src/ or .map leaks)
-npm run verify                         # build engine + strict tsc (engine + Null Swarm + Lab) + ESLint boundaries + docs:sync --check + Vitest (unit + engine & Null Swarm workerd projects) + Vite builds
+npm run verify                         # build engine + strict tsc (engine + Null Swarm + Lab + Tidebreak) + ESLint boundaries + docs:sync --check + Vitest (unit + engine & Null Swarm workerd projects) + Vite builds
 npm run docs:sync -- --check           # verify watched deterministic doc constants/versions match source (run npm run docs:sync to rewrite)
 npm run test:chaos                     # fast deterministic Node chaos/soak & Step 6c benchmark suite
 npm run build:cf                       # Null Swarm cf 1.0 Worker + Static Assets bundle (same as npm run build:cf -w apps/nullswarm)
 npm run deploy:dry-run                 # zero-mutation Null Swarm deploy preview (same as npm run deploy:dry-run -w apps/nullswarm)
 npm run test:browser                   # real-Chrome CDP checks across Null Swarm (4) & apps/lab fast smoke check
 npm run test:smoke -w apps/lab         # fast (~3 s) Network Lab Chrome smoke check (add --webrtc to run 2-tab TURN/8 s NAT/gossip recovery)
+npm run test:coop -w apps/tidebreak    # 50,000-unit mixed Rust/WASM + Pure-TS /node SQLite co-op & LZ4 late-join verification
+npm run test:smoke -w apps/tidebreak   # fast (~6 s) Tidebreak Chrome CDP smoke check (solo 50k + audio peak + 2-tab mixed JS+WASM 4G co-op)
 npm run verify:live                    # post-deploy HTTPS headers, CSP, CSRF & 0-.js.map smoke gate for Null Swarm
 ```
 
@@ -110,8 +120,9 @@ Pick your `@terribleturtles/ironstep` preset from your simulation's rules and sn
 ## Showcase Game & Roadmap
 
 - **[Null Swarm](apps/nullswarm/README.md)** (`apps/nullswarm` · live at **https://nullswarm.terribleturtles.dev**): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta streams, opt-in `30 Hz` rollback netcode with adaptive auto-delay and speculative vs. confirmed audio/FX, opt-in `2–4P` WebRTC P2P (**Direct P2P (Low Ping)** toggle with peer-IP notice, redundant `K`-tick early peer hints into `RollbackDriver`, `P2P`/`RELAY` HUD badge, and automatic per-link WS fallback), server-authoritative **Lag-Shield** on peer stalls/disconnects, unified solo-to-co-op Stage Picker waiting room (live Host stage/seed/squad sync and post-match Return to Lobby), `6` cyber weapons (with generational `(slot, gen)` `u32` handles), `4` enemy archetypes + *Kernel Warden* boss, Q10 magnet shards, isolated `deriveSeed` drafts (`1P` instant pause / `2–4P` non-blocking `1`/`2`/`3` strip), Snapshot v4 (`NSS4`), `Int32`-clamped endless scaling, isolated `RoomDO`/`QuotaDO` (`80,000`/day cap), cheat-proof **Smart System Rollback** (`< 96 KB` cold-chunk cached `SystemRestoreRing` with scanline/EMP FX and `1.5 s` Reboot Shield keeping XP/upgrades), procedural PixiJS v8 neon sprite atlas & trauma-squared shake, `14`-voice zero-asset Web Audio synth (`ProceduralSoundEngine`), first-class portrait and landscape mobile touch play (floating leash-follow stick), one-click Copy Run Summary + `.nswm` cyber scorecard verifier, HUD desync bug bundle export, beginner balance sweeps, and real-Chrome WebGPU CDP verification (including `~150 ms` jitter and 2-tab WebRTC P2P + WS fallback co-op).
+- **[Tidebreak](apps/tidebreak/README.md)** (`apps/tidebreak`): `20 Hz` `512x512` mega-swarm defense game (`50,000` default units pushable up to `100,000`) built to hit and measure real engine scale ceilings. Runs locally in solo mode or over `@terribleturtles/ironstep/node` + SQLite (`2–4P` co-op) with dual bit-exact Rust/WASM and Pure-TS cores (`startAsyncSimWorker()`), frustum-culled PixiJS v8 `ParticleContainer` rendering, zero-asset procedural Web Audio (`ProceduralSoundEngine`), a collapsible Breaking-Point HUD with simulated 4G/RTT impairment, and a 6-second Chrome CDP smoke gate proving two-tab mixed `wasm + js` `StateDigest` sync with LZ4 catch-up (`1.06 MiB` vs. `2.16 MiB` raw).
 - **[Network, Rollback & Desync Lab](apps/lab/README.md)** (`apps/lab`): Zero-art 2D Canvas + compact telemetry HUD consuming `@terribleturtles/ironstep/*` with a seeded fractional-`30 Hz` FIFO relay, interactive RTT/jitter/loss sliders, Lockstep vs. Rollback & `autoInputDelay` toggles, confirmed-state ghost rings and decaying rollback-depth sparklines, opt-in Dev Budget Advisor warnings, 1-click desync injection -> in-page `replayBugBundle()` verdict inspector, and 2-tab live P2P mode over local `/node` (including throttled TURN, `8 s` NAT fallback, and `p2pEnableTickGossip` mismatch recovery checks).
-- **Next Engine Tracks:** `0.x` npm publish (`@terribleturtles/ironstep` + `@terribleturtles/eslint-config-determinism`, on hold) and remaining demand-gated scale tracks (`SAB` mailbox, R2 snapshot offload, CoW snapshots); opt-in server-to-client LZ4 catch-up compression (`?snapshotCompression=lz4`) and the isolated Rust/WASM R&D blueprint (`packages/wasm-sim`) are already in-tree.
+- **Next Engine Tracks:** `0.x` npm publish (`@terribleturtles/ironstep` + `@terribleturtles/eslint-config-determinism`, on hold) and remaining demand-gated scale tracks (`SAB` mailbox, R2 snapshot offload, CoW snapshots). Async WASM worker bootstrap (`startAsyncSimWorker`), opt-in LZ4 catch-up and upload compression, chunked `> 4 MiB` snapshot transfers (up to `16 MiB`), dirty-region `FlowField.updateDirty()`, hybrid sparse/dense `SpatialGrid`, and the isolated Rust/WASM blueprint (`packages/wasm-sim`) are already in-tree.
 
 ## Documentation
 
@@ -120,6 +131,7 @@ Pick your `@terribleturtles/ironstep` preset from your simulation's rules and sn
 - **Standalone Determinism ESLint Preset:** [`packages/eslint-config-determinism/README.md`](packages/eslint-config-determinism/README.md)
 - **Opt-In Rust/WASM Sim & Parity Harness:** [`packages/wasm-sim/README.md`](packages/wasm-sim/README.md)
 - **Minimal 2P Compiled-`dist/` Starter:** [`examples/minimal-2p/README.md`](examples/minimal-2p/README.md)
+- **Tidebreak Massive-Scale Showcase & Breaking-Point Benchmarks:** [`apps/tidebreak/README.md`](apps/tidebreak/README.md) · [`apps/tidebreak/BENCHMARKS.md`](apps/tidebreak/BENCHMARKS.md)
 - **Network, Rollback & Desync Lab:** [`apps/lab/README.md`](apps/lab/README.md)
 - **Null Swarm Gameplay, Controls & Architecture:** [`apps/nullswarm/README.md`](apps/nullswarm/README.md)
 
