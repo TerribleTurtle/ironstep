@@ -743,6 +743,15 @@ export interface DeterminismCheckOptions<
   readonly throwOnFailure?: boolean;
 }
 
+export interface DeterminismCheckSnapshotBytes {
+  /** Smallest raw `serialize()` byte length observed across checked snapshots (including `totalTicks`). */
+  readonly min: number;
+  /** Largest raw `serialize()` byte length observed across checked snapshots (including `totalTicks`). */
+  readonly max: number;
+  /** Raw `serialize()` byte length captured at `totalTicks`. */
+  readonly final: number;
+}
+
 export interface DeterminismCheckResult<
   TCmd extends BaseSimCommand = BaseSimCommand,
 > {
@@ -751,6 +760,7 @@ export interface DeterminismCheckResult<
   readonly totalTicks: number;
   readonly finalHashes: StateDigest;
   readonly snapshotTicksChecked: readonly number[];
+  readonly snapshotBytes: DeterminismCheckSnapshotBytes;
   readonly checkedInPlaceRoundTrip: boolean;
   readonly syncTestChecks: number;
   readonly failures: readonly DeterminismCheckFailure[];
@@ -886,6 +896,9 @@ export function runDeterminismCheck<
   if (refFinalHashes === undefined) {
     throw new Error('runDeterminismCheck failed to capture reference final digest');
   }
+  const refFinalSnapshotBytes = snapshotTickSet.has(totalTicks)
+    ? null
+    : refSim.serialize().byteLength;
 
   // 2. Replay-twice run: fresh instance must match tick 0, every checkpoint, and finalTick
   const replaySim = options.createSim();
@@ -904,6 +917,10 @@ export function runDeterminismCheck<
 
   // 3. serialize()/deserialize() + optional zero-GC serializeInto()/deserializeInPlace() parity
   let checkedInPlaceRoundTrip = false;
+  let minSnapshotBytes =
+    refFinalSnapshotBytes !== null ? refFinalSnapshotBytes : Number.POSITIVE_INFINITY;
+  let maxSnapshotBytes = refFinalSnapshotBytes ?? 0;
+  let finalSnapshotBytes = refFinalSnapshotBytes ?? 0;
   for (let i = 0; i < snapshotTicks.length; i += 1) {
     const snapTick = snapshotTicks[i];
     if (snapTick === undefined) continue;
@@ -916,6 +933,16 @@ export function runDeterminismCheck<
       srcSim.step(t, getCommands(t));
     }
     const serialized = srcSim.serialize();
+    const snapByteLen = serialized.byteLength;
+    if (snapByteLen < minSnapshotBytes) {
+      minSnapshotBytes = snapByteLen;
+    }
+    if (snapByteLen > maxSnapshotBytes) {
+      maxSnapshotBytes = snapByteLen;
+    }
+    if (snapTick === totalTicks) {
+      finalSnapshotBytes = snapByteLen;
+    }
 
     const restoredSim = options.createSim();
     restoredSim.deserialize(serialized);
@@ -1080,12 +1107,19 @@ export function runDeterminismCheck<
     }
   }
 
+  const snapshotBytes: DeterminismCheckSnapshotBytes = {
+    min: Number.isFinite(minSnapshotBytes) ? minSnapshotBytes : finalSnapshotBytes,
+    max: maxSnapshotBytes,
+    final: finalSnapshotBytes,
+  };
+
   const result: DeterminismCheckResult<TCmd> = {
     ok: failures.length === 0,
     seed,
     totalTicks,
     finalHashes: refFinalHashes,
     snapshotTicksChecked: snapshotTicks,
+    snapshotBytes,
     checkedInPlaceRoundTrip,
     syncTestChecks,
     failures,

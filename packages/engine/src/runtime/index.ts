@@ -79,6 +79,7 @@ export type {
   DeterminismCheckOptions,
   DeterminismCheckPhase,
   DeterminismCheckResult,
+  DeterminismCheckSnapshotBytes,
   LocalReproBundle,
   ReplayBugBundleOptions,
   ReplayBugBundleResult,
