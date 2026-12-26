@@ -5,15 +5,18 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "server": "node server/index.ts",
     "build:engine": "npm --prefix ../../packages/engine run build",
     "build:vite": "vite build",
     "build": "npm run build:engine && npm run build:vite",
     "preview": "vite preview",
-    "typecheck:only": "tsc --noEmit",
+    "typecheck:only": "tsc --noEmit && tsc -p server/tsconfig.json --noEmit",
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "build:wasm": "node scripts/build-wasm.mjs",
     "check:rust": "cargo fmt --manifest-path rust/Cargo.toml --check && cargo clippy --manifest-path rust/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings && cargo test --manifest-path rust/Cargo.toml",
     "test:wasm": "npm run build:wasm && node -e \"import('node:child_process').then((cp) => { const r = cp.spawnSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.unit.config.ts', 'apps/tidebreak/src/game/wasm/tidebreakParity.test.ts'], { cwd: '../..', stdio: 'inherit', env: { ...process.env, REQUIRE_TIDEBREAK_WASM: '1' } }); process.exit(r.status ?? 1); })\"",
+    "test:coop": "npm run build:wasm && node -e \"import('node:child_process').then((cp) => { const r = cp.spawnSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.unit.config.ts', 'apps/tidebreak/src/game/net/coopSync.test.ts'], { cwd: '../..', stdio: 'inherit', env: { ...process.env, REQUIRE_TIDEBREAK_WASM: '1' } }); process.exit(r.status ?? 1); })\"",
+    "test:smoke": "node scripts/smoke-tidebreak.mjs",
     "bench:breaking-points": "npm run build:wasm && node -e \"import('node:child_process').then((cp) => { const r = cp.spawnSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.unit.config.ts', 'apps/tidebreak/src/game/wasm/breakingPointBench.test.ts'], { cwd: '../..', stdio: 'inherit', env: { ...process.env, RUN_BREAKING_POINT_BENCH: '1' } }); process.exit(r.status ?? 1); })\""
   },
   "dependencies": {

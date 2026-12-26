@@ -10,6 +10,14 @@ export default defineConfig(({ command }) => {
           resolve: {
             conditions: [SOURCE_CONDITION, ...defaultClientConditions],
           },
+          server: {
+            proxy: {
+              '/api': {
+                target: 'http://127.0.0.1:8790',
+                ws: true,
+              },
+            },
+          },
         }
       : {}),
     worker: {

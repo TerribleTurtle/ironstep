@@ -107,6 +107,13 @@ export class PixiTidebreakRenderer
   private camY: number = (DEFAULT_GRID_SIZE * TILE_PX) / 2;
   private zoom = 0.72;
   private gridSize: number = DEFAULT_GRID_SIZE;
+  private trauma = 0;
+  private shakePhase = 0;
+  private renderedFrameCount = 0;
+  private readonly reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   public constructor(hostEl: HTMLElement) {
     this.hostEl = hostEl;
@@ -203,8 +210,26 @@ export class PixiTidebreakRenderer
   private applyCamera(): void {
     if (this.disposed) return;
     const { w, h } = this.screenSize();
+    const shakePx =
+      !this.reducedMotion && this.trauma > 0
+        ? 10 * this.trauma * this.trauma
+        : 0;
+    const offX = shakePx > 0 ? Math.sin(this.shakePhase * 3.1) * shakePx : 0;
+    const offY = shakePx > 0 ? Math.cos(this.shakePhase * 2.7) * shakePx : 0;
     this.world.scale.set(this.zoom, this.zoom);
-    this.world.position.set(w * 0.5 - this.camX * this.zoom, h * 0.5 - this.camY * this.zoom);
+    this.world.position.set(
+      w * 0.5 - this.camX * this.zoom + offX,
+      h * 0.5 - this.camY * this.zoom + offY,
+    );
+  }
+
+  public addTrauma(amount: number): void {
+    if (this.reducedMotion || amount <= 0) return;
+    this.trauma = Math.min(1, this.trauma + amount);
+  }
+
+  public hasRenderedFrame(): boolean {
+    return this.ready && this.renderedFrameCount > 0;
   }
 
   public fitWholeArena(): void {
@@ -336,6 +361,12 @@ export class PixiTidebreakRenderer
       return;
     }
     if (meta.worldDelta !== null) this.applyWorldDelta(meta.worldDelta);
+    this.renderedFrameCount += 1;
+    if (this.trauma > 0) {
+      this.shakePhase += 1;
+      this.trauma = Math.max(0, this.trauma - 0.04);
+      this.applyCamera();
+    }
 
     const pc = this.unitContainer;
     if (pc !== null && this.unitTextures.length >= 4) {

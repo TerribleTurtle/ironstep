@@ -3,6 +3,8 @@ import { Q10_SCALE, validateTickHz } from '@terribleturtles/ironstep/sim';
 
 export const TIDEBREAK_SIM_VERSION = '0.1.0' as const;
 export const TIDEBREAK_TICK_HZ = 20 as const;
+export const MAX_TIDEBREAK_PLAYERS = 4 as const;
+export const DEFAULT_COOP_PLAYERS = 4 as const;
 export const DEFAULT_GRID_SIZE = 512 as const;
 export const MIN_GRID_SIZE = 32 as const;
 export const MAX_GRID_SIZE = 512 as const;
@@ -37,6 +39,10 @@ export const MATCH_ACTIVE = 0 as const;
 export const MATCH_VICTORY = 1 as const;
 export const MATCH_DEFEAT = 2 as const;
 export type TidebreakMatchStatus = 0 | 1 | 2;
+
+export function isValidTidebreakMatchStatus(raw: number): raw is TidebreakMatchStatus {
+  return raw === MATCH_ACTIVE || raw === MATCH_VICTORY || raw === MATCH_DEFEAT;
+}
 
 export const CMD_PAINT_WALL = 1 as const;
 export const CMD_ERASE_WALL = 2 as const;
@@ -93,6 +99,7 @@ export interface TidebreakConfig extends BaseSimConfig {
   readonly gridSize: number;
   readonly maxUnits: number;
   readonly initialUnits?: number;
+  readonly playerCount?: number;
 }
 
 export interface TidebreakCommand extends BaseSimCommand {
@@ -151,8 +158,15 @@ export type TidebreakQueryRes = { readonly ok: true; readonly viewport: Tidebrea
 export function createDefaultTidebreakConfig(
   maxUnits: number = DEFAULT_UNIT_CAP,
   gridSize: number = DEFAULT_GRID_SIZE,
+  playerCount?: number,
 ): TidebreakConfig {
-  return { tickHz: TIDEBREAK_TICK_HZ, gridSize, maxUnits, initialUnits: maxUnits };
+  return {
+    tickHz: TIDEBREAK_TICK_HZ,
+    gridSize,
+    maxUnits,
+    initialUnits: maxUnits,
+    ...(playerCount !== undefined ? { playerCount } : {}),
+  };
 }
 
 export function validateTidebreakConfig(config: TidebreakConfig): {
@@ -160,6 +174,7 @@ export function validateTidebreakConfig(config: TidebreakConfig): {
   readonly gridSize: number;
   readonly maxUnits: number;
   readonly initialUnits: number;
+  readonly playerCount: number;
 } {
   const tickHz = validateTickHz(config.tickHz ?? TIDEBREAK_TICK_HZ);
   if (!Number.isInteger(config.gridSize) || config.gridSize < MIN_GRID_SIZE || config.gridSize > MAX_GRID_SIZE) {
@@ -172,7 +187,11 @@ export function validateTidebreakConfig(config: TidebreakConfig): {
   if (!Number.isInteger(initialUnits) || initialUnits < 0 || initialUnits > config.maxUnits) {
     throw new RangeError(`initialUnits out of range: ${initialUnits}`);
   }
-  return { tickHz, gridSize: config.gridSize, maxUnits: config.maxUnits, initialUnits };
+  const playerCount = config.playerCount ?? 1;
+  if (!Number.isInteger(playerCount) || playerCount < 1 || playerCount > MAX_TIDEBREAK_PLAYERS) {
+    throw new RangeError(`playerCount out of range: ${playerCount}`);
+  }
+  return { tickHz, gridSize: config.gridSize, maxUnits: config.maxUnits, initialUnits, playerCount };
 }
 
 export function computeTidebreakSnapshotBytes(gridSize: number, unitCount: number): number {
