@@ -238,6 +238,7 @@ export default tseslint.config(
   {
     ignores: [
       '**/dist/**',
+      '**/target/**',
       '**/node_modules/**',
       '**/coverage/**',
       '**/.*/**',
@@ -254,7 +255,11 @@ export default tseslint.config(
   },
   {
     name: 'boundary/workspace-scripts',
-    files: ['scripts/**/*.mjs', 'apps/*/scripts/**/*.mjs'],
+    files: [
+      'scripts/**/*.mjs',
+      'apps/*/scripts/**/*.mjs',
+      'packages/*/scripts/**/*.mjs',
+    ],
     languageOptions: {
       globals: {
         ...globals.node,

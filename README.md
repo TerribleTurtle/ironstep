@@ -32,7 +32,8 @@ packages/
 │       │                     # QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
 │       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, NodeRoomRegistry, nodeHttpUtil strict Host whitelist, attachNodeHttpUpgrade,
 │                             # createRfc6455WebSocketAdapter, createDirectorySqliteRoomStorage, createSqliteRoomPort, openNodeSqliteRoomPort, NodeWebSocketLike; 0 runtime deps)
-└── eslint-config-determinism/ # @terribleturtles/eslint-config-determinism (0-dep flat-config ESLint determinism preset, dogfooded by root eslint.config.js)
+├── eslint-config-determinism/ # @terribleturtles/eslint-config-determinism (0-dep flat-config ESLint determinism preset, dogfooded by root eslint.config.js)
+└── wasm-sim/                 # @terribleturtles/ironstep-wasm-sim (private opt-in zero-crate Rust/WASM sim + JS-vs-WASM parity & speedup harness; 0 CI coupling)
 examples/
 └── minimal-2p/               # Standalone ~440-line 2P starter consuming compiled @terribleturtles/ironstep/* over /node (rollback/lockstep + replay + runDeterminismCheck)
 scripts/
@@ -110,13 +111,14 @@ Pick your `@terribleturtles/ironstep` preset from your simulation's rules and sn
 
 - **[Null Swarm](apps/nullswarm/README.md)** (`apps/nullswarm` · live at **https://nullswarm.terribleturtles.dev**): `30 Hz` `1–4` player solo + co-op cyber bullet-heaven survivor built strictly on `@terribleturtles/ironstep/*`, proving `1`-byte input-delta streams, opt-in `30 Hz` rollback netcode with adaptive auto-delay and speculative vs. confirmed audio/FX, opt-in `2–4P` WebRTC P2P (**Direct P2P (Low Ping)** toggle with peer-IP notice, redundant `K`-tick early peer hints into `RollbackDriver`, `P2P`/`RELAY` HUD badge, and automatic per-link WS fallback), server-authoritative **Lag-Shield** on peer stalls/disconnects, unified solo-to-co-op Stage Picker waiting room (live Host stage/seed/squad sync and post-match Return to Lobby), `6` cyber weapons (with generational `(slot, gen)` `u32` handles), `4` enemy archetypes + *Kernel Warden* boss, Q10 magnet shards, isolated `deriveSeed` drafts (`1P` instant pause / `2–4P` non-blocking `1`/`2`/`3` strip), Snapshot v4 (`NSS4`), `Int32`-clamped endless scaling, isolated `RoomDO`/`QuotaDO` (`80,000`/day cap), cheat-proof **Smart System Rollback** (`< 96 KB` cold-chunk cached `SystemRestoreRing` with scanline/EMP FX and `1.5 s` Reboot Shield keeping XP/upgrades), procedural PixiJS v8 neon sprite atlas & trauma-squared shake, `14`-voice zero-asset Web Audio synth (`ProceduralSoundEngine`), first-class portrait and landscape mobile touch play (floating leash-follow stick), one-click Copy Run Summary + `.nswm` cyber scorecard verifier, HUD desync bug bundle export, beginner balance sweeps, and real-Chrome WebGPU CDP verification (including `~150 ms` jitter and 2-tab WebRTC P2P + WS fallback co-op).
 - **[Network, Rollback & Desync Lab](apps/lab/README.md)** (`apps/lab`): Zero-art 2D Canvas + compact telemetry HUD consuming `@terribleturtles/ironstep/*` with a seeded fractional-`30 Hz` FIFO relay, interactive RTT/jitter/loss sliders, Lockstep vs. Rollback & `autoInputDelay` toggles, confirmed-state ghost rings and decaying rollback-depth sparklines, opt-in Dev Budget Advisor warnings, 1-click desync injection -> in-page `replayBugBundle()` verdict inspector, and 2-tab live P2P mode over local `/node` (including throttled TURN, `8 s` NAT fallback, and `p2pEnableTickGossip` mismatch recovery checks).
-- **Next Engine Tracks:** `0.x` npm publish (`@terribleturtles/ironstep` + `@terribleturtles/eslint-config-determinism`) and demand-gated scale tracks (SAB mailbox, wire snapshot compression, R2 offload, CoW + Rust/WASM core).
+- **Next Engine Tracks:** `0.x` npm publish (`@terribleturtles/ironstep` + `@terribleturtles/eslint-config-determinism`, on hold) and remaining demand-gated scale tracks (`SAB` mailbox, R2 snapshot offload, CoW snapshots); opt-in server-to-client LZ4 catch-up compression (`?snapshotCompression=lz4`) and the isolated Rust/WASM R&D blueprint (`packages/wasm-sim`) are already in-tree.
 
 ## Documentation
 
 - **Engine Package Reference, Quick Start & Decision Matrix:** [`packages/engine/README.md`](packages/engine/README.md)
 - **Step 6c Benchmarks & Cloudflare Free-Tier Economics:** [`packages/engine/BENCHMARKS.md`](packages/engine/BENCHMARKS.md)
 - **Standalone Determinism ESLint Preset:** [`packages/eslint-config-determinism/README.md`](packages/eslint-config-determinism/README.md)
+- **Opt-In Rust/WASM Sim & Parity Harness:** [`packages/wasm-sim/README.md`](packages/wasm-sim/README.md)
 - **Minimal 2P Compiled-`dist/` Starter:** [`examples/minimal-2p/README.md`](examples/minimal-2p/README.md)
 - **Network, Rollback & Desync Lab:** [`apps/lab/README.md`](apps/lab/README.md)
 - **Null Swarm Gameplay, Controls & Architecture:** [`apps/nullswarm/README.md`](apps/nullswarm/README.md)
