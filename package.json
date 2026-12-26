@@ -24,12 +24,13 @@
     "typecheck:only": "npm run typecheck -w packages/engine && npm run typecheck:only -w apps/nullswarm && npm run typecheck:only -w apps/lab",
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "lint": "eslint .",
+    "docs:sync": "node scripts/docs-sync.mjs",
     "test:only": "vitest run --config vitest.unit.config.ts && vitest run --config vitest.workers.config.ts && vitest run --config apps/nullswarm/vitest.workers.config.ts",
     "test:chaos": "vitest run --config vitest.unit.config.ts packages/engine/src/chaosSoak.test.ts packages/engine/src/step6cBenchmarks.test.ts",
     "bench:step6c": "node -e \"import('node:child_process').then((cp) => { const r = cp.spawnSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.unit.config.ts', 'packages/engine/src/step6cBenchmarks.test.ts'], { stdio: 'inherit', env: { ...process.env, WRITE_BENCHMARKS: '1' } }); process.exit(r.status ?? 1); })\"",
     "test": "npm run build:engine && npm run test:only",
     "test:browser": "npm run test:browser -w apps/nullswarm && npm run build:vite -w apps/lab && npm run test:smoke -w apps/lab",
-    "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run test:only && npm run build:vite -w apps/nullswarm && npm run build:vite -w apps/lab"
+    "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run docs:sync -- --check && npm run test:only && npm run build:vite -w apps/nullswarm && npm run build:vite -w apps/lab"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.2.0",

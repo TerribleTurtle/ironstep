@@ -58,8 +58,8 @@ src/
 ├── game/
 │   ├── audio/           # Zero-asset 14-voice procedural Web Audio cyber synth (sfxConfig.ts, soundEngine.ts over ProceduralSoundEngine, confirmed-tick gating)
 │   ├── net/             # Headless NULLSWARM_PROTOCOL_CODEC (nullswarm.v1, NSCB catch-up) & NullSwarmRoomClient facade (rollback, opt-in P2P + WS fallback, exportDesyncBugBundle)
-│   ├── sim/             # Pure 30 Hz Q10 NullSwarmSim (entities/progression/weapons/enemies.ts), 6 weapons & 4 enemies + Kernel Warden boss,
-│   │                    # isolated deriveSeed draft (draft.ts), 1 B codec + CMD_LAG_SHIELD, .nswm ReplayCodec, Snapshot v2 (NSS2, serializeInto/deserializeInPlace) & cold-chunk cached SystemRestoreRing
+│   ├── sim/             # Pure 30 Hz Q10 NullSwarmSim (sim v0.2.0; entities/progression/weapons/enemies.ts), 6 weapons & 4 enemies + Kernel Warden boss,
+│   │                    # isolated deriveSeed draft (draft.ts), 1 B codec + CMD_LAG_SHIELD, .nswm ReplayCodec, Snapshot v4 (NSS4, serializeInto/deserializeInPlace) & cold-chunk cached SystemRestoreRing
 │   ├── render/          # PixiJS v8 WebGPU/WebGL2 renderer (12-slot neon atlas, VisualErrorSmoother, minimal dynamicProperties ParticleContainer pools,
 │   │                    # priority-budgeted FX ring, trauma^2 shake, danger vignette & System Rollback scanline wave)
 │   └── worker.ts        # Thin Web Worker bootstrap calling startSimWorker(createNullSwarmSim())
@@ -70,7 +70,7 @@ src/
 ## Core Guarantees
 
 - **30 Hz Q10 Fixed-Point & `1 B` Input-Delta Wire Codec:** Unrounded `30 Hz` (`33.333... ms`) cadence over a `64×64` Q10 arena (`0..65535`) with `SpatialGrid` targeting/separation, generational `(slot, gen)` `u32` enemy handles for homing *Nano Seekers*, `Int32`-clamped (`<= 1,000,000,000`) endless stat scaling, and `InputDeltaTracker` emitting `1`-byte `u8` commands only on direction changes or one-shot edges.
-- **6 Cyber Weapons, 4 Enemies + *Kernel Warden* & Isolated `deriveSeed` Drafts:** Data-driven arsenal (*Pulse Shard*, *Arc Conduit* chain slow, *Orbiting Blades* `SIN/COS_LUT_Q10`, *Null Beam* piercing rail, *Logic Bomb* AoE mine, *Nano Seeker* homing missile), 4 surge-unlocked enemy archetypes (*Null Mite*, *Firewall Hulk*, *Glitch Dasher*, *Leech Drone*) + climax/endless *Kernel Warden* boss (radial telegraph slam + bonus `rebootCharge` drop), Q10 magnet shards, isolated `deriveSeed` upgrade substreams, and Snapshot v2 (`NSS2`).
+- **6 Cyber Weapons, 4 Enemies + *Kernel Warden* & Isolated `deriveSeed` Drafts:** Data-driven arsenal (*Pulse Shard*, *Arc Conduit* chain slow, *Orbiting Blades* `SIN/COS_LUT_Q10`, *Null Beam* piercing rail, *Logic Bomb* AoE mine, *Nano Seeker* homing missile), 4 surge-unlocked enemy archetypes (*Null Mite*, *Firewall Hulk*, *Glitch Dasher*, *Leech Drone*) + climax/endless *Kernel Warden* boss (radial telegraph slam + bonus `rebootCharge` drop), Q10 magnet shards, isolated `deriveSeed` upgrade substreams, and Snapshot v4 (`NSS4`).
 - **Cheat-Proof Smart System Rollback & Cold-Chunk Cache:** Authoritative `0`-GC `SystemRestoreRing` (`3` rolling `4 s` ping-pong slots + `1` pre-surge/pre-boss pin, `90,336 B < 96 KB` static typed arrays with per-slot cold-chunk byte caches for fast `serializeInto` / `deserializeInPlace` rollback frames) triggered via `bit 7` (`ACTION_SYSTEM_REBOOT`) guarantees `100%` bit-identical tick-0 `.nswm` replay verification while preserving XP, levels, weapons/passives, and draft history (`ENEMY_FLAG_REVERTED` blocks XP, loot, and boss-charge re-farming).
 - **Zero-Leak Packaging & Isolated Free-Tier Quota:** Client builds emit `9` split `pixi~*.js` chunks with `0` `.js.map` files, while `QuotaDO` caps daily billed requests at `80,000`/day (full single-app free-tier budget `<= 100k` account ceiling) with `0` `setAlarm()` calls.
 
