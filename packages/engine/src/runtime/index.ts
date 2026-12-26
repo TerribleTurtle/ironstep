@@ -35,6 +35,7 @@ export {
   DEFAULT_MAX_CONFIRMED_EVENTS_PER_FLUSH,
   DEFAULT_MAX_SNAPSHOTS,
   DEFAULT_MAX_STEPS_PER_PUMP,
+  DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES,
   DEFAULT_SNAPSHOT_INTERVAL_TICKS,
   MAX_CLOCK_DILATION_RATE,
   MIN_CLOCK_DILATION_RATE,
@@ -46,8 +47,11 @@ export type {
   WorkerRuntimeOptions,
 } from './workerRuntime.ts';
 
-export { startSimWorker } from './startSimWorker.ts';
-export type { DedicatedWorkerScopeLike } from './startSimWorker.ts';
+export { startAsyncSimWorker, startSimWorker } from './startSimWorker.ts';
+export type {
+  AsyncSimWorkerHandle,
+  DedicatedWorkerScopeLike,
+} from './startSimWorker.ts';
 
 export {
   DEFAULT_CHAOS_MAX_FRAMES,

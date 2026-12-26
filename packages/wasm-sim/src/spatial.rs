@@ -11,6 +11,12 @@ pub const CORNER_BLOCK_COST: u8 = COST_OBSTACLE;
 pub const INTEGRATION_UNREACHABLE: u32 = 0xffff_ffff;
 pub const DIR_NONE: u8 = 255;
 
+const FLAG_DIRTY: u8 = 0x01;
+const FLAG_INVALID: u8 = 0x02;
+const FLAG_DIR_TOUCHED: u8 = 0x04;
+const FLAG_GOAL: u8 = 0x08;
+const FLAG_GOAL_SEEN: u8 = 0x10;
+
 pub const DIR8_DX: [i32; 8] = [0, 1, 0, -1, 1, 1, -1, -1];
 pub const DIR8_DY: [i32; 8] = [-1, 0, 1, 0, -1, 1, 1, -1];
 pub const DIR8_STEP_COST: [u32; 8] = [10, 10, 10, 10, 14, 14, 14, 14];
@@ -42,6 +48,15 @@ pub struct FlowField {
     heap_cell: Vec<i32>,
     heap_pos: Vec<i32>,
     heap_size: usize,
+
+    dirty_cells: Vec<i32>,
+    invalid_queue: Vec<i32>,
+    touched_for_dir: Vec<i32>,
+    cell_flags: Vec<u8>,
+    dirty_count: usize,
+    full_dirty: bool,
+    has_computed: bool,
+    last_goals: Vec<usize>,
 }
 
 impl FlowField {
@@ -59,6 +74,39 @@ impl FlowField {
             heap_cell: vec![0; size],
             heap_pos: vec![-1; size],
             heap_size: 0,
+            dirty_cells: vec![0; size],
+            invalid_queue: vec![0; size],
+            touched_for_dir: vec![0; size],
+            cell_flags: vec![0; size],
+            dirty_count: 0,
+            full_dirty: false,
+            has_computed: false,
+            last_goals: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn set_cost_cell(&mut self, cell: usize, cost: u8) {
+        if cell >= self.size {
+            return;
+        }
+        let eff = if cost == 0 { COST_OPEN } else { cost };
+        if self.cost_field[cell] != eff {
+            self.cost_field[cell] = eff;
+            self.mark_dirty_cell(cell);
+        }
+    }
+
+    #[inline]
+    pub fn mark_dirty_cell(&mut self, cell: usize) {
+        if !self.has_computed || self.full_dirty || cell >= self.size {
+            return;
+        }
+        let flags = self.cell_flags[cell];
+        if (flags & FLAG_DIRTY) == 0 {
+            self.cell_flags[cell] = flags | FLAG_DIRTY;
+            self.dirty_cells[self.dirty_count] = cell as i32;
+            self.dirty_count += 1;
         }
     }
 
@@ -76,11 +124,16 @@ impl FlowField {
     }
 
     pub fn compute(&mut self, goal_cells: &[usize]) {
-        let width = self.width;
-        let height = self.height;
-        let w_i32 = width as i32;
-        let h_i32 = height as i32;
-        let corner_block_cost = self.corner_block_cost;
+        for &g in &self.last_goals {
+            self.cell_flags[g] &= !FLAG_GOAL;
+        }
+        for i in 0..self.dirty_count {
+            let d = self.dirty_cells[i] as usize;
+            self.cell_flags[d] &= !FLAG_DIRTY;
+        }
+        self.dirty_count = 0;
+        self.full_dirty = false;
+        self.last_goals.clear();
 
         self.integration_field.fill(INTEGRATION_UNREACHABLE);
         self.flow_dir.fill(DIR_NONE);
@@ -91,6 +144,10 @@ impl FlowField {
             if cell >= self.size {
                 continue;
             }
+            if (self.cell_flags[cell] & FLAG_GOAL) == 0 {
+                self.cell_flags[cell] |= FLAG_GOAL;
+                self.last_goals.push(cell);
+            }
             if self.cost_field[cell] == COST_IMPASSABLE {
                 continue;
             }
@@ -99,6 +156,279 @@ impl FlowField {
                 self.push_or_decrease(cell as i32, 0);
             }
         }
+
+        let _ = self.run_dijkstra(false, 0);
+        for c in 0..self.size {
+            self.compute_direction_for_cell(c);
+        }
+        self.has_computed = true;
+    }
+
+    pub fn update_dirty(&mut self, goals: &[usize]) -> usize {
+        if !self.has_computed || !self.goals_match_current(goals) {
+            self.compute(goals);
+            return self.size;
+        }
+        if self.full_dirty || self.dirty_count >= (self.size >> 2) {
+            self.compute(goals);
+            return self.size;
+        }
+        let dirty_count = self.dirty_count;
+        if dirty_count == 0 {
+            return 0;
+        }
+
+        let (w, h) = (self.width, self.height);
+        let (wi, hi) = (w as i32, h as i32);
+        let mut inv_head = 0usize;
+        let mut inv_tail = 0usize;
+        let mut touched_dir_count = 0usize;
+
+        for i in 0..dirty_count {
+            let cell = self.dirty_cells[i] as usize;
+            Self::mark_dir_3x3(
+                w,
+                h,
+                cell,
+                &mut self.cell_flags,
+                &mut self.touched_for_dir,
+                &mut touched_dir_count,
+            );
+            let flags = self.cell_flags[cell];
+            let is_goal = (flags & FLAG_GOAL) != 0;
+            let is_passable = self.cost_field[cell] != COST_IMPASSABLE;
+            if is_goal && is_passable {
+                self.integration_field[cell] = 0;
+            } else if self.integration_field[cell] != INTEGRATION_UNREACHABLE {
+                self.integration_field[cell] = INTEGRATION_UNREACHABLE;
+                if (flags & FLAG_INVALID) == 0 {
+                    self.cell_flags[cell] = flags | FLAG_INVALID;
+                    self.invalid_queue[inv_tail] = cell as i32;
+                    inv_tail += 1;
+                }
+            }
+        }
+
+        for i in 0..dirty_count {
+            let cell = self.dirty_cells[i] as usize;
+            let (cx, cy) = ((cell % w) as i32, (cell / w) as i32);
+            for dir in 0..8usize {
+                let (nx, ny) = (cx + DIR8_DX[dir], cy + DIR8_DY[dir]);
+                if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                    continue;
+                }
+                let nc = (ny as usize) * w + (nx as usize);
+                let ni = self.integration_field[nc];
+                if ni == INTEGRATION_UNREACHABLE || ni == 0 {
+                    continue;
+                }
+                if !self.has_valid_support(nc) {
+                    self.integration_field[nc] = INTEGRATION_UNREACHABLE;
+                    let nf = self.cell_flags[nc];
+                    if (nf & FLAG_INVALID) == 0 {
+                        self.cell_flags[nc] = nf | FLAG_INVALID;
+                        self.invalid_queue[inv_tail] = nc as i32;
+                        inv_tail += 1;
+                    }
+                }
+            }
+        }
+
+        while inv_head < inv_tail {
+            let u = self.invalid_queue[inv_head] as usize;
+            inv_head += 1;
+            Self::mark_dir_3x3(
+                w,
+                h,
+                u,
+                &mut self.cell_flags,
+                &mut self.touched_for_dir,
+                &mut touched_dir_count,
+            );
+            let (ux, uy) = ((u % w) as i32, (u / w) as i32);
+            for dir in 0..8usize {
+                let (nx, ny) = (ux + DIR8_DX[dir], uy + DIR8_DY[dir]);
+                if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                    continue;
+                }
+                let nc = (ny as usize) * w + (nx as usize);
+                let ni = self.integration_field[nc];
+                if ni == INTEGRATION_UNREACHABLE || ni == 0 {
+                    continue;
+                }
+                if !self.has_valid_support(nc) {
+                    self.integration_field[nc] = INTEGRATION_UNREACHABLE;
+                    let nf = self.cell_flags[nc];
+                    if (nf & FLAG_INVALID) == 0 {
+                        self.cell_flags[nc] = nf | FLAG_INVALID;
+                        self.invalid_queue[inv_tail] = nc as i32;
+                        inv_tail += 1;
+                    }
+                }
+            }
+        }
+
+        self.heap_size = 0;
+        for i in 0..dirty_count {
+            let cell = self.dirty_cells[i] as usize;
+            self.seed_boundary(cell);
+        }
+        for i in 0..inv_tail {
+            let cell = self.invalid_queue[i] as usize;
+            self.seed_boundary(cell);
+        }
+
+        touched_dir_count = self.run_dijkstra(true, touched_dir_count);
+
+        for i in 0..touched_dir_count {
+            let cell = self.touched_for_dir[i] as usize;
+            self.compute_direction_for_cell(cell);
+            self.cell_flags[cell] &= !FLAG_DIR_TOUCHED;
+        }
+        for i in 0..dirty_count {
+            let cell = self.dirty_cells[i] as usize;
+            self.cell_flags[cell] &= !FLAG_DIRTY;
+        }
+        for i in 0..inv_tail {
+            let cell = self.invalid_queue[i] as usize;
+            self.cell_flags[cell] &= !FLAG_INVALID;
+        }
+        self.dirty_count = 0;
+        touched_dir_count
+    }
+
+    #[inline]
+    fn mark_dir_3x3(
+        w: usize,
+        h: usize,
+        cell: usize,
+        cell_flags: &mut [u8],
+        touched: &mut [i32],
+        count: &mut usize,
+    ) {
+        if (cell_flags[cell] & FLAG_DIR_TOUCHED) == 0 {
+            cell_flags[cell] |= FLAG_DIR_TOUCHED;
+            touched[*count] = cell as i32;
+            *count += 1;
+        }
+        let (cx, cy) = ((cell % w) as i32, (cell / w) as i32);
+        let (wi, hi) = (w as i32, h as i32);
+        for dir in 0..8usize {
+            let (nx, ny) = (cx + DIR8_DX[dir], cy + DIR8_DY[dir]);
+            if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                continue;
+            }
+            let nc = (ny as usize) * w + (nx as usize);
+            if (cell_flags[nc] & FLAG_DIR_TOUCHED) == 0 {
+                cell_flags[nc] |= FLAG_DIR_TOUCHED;
+                touched[*count] = nc as i32;
+                *count += 1;
+            }
+        }
+    }
+
+    fn seed_boundary(&mut self, cell: usize) {
+        let cur_int = self.integration_field[cell];
+        if cur_int != INTEGRATION_UNREACHABLE {
+            self.push_or_decrease(cell as i32, cur_int);
+        }
+        let (w, h) = (self.width, self.height);
+        let (cx, cy) = ((cell % w) as i32, (cell / w) as i32);
+        let (wi, hi) = (w as i32, h as i32);
+        for dir in 0..8usize {
+            let (nx, ny) = (cx + DIR8_DX[dir], cy + DIR8_DY[dir]);
+            if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                continue;
+            }
+            let nc = (ny as usize) * w + (nx as usize);
+            let ni = self.integration_field[nc];
+            if ni != INTEGRATION_UNREACHABLE {
+                self.push_or_decrease(nc as i32, ni);
+            }
+        }
+    }
+
+    fn goals_match_current(&mut self, goals: &[usize]) -> bool {
+        if goals.len() == 1 && self.last_goals.len() == 1 && goals[0] == self.last_goals[0] {
+            return true;
+        }
+        let mut matched = 0usize;
+        let mut all_valid = true;
+        for &c in goals {
+            if c >= self.size {
+                continue;
+            }
+            let flags = self.cell_flags[c];
+            if (flags & FLAG_GOAL) == 0 {
+                all_valid = false;
+                break;
+            }
+            if (flags & FLAG_GOAL_SEEN) == 0 {
+                self.cell_flags[c] = flags | FLAG_GOAL_SEEN;
+                matched += 1;
+            }
+        }
+        for &c in goals {
+            if c < self.size {
+                self.cell_flags[c] &= !FLAG_GOAL_SEEN;
+            }
+        }
+        all_valid && matched == self.last_goals.len()
+    }
+
+    fn has_valid_support(&self, cell: usize) -> bool {
+        let raw_cost = self.cost_field[cell];
+        if raw_cost == COST_IMPASSABLE {
+            return false;
+        }
+        let cur_int = self.integration_field[cell];
+        if cur_int == INTEGRATION_UNREACHABLE {
+            return true;
+        }
+        if cur_int == 0 {
+            return (self.cell_flags[cell] & FLAG_GOAL) != 0;
+        }
+        let (w, h) = (self.width, self.height);
+        let (wi, hi) = (w as i32, h as i32);
+        let (cx, cy) = ((cell % w) as i32, (cell / w) as i32);
+        let row = (cy as usize) * w;
+        let corner_block_cost = self.corner_block_cost;
+        let tc = if raw_cost == 0 { COST_OPEN } else { raw_cost };
+        for dir in 0..8usize {
+            let (nx, ny) = (cx + DIR8_DX[dir], cy + DIR8_DY[dir]);
+            if nx < 0 || nx >= wi || ny < 0 || ny >= hi {
+                continue;
+            }
+            let (nxu, nyu) = (nx as usize, ny as usize);
+            let nc = nyu * w + nxu;
+            if self.cost_field[nc] == COST_IMPASSABLE {
+                continue;
+            }
+            let ni = self.integration_field[nc];
+            if ni == INTEGRATION_UNREACHABLE || ni >= cur_int {
+                continue;
+            }
+            if dir >= 4
+                && (self.cost_field[row + nxu] >= corner_block_cost
+                    || self.cost_field[nyu * w + cx as usize] >= corner_block_cost)
+            {
+                continue;
+            }
+            let cand = u64::from(ni) + u64::from(tc) * u64::from(DIR8_STEP_COST[dir]);
+            if cand == u64::from(cur_int) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn run_dijkstra(&mut self, track_dir_touches: bool, initial_touched: usize) -> usize {
+        let width = self.width;
+        let height = self.height;
+        let w_i32 = width as i32;
+        let h_i32 = height as i32;
+        let corner_block_cost = self.corner_block_cost;
+        let mut touched_dir_count = initial_touched;
 
         while self.heap_size > 0 {
             let cur_cell = self.pop_min_cell() as usize;
@@ -149,67 +479,69 @@ impl FlowField {
                 if next_cost < self.integration_field[n_cell] {
                     self.integration_field[n_cell] = next_cost;
                     self.push_or_decrease(n_cell as i32, next_cost);
+                    if track_dir_touches {
+                        Self::mark_dir_3x3(
+                            width,
+                            height,
+                            n_cell,
+                            &mut self.cell_flags,
+                            &mut self.touched_for_dir,
+                            &mut touched_dir_count,
+                        );
+                    }
                 }
             }
         }
-
-        self.compute_directions();
+        touched_dir_count
     }
 
-    fn compute_directions(&mut self) {
+    #[inline]
+    fn compute_direction_for_cell(&mut self, cell: usize) {
         let width = self.width;
         let height = self.height;
         let w_i32 = width as i32;
         let h_i32 = height as i32;
         let corner_block_cost = self.corner_block_cost;
-        let cost_field = &self.cost_field;
-        let integration = &self.integration_field;
-        let flow_dir = &mut self.flow_dir;
+        let cur_int = self.integration_field[cell];
+        if self.cost_field[cell] == COST_IMPASSABLE
+            || cur_int == INTEGRATION_UNREACHABLE
+            || cur_int == 0
+        {
+            self.flow_dir[cell] = DIR_NONE;
+            return;
+        }
+        let x = cell % width;
+        let y = cell / width;
+        let row_offset = y * width;
+        let x_i32 = x as i32;
+        let y_i32 = y as i32;
+        let mut best_dir = DIR_NONE;
+        let mut best_int = cur_int;
 
-        for y in 0..height {
-            let row_offset = y * width;
-            let y_i32 = y as i32;
-            for x in 0..width {
-                let cell = row_offset + x;
-                let cur_int = integration[cell];
-                if cost_field[cell] == COST_IMPASSABLE
-                    || cur_int == INTEGRATION_UNREACHABLE
-                    || cur_int == 0
-                {
-                    flow_dir[cell] = DIR_NONE;
+        for dir in 0..8usize {
+            let nx = x_i32 + DIR8_DX[dir];
+            let ny = y_i32 + DIR8_DY[dir];
+            if nx < 0 || nx >= w_i32 || ny < 0 || ny >= h_i32 {
+                continue;
+            }
+            let nx_u = nx as usize;
+            let ny_u = ny as usize;
+            if dir >= 4 {
+                let flank_x = self.cost_field[row_offset + nx_u];
+                let flank_y = self.cost_field[ny_u * width + x];
+                if flank_x >= corner_block_cost || flank_y >= corner_block_cost {
                     continue;
                 }
+            }
 
-                let x_i32 = x as i32;
-                let mut best_dir = DIR_NONE;
-                let mut best_int = cur_int;
-
-                for dir in 0..8usize {
-                    let nx = x_i32 + DIR8_DX[dir];
-                    let ny = y_i32 + DIR8_DY[dir];
-                    if nx < 0 || nx >= w_i32 || ny < 0 || ny >= h_i32 {
-                        continue;
-                    }
-                    let nx_u = nx as usize;
-                    let ny_u = ny as usize;
-                    if dir >= 4 {
-                        let flank_x = cost_field[row_offset + nx_u];
-                        let flank_y = cost_field[ny_u * width + x];
-                        if flank_x >= corner_block_cost || flank_y >= corner_block_cost {
-                            continue;
-                        }
-                    }
-
-                    let n_int = integration[ny_u * width + nx_u];
-                    if n_int < best_int {
-                        best_int = n_int;
-                        best_dir = dir as u8;
-                    }
-                }
-
-                flow_dir[cell] = best_dir;
+            let n_int = self.integration_field[ny_u * width + nx_u];
+            if n_int < best_int {
+                best_int = n_int;
+                best_dir = dir as u8;
             }
         }
+
+        self.flow_dir[cell] = best_dir;
     }
 
     #[inline]
@@ -315,12 +647,11 @@ impl FlowField {
         h = fnv1a_u32(h, self.height as u32);
         h = fnv1a_bytes(&self.cost_field, h);
         h = fnv1a_u32_slice(&self.integration_field, h);
-        h = fnv1a_bytes(&self.flow_dir, h);
-        h
+        fnv1a_bytes(&self.flow_dir, h)
     }
 }
 
-/// 0-GC uniform spatial grid built via counting sort + exclusive prefix sum,
+/// 0-GC uniform spatial grid built via hybrid sparse/dense counting sort,
 /// matching `@terribleturtles/ironstep/spatial` `SpatialGrid`.
 pub struct SpatialGrid {
     pub width: usize,
@@ -333,6 +664,10 @@ pub struct SpatialGrid {
     cell_start: Vec<i32>,
     cell_cursor: Vec<i32>,
     sorted_unit_ids: Vec<i32>,
+    touched_cells: Vec<i32>,
+    sparse_threshold: usize,
+    touched_count: usize,
+    last_was_dense: bool,
 }
 
 impl SpatialGrid {
@@ -348,6 +683,10 @@ impl SpatialGrid {
             cell_start: vec![0; cell_count + 1],
             cell_cursor: vec![0; cell_count],
             sorted_unit_ids: vec![0; max_units],
+            touched_cells: vec![0; cell_count.min(max_units)],
+            sparse_threshold: cell_count >> 3,
+            touched_count: 0,
+            last_was_dense: false,
         }
     }
 
@@ -357,23 +696,70 @@ impl SpatialGrid {
         let max_cy = (self.height - 1) as i32;
         let shift = self.cell_shift;
 
-        self.cell_counts.fill(0);
+        if active_count <= self.sparse_threshold {
+            if self.last_was_dense {
+                self.cell_counts.fill(0);
+                self.cell_start.fill(0);
+                self.cell_cursor.fill(0);
+                self.last_was_dense = false;
+            } else {
+                for t in 0..self.touched_count {
+                    let c = self.touched_cells[t] as usize;
+                    self.cell_counts[c] = 0;
+                    self.cell_start[c] = 0;
+                    self.cell_cursor[c] = 0;
+                }
+            }
 
-        for i in 0..active_count {
-            let cx = clamp_int(pos_x[i] >> shift, 0, max_cx) as usize;
-            let cy = clamp_int(pos_y[i] >> shift, 0, max_cy) as usize;
-            let cell = cy * width + cx;
-            self.unit_cell[i] = cell as i32;
-            self.cell_counts[cell] += 1;
-        }
+            let mut next_touched = 0usize;
+            for i in 0..active_count {
+                let cx = clamp_int(pos_x[i] >> shift, 0, max_cx) as usize;
+                let cy = clamp_int(pos_y[i] >> shift, 0, max_cy) as usize;
+                let cell = cy * width + cx;
+                self.unit_cell[i] = cell as i32;
+                let prev = self.cell_counts[cell];
+                if prev == 0 {
+                    self.touched_cells[next_touched] = cell as i32;
+                    next_touched += 1;
+                }
+                self.cell_counts[cell] = prev + 1;
+            }
+            self.touched_count = next_touched;
 
-        let mut running: i32 = 0;
-        for c in 0..self.cell_count {
-            self.cell_start[c] = running;
-            self.cell_cursor[c] = running;
-            running += self.cell_counts[c];
+            let mut running: i32 = 0;
+            for t in 0..next_touched {
+                let c = self.touched_cells[t] as usize;
+                self.cell_start[c] = running;
+                self.cell_cursor[c] = running;
+                running += self.cell_counts[c];
+            }
+            self.cell_start[self.cell_count] = running;
+        } else {
+            if self.last_was_dense {
+                self.cell_counts.fill(0);
+            } else {
+                for t in 0..self.touched_count {
+                    self.cell_counts[self.touched_cells[t] as usize] = 0;
+                }
+            }
+
+            for i in 0..active_count {
+                let cx = clamp_int(pos_x[i] >> shift, 0, max_cx) as usize;
+                let cy = clamp_int(pos_y[i] >> shift, 0, max_cy) as usize;
+                let cell = cy * width + cx;
+                self.unit_cell[i] = cell as i32;
+                self.cell_counts[cell] += 1;
+            }
+
+            let mut running: i32 = 0;
+            for c in 0..self.cell_count {
+                self.cell_start[c] = running;
+                self.cell_cursor[c] = running;
+                running += self.cell_counts[c];
+            }
+            self.cell_start[self.cell_count] = running;
+            self.last_was_dense = true;
         }
-        self.cell_start[self.cell_count] = running;
 
         for i in 0..active_count {
             let cell = self.unit_cell[i] as usize;
@@ -422,7 +808,7 @@ impl SpatialGrid {
             for cx in min_cx..=max_cx {
                 let cell = row_offset + cx;
                 let start = self.cell_start[cell] as usize;
-                let end = self.cell_start[cell + 1] as usize;
+                let end = self.cell_cursor[cell] as usize;
                 for &uid_i32 in &self.sorted_unit_ids[start..end] {
                     let uid = uid_i32 as usize;
                     let dx = i64::from(pos_x[uid]) - cx64;

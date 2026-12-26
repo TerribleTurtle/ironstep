@@ -76,6 +76,7 @@ export interface NodeRoomRegistryOptions<
   readonly roomExists?: ((roomId: string) => boolean | Promise<boolean>) | undefined;
   readonly maxRooms: number;
   readonly maxConnectedSpectators?: number | undefined;
+  readonly maxSnapshotBytes?: number | undefined;
   readonly idleEvictMs?: number | undefined;
   readonly nowMs?: (() => number) | undefined;
   readonly setTimer?: ((callback: () => void, delayMs: number) => unknown) | undefined;
@@ -434,6 +435,9 @@ export class NodeRoomRegistry<
           roomIdLabel: roomId,
           ...(this.options.maxConnectedSpectators !== undefined
             ? { maxConnectedSpectators: this.options.maxConnectedSpectators }
+            : {}),
+          ...(this.options.maxSnapshotBytes !== undefined
+            ? { maxSnapshotBytes: this.options.maxSnapshotBytes }
             : {}),
           ...(this.options.nowMs !== undefined
             ? { nowMs: this.options.nowMs }

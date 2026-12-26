@@ -1,0 +1,21 @@
+[package]
+name = "tidebreak-wasm-sim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-crate Rust/WASM simulation core for Tidebreak matching TidebreakSim bit-for-bit over a frustum-culled WebAssembly.Memory C ABI."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

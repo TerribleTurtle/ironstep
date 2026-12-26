@@ -21,7 +21,7 @@
     "deploy": "npm run deploy -w apps/nullswarm",
     "deploy:dry-run": "npm run deploy:dry-run -w apps/nullswarm",
     "verify:live": "node scripts/verify-live-smoke.mjs",
-    "typecheck:only": "npm run typecheck -w packages/engine && npm run typecheck:only -w apps/nullswarm && npm run typecheck:only -w apps/lab",
+    "typecheck:only": "npm run typecheck -w packages/engine && npm run typecheck:only -w apps/nullswarm && npm run typecheck:only -w apps/lab && npm run typecheck:only -w apps/tidebreak",
     "typecheck": "npm run build:engine && npm run typecheck:only",
     "lint": "eslint .",
     "docs:sync": "node scripts/docs-sync.mjs",
@@ -30,7 +30,7 @@
     "bench:step6c": "node -e \"import('node:child_process').then((cp) => { const r = cp.spawnSync(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.unit.config.ts', 'packages/engine/src/step6cBenchmarks.test.ts'], { stdio: 'inherit', env: { ...process.env, WRITE_BENCHMARKS: '1' } }); process.exit(r.status ?? 1); })\"",
     "test": "npm run build:engine && npm run test:only",
     "test:browser": "npm run test:browser -w apps/nullswarm && npm run build:vite -w apps/lab && npm run test:smoke -w apps/lab",
-    "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run docs:sync -- --check && npm run test:only && npm run build:vite -w apps/nullswarm && npm run build:vite -w apps/lab"
+    "verify": "npm run build:engine && npm run typecheck:only && npm run lint && npm run docs:sync -- --check && npm run test:only && npm run build:vite -w apps/nullswarm && npm run build:vite -w apps/lab && npm run build:vite -w apps/tidebreak"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.2.0",

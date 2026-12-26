@@ -1,6 +1,11 @@
 import { decodeVarintU32, encodeVarintU32 } from '../sim/replayCodec.ts';
 import type { CommandPacket } from '../sim/replayCodec.ts';
 import type { BaseSimCommand } from '../sim/types.ts';
+import {
+  lz4CompressBlock,
+  lz4DecompressBlock,
+  lz4MaxCompressedSize,
+} from './lz4Block.ts';
 import { SNAPSHOT_SHA256_BYTES } from './sha256.ts';
 import {
   MAX_CONFIG_WIRE_BYTES,
@@ -21,6 +26,8 @@ import {
   WS_C2S_REWIND_VOTE,
   WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
+  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_S2C_CLOCK_PONG,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
@@ -56,12 +63,15 @@ import type {
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
   ClientRtcSignalPayload,
+  ClientSnapshotUploadChunkPayload,
   ClientSnapshotUploadPayload,
   CoreClientWsFrame,
   CoreServerWsFrame,
   DefaultDigestSlotLabel,
   DigestSlotLabelsTuple,
   DigestSubsystemName,
+  EncodeClientSnapshotUploadChunkOptions,
+  EncodeClientSnapshotUploadOptions,
   RewindProposalReason,
   RoomRole,
   RtcSignalKind,
@@ -97,6 +107,10 @@ const RTC_SIGNAL_CODE_BYE = 5 as const;
 const REWIND_PROPOSAL_FLAG_CANCELLED = 0x10 as const;
 const REWIND_PROPOSAL_FLAG_HAS_DECLINED = 0x20 as const;
 const REWIND_PROPOSAL_RESERVED_MASK = 0xc0 as const;
+
+export const SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES = 26 as const;
+const SNAPSHOT_CHUNK_FLAG_LZ4 = 0x01 as const;
+const SNAPSHOT_CHUNK_RESERVED_MASK = 0xfe as const;
 
 function encodeRoleCode(role: RoomRole): number {
   switch (role) {
@@ -223,6 +237,7 @@ export function encodeClientHeartbeatFrame(
 
 export function encodeClientSnapshotUploadFrame(
   upload: ClientSnapshotUploadPayload,
+  options?: EncodeClientSnapshotUploadOptions,
 ): Uint8Array {
   assertU32(upload.branchId, 'snapshotUpload.branchId');
   assertU32(upload.tick, 'snapshotUpload.tick');
@@ -236,6 +251,21 @@ export function encodeClientSnapshotUploadFrame(
     );
   }
 
+  if (options?.compression === 'lz4') {
+    const compressed = lz4CompressBlock(upload.stateBlob);
+    if (compressed.byteLength + 4 < upload.stateBlob.byteLength) {
+      const out = new Uint8Array(17 + compressed.byteLength);
+      const view = new DataView(out.buffer);
+      out[0] = WS_C2S_SNAPSHOT_UPLOAD_LZ4;
+      view.setUint32(1, upload.branchId >>> 0, true);
+      view.setUint32(5, upload.tick >>> 0, true);
+      view.setUint32(9, upload.rootHash >>> 0, true);
+      view.setUint32(13, upload.stateBlob.byteLength >>> 0, true);
+      out.set(compressed, 17);
+      return out;
+    }
+  }
+
   const out = new Uint8Array(13 + upload.stateBlob.byteLength);
   const view = new DataView(out.buffer);
   out[0] = WS_C2S_SNAPSHOT_UPLOAD;
@@ -244,6 +274,83 @@ export function encodeClientSnapshotUploadFrame(
   view.setUint32(9, upload.rootHash >>> 0, true);
   out.set(upload.stateBlob, 13);
   return out;
+}
+
+export function encodeClientSnapshotUploadChunkFrames(
+  upload: ClientSnapshotUploadPayload,
+  options?: EncodeClientSnapshotUploadChunkOptions,
+): Uint8Array[] {
+  assertU32(upload.branchId, 'snapshotUploadChunk.branchId');
+  assertU32(upload.tick, 'snapshotUploadChunk.tick');
+  assertU32(upload.rootHash, 'snapshotUploadChunk.rootHash');
+
+  const maxSnapshotBytes =
+    options?.maxSnapshotBytes ?? NET_TUNING.maxChunkedSnapshotBytes;
+  if (
+    !Number.isInteger(maxSnapshotBytes) ||
+    maxSnapshotBytes < 1 ||
+    maxSnapshotBytes > NET_TUNING.maxChunkedSnapshotBytes
+  ) {
+    throw new RangeError(
+      `Invalid snapshotUploadChunk maxSnapshotBytes: ${maxSnapshotBytes}`,
+    );
+  }
+  const chunkBytes = options?.chunkBytes ?? NET_TUNING.snapshotUploadChunkBytes;
+  if (
+    !Number.isInteger(chunkBytes) ||
+    chunkBytes < 1024 ||
+    chunkBytes > NET_TUNING.snapshotUploadChunkBytes
+  ) {
+    throw new RangeError(
+      `Invalid snapshotUploadChunk chunkBytes: ${chunkBytes}`,
+    );
+  }
+
+  const totalRawBytes = upload.stateBlob.byteLength;
+  if (totalRawBytes === 0 || totalRawBytes > maxSnapshotBytes) {
+    throw new RangeError(
+      `Invalid snapshotUploadChunk raw byteLength: ${totalRawBytes}`,
+    );
+  }
+
+  let flags = 0;
+  let wireBytes: Uint8Array = upload.stateBlob;
+  if (options?.compression === 'lz4') {
+    const compressed = lz4CompressBlock(upload.stateBlob);
+    if (compressed.byteLength < totalRawBytes) {
+      flags = SNAPSHOT_CHUNK_FLAG_LZ4;
+      wireBytes = compressed;
+    }
+  }
+
+  const totalWireBytes = wireBytes.byteLength;
+  const chunkCount = Math.ceil(totalWireBytes / chunkBytes);
+  if (chunkCount < 1 || chunkCount > NET_TUNING.maxSnapshotUploadChunks) {
+    throw new RangeError(
+      `Invalid snapshotUploadChunk chunkCount: ${chunkCount} (max ${NET_TUNING.maxSnapshotUploadChunks})`,
+    );
+  }
+
+  const frames: Uint8Array[] = [];
+  for (let idx = 0; idx < chunkCount; idx += 1) {
+    const start = idx * chunkBytes;
+    const end = Math.min(totalWireBytes, start + chunkBytes);
+    const slice = wireBytes.subarray(start, end);
+    const out = new Uint8Array(SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES + slice.byteLength);
+    const view = new DataView(out.buffer);
+    out[0] = WS_C2S_SNAPSHOT_UPLOAD_CHUNK;
+    out[1] = flags;
+    view.setUint32(2, upload.branchId >>> 0, true);
+    view.setUint32(6, upload.tick >>> 0, true);
+    view.setUint32(10, upload.rootHash >>> 0, true);
+    view.setUint32(14, totalRawBytes >>> 0, true);
+    view.setUint32(18, totalWireBytes >>> 0, true);
+    view.setUint16(22, idx, true);
+    view.setUint16(24, chunkCount, true);
+    out.set(slice, SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES);
+    frames.push(out);
+  }
+  return frames;
 }
 
 export function encodeClientPauseFrame(branchId: number, paused: boolean): Uint8Array {
@@ -774,6 +881,138 @@ export function createWsFrameCodecs<
               tick: view.getUint32(5, true),
               rootHash: view.getUint32(9, true),
               stateBlob: bytes.slice(13),
+            },
+          };
+        }
+        case WS_C2S_SNAPSHOT_UPLOAD_LZ4: {
+          if (bytes.byteLength <= 17) {
+            throw new RangeError(
+              `Invalid LZ4 snapshotUpload frame length: ${bytes.byteLength}`,
+            );
+          }
+          const branchId = view.getUint32(1, true);
+          const tick = view.getUint32(5, true);
+          const rootHash = view.getUint32(9, true);
+          const uncompressedLen = view.getUint32(13, true);
+          if (
+            uncompressedLen === 0 ||
+            uncompressedLen > NET_TUNING.maxSnapshotBytes
+          ) {
+            throw new RangeError(
+              `Invalid LZ4 snapshotUpload uncompressed length: ${uncompressedLen}`,
+            );
+          }
+          const compressedLen = bytes.byteLength - 17;
+          if (
+            compressedLen > NET_TUNING.maxSnapshotBytes ||
+            compressedLen > lz4MaxCompressedSize(uncompressedLen)
+          ) {
+            throw new RangeError(
+              `Invalid LZ4 snapshotUpload compressed length: ${compressedLen}`,
+            );
+          }
+          const stateBlob = lz4DecompressBlock(
+            bytes.subarray(17),
+            uncompressedLen,
+            NET_TUNING.maxSnapshotBytes,
+          );
+          return {
+            kind: 'core',
+            frame: {
+              type: 'snapshotUpload',
+              branchId,
+              tick,
+              rootHash,
+              stateBlob,
+            },
+          };
+        }
+        case WS_C2S_SNAPSHOT_UPLOAD_CHUNK: {
+          if (bytes.byteLength <= SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES) {
+            throw new RangeError(
+              `Invalid snapshotUploadChunk frame length: ${bytes.byteLength}`,
+            );
+          }
+          const flags = bytes[1] ?? 0;
+          if ((flags & SNAPSHOT_CHUNK_RESERVED_MASK) !== 0) {
+            throw new RangeError(
+              `Invalid snapshotUploadChunk flags: 0x${flags.toString(16)}`,
+            );
+          }
+          const compression =
+            (flags & SNAPSHOT_CHUNK_FLAG_LZ4) !== 0 ? 'lz4' : 'none';
+          const branchId = view.getUint32(2, true);
+          const tick = view.getUint32(6, true);
+          const rootHash = view.getUint32(10, true);
+          const totalRawBytes = view.getUint32(14, true);
+          const totalWireBytes = view.getUint32(18, true);
+          const chunkIndex = view.getUint16(22, true);
+          const chunkCount = view.getUint16(24, true);
+          const chunkLen = bytes.byteLength - SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES;
+
+          if (
+            totalRawBytes === 0 ||
+            totalRawBytes > NET_TUNING.maxChunkedSnapshotBytes
+          ) {
+            throw new RangeError(
+              `Invalid snapshotUploadChunk totalRawBytes: ${totalRawBytes}`,
+            );
+          }
+          if (
+            totalWireBytes === 0 ||
+            totalWireBytes > NET_TUNING.maxChunkedSnapshotBytes
+          ) {
+            throw new RangeError(
+              `Invalid snapshotUploadChunk totalWireBytes: ${totalWireBytes}`,
+            );
+          }
+          if (compression === 'none' && totalWireBytes !== totalRawBytes) {
+            throw new RangeError(
+              `Mismatched raw snapshotUploadChunk wire/raw lengths: ${totalWireBytes} != ${totalRawBytes}`,
+            );
+          }
+          if (
+            compression === 'lz4' &&
+            totalWireBytes > lz4MaxCompressedSize(totalRawBytes)
+          ) {
+            throw new RangeError(
+              `Invalid LZ4 snapshotUploadChunk totalWireBytes: ${totalWireBytes}`,
+            );
+          }
+          if (
+            chunkCount === 0 ||
+            chunkCount > NET_TUNING.maxSnapshotUploadChunks ||
+            chunkIndex >= chunkCount
+          ) {
+            throw new RangeError(
+              `Invalid snapshotUploadChunk index/count: ${chunkIndex}/${chunkCount}`,
+            );
+          }
+          if (
+            chunkLen > NET_TUNING.snapshotUploadChunkBytes ||
+            chunkLen > totalWireBytes
+          ) {
+            throw new RangeError(
+              `Invalid snapshotUploadChunk payload length: ${chunkLen}`,
+            );
+          }
+
+          const payload: ClientSnapshotUploadChunkPayload = {
+            branchId,
+            tick,
+            rootHash,
+            compression,
+            totalRawBytes,
+            totalWireBytes,
+            chunkIndex,
+            chunkCount,
+            chunkData: bytes.slice(SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES),
+          };
+          return {
+            kind: 'core',
+            frame: {
+              type: 'snapshotUploadChunk',
+              ...payload,
             },
           };
         }

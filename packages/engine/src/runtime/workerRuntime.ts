@@ -2,7 +2,10 @@ import type {
   CommandPayloadComparator,
   InputPredictor,
 } from '../sim/inputPredictor.ts';
-import { Timeline } from '../sim/timeline.ts';
+import {
+  DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES,
+  Timeline,
+} from '../sim/timeline.ts';
 import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
@@ -48,6 +51,8 @@ export type {
 export const DEFAULT_BUFFER_POOL_SIZE = 3 as const;
 export const DEFAULT_SNAPSHOT_INTERVAL_TICKS = 40 as const;
 export const DEFAULT_MAX_SNAPSHOTS = 128 as const;
+export const DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES =
+  DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES;
 export const DEFAULT_MAX_STEPS_PER_PUMP = 4 as const;
 export const DEFAULT_MAX_CONFIRMED_EVENTS_PER_FLUSH = 64 as const;
 export const MIN_CLOCK_DILATION_RATE = 0.9 as const;
@@ -263,9 +268,8 @@ export class WorkerRuntime<
     this.tickHz = defaultTickHz;
     this.timeline = new Timeline<TCmd>({
       maxSnapshots,
-      ...(options.maxTotalSnapshotBytes !== undefined
-        ? { maxTotalSnapshotBytes: options.maxTotalSnapshotBytes }
-        : {}),
+      maxTotalSnapshotBytes:
+        options.maxTotalSnapshotBytes ?? DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES,
     });
     this.inputPredictor = options.inputPredictor;
     this.commandComparator = options.commandComparator;
@@ -308,6 +312,9 @@ export class WorkerRuntime<
       simMs: this.lastSimMs,
       simEmaMs: this.simEmaMs,
       snapshotCount: this.timeline.getSnapshotCount(),
+      snapshotTotalBytes: this.timeline.getTotalSnapshotBytes(),
+      maxTotalSnapshotBytes: this.timeline.getMaxTotalSnapshotBytes(),
+      snapshotByteEvictions: this.timeline.getSnapshotByteEvictions(),
       freeBufferCount: this.freeBuffers.length,
       droppedFrameCount: this.droppedFrameCount,
       lastSeekTicks: this.lastSeekTicks,
@@ -1686,6 +1693,12 @@ export class WorkerRuntime<
         this.timeline.saveSnapshot(nextTick, snap, hashes);
         if (this.budgetAdvisor.isActive()) {
           this.budgetAdvisor.checkSnapshotSize(snap.byteLength, nextTick);
+          this.budgetAdvisor.checkSnapshotRingBudget(
+            this.timeline.getTotalSnapshotBytes(),
+            this.timeline.getMaxTotalSnapshotBytes(),
+            this.timeline.getSnapshotByteEvictions(),
+            nextTick,
+          );
         }
       }
     } else {
@@ -1732,6 +1745,12 @@ export class WorkerRuntime<
       this.timeline.saveSnapshot(tick, snap, this.sim.hash());
       if (this.budgetAdvisor.isActive()) {
         this.budgetAdvisor.checkSnapshotSize(snap.byteLength, tick);
+        this.budgetAdvisor.checkSnapshotRingBudget(
+          this.timeline.getTotalSnapshotBytes(),
+          this.timeline.getMaxTotalSnapshotBytes(),
+          this.timeline.getSnapshotByteEvictions(),
+          tick,
+        );
       }
     }
   }

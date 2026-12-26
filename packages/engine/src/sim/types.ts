@@ -10,6 +10,7 @@ export const DEFAULT_BUDGET_P2P_MAX_PLAYERS = 4 as const;
 export type DevBudgetWarningCode =
   | 'step_budget_exceeded'
   | 'snapshot_oversized'
+  | 'snapshot_ring_budget_evicted'
   | 'missing_serialize_into'
   | 'p2p_full_mesh_limit';
 

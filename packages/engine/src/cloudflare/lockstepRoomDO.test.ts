@@ -4,11 +4,16 @@ import { describe, expect, it } from 'vitest';
 import {
   LOCKSTEP_MATCH_ACTIVE,
   MAX_RTC_SIGNAL_BYTES,
+  NET_TUNING,
   WS_C2S_RTC_SIGNAL,
+  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
+  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_ERR_BAD_FRAME,
+  WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
+  sha256Bytes,
 } from '../protocol/index.ts';
 import { BinaryReader, BinaryWriter, createCommandStreamCodec } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
@@ -674,6 +679,171 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
         await do1.webSocketClose(ws1, 1000, 'cleanup', true);
         res1.webSocket?.accept();
         res1.webSocket?.close();
+      }
+    });
+  });
+
+  it('accepts LZ4 WS_C2S_SNAPSHOT_UPLOAD_LZ4 on LockstepRoomDO, stores canonical raw bytes with raw sha256 consensus, and rejects zip bombs', async () => {
+    const stub = env.ROOM_DO.getByName('engine-lz4-snapshot-upload-do-test');
+
+    await runInDurableObject(stub, async (_instance, state) => {
+      const adapter: RoomLockstepAdapter<
+        RtcDoConfig,
+        RtcDoCmd,
+        RtcDoJoinReq,
+        'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
+        0 | 1,
+        never,
+        WebSocket
+      > = {
+        ...createRtcDoAdapter(() => 50_000),
+        inspectSnapshotHeader: (blob) => {
+          const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+          return {
+            seed: dv.getUint32(0, true),
+            tick: dv.getUint32(4, true),
+            config: { tickHz: 20, playerCount: dv.getUint32(8, true) },
+          };
+        },
+      };
+
+      const doInstance = new CapturingRtcRoomDO(state, {}, adapter);
+      const j1 = await doInstance.createOrJoinRoom('lz4-do-room', {
+        playerCount: 2,
+        waitingRoom: false,
+      });
+      const j2 = await doInstance.createOrJoinRoom('lz4-do-room', {});
+      expect(j1.snapshotUploadCompressions).toEqual(['lz4']);
+      expect(j2.snapshotUploadCompressions).toEqual(['lz4']);
+
+      const res1 = await doInstance.fetch(
+        new Request('https://example.test/api/rooms/lz4-do-room/ws', {
+          headers: {
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Protocol': RTC_DO_PROTOCOL.buildClientWsProtocols(j1.sessionToken).join(', '),
+          },
+        }),
+      );
+      const res2 = await doInstance.fetch(
+        new Request('https://example.test/api/rooms/lz4-do-room/ws', {
+          headers: {
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Protocol': RTC_DO_PROTOCOL.buildClientWsProtocols(j2.sessionToken).join(', '),
+          },
+        }),
+      );
+      expect(res1.status).toBe(101);
+      expect(res2.status).toBe(101);
+
+      const ws1 = findServerSocketBySlot(state.getWebSockets(), 1, 'host');
+      const ws2 = findServerSocketBySlot(state.getWebSockets(), 2, 'guest');
+      expect(ws1).toBeDefined();
+      expect(ws2).toBeDefined();
+      if (ws1 === undefined || ws2 === undefined) return;
+
+      try {
+        await doInstance.stepAuthoritativeTicks(4);
+
+        const rawSnap = new Uint8Array(4096);
+        const snapDv = new DataView(rawSnap.buffer);
+        snapDv.setUint32(0, j1.seed >>> 0, true);
+        snapDv.setUint32(4, 4, true);
+        snapDv.setUint32(8, 2, true);
+        const rawSha = sha256Bytes(rawSnap);
+        const rootHash = 0x12345678;
+
+        const lz4UploadFrame = RTC_DO_PROTOCOL.encodeClientSnapshotUploadFrame(
+          { branchId: 0, tick: 4, rootHash, stateBlob: rawSnap },
+          { compression: 'lz4' },
+        );
+        expect(lz4UploadFrame[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD_LZ4);
+        expect(lz4UploadFrame.byteLength).toBeLessThan(rawSnap.byteLength);
+
+        // Slot 1 uploads compressed LZ4 snapshot; Slot 2 corroborates with raw sha256(rawSnap)
+        await doInstance.webSocketMessage(ws1, lz4UploadFrame.buffer.slice(0));
+        const hb2 = RTC_DO_PROTOCOL.encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 4,
+          matchStatus: 0,
+          hashes: { root: rootHash, slots: [1, 2, 3, 4, 5] },
+          snapshotSha256: rawSha,
+        });
+        await doInstance.webSocketMessage(ws2, hb2.buffer.slice(0));
+
+        const info = await doInstance.getRoomInspection();
+        expect(info.snapshotTicks).toEqual([4]);
+
+        const catchup = RTC_DO_PROTOCOL.decodeCatchupBundle(
+          await doInstance.getCatchupBundleBytes(),
+        );
+        expect(catchup.snapshot?.stateBlob).toEqual(rawSnap);
+
+        // Zip-bomb LZ4 frame is rejected with WS_ERR_BAD_FRAME
+        doInstance.clearSent(ws1);
+        const bomb = new Uint8Array(24);
+        const bdv = new DataView(bomb.buffer);
+        bomb[0] = WS_C2S_SNAPSHOT_UPLOAD_LZ4;
+        bdv.setUint32(1, 0, true);
+        bdv.setUint32(5, 4, true);
+        bdv.setUint32(9, rootHash, true);
+        bdv.setUint32(13, NET_TUNING.maxSnapshotBytes + 1, true);
+        await doInstance.webSocketMessage(ws1, bomb.buffer.slice(0));
+        const errFrames = doInstance
+          .getSent(ws1)
+          .map((f) => RTC_DO_PROTOCOL.decodeServerWsFrame(f))
+          .filter((f) => f.type === 'error');
+        expect(errFrames.some((f) => f.errorCode === WS_ERR_BAD_FRAME)).toBe(true);
+
+        // Multi-chunk WS_C2S_SNAPSHOT_UPLOAD_CHUNK (0x0a) also verifies via canonical raw sha256 on LockstepRoomDO
+        expect(j1.maxSnapshotBytes).toBe(NET_TUNING.maxSnapshotBytes);
+        expect(j1.snapshotUploadChunkBytes).toBe(NET_TUNING.snapshotUploadChunkBytes);
+        await doInstance.stepAuthoritativeTicks(4);
+        const rawSnap8 = new Uint8Array(6144);
+        const snapDv8 = new DataView(rawSnap8.buffer);
+        snapDv8.setUint32(0, j1.seed >>> 0, true);
+        snapDv8.setUint32(4, 8, true);
+        snapDv8.setUint32(8, 2, true);
+        for (let i = 12; i < rawSnap8.byteLength; i += 1) {
+          rawSnap8[i] = (i * 131 + 17) & 0xff;
+        }
+        const chunkFrames = RTC_DO_PROTOCOL.encodeClientSnapshotUploadChunkFrames(
+          { branchId: 0, tick: 8, rootHash: 0x87654321, stateBlob: rawSnap8 },
+          { compression: 'none', chunkBytes: 2048 },
+        );
+        expect(chunkFrames).toHaveLength(3);
+        for (const f of chunkFrames) {
+          expect(f[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD_CHUNK);
+          await doInstance.webSocketMessage(ws1, f.buffer.slice(0));
+        }
+        const hb2Tick8 = RTC_DO_PROTOCOL.encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 8,
+          matchStatus: 0,
+          hashes: { root: 0x87654321, slots: [1, 2, 3, 4, 5] },
+          snapshotSha256: sha256Bytes(rawSnap8),
+        });
+        await doInstance.webSocketMessage(ws2, hb2Tick8.buffer.slice(0));
+        expect((await doInstance.getRoomInspection()).snapshotTicks).toEqual([4, 8]);
+
+        // Oversized chunk header > maxSnapshotBytes is rejected pre-decode with WS_ERR_INVALID_SNAPSHOT
+        doInstance.clearSent(ws1);
+        const badChunk = chunkFrames[0]!.slice();
+        const bcdv = new DataView(badChunk.buffer);
+        bcdv.setUint32(14, NET_TUNING.maxSnapshotBytes + 1024, true);
+        bcdv.setUint32(18, NET_TUNING.maxSnapshotBytes + 1024, true);
+        await doInstance.webSocketMessage(ws1, badChunk.buffer.slice(0));
+        const chunkErrs = doInstance
+          .getSent(ws1)
+          .map((f) => RTC_DO_PROTOCOL.decodeServerWsFrame(f))
+          .filter((f) => f.type === 'error');
+        expect(chunkErrs.some((f) => f.errorCode === WS_ERR_INVALID_SNAPSHOT)).toBe(true);
+      } finally {
+        await doInstance.webSocketClose(ws1, 1000, 'cleanup', true);
+        await doInstance.webSocketClose(ws2, 1000, 'cleanup', true);
+        res1.webSocket?.accept();
+        res1.webSocket?.close();
+        res2.webSocket?.accept();
+        res2.webSocket?.close();
       }
     });
   });

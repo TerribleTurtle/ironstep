@@ -46,6 +46,12 @@ export interface WorkerTelemetry {
   readonly simMs: number;
   readonly simEmaMs: number;
   readonly snapshotCount: number;
+  /** Total byte length of all retained Timeline snapshots (pinned floor + ring). */
+  readonly snapshotTotalBytes?: number;
+  /** Configured byte cap for retained non-floor Timeline ring snapshots. */
+  readonly maxTotalSnapshotBytes?: number;
+  /** Cumulative count of Timeline snapshots evicted or skipped to respect `maxTotalSnapshotBytes`. */
+  readonly snapshotByteEvictions?: number;
   readonly freeBufferCount: number;
   readonly droppedFrameCount: number;
   readonly lastSeekTicks: number;

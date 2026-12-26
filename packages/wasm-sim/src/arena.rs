@@ -234,9 +234,13 @@ impl ArenaSim {
                 let cx = clamp_int(cmd.arg_a, 1, (gw - 2).max(1)) as usize;
                 let cy = clamp_int(cmd.arg_b, 1, (gh - 2).max(1)) as usize;
                 let idx = cy * gw_usize + cx;
-                if idx != self.goal_cell_index {
-                    if let Some(cell) = self.wall_mask.get_mut(idx) {
-                        *cell = if *cell == 1 { 0 } else { 1 };
+                if idx != self.goal_cell_index
+                    && let Some(cell) = self.wall_mask.get_mut(idx)
+                {
+                    *cell = if *cell == 1 { 0 } else { 1 };
+                    let next_wall = *cell;
+                    if let Some(ff) = self.flow_field.as_mut() {
+                        ff.set_cost_cell(idx, if next_wall == 1 { COST_WALL } else { COST_OPEN });
                     }
                     self.wall_toggle_count = self.wall_toggle_count.wrapping_add(1);
                     self.flow_dirty = true;
@@ -247,7 +251,10 @@ impl ArenaSim {
         }
 
         if self.flow_dirty {
-            self.rebuild_flow_field();
+            if let Some(ff) = self.flow_field.as_mut() {
+                let _ = ff.update_dirty(&[self.goal_cell_index]);
+            }
+            self.flow_dirty = false;
         }
 
         if let Some(sg) = self.spatial_grid.as_mut()

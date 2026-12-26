@@ -67,10 +67,10 @@ describe('Phase 2 Step 6c Quantitative Benchmarks & Cloudflare Free-Tier Economi
 
     // 3. 64x64 -> 512x512 FlowField / SpatialGrid RAM formulas & monotonic growth
     expect(report.spatialScaling).toHaveLength(4);
-    expect(computeFlowFieldRamBytes(64)).toBe(64 * 64 * 18);
-    expect(computeFlowFieldRamBytes(512)).toBe(512 * 512 * 18);
+    expect(computeFlowFieldRamBytes(64)).toBe(64 * 64 * 31);
+    expect(computeFlowFieldRamBytes(512)).toBe(512 * 512 * 31);
     expect(computeSpatialGridRamBytes(512, 10_000)).toBe(
-      10_000 * 8 + (512 * 512 * 3 + 1) * 4,
+      10_000 * 8 + (512 * 512 * 3 + 1 + 10_000) * 4,
     );
     for (let i = 1; i < report.spatialScaling.length; i += 1) {
       const prev = report.spatialScaling[i - 1];
@@ -140,6 +140,6 @@ describe('Phase 2 Step 6c Quantitative Benchmarks & Cloudflare Free-Tier Economi
     // Deterministic snapshot size & FlowField RAM figures must match committed doc verbatim
     expect(committed).toContain('160.3 KB');
     expect(committed).toContain('646.7 KB');
-    expect(committed).toContain('4608.0 KB');
+    expect(committed).toContain('7936.0 KB');
   }, 30_000);
 });

@@ -9,8 +9,9 @@ import {
 } from '../sim/fixed.ts';
 
 /**
- * 0-GC uniform spatial grid built via counting sort and exclusive prefix sum.
- * Stores unit indices grouped by cell in ascending unit-ID order within each cell.
+ * 0-GC uniform spatial grid built via sparse O(activeCount) counting sort.
+ * Clears and prefix-sums only occupied cells while keeping unit indices grouped
+ * by cell in ascending unit-ID order within `[getCellStart(cx, cy), getCellEnd(cx, cy))`.
  */
 export class SpatialGrid {
   public readonly width: number;
@@ -21,9 +22,16 @@ export class SpatialGrid {
 
   public readonly unitCell: Int32Array;
   public readonly cellCounts: Int32Array;
+  /** Start offset (inclusive) in `sortedUnitIds` for each cell (`0` when empty). */
   public readonly cellStart: Int32Array;
+  /** End offset (exclusive) in `sortedUnitIds` for each cell after `rebuild()` (`0` when empty). */
   public readonly cellCursor: Int32Array;
   public readonly sortedUnitIds: Int32Array;
+
+  private readonly touchedCells: Int32Array;
+  private readonly sparseThreshold: number;
+  private touchedCount = 0;
+  private lastWasDense = false;
 
   public constructor(
     width: number,
@@ -46,15 +54,26 @@ export class SpatialGrid {
     this.cellCount = width * height;
     this.maxUnits = maxUnits;
     this.cellShift = cellShift;
+    this.sparseThreshold = this.cellCount >> 3;
 
     this.unitCell = new Int32Array(maxUnits);
     this.cellCounts = new Int32Array(this.cellCount);
     this.cellStart = new Int32Array(this.cellCount + 1);
     this.cellCursor = new Int32Array(this.cellCount);
     this.sortedUnitIds = new Int32Array(maxUnits);
+    this.touchedCells = new Int32Array(Math.min(this.cellCount, maxUnits));
   }
 
-  /** Rebuild grid buckets for active units [0 .. activeCount - 1] with zero heap allocations. */
+  /** Number of distinct occupied grid cells populated by the most recent `rebuild()`. */
+  public getTouchedCellCount(): number {
+    return this.touchedCount;
+  }
+
+  /**
+   * Rebuild grid buckets for active units [0 .. activeCount - 1] with zero heap allocations.
+   * Uses O(activeCount) sparse cell clearing and prefix sum when `activeCount <= cellCount / 8`,
+   * and cache-sequential dense counting sort when highly populated.
+   */
   public rebuild(posX: Int32Array, posY: Int32Array, activeCount: number): void {
     if (activeCount < 0 || activeCount > this.maxUnits) {
       throw new RangeError(`SpatialGrid.rebuild activeCount out of range: ${activeCount}`);
@@ -69,26 +88,87 @@ export class SpatialGrid {
     const cellStart = this.cellStart;
     const cellCursor = this.cellCursor;
     const sortedUnitIds = this.sortedUnitIds;
-
-    cellCounts.fill(0);
-
-    for (let i = 0; i < activeCount; i++) {
-      const cx = clampInt((posX[i] ?? 0) >> shift, 0, maxCx);
-      const cy = clampInt((posY[i] ?? 0) >> shift, 0, maxCy);
-      const cell = cy * width + cx;
-      unitCell[i] = cell;
-      cellCounts[cell] = (cellCounts[cell] ?? 0) + 1;
-    }
-
-    let running = 0;
     const totalCells = this.cellCount;
-    for (let c = 0; c < totalCells; c++) {
-      cellStart[c] = running;
-      cellCursor[c] = running;
-      running += cellCounts[c] ?? 0;
-    }
-    cellStart[totalCells] = running;
 
+    if (activeCount <= this.sparseThreshold) {
+      const touchedCells = this.touchedCells;
+
+      // 1. Clear previously occupied cells sparsely (or once densely if transitioning from dense)
+      if (this.lastWasDense) {
+        cellCounts.fill(0);
+        cellStart.fill(0);
+        cellCursor.fill(0);
+        this.lastWasDense = false;
+      } else {
+        const prevTouched = this.touchedCount;
+        for (let t = 0; t < prevTouched; t++) {
+          const cell = touchedCells[t] ?? 0;
+          cellCounts[cell] = 0;
+          cellStart[cell] = 0;
+          cellCursor[cell] = 0;
+        }
+      }
+
+      // 2. Count pass + deduplicated touched-cell list in O(activeCount)
+      let nextTouched = 0;
+      for (let i = 0; i < activeCount; i++) {
+        const cx = clampInt((posX[i] ?? 0) >> shift, 0, maxCx);
+        const cy = clampInt((posY[i] ?? 0) >> shift, 0, maxCy);
+        const cell = cy * width + cx;
+        unitCell[i] = cell;
+        const prev = cellCounts[cell] ?? 0;
+        if (prev === 0) {
+          touchedCells[nextTouched] = cell;
+          nextTouched++;
+        }
+        cellCounts[cell] = prev + 1;
+      }
+      this.touchedCount = nextTouched;
+
+      // 3. Sparse exclusive prefix sum over occupied cells only in O(touchedCount)
+      let running = 0;
+      for (let t = 0; t < nextTouched; t++) {
+        const cell = touchedCells[t] ?? 0;
+        cellStart[cell] = running;
+        cellCursor[cell] = running;
+        running += cellCounts[cell] ?? 0;
+      }
+      cellStart[totalCells] = running;
+    } else {
+      // Dense path: hardware sequential clear + cache-linear prefix sum
+      if (this.lastWasDense) {
+        cellCounts.fill(0);
+      } else {
+        const touchedCells = this.touchedCells;
+        const prevTouched = this.touchedCount;
+        for (let t = 0; t < prevTouched; t++) {
+          cellCounts[touchedCells[t] ?? 0] = 0;
+        }
+      }
+
+      let nextTouched = 0;
+      for (let i = 0; i < activeCount; i++) {
+        const cx = clampInt((posX[i] ?? 0) >> shift, 0, maxCx);
+        const cy = clampInt((posY[i] ?? 0) >> shift, 0, maxCy);
+        const cell = cy * width + cx;
+        unitCell[i] = cell;
+        const prev = cellCounts[cell] ?? 0;
+        if (prev === 0) nextTouched++;
+        cellCounts[cell] = prev + 1;
+      }
+
+      let running = 0;
+      for (let c = 0; c < totalCells; c++) {
+        cellStart[c] = running;
+        cellCursor[c] = running;
+        running += cellCounts[c] ?? 0;
+      }
+      cellStart[totalCells] = running;
+      this.touchedCount = nextTouched;
+      this.lastWasDense = true;
+    }
+
+    // 4. Scatter units into contiguous per-cell slices in ascending unit-ID order
     for (let i = 0; i < activeCount; i++) {
       const cell = unitCell[i] ?? 0;
       const dst = cellCursor[cell] ?? 0;
@@ -104,7 +184,7 @@ export class SpatialGrid {
 
   /** End index (exclusive) in sortedUnitIds for cell (cx, cy). */
   public getCellEnd(cx: number, cy: number): number {
-    return this.cellStart[cy * this.width + cx + 1] ?? 0;
+    return this.cellCursor[cy * this.width + cx] ?? 0;
   }
 
   /**
@@ -135,6 +215,7 @@ export class SpatialGrid {
     const radiusSq = radiusQ10 * radiusQ10;
     const limit = maxResults < outUnitIds.length ? maxResults : outUnitIds.length;
     const cellStart = this.cellStart;
+    const cellCursor = this.cellCursor;
     const sortedUnitIds = this.sortedUnitIds;
     let found = 0;
 
@@ -143,7 +224,7 @@ export class SpatialGrid {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const cell = rowOffset + cx;
         const start = cellStart[cell] ?? 0;
-        const end = cellStart[cell + 1] ?? 0;
+        const end = cellCursor[cell] ?? 0;
         for (let k = start; k < end; k++) {
           const uid = sortedUnitIds[k] ?? 0;
           if (uid === excludeUnitId) continue;
@@ -189,6 +270,7 @@ export class SpatialGrid {
 
     const radiusSq = maxRadiusQ10 * maxRadiusQ10;
     const cellStart = this.cellStart;
+    const cellCursor = this.cellCursor;
     const sortedUnitIds = this.sortedUnitIds;
 
     let bestId = -1;
@@ -199,7 +281,7 @@ export class SpatialGrid {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const cell = rowOffset + cx;
         const start = cellStart[cell] ?? 0;
-        const end = cellStart[cell + 1] ?? 0;
+        const end = cellCursor[cell] ?? 0;
         for (let k = start; k < end; k++) {
           const uid = sortedUnitIds[k] ?? 0;
           if (uid === excludeUnitId) continue;
@@ -255,6 +337,7 @@ export class SpatialGrid {
 
     const radiusSq = sepRadiusQ10 * sepRadiusQ10;
     const cellStart = this.cellStart;
+    const cellCursor = this.cellCursor;
     const sortedUnitIds = this.sortedUnitIds;
 
     let fx = 0;
@@ -266,7 +349,7 @@ export class SpatialGrid {
       for (let cx = minCx; cx <= maxCx && neighbors < maxNeighbors; cx++) {
         const cell = rowOffset + cx;
         const start = cellStart[cell] ?? 0;
-        const end = cellStart[cell + 1] ?? 0;
+        const end = cellCursor[cell] ?? 0;
 
         for (let k = start; k < end && neighbors < maxNeighbors; k++) {
           const otherId = sortedUnitIds[k] ?? 0;

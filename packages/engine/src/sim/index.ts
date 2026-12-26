@@ -131,7 +131,11 @@ export type {
   RollbackSnapshotSlotView,
 } from './rollbackRing.ts';
 
-export { Timeline, compareCommands } from './timeline.ts';
+export {
+  DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES,
+  Timeline,
+  compareCommands,
+} from './timeline.ts';
 export type {
   RewindPlan,
   TimelineOptions,

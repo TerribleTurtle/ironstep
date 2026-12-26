@@ -3,6 +3,7 @@ export type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
   FrameDeliveryMode,
+  LockstepRoomDOOptions,
   LockstepRoomEnv,
   LockstepSnapshotHeaderView,
   QuotaNamespaceBinding,

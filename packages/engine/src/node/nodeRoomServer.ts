@@ -234,6 +234,8 @@ export interface NodeRoomServerOptions<
   readonly trustedProxyHops?: number;
   /** Maximum concurrent connected spectator sockets per room (overrides adapter default when set). */
   readonly maxConnectedSpectators?: number;
+  /** Maximum raw snapshot size accepted by rooms (`1,024..NET_TUNING.maxChunkedSnapshotBytes`, defaults to `4 MiB`). */
+  readonly maxSnapshotBytes?: number;
   /** Optional idle eviction threshold in milliseconds for `evictIdleRooms()`. */
   readonly idleEvictMs?: number;
   readonly nowMs?: () => number;
@@ -329,6 +331,7 @@ export class NodeRoomServer<
       roomExists: options.roomExists,
       maxRooms: rawMaxRooms,
       maxConnectedSpectators: options.maxConnectedSpectators,
+      maxSnapshotBytes: options.maxSnapshotBytes,
       idleEvictMs: options.idleEvictMs,
       nowMs: options.nowMs,
       setTimer: options.setTimer,

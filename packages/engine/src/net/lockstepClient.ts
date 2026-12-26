@@ -131,6 +131,11 @@ export class LockstepClient<
   private readonly fetchFn: RoomFetchFn;
   private readonly openSocketFn: OpenRoomSocketFn;
   private readonly catchupSnapshotCompression: CatchupSnapshotCompression;
+  private readonly snapshotUploadCompression: CatchupSnapshotCompression;
+  private readonly maxSnapshotBytes: number;
+  private serverSupportsLz4SnapshotUpload = false;
+  private serverMaxSnapshotBytes: number = NET_TUNING.maxSnapshotBytes;
+  private serverSnapshotUploadChunkBytes = 0;
   private readonly defaultTickHz: number;
   private readonly pinnedTickHz: number | undefined;
   private readonly explicitHeartbeatIntervalTicks: number | undefined;
@@ -276,6 +281,18 @@ export class LockstepClient<
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.openSocketFn = options.openSocketFn ?? defaultOpenBrowserSocket;
     this.catchupSnapshotCompression = options.catchupSnapshotCompression ?? 'none';
+    this.snapshotUploadCompression = options.snapshotUploadCompression ?? 'none';
+    const rawMaxSnap = options.maxSnapshotBytes ?? NET_TUNING.maxSnapshotBytes;
+    if (
+      !Number.isInteger(rawMaxSnap) ||
+      rawMaxSnap < 1024 ||
+      rawMaxSnap > NET_TUNING.maxChunkedSnapshotBytes
+    ) {
+      throw new RangeError(
+        `LockstepClient maxSnapshotBytes must be an integer in 1024..${NET_TUNING.maxChunkedSnapshotBytes}, got ${options.maxSnapshotBytes}`,
+      );
+    }
+    this.maxSnapshotBytes = rawMaxSnap;
     this.defaultTickHz = validateTickHz(adapter.defaultTickHz ?? DEFAULT_TICK_HZ);
     this.pinnedTickHz =
       options.tickHz !== undefined ? validateTickHz(options.tickHz) : undefined;
@@ -410,8 +427,18 @@ export class LockstepClient<
       getHighestWsVerifiedTick: () => this.p2p.getHighestWsVerifiedTick(),
       encodeClientHeartbeatFrame: (input) =>
         this.adapter.protocol.encodeClientHeartbeatFrame(input),
-      encodeClientSnapshotUploadFrame: (input) =>
-        this.adapter.protocol.encodeClientSnapshotUploadFrame(input),
+      getEffectiveSnapshotUploadCompression: () =>
+        this.snapshotUploadCompression === 'lz4' &&
+        this.serverSupportsLz4SnapshotUpload
+          ? 'lz4'
+          : 'none',
+      getSnapshotUploadChunkBytes: () => this.serverSnapshotUploadChunkBytes,
+      getEffectiveMaxSnapshotBytes: () =>
+        Math.min(this.maxSnapshotBytes, this.serverMaxSnapshotBytes),
+      encodeClientSnapshotUploadFrame: (input, options) =>
+        this.adapter.protocol.encodeClientSnapshotUploadFrame(input, options),
+      encodeClientSnapshotUploadChunkFrames: (input, options) =>
+        this.adapter.protocol.encodeClientSnapshotUploadChunkFrames(input, options),
       parseRoomBugBundle: (raw) => this.adapter.protocol.parseRoomBugBundle(raw),
       onConfirmedAppliedTick: (verifiedTick, resolvedStatus) => {
         this.appliedTick = verifiedTick;
@@ -859,6 +886,12 @@ export class LockstepClient<
       }
 
       const joined = this.adapter.protocol.parseJoinRoomResponse(await joinRes.json());
+      this.serverSupportsLz4SnapshotUpload =
+        joined.snapshotUploadCompressions?.includes('lz4') === true;
+      this.serverMaxSnapshotBytes =
+        joined.maxSnapshotBytes ?? NET_TUNING.maxSnapshotBytes;
+      this.serverSnapshotUploadChunkBytes =
+        joined.snapshotUploadChunkBytes ?? 0;
       const decodedConfig = this.adapter.protocol.decodeConfig(
         hexToBytes(joined.configHex),
       );
@@ -1332,7 +1365,12 @@ export class LockstepClient<
       baseOrigin: this.baseOrigin,
       fetchFn: this.fetchFn,
       decodeCatchupBundle: (bytes) =>
-        this.adapter.protocol.decodeCatchupBundle(bytes),
+        this.adapter.protocol.decodeCatchupBundle(bytes, {
+          maxSnapshotBytes: Math.min(
+            this.maxSnapshotBytes,
+            this.serverMaxSnapshotBytes,
+          ),
+        }),
       roomId,
       ignoreSnapshots,
       fromTick,
@@ -1961,6 +1999,9 @@ export class LockstepClient<
     this.p2p.clearWarnedRoomKey();
     this.p2p.resetVerificationAndHintState(0, true);
     this.roomPlayerCount = 0;
+    this.serverSupportsLz4SnapshotUpload = false;
+    this.serverMaxSnapshotBytes = NET_TUNING.maxSnapshotBytes;
+    this.serverSnapshotUploadChunkBytes = 0;
     this.rollbackClock.reset();
     this.peerLinkStates.clear();
     this.jitterBuffer.clear();

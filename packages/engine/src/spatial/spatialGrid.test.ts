@@ -189,9 +189,69 @@ describe('spatialGrid.ts 0-GC counting-sort uniform spatial grid', () => {
 
     // Rebuild with 0 active units -> empty queries
     grid.rebuild(posX, posY, 0);
+    expect(grid.getTouchedCellCount()).toBe(0);
+    expect(grid.getCellStart(4, 4)).toBe(0);
+    expect(grid.getCellEnd(4, 4)).toBe(0);
     const out = new Int32Array(16);
     expect(grid.queryRadius(4 * Q10_SCALE, 4 * Q10_SCALE, 2 * Q10_SCALE, posX, posY, out)).toBe(0);
     expect(grid.findNearest(4 * Q10_SCALE, 4 * Q10_SCALE, 2 * Q10_SCALE, posX, posY)).toBe(-1);
+  });
+
+  it('tracks sparse touched cells and cleanly clears previously occupied cells across sparse rebuilds on 512x512', () => {
+    const grid = new SpatialGrid(512, 512, 64);
+    const posX = new Int32Array(64);
+    const posY = new Int32Array(64);
+
+    // Frame 1: 12 units across 4 distinct cells
+    for (let i = 0; i < 12; i++) {
+      posX[i] = ((i % 4) * 100 + 10) * Q10_SCALE + 128;
+      posY[i] = ((i % 4) * 90 + 20) * Q10_SCALE + 128;
+    }
+    grid.rebuild(posX, posY, 12);
+    expect(grid.getTouchedCellCount()).toBe(4);
+    expect(grid.getCellEnd(10, 20) - grid.getCellStart(10, 20)).toBe(3);
+
+    // Frame 2: move 3 units to completely different cells -> old cells must be cleared to empty
+    posX[0] = 500 * Q10_SCALE;
+    posY[0] = 500 * Q10_SCALE;
+    posX[1] = 500 * Q10_SCALE + 10;
+    posY[1] = 500 * Q10_SCALE + 10;
+    posX[2] = 1 * Q10_SCALE;
+    posY[2] = 510 * Q10_SCALE;
+    grid.rebuild(posX, posY, 3);
+    expect(grid.getTouchedCellCount()).toBe(2);
+    expect(grid.getCellStart(10, 20)).toBe(0);
+    expect(grid.getCellEnd(10, 20)).toBe(0);
+    expect(grid.getCellEnd(500, 500) - grid.getCellStart(500, 500)).toBe(2);
+    expect(grid.getCellEnd(1, 510) - grid.getCellStart(1, 510)).toBe(1);
+    const s = grid.getCellStart(500, 500);
+    expect(grid.sortedUnitIds[s]).toBe(0);
+    expect(grid.sortedUnitIds[s + 1]).toBe(1);
+  });
+
+  it('transitions cleanly across sparse -> dense -> sparse -> empty rebuild regimes with exact brute-force parity', () => {
+    const grid = new SpatialGrid(16, 16, 128);
+    const posX = new Int32Array(128);
+    const posY = new Int32Array(128);
+    const rng = new Prng(9090);
+    const out = new Int32Array(128);
+
+    // 16x16 = 256 cells -> sparseThreshold = 32. Test counts across both sides of 32.
+    for (const count of [6, 80, 12, 100, 0, 15]) {
+      for (let i = 0; i < count; i++) {
+        posX[i] = rng.nextRange(0, 16 * Q10_SCALE);
+        posY[i] = rng.nextRange(0, 16 * Q10_SCALE);
+      }
+      grid.rebuild(posX, posY, count);
+      for (let q = 0; q < 10; q++) {
+        const cx = rng.nextRange(0, 16 * Q10_SCALE);
+        const cy = rng.nextRange(0, 16 * Q10_SCALE);
+        const found = grid.queryRadius(cx, cy, 2 * Q10_SCALE, posX, posY, out);
+        const actual = Array.from(out.subarray(0, found)).sort((a, b) => a - b);
+        const expected = bruteQueryRadius(cx, cy, 2 * Q10_SCALE, posX, posY, count);
+        expect(actual).toEqual(expected);
+      }
+    }
   });
 
   it('satisfies brute-force oracle equivalence, rebuild idempotence, and pair anti-symmetry across a deterministic PBT corpus', () => {
