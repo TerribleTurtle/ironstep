@@ -1,0 +1,16 @@
+{
+  "name": "@terribleturtles/ironstep-wasm-sim",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Isolated opt-in Rust/WASM simulation workspace and JS-vs-WASM parity/benchmark harness.",
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "check:rust": "cargo fmt --check && cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings && cargo test",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config vitest.config.ts",
+    "test:wasm": "npm run build:wasm && npm run test",
+    "bench:wasm": "npm run build:wasm && vitest run --config vitest.config.ts src/wasmBench.test.ts"
+  }
+}

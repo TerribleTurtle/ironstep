@@ -32,7 +32,8 @@ packages/
 │       │                     # QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
 │       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, NodeRoomRegistry, nodeHttpUtil strict Host whitelist, attachNodeHttpUpgrade,
 │                             # createRfc6455WebSocketAdapter, createDirectorySqliteRoomStorage, createSqliteRoomPort, openNodeSqliteRoomPort, NodeWebSocketLike; 0 runtime deps)
-└── eslint-config-determinism/ # @terribleturtles/eslint-config-determinism (0-dep flat-config ESLint determinism preset, dogfooded by root eslint.config.js)
+├── eslint-config-determinism/ # @terribleturtles/eslint-config-determinism (0-dep flat-config ESLint determinism preset, dogfooded by root eslint.config.js)
+└── wasm-sim/                 # @terribleturtles/ironstep-wasm-sim (private opt-in zero-crate Rust/WASM sim + JS-vs-WASM parity & speedup harness; 0 CI coupling)
 examples/
 └── minimal-2p/               # Standalone ~440-line 2P starter consuming compiled @terribleturtles/ironstep/* over /node (rollback/lockstep + replay + runDeterminismCheck)
 scripts/
@@ -117,6 +118,7 @@ Pick your `@terribleturtles/ironstep` preset from your simulation's rules and sn
 - **Engine Package Reference, Quick Start & Decision Matrix:** [`packages/engine/README.md`](packages/engine/README.md)
 - **Step 6c Benchmarks & Cloudflare Free-Tier Economics:** [`packages/engine/BENCHMARKS.md`](packages/engine/BENCHMARKS.md)
 - **Standalone Determinism ESLint Preset:** [`packages/eslint-config-determinism/README.md`](packages/eslint-config-determinism/README.md)
+- **Opt-In Rust/WASM Sim & Parity Harness:** [`packages/wasm-sim/README.md`](packages/wasm-sim/README.md)
 - **Minimal 2P Compiled-`dist/` Starter:** [`examples/minimal-2p/README.md`](examples/minimal-2p/README.md)
 - **Network, Rollback & Desync Lab:** [`apps/lab/README.md`](apps/lab/README.md)
 - **Null Swarm Gameplay, Controls & Architecture:** [`apps/nullswarm/README.md`](apps/nullswarm/README.md)
