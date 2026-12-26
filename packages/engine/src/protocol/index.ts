@@ -1,9 +1,20 @@
 export {
   CATCHUP_BUNDLE_VERSION,
   LOCKSTEP_CATCHUP_MAGIC,
+  SNAPSHOT_MODE_INLINE_LZ4,
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
 } from './catchupBundle.ts';
+export type {
+  CatchupSnapshotCompression,
+  EncodeCatchupBundleOptions,
+} from './catchupBundle.ts';
+
+export {
+  lz4CompressBlock,
+  lz4DecompressBlock,
+  lz4MaxCompressedSize,
+} from './lz4Block.ts';
 
 export {
   parseBaseJoinRoomRequest,

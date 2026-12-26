@@ -1,5 +1,6 @@
 import type {
   BaseJoinRoomRequest,
+  CatchupSnapshotCompression,
   DefaultDigestSlotLabel,
   LockstepProtocolCodec,
   RoomSafeSpotRecord,
@@ -27,6 +28,7 @@ export type FrameDeliveryMode = 'reliable' | 'unreliable';
 export interface CatchupQueryOptions {
   readonly ignoreSnapshots?: boolean;
   readonly fromTick?: number;
+  readonly snapshotCompression?: CatchupSnapshotCompression;
 }
 
 export interface CreateOrJoinRoomOptions {

@@ -352,6 +352,18 @@ describe('roomEdgeRouter.ts reusable Cloudflare edge room routing & guards', () 
     expect(catchupRes?.headers.get('Content-Type')).toBe('application/octet-stream');
     expect(harness.calls.catchupArgs[0]).toEqual({ ignoreSnapshots: true, fromTick: 42 });
 
+    const lz4CatchupRes = await dispatch(
+      new Request(`${ORIGIN}/api/rooms/alpha1/catchup?snapshotCompression=lz4`),
+    );
+    expect(lz4CatchupRes?.status).toBe(200);
+    expect(harness.calls.catchupArgs[1]).toEqual({ snapshotCompression: 'lz4' });
+
+    const unknownCompRes = await dispatch(
+      new Request(`${ORIGIN}/api/rooms/alpha1/catchup?snapshotCompression=unknown`),
+    );
+    expect(unknownCompRes?.status).toBe(200);
+    expect(harness.calls.catchupArgs[2]).toEqual({});
+
     const statusRes = await dispatch(new Request(`${ORIGIN}/api/rooms/alpha1/status`));
     expect(statusRes?.status).toBe(200);
     expect(harness.calls.statusCalls).toBe(1);

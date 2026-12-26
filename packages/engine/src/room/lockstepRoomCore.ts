@@ -833,7 +833,11 @@ export class LockstepRoomCore<
     this.quota?.recordDirectRequest();
     this.assertInitialized();
     const bundle = this.readCatchupBundleSync(options);
-    return this.adapter.protocol.encodeCatchupBundle(bundle);
+    return options.snapshotCompression !== undefined
+      ? this.adapter.protocol.encodeCatchupBundle(bundle, {
+          snapshotCompression: options.snapshotCompression,
+        })
+      : this.adapter.protocol.encodeCatchupBundle(bundle);
   }
 
   public async getRoomInspection(): Promise<

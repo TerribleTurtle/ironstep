@@ -1204,6 +1204,7 @@ export class NodeRoomServer<
         const catchupOptions = parseCatchupQueryParams(
           url.searchParams.get('ignoreSnapshots'),
           url.searchParams.get('fromTick'),
+          url.searchParams.get('snapshotCompression'),
         );
         const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
         const copy = new Uint8Array(bytes.byteLength);

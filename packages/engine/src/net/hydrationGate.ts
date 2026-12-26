@@ -1,5 +1,6 @@
 import { NET_TUNING } from '../protocol/index.ts';
 import type {
+  CatchupSnapshotCompression,
   CatchupTickEntry,
   RoomCatchupBundle,
   RoomCatchupRewindProposal,
@@ -201,6 +202,7 @@ export interface FetchCatchupBundleOptions<
   readonly roomId: string;
   readonly ignoreSnapshots: boolean;
   readonly fromTick?: number | undefined;
+  readonly snapshotCompression?: CatchupSnapshotCompression | undefined;
   readonly sessionToken?: string | null | undefined;
 }
 
@@ -216,6 +218,8 @@ export async function fetchCatchupBundle<
   );
   if (options.ignoreSnapshots) {
     url.searchParams.set('ignoreSnapshots', '1');
+  } else if (options.snapshotCompression === 'lz4') {
+    url.searchParams.set('snapshotCompression', options.snapshotCompression);
   }
   if (options.fromTick !== undefined) {
     url.searchParams.set('fromTick', String(options.fromTick));

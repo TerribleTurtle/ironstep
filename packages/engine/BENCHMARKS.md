@@ -7,23 +7,35 @@
 > **Measurement Caveats:**
 > - **Desktop JIT baseline:** These timings reflect a single desktop x64 Node V8 process with no concurrent rendering workload. Mid-tier mobile browsers and power-throttled tabs commonly run `2–4x` slower, so budget desktop `step()` well below the frame ceiling.
 > - **Rollback burst CPU (`(D + 1)x`):** Table 1 reports steady-state single-tick `step()` mean and p95 (`1x`). On a rollback misprediction of depth `D` (typically `2–8` frames), one render frame executes `1` `deserializeInPlace()` plus `D + 1` sequential `step()` calls (`(D + 1)x` CPU burst).
-> - **Uncompressed wire snapshots:** Table 1 lists both raw and gzipped snapshot sizes for planning, while the engine currently transmits **raw uncompressed snapshots** on the wire (gzip compression remains demand-gated under Step `7b` below).
+> - **Opt-in catch-up snapshot compression:** Stored snapshots and client-to-server uploads (`WS_C2S_SNAPSHOT_UPLOAD` + `snapshotSha256` consensus) always remain raw uncompressed bytes. Server-to-client `GET /catchup` responses default to raw (`SNAPSHOT_MODE_INLINE_RAW = 1`) for older-client compatibility and support opt-in pure-TS LZ4-block compression (`?snapshotCompression=lz4`, `SNAPSHOT_MODE_INLINE_LZ4 = 2`, automatically falling back to raw if compression does not shrink wire bytes).
 
 ## 1. Simulation Tick CPU, Snapshot Size & 4G Catchup Matrix (`64x64` Spatial Arena)
 
 Measures a deterministic Q10 SoA simulation (`FlowField` steering + `SpatialGrid.rebuild()` + per-entity `queryRadius()` across all active entities + `serializeInto` / same-map hot `deserializeInPlace` + 5-slot `StateDigest` hashing) across `20 / 30 / 60 Hz` and `100 -> 2,000 -> 10,000` active entities. Cold late-join or wall-mutating rewinds add one `FlowField.compute()` from Table 2.
 
-| Cadence | Budget | Entities | `step()` Mean | `step()` p95 | Budget Used | `serializeInto` | `deserialize` (hot) | `hash()` | Raw Snapshot | Gzip Snapshot | 4G 10 Mbps Raw | 4G 10 Mbps Gzip |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 20 Hz | 50.00 ms | 100 | 0.11 ms | 0.20 ms | 0.2% | 0.01 ms | 0.07 ms | 0.03 ms | 5.6 KB | 0.8 KB | 4.6 ms | 0.7 ms |
-| 20 Hz | 50.00 ms | 2,000 | 0.64 ms | 0.67 ms | 1.3% | 0.13 ms | 0.01 ms | 0.04 ms | 35.3 KB | 16.1 KB | 28.9 ms | 13.2 ms |
-| 20 Hz | 50.00 ms | 10,000 | 6.32 ms | 6.42 ms | 12.6% | 0.05 ms | 0.02 ms | 0.14 ms | 160.3 KB | 80.1 KB | 131.3 ms | 65.6 ms |
-| 30 Hz | 33.33 ms | 100 | 0.03 ms | 0.03 ms | 0.1% | 0.00 ms | 0.07 ms | 0.02 ms | 5.6 KB | 0.9 KB | 4.6 ms | 0.7 ms |
-| 30 Hz | 33.33 ms | 2,000 | 0.63 ms | 0.64 ms | 1.9% | 0.01 ms | 0.01 ms | 0.04 ms | 35.3 KB | 15.8 KB | 28.9 ms | 12.9 ms |
-| 30 Hz | 33.33 ms | 10,000 | 6.04 ms | 6.39 ms | 18.1% | 0.05 ms | 0.02 ms | 0.14 ms | 160.3 KB | 77.8 KB | 131.3 ms | 63.7 ms |
-| 60 Hz | 16.67 ms | 100 | 0.03 ms | 0.03 ms | 0.2% | 0.00 ms | 0.07 ms | 0.02 ms | 5.6 KB | 0.8 KB | 4.6 ms | 0.7 ms |
-| 60 Hz | 16.67 ms | 2,000 | 0.60 ms | 0.62 ms | 3.6% | 0.01 ms | 0.01 ms | 0.04 ms | 35.3 KB | 15.6 KB | 28.9 ms | 12.8 ms |
-| 60 Hz | 16.67 ms | 10,000 | 6.35 ms | 8.15 ms | 38.1% | 0.05 ms | 0.02 ms | 0.14 ms | 160.3 KB | 76.7 KB | 131.3 ms | 62.8 ms |
+| Cadence | Budget | Entities | `step()` Mean | `step()` p95 | Budget Used | `serializeInto` | `deserialize` (hot) | `hash()` | Raw Snapshot | LZ4 Snapshot | Gzip Snapshot | 4G 10 Mbps Raw | 4G 10 Mbps LZ4 | 4G 10 Mbps Gzip |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 Hz | 50.00 ms | 100 | 0.12 ms | 0.24 ms | 0.2% | 0.01 ms | 0.09 ms | 0.04 ms | 5.6 KB | 1.2 KB | 0.8 KB | 4.6 ms | 1.0 ms | 0.7 ms |
+| 20 Hz | 50.00 ms | 2,000 | 0.69 ms | 0.81 ms | 1.4% | 0.15 ms | 0.01 ms | 0.05 ms | 35.3 KB | 23.1 KB | 16.1 KB | 28.9 ms | 18.9 ms | 13.2 ms |
+| 20 Hz | 50.00 ms | 10,000 | 6.29 ms | 6.46 ms | 12.6% | 0.04 ms | 0.02 ms | 0.14 ms | 160.3 KB | 113.9 KB | 80.1 KB | 131.3 ms | 93.3 ms | 65.6 ms |
+| 30 Hz | 33.33 ms | 100 | 0.03 ms | 0.03 ms | 0.1% | 0.00 ms | 0.08 ms | 0.02 ms | 5.6 KB | 1.3 KB | 0.9 KB | 4.6 ms | 1.0 ms | 0.7 ms |
+| 30 Hz | 33.33 ms | 2,000 | 0.72 ms | 0.90 ms | 2.2% | 0.01 ms | 0.01 ms | 0.05 ms | 35.3 KB | 22.9 KB | 15.8 KB | 28.9 ms | 18.7 ms | 12.9 ms |
+| 30 Hz | 33.33 ms | 10,000 | 6.84 ms | 7.65 ms | 20.5% | 0.05 ms | 0.04 ms | 0.15 ms | 160.3 KB | 112.3 KB | 77.8 KB | 131.3 ms | 92.0 ms | 63.7 ms |
+| 60 Hz | 16.67 ms | 100 | 0.03 ms | 0.03 ms | 0.2% | 0.00 ms | 0.09 ms | 0.02 ms | 5.6 KB | 1.2 KB | 0.8 KB | 4.6 ms | 1.0 ms | 0.7 ms |
+| 60 Hz | 16.67 ms | 2,000 | 0.75 ms | 0.84 ms | 4.5% | 0.01 ms | 0.01 ms | 0.05 ms | 35.3 KB | 22.8 KB | 15.6 KB | 28.9 ms | 18.7 ms | 12.8 ms |
+| 60 Hz | 16.67 ms | 10,000 | 7.30 ms | 9.41 ms | 43.8% | 0.04 ms | 0.02 ms | 0.14 ms | 160.3 KB | 111.1 KB | 76.7 KB | 131.3 ms | 91.0 ms | 62.8 ms |
+
+## 1b. Large-Grid & High-Entity Scaling Matrix (`256x256 -> 512x512`, Opt-In LZ4 Catch-Up)
+
+Measures `BenchmarkArenaSim` (`packages/engine/benchmarks/chaosHarness.ts`) across `256x256` and `512x512` grids (`12%` deterministic obstacle mask) and `10,000 -> 25,000` entities, comparing baseline raw snapshots against opt-in pure-TS LZ4-block server-to-client catch-up compression (`?snapshotCompression=lz4`) and gzip reference sizes.
+
+| Profile | `step()` Mean | `step()` p95 | Budget Used | Raw Snapshot | LZ4 Snapshot | LZ4 Savings | LZ4 Enc / Dec | Gzip Ref | 4G 10 Mbps Raw | 4G 10 Mbps LZ4 | 4G 10 Mbps Gzip |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256x256 · 10k entities @ 20 Hz | 3.14 ms | 3.24 ms | 6.3% | 220.3 KB | 143.4 KB | 34.9% | 1.71 / 2.07 ms | 101.2 KB | 180.5 ms | 117.4 ms | 82.9 ms |
+| 256x256 · 20k entities @ 20 Hz | 6.83 ms | 7.18 ms | 13.7% | 376.5 KB | 263.2 KB | 30.1% | 3.09 / 2.28 ms | 194.9 KB | 308.5 ms | 215.6 ms | 159.6 ms |
+| 512x512 · 10k entities @ 20 Hz | 3.14 ms | 3.20 ms | 6.3% | 412.3 KB | 213.0 KB | 48.3% | 2.56 / 1.89 ms | 122.2 KB | 337.8 ms | 174.5 ms | 100.1 ms |
+| 512x512 · 25k entities @ 20 Hz | 8.63 ms | 9.05 ms | 17.3% | 646.7 KB | 397.1 KB | 38.6% | 5.07 / 3.70 ms | 267.4 KB | 529.8 ms | 325.3 ms | 219.0 ms |
+| 512x512 · 25k entities @ 30 Hz | 10.47 ms | 12.72 ms | 31.4% | 646.7 KB | 393.4 KB | 39.2% | 5.71 / 4.78 ms | 258.2 KB | 529.8 ms | 322.3 ms | 211.5 ms |
 
 ## 2. Spatial Scaling (`FlowField` & `SpatialGrid`, `64x64 -> 512x512`)
 
@@ -31,10 +43,10 @@ Exact pre-allocated typed-array footprints (`0` GC during rebuilds) and rebuild 
 
 | Grid | Cells | `FlowField` RAM | `FlowField.compute()` | `SpatialGrid` RAM (100 / 2k / 10k) | `rebuild()` 100 | `rebuild()` 2k | `rebuild()` 10k |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64x64 | 4,096 | 72.0 KB | 2.04 ms | 48.8 / 63.6 / 126.1 KB | 0.01 ms | 0.04 ms | 0.21 ms |
-| 128x128 | 16,384 | 288.0 KB | 8.13 ms | 192.8 / 207.6 / 270.1 KB | 0.02 ms | 0.06 ms | 0.21 ms |
-| 256x256 | 65,536 | 1152.0 KB | 32.63 ms | 768.8 / 783.6 / 846.1 KB | 0.07 ms | 0.11 ms | 0.26 ms |
-| 512x512 | 262,144 | 4608.0 KB | 132.73 ms | 3072.8 / 3087.6 / 3150.1 KB | 0.28 ms | 0.32 ms | 0.48 ms |
+| 64x64 | 4,096 | 72.0 KB | 2.59 ms | 48.8 / 63.6 / 126.1 KB | 0.01 ms | 0.06 ms | 0.29 ms |
+| 128x128 | 16,384 | 288.0 KB | 9.91 ms | 192.8 / 207.6 / 270.1 KB | 0.02 ms | 0.08 ms | 0.26 ms |
+| 256x256 | 65,536 | 1152.0 KB | 37.80 ms | 768.8 / 783.6 / 846.1 KB | 0.07 ms | 0.13 ms | 0.33 ms |
+| 512x512 | 262,144 | 4608.0 KB | 140.83 ms | 3072.8 / 3087.6 / 3150.1 KB | 0.28 ms | 0.44 ms | 0.53 ms |
 
 ## 3. `LockstepRoomCore.exportBugBundle()` RAM & Latency Scaling
 
@@ -42,10 +54,10 @@ Measured over in-memory `node:sqlite` command logs against the Cloudflare Durabl
 
 | Session Profile | Commands | Tick Groups | Raw Stream | Hex String (`2x`) | JSON Bundle | Export Time | Est. DO Working Set | Headroom vs. 50 MB Gate |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| 5 min sparse (1k cmds) | 1,000 | 500 | 5.9 KB | 11.7 KB | 11.9 KB | 3.99 ms | 125.2 KB | Safe (0.12 MB) |
-| 15 min active (5k cmds) | 5,000 | 2,500 | 29.3 KB | 58.6 KB | 58.8 KB | 11.30 ms | 625.2 KB | Safe (0.61 MB) |
-| 30 min intense (20k cmds) | 20,000 | 10,000 | 117.2 KB | 234.4 KB | 234.6 KB | 29.06 ms | 2500.2 KB | Safe (2.44 MB) |
-| 60 min peak (50k cmds) | 50,000 | 25,000 | 293.0 KB | 585.9 KB | 586.1 KB | 76.48 ms | 6250.2 KB | Safe (6.10 MB) |
+| 5 min sparse (1k cmds) | 1,000 | 500 | 5.9 KB | 11.7 KB | 11.9 KB | 4.58 ms | 125.2 KB | Safe (0.12 MB) |
+| 15 min active (5k cmds) | 5,000 | 2,500 | 29.3 KB | 58.6 KB | 58.8 KB | 13.24 ms | 625.2 KB | Safe (0.61 MB) |
+| 30 min intense (20k cmds) | 20,000 | 10,000 | 117.2 KB | 234.4 KB | 234.6 KB | 36.50 ms | 2500.2 KB | Safe (2.44 MB) |
+| 60 min peak (50k cmds) | 50,000 | 25,000 | 293.0 KB | 585.9 KB | 586.1 KB | 80.38 ms | 6250.2 KB | Safe (6.10 MB) |
 
 ## 4. Wire Bandwidth (`NodeRoomServer` + `LockstepClient`, WS-Only vs. P2P `K=6`)
 
@@ -81,6 +93,6 @@ Derived from measured steady-state inbound WS message rates (`4 / 10 / 20 cmd/s/
 
 ## 6. Demand-Triggered Gate Evaluation (Steps 7a–7d)
 
-- **7b Wire Snapshot Compression Gate (`>= 512 KB` raw or `> 500 ms` on 10 Mbps 4G):** At `10,000` entities on `64x64`, raw snapshots are `160.3 KB` (`131.3 ms` on 10 Mbps 4G) — **below** the `512 KB` / `500 ms` threshold; keep inline raw snapshots as default.
+- **7b Wire Snapshot Compression Gate (`>= 512 KB` raw or `> 500 ms` on 10 Mbps 4G):** At `10,000` entities on `64x64`, raw snapshots are `160.3 KB` (`131.3 ms` on 10 Mbps 4G) — **below** the threshold, so raw inline snapshots remain the default. At large-grid scale (`512x512 · 25k entities`), raw snapshots reach `646.7 KB` (`529.8 ms` on 4G), crossing the gate; opt-in server-to-client LZ4 catch-up compression (`?snapshotCompression=lz4`) shrinks that payload to `397.1 KB` (`325.3 ms` on 4G, `38.6%` savings) with `0` runtime dependencies and full older-client compatibility.
 - **7c R2 Snapshot Offload / DO RSS Gate (`> 1.5–2 MB` compressed snapshot or `> 50 MB` DO isolate RSS):** Even at `50,000` commands (`~60 min` intense play), `exportBugBundle()` estimated DO working set is `6.10 MB` — **well below** the `50 MB` DO RSS gate (`128 MiB` isolate ceiling).
-- **7d Rust/WASM Core Gate (`> 20k–25k` agents AND `step() > 60%` budget AND `> 10–20 MB` snapshots):** Evaluate against the `10,000`-entity row above; `SpatialGrid.rebuild()` prefix sum scales `O(cellCount)` at `512x512` (`262,144` cells), making sparse cell clearing the first JS optimization before native/WASM.
+- **7d Rust/WASM Core Gate (`> 20k–25k` agents AND `step() > 60%` budget AND `> 10–20 MB` snapshots):** Evaluate against the `512x512 · 25k`-entity rows in Table 1b; `SpatialGrid.rebuild()` prefix sum scales `O(cellCount)` at `512x512` (`262,144` cells), making sparse cell clearing and opt-in WASM parity benchmarking (Wave 6) the next targeted levers.

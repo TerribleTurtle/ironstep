@@ -11,6 +11,7 @@ import {
 } from '../protocol/index.ts';
 import type {
   BaseJoinRoomRequest,
+  CatchupSnapshotCompression,
   CatchupTickEntry,
   DefaultDigestSlotLabel,
   RewindProposalReason,
@@ -129,6 +130,7 @@ export class LockstepClient<
   private readonly baseOrigin: string;
   private readonly fetchFn: RoomFetchFn;
   private readonly openSocketFn: OpenRoomSocketFn;
+  private readonly catchupSnapshotCompression: CatchupSnapshotCompression;
   private readonly defaultTickHz: number;
   private readonly pinnedTickHz: number | undefined;
   private readonly explicitHeartbeatIntervalTicks: number | undefined;
@@ -273,6 +275,7 @@ export class LockstepClient<
     this.baseOrigin = options.baseOrigin ?? resolveDefaultOrigin();
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.openSocketFn = options.openSocketFn ?? defaultOpenBrowserSocket;
+    this.catchupSnapshotCompression = options.catchupSnapshotCompression ?? 'none';
     this.defaultTickHz = validateTickHz(adapter.defaultTickHz ?? DEFAULT_TICK_HZ);
     this.pinnedTickHz =
       options.tickHz !== undefined ? validateTickHz(options.tickHz) : undefined;
@@ -1333,6 +1336,7 @@ export class LockstepClient<
       roomId,
       ignoreSnapshots,
       fromTick,
+      snapshotCompression: this.catchupSnapshotCompression,
       sessionToken: this.sessionToken,
     });
   }

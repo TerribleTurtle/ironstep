@@ -225,6 +225,34 @@ describe('HydrationGate & catch-up hydration helpers', () => {
       },
     ]);
 
+    const lz4Calls: string[] = [];
+    await fetchCatchupBundle({
+      baseOrigin: 'https://example.test',
+      roomId: 'room_1',
+      ignoreSnapshots: false,
+      snapshotCompression: 'lz4',
+      fetchFn: async (url) => {
+        lz4Calls.push(url);
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      },
+      decodeCatchupBundle: () => expected,
+    });
+    await fetchCatchupBundle({
+      baseOrigin: 'https://example.test',
+      roomId: 'room_1',
+      ignoreSnapshots: true,
+      snapshotCompression: 'lz4',
+      fetchFn: async (url) => {
+        lz4Calls.push(url);
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      },
+      decodeCatchupBundle: () => expected,
+    });
+    expect(lz4Calls).toEqual([
+      'https://example.test/api/rooms/room_1/catchup?snapshotCompression=lz4',
+      'https://example.test/api/rooms/room_1/catchup?ignoreSnapshots=1',
+    ]);
+
     await expect(
       fetchCatchupBundle({
         baseOrigin: 'https://example.test',

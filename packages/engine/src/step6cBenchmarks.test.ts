@@ -40,8 +40,29 @@ describe('Phase 2 Step 6c Quantitative Benchmarks & Cloudflare Free-Tier Economi
     if (snap10k !== undefined) {
       // Exact deterministic snapshot size: 48 header + 10000*16 entities + 64*64 walls = 164,144 B
       expect(snap10k.rawSnapshotBytes).toBe(48 + 10_000 * 16 + 64 * 64);
+      expect(snap10k.lz4SnapshotBytes).toBeLessThan(snap10k.rawSnapshotBytes);
       expect(snap10k.gzipSnapshotBytes).toBeLessThan(snap10k.rawSnapshotBytes);
       expect(snap10k.rawCatchup4gMs).toBeLessThan(500);
+    }
+
+    // 2b. Large-grid (256x256 -> 512x512) & high-entity (10k -> 25k) scaling + opt-in LZ4 catch-up compression
+    expect(report.largeGridScaling).toHaveLength(5);
+    for (const row of report.largeGridScaling) {
+      expect(row.rawSnapshotBytes).toBe(
+        48 + row.entityCount * 16 + row.gridSize * row.gridSize,
+      );
+      expect(row.lz4SnapshotBytes).toBeLessThan(row.rawSnapshotBytes);
+      expect(row.lz4Catchup4gMs).toBeLessThan(row.rawCatchup4gMs);
+      expect(row.lz4SavingsPct).toBeGreaterThan(0);
+    }
+    const peakLarge = report.largeGridScaling.find(
+      (r) => r.gridSize === 512 && r.entityCount === 25_000 && r.tickHz === 20,
+    );
+    expect(peakLarge).toBeDefined();
+    if (peakLarge !== undefined) {
+      expect(peakLarge.rawSnapshotBytes).toBe(48 + 25_000 * 16 + 512 * 512);
+      expect(peakLarge.rawSnapshotBytes).toBeGreaterThanOrEqual(512 * 1024);
+      expect(peakLarge.lz4SnapshotBytes).toBeLessThan(peakLarge.rawSnapshotBytes);
     }
 
     // 3. 64x64 -> 512x512 FlowField / SpatialGrid RAM formulas & monotonic growth
@@ -102,6 +123,9 @@ describe('Phase 2 Step 6c Quantitative Benchmarks & Cloudflare Free-Tier Economi
       '## 1. Simulation Tick CPU, Snapshot Size & 4G Catchup Matrix',
     );
     expect(committed).toContain(
+      '## 1b. Large-Grid & High-Entity Scaling Matrix (`256x256 -> 512x512`, Opt-In LZ4 Catch-Up)',
+    );
+    expect(committed).toContain(
       '## 2. Spatial Scaling (`FlowField` & `SpatialGrid`, `64x64 -> 512x512`)',
     );
     expect(committed).toContain(
@@ -115,6 +139,7 @@ describe('Phase 2 Step 6c Quantitative Benchmarks & Cloudflare Free-Tier Economi
     );
     // Deterministic snapshot size & FlowField RAM figures must match committed doc verbatim
     expect(committed).toContain('160.3 KB');
+    expect(committed).toContain('646.7 KB');
     expect(committed).toContain('4608.0 KB');
   }, 30_000);
 });
