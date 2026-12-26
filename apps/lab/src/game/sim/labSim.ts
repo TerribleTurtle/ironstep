@@ -22,7 +22,13 @@ import type {
 } from '@terribleturtles/ironstep/sim';
 
 export const LAB_SIM_VERSION = '0.1.0' as const;
+export const LAB_SUPPORTED_TICK_HZ = [20, 30] as const;
+export type LabTickHz = (typeof LAB_SUPPORTED_TICK_HZ)[number];
 export const LAB_TICK_HZ = 30 as const;
+
+export function isSupportedLabTickHz(hz: number): hz is LabTickHz {
+  return hz === 20 || hz === 30;
+}
 export const LAB_MAX_PLAYERS = 4 as const;
 export const LAB_ORB_COUNT = 3 as const;
 export const LAB_ARENA_W = 32 as const;
@@ -47,7 +53,7 @@ export const INPUT_RIGHT = 1 << 3;
 export const LAB_SNAPSHOT_BYTES = 124 as const;
 
 export interface LabConfig extends BaseSimConfig {
-  readonly tickHz: 30;
+  readonly tickHz: LabTickHz;
   readonly playerCount: number;
 }
 
@@ -91,14 +97,15 @@ export function decodeLabConfig(bytes: Uint8Array, offset = 0): LabConfig {
   const hz = bytes[offset];
   const playerCount = bytes[offset + 1];
   if (
-    hz !== LAB_TICK_HZ ||
+    hz === undefined ||
+    !isSupportedLabTickHz(hz) ||
     playerCount === undefined ||
     playerCount < 1 ||
     playerCount > LAB_MAX_PLAYERS
   ) {
     throw new RangeError(`Invalid LabConfig (${String(hz)} Hz, ${String(playerCount)}P)`);
   }
-  return { tickHz: LAB_TICK_HZ, playerCount };
+  return { tickHz: hz, playerCount };
 }
 
 export const LAB_CMD_CODEC = createCommandStreamCodec<LabConfig, LabCommand>({
@@ -168,8 +175,14 @@ export class LabSim implements SimModule<LabConfig, LabCommand, null, LabHud> {
   private rng = new Prng(1337);
 
   public init(seed: number, config: LabConfig): void {
+    if (!isSupportedLabTickHz(config.tickHz)) {
+      throw new RangeError(`Unsupported Lab tickHz: ${String(config.tickHz)}`);
+    }
     this.seed = seed >>> 0;
-    this.cfg = { tickHz: LAB_TICK_HZ, playerCount: clampInt(config.playerCount, 1, LAB_MAX_PLAYERS) };
+    this.cfg = {
+      tickHz: config.tickHz,
+      playerCount: clampInt(config.playerCount, 1, LAB_MAX_PLAYERS),
+    };
     this.tick = 0;
     this.branchId = 0;
     this.score = 0;
@@ -285,7 +298,10 @@ export class LabSim implements SimModule<LabConfig, LabCommand, null, LabHud> {
       hInputs = fnv1aU32(hInputs, this.held[i] ?? 0);
     }
     const hRng = this.rng.hash();
-    const hMeta = fnv1aU32(fnv1aU32(FNV1A_OFFSET_BASIS, this.tick), this.score);
+    const hMeta = fnv1aU32(
+      fnv1aU32(fnv1aU32(FNV1A_OFFSET_BASIS, this.tick), this.score),
+      this.cfg.tickHz,
+    );
     return createStateDigest(hPlayers, hOrbs, hInputs, hRng, hMeta);
   }
 

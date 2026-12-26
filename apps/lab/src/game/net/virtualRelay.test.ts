@@ -18,6 +18,7 @@ import {
   LAB_TICK_HZ,
   LabSim,
   createLabInputCmd,
+  decodeLabConfig,
 } from '../sim/labSim.ts';
 import type { LabCommand, LabConfig, LabHud } from '../sim/labSim.ts';
 import { LAB_PROTOCOL } from './protocol.ts';
@@ -377,6 +378,84 @@ describe('VirtualLabRelay timing, clamping, PRNG determinism, desync pause, clos
       expect(p2.host.getTelemetry()?.clockMode).toBe('rollback');
       expect(p1.host.getConfirmedTick()).toBeGreaterThan(40);
       expect(p1.host.getConfirmedTick()).toBe(p2.host.getConfirmedTick());
+      expect(digestsEqual(p1.sim.hash(), p2.sim.hash())).toBe(true);
+    } finally {
+      p1.bridge.detach();
+      p2.bridge.detach();
+      p1.client.dispose();
+      p2.client.dispose();
+      p1.host.dispose();
+      p2.host.dispose();
+      relay.dispose();
+    }
+  });
+
+  it('paces exact 20.000 Hz ticks (60 ticks in 3000 ms) and maintains bit-exact 20 Hz lockstep parity', async () => {
+    const clock = new DeterministicVirtualClock();
+    const cfg20 = decodeLabConfig(new Uint8Array([20, 2]));
+    const relay = new VirtualLabRelay(
+      'vr-20hz-lockstep',
+      1337,
+      { rttMs: 60, jitterMs: 10, lossPct: 0 },
+      cfg20,
+      { scheduler: clock, rngSeed: 0x20202020 },
+    );
+
+    const makePeer = () => {
+      const sim = new LabSim();
+      const bridge = createLockstepHostBridge<LabHud>();
+      const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(sim, {
+        tickHz: cfg20.tickHz,
+        scheduler: clock,
+        onFrame: (frame, tel) => bridge.onFrame(frame, tel),
+        onConfirmedTick: (ev, tel) => bridge.onConfirmedTick(ev, tel),
+      });
+      const adapter = createLockstepClientAdapter({
+        protocol: LAB_PROTOCOL,
+        replayCodec: LAB_REPLAY_CODEC,
+        simVersion: LAB_SIM_VERSION,
+        createDefaultConfig: () => cfg20,
+      });
+      const client = new LockstepClient<
+        LabConfig,
+        LabCommand,
+        BaseJoinRoomRequest,
+        LabDigestSlot,
+        number
+      >(host, adapter, {
+        baseOrigin: 'http://virtual.lab',
+        fetchFn: relay.fetchFn,
+        openSocketFn: relay.openSocketFn,
+        syncMode: 'lockstep',
+        heartbeatIntervalTicks: 10,
+        tabProbeTimeoutMs: 0,
+        createTabChannel: () => null,
+        now: () => clock.now(),
+        scheduleTimeout: (cb, ms) => clock.scheduleTimeout(cb, ms),
+        scheduleInterval: (cb, ms) => clock.scheduleInterval(cb, ms),
+        p2p: { enabled: false },
+      });
+      bridge.attach(client);
+      return { sim, host, bridge, client };
+    };
+
+    const p1 = makePeer();
+    const p2 = makePeer();
+    try {
+      await p1.client.connect('vr-20hz-lockstep', { seed: 1337, playerCount: 2 });
+      await p2.client.connect('vr-20hz-lockstep', { playerCount: 2 });
+      await clock.advanceByAsync(0, 1);
+
+      p1.client.sendCommands([createLabInputCmd(1, INPUT_RIGHT)]);
+      p2.client.sendCommands([createLabInputCmd(2, INPUT_DOWN)]);
+      await clock.advanceByAsync(3_000, 10);
+
+      expect(relay.getCurrentTick()).toBe(60);
+
+      p1.client.sendPause(true);
+      await clock.advanceByAsync(400, 10);
+      expect(p1.host.getTelemetry()?.tick).toBe(p2.host.getTelemetry()?.tick);
+      expect(p1.host.getTelemetry()?.tick).toBeGreaterThanOrEqual(55);
       expect(digestsEqual(p1.sim.hash(), p2.sim.hash())).toBe(true);
     } finally {
       p1.bridge.detach();

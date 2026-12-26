@@ -121,14 +121,15 @@ async function runSandboxSmoke(debugPort, origin) {
       throw new Error(`Unexpected replayBugBundle verdict: ${JSON.stringify(verdict)}`);
     }
 
-    // 4. Toggle to Lockstep mode cleanly
+    // 4. Toggle to 20 Hz Lockstep mode cleanly (proves both 30 Hz Rollback and 20 Hz Lockstep remain interactively testable)
+    await evalJson(tab.cdp, 'window.__IRONSTEP_LAB__.setTickHz(20)');
     await evalJson(tab.cdp, 'window.__IRONSTEP_LAB__.setSyncMode("lockstep")');
     const lockstepSnap = await pollUntil(
       async () => {
         const s = await evalJson(tab.cdp, 'window.__IRONSTEP_LAB__.getSnapshot()');
-        return s.phase === 'connected' && s.syncMode === 'lockstep' && s.tick >= 8 ? s : null;
+        return s.phase === 'connected' && s.syncMode === 'lockstep' && s.tickHz === 20 && s.tick >= 8 ? s : null;
       },
-      { timeoutMs: 6000, description: 'lockstep mode ticks >= 8' },
+      { timeoutMs: 6000, description: '20 Hz lockstep mode ticks >= 8' },
     );
 
     if (tab.pageErrors.length > 0) {
@@ -136,7 +137,7 @@ async function runSandboxSmoke(debugPort, origin) {
     }
 
     console.log(
-      `[lab-smoke] PASS sandbox tick=${snap1.tick} budgetWarns=${afterBudget.budgetWarnings.length} desyncVerdict=${verdict.verdict}/${verdict.driftedSubsystem} lockstepTick=${lockstepSnap.tick}`,
+      `[lab-smoke] PASS sandbox tick=${snap1.tick} (${snap1.tickHz}Hz) budgetWarns=${afterBudget.budgetWarnings.length} desyncVerdict=${verdict.verdict}/${verdict.driftedSubsystem} lockstepTick=${lockstepSnap.tick} (${lockstepSnap.tickHz}Hz)`,
     );
   } finally {
     await closeTab(debugPort, tab);

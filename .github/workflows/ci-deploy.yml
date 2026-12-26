@@ -43,26 +43,6 @@ jobs:
       - name: Verify @terribleturtles/ironstep npm tarball contents
         run: npm pack --dry-run -w packages/engine
 
-      - name: Preview immutable R2 headless sim archive freeze
-        run: npm run build:sim:freeze:dry-run
-
-      - name: Build & dry-run Pylon Fall Worker with 0-sourcemap asset check
-        working-directory: apps/pylonfall
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx cf build
-          assets_dir=".cloudflare/output/v1/workers/default/assets"
-          test -d "$assets_dir"
-          test -f "$assets_dir/index.html"
-          leaked_maps="$(find "$assets_dir" -type f -name '*.map')"
-          if [ -n "$leaked_maps" ]; then
-            echo "::error::Leaked sourcemap(s) in Pylon Fall static assets:"
-            echo "$leaked_maps"
-            exit 1
-          fi
-          npx cf deploy --prebuilt --dry-run
-
       - name: Build & dry-run Null Swarm Worker with 0-sourcemap asset check
         working-directory: apps/nullswarm
         shell: bash
@@ -79,31 +59,6 @@ jobs:
             exit 1
           fi
           npx cf deploy --prebuilt --dry-run
-
-  verify-browser-pylonfall:
-    name: Verify Browser CDP (Pylon Fall)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install workspace dependencies
-        run: npm ci
-
-      - name: Build @terribleturtles/ironstep engine workspace
-        run: npm run build -w packages/engine
-
-      - name: Run real-Chrome CDP scenarios for Pylon Fall
-        run: npm run test:browser -w apps/pylonfall
 
   verify-browser-nullswarm:
     name: Verify Browser CDP (Null Swarm)
@@ -137,7 +92,6 @@ jobs:
     name: Verify, Browser CDP & Dry-Run Deploy
     needs:
       - verify-unit
-      - verify-browser-pylonfall
       - verify-browser-nullswarm
     if: always()
     runs-on: ubuntu-latest
@@ -147,22 +101,19 @@ jobs:
         shell: bash
         env:
           VERIFY_UNIT_RESULT: ${{ needs.verify-unit.result }}
-          VERIFY_BROWSER_PYLONFALL_RESULT: ${{ needs.verify-browser-pylonfall.result }}
           VERIFY_BROWSER_NULLSWARM_RESULT: ${{ needs.verify-browser-nullswarm.result }}
         run: |
           set -euo pipefail
           echo "verify-unit=${VERIFY_UNIT_RESULT}"
-          echo "verify-browser-pylonfall=${VERIFY_BROWSER_PYLONFALL_RESULT}"
           echo "verify-browser-nullswarm=${VERIFY_BROWSER_NULLSWARM_RESULT}"
           if [ "${VERIFY_UNIT_RESULT}" != "success" ] || \
-             [ "${VERIFY_BROWSER_PYLONFALL_RESULT}" != "success" ] || \
              [ "${VERIFY_BROWSER_NULLSWARM_RESULT}" != "success" ]; then
             echo "::error::One or more parallel verify jobs did not succeed."
             exit 1
           fi
 
   deploy:
-    name: Freeze R2 Sim Archive & Deploy Cloudflare Workers
+    name: Deploy Null Swarm Cloudflare Worker
     needs: verify
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -186,23 +137,6 @@ jobs:
       - name: Install workspace dependencies
         run: npm ci
 
-      - name: Build & dry-run Pylon Fall Worker with 0-sourcemap asset check
-        working-directory: apps/pylonfall
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx cf build
-          assets_dir=".cloudflare/output/v1/workers/default/assets"
-          test -d "$assets_dir"
-          test -f "$assets_dir/index.html"
-          leaked_maps="$(find "$assets_dir" -type f -name '*.map')"
-          if [ -n "$leaked_maps" ]; then
-            echo "::error::Leaked sourcemap(s) in Pylon Fall static assets:"
-            echo "$leaked_maps"
-            exit 1
-          fi
-          npx cf deploy --prebuilt --dry-run
-
       - name: Build & dry-run Null Swarm Worker with 0-sourcemap asset check
         working-directory: apps/nullswarm
         shell: bash
@@ -220,26 +154,6 @@ jobs:
           fi
           npx cf deploy --prebuilt --dry-run
 
-      - name: Freeze & verify immutable headless sim archive in R2
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm run build:sim:freeze:r2
-          npm run build:sim:check-r2
-
-      - name: Deploy prebuilt Pylon Fall Worker
-        working-directory: apps/pylonfall
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx cf deploy --prebuilt
-
       - name: Deploy prebuilt Null Swarm Worker
         working-directory: apps/nullswarm
         env:
@@ -250,5 +164,5 @@ jobs:
           set -euo pipefail
           npx cf deploy --prebuilt
 
-      - name: Verify live HTTPS security headers, R2 archives & 0-.js.map leaks
+      - name: Verify live HTTPS security headers & 0-.js.map leaks
         run: npm run verify:live

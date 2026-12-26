@@ -3,7 +3,7 @@ import { VisualErrorSmoother } from '@terribleturtles/ironstep/runtime';
 import { Q10_SCALE } from '@terribleturtles/ironstep/sim';
 import type { VirtualPacketEvent } from '../game/net/virtualRelay.ts';
 import { LAB_ARENA_H, LAB_ARENA_W, LAB_MAX_PLAYERS, LAB_TICK_HZ } from '../game/sim/labSim.ts';
-import type { LabHud } from '../game/sim/labSim.ts';
+import type { LabHud, LabTickHz } from '../game/sim/labSim.ts';
 
 interface TrailSample {
   readonly x: number;
@@ -65,6 +65,7 @@ class PaneVisualTrack {
   public lastTick = -1;
   public lastRollbackCount = 0;
   public tickStartedAtMs = 0;
+  private tickHz: LabTickHz = LAB_TICK_HZ;
 
   public reset(): void {
     this.smoother.clear();
@@ -87,7 +88,9 @@ class PaneVisualTrack {
     localSlot: number,
     nowMs: number,
     dtMs: number,
+    tickHz: LabTickHz = LAB_TICK_HZ,
   ): void {
+    this.tickHz = tickHz;
     this.smoother.decay(dtMs);
     if (hud === undefined) return;
 
@@ -151,7 +154,7 @@ class PaneVisualTrack {
   }
 
   public getRenderPos(idx: number, nowMs: number): { readonly x: number; readonly y: number } {
-    const tickPeriodMs = 1000 / LAB_TICK_HZ;
+    const tickPeriodMs = 1000 / this.tickHz;
     const alpha = Math.max(0, Math.min(1, (nowMs - this.tickStartedAtMs) / tickPeriodMs));
     const px = this.prevX[idx] ?? 0;
     const py = this.prevY[idx] ?? 0;
@@ -177,6 +180,7 @@ export interface PointerTargetView {
 export interface ArenaRenderInput {
   readonly nowMs: number;
   readonly syncMode: LockstepSyncMode;
+  readonly tickHz?: LabTickHz;
   readonly splitView: boolean;
   readonly xrayEnabled: boolean;
   readonly p1Hud: LabHud | undefined;
@@ -407,6 +411,7 @@ export class ArenaRenderer {
     this.prunePackets(input.nowMs);
     this.pruneByteSamples(input.nowMs);
 
+    const renderTickHz = input.tickHz ?? LAB_TICK_HZ;
     this.trackP1.sync(
       input.p1Hud,
       input.p1Tick,
@@ -414,6 +419,7 @@ export class ArenaRenderer {
       input.p1LocalSlot,
       input.nowMs,
       dtMs,
+      renderTickHz,
     );
     if (input.p2Hud !== undefined) {
       this.trackP2.sync(
@@ -423,6 +429,7 @@ export class ArenaRenderer {
         2,
         input.nowMs,
         dtMs,
+        renderTickHz,
       );
     }
 

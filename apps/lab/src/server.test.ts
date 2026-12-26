@@ -38,6 +38,28 @@ describe('apps/lab NodeRoomServer static containment & lifecycle', () => {
       const badMethod = await fetch(`${srv.origin}/`, { method: 'POST' });
       expect(badMethod.status).toBe(405);
 
+      // /join accepts 20 Hz room creation and rejects unsupported tickHz with 400
+      const join20 = await fetch(`${srv.origin}/api/rooms/lab-20hz/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seed: 1337, playerCount: 2, tickHz: 20 }),
+      });
+      expect(join20.status).toBe(200);
+      const join20Json: unknown = await join20.json();
+      expect(
+        typeof join20Json === 'object' &&
+          join20Json !== null &&
+          'configHex' in join20Json &&
+          join20Json.configHex === '1402',
+      ).toBe(true);
+
+      const badHz = await fetch(`${srv.origin}/api/rooms/lab-badhz/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seed: 1337, playerCount: 2, tickHz: 45 }),
+      });
+      expect(badHz.status).toBe(400);
+
       // Duplicate port listen rejects cleanly instead of crashing unhandled
       await expect(
         startLabNodeServer({ port: srv.port, distDir }),

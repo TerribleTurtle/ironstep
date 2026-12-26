@@ -20,12 +20,22 @@ export class SparklineChart {
   private readonly values: number[] = [];
   private readonly capacity: number;
   private readonly opts: SparklineOptions;
+  private maxCap: number;
+  private refLine: number | undefined;
 
   public constructor(canvas: HTMLCanvasElement, opts: SparklineOptions, capacity = 90) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.opts = opts;
+    this.maxCap = opts.maxCap;
+    this.refLine = opts.refLine;
     this.capacity = capacity;
+  }
+
+  public setScale(maxCap: number, refLine?: number): void {
+    this.maxCap = maxCap;
+    this.refLine = refLine;
+    this.draw();
   }
 
   public push(value: number): void {
@@ -58,14 +68,14 @@ export class SparklineChart {
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
-    let peak = this.opts.maxCap;
+    let peak = this.maxCap;
     for (let i = 0; i < this.values.length; i += 1) {
       const val = this.values[i] ?? 0;
       if (val > peak) peak = val;
     }
 
-    if (this.opts.refLine !== undefined && this.opts.refLine > 0) {
-      const ry = h - (this.opts.refLine / peak) * (h - 6) - 3;
+    if (this.refLine !== undefined && this.refLine > 0) {
+      const ry = h - (this.refLine / peak) * (h - 6) - 3;
       ctx.strokeStyle = this.opts.refColor ?? 'rgba(255, 196, 61, 0.55)';
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 3]);
