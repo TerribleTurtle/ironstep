@@ -607,5 +607,101 @@ describe('Automated Desync Repro & Determinism Test Kit (replayBugBundle & runDe
     expect(syncFail.syncTestReproBundle?.divergingSlot).toBe(0);
     expect(syncFail.syncTestReproBundle?.confirmedCommands.length).toBeGreaterThan(0);
     expect(syncFail.syncTestReproBundle?.replayStreamHex.length).toBeGreaterThan(0);
+    expect(syncFail.snapshotBytes).toEqual({ min: 28, max: 28, final: 28 });
+  });
+
+  it('reports raw snapshotBytes (min, max, final) across fixed, empty, growing, and shrinking snapshot schedules', () => {
+    // 1. Fixed-size snapshot sim with explicit snapshotTicks and with empty snapshotTicks: []
+    const fixedRes = runDeterminismCheck({
+      createSim: () => new LockstepOnlyKitSim(),
+      seed: 1337,
+      config: SAMPLE_CFG,
+      totalTicks: 24,
+      commands: SAMPLE_CMDS,
+      snapshotTicks: [6, 15],
+    });
+    expect(fixedRes.snapshotBytes).toEqual({ min: 28, max: 28, final: 28 });
+
+    const emptyTicksRes = runDeterminismCheck({
+      createSim: () => new LockstepOnlyKitSim(),
+      seed: 1337,
+      config: SAMPLE_CFG,
+      totalTicks: 24,
+      commands: SAMPLE_CMDS,
+      snapshotTicks: [],
+    });
+    expect(emptyTicksRes.snapshotTicksChecked).toEqual([]);
+    expect(emptyTicksRes.snapshotBytes).toEqual({ min: 28, max: 28, final: 28 });
+
+    // 2. Variable-size snapshot sim whose serialized payload size varies deterministically by tick
+    class VariableSnapshotKitSim extends LockstepOnlyKitSim {
+      private readonly sizeForTick: (tick: number) => number;
+
+      public constructor(sizeForTick: (tick: number) => number) {
+        super();
+        this.sizeForTick = sizeForTick;
+      }
+
+      public override serialize(): Uint8Array {
+        const base = super.serialize();
+        const targetBytes = Math.max(base.byteLength, this.sizeForTick(this.getTick()));
+        const out = new Uint8Array(targetBytes);
+        out.set(base, 0);
+        for (let i = base.byteLength; i < targetBytes; i += 1) {
+          out[i] = (this.getTick() + i) & 0xff;
+        }
+        return out;
+      }
+
+      public override deserialize(bytes: Uint8Array): void {
+        super.deserialize(bytes.subarray(0, 28));
+      }
+    }
+
+    // Peak in the middle (tick 12 = 128 B), smaller at tick 5 (64 B), smallest at final tick 20 (32 B)
+    const peakThenShrinkSize = (tick: number): number => {
+      if (tick <= 5) return 64;
+      if (tick <= 12) return 128;
+      return 32;
+    };
+
+    const shrinkRes = runDeterminismCheck({
+      createSim: () => new VariableSnapshotKitSim(peakThenShrinkSize),
+      seed: 42,
+      config: SAMPLE_CFG,
+      totalTicks: 20,
+      commands: SAMPLE_CMDS,
+      snapshotTicks: [5, 12],
+    });
+    expect(shrinkRes.ok).toBe(true);
+    expect(shrinkRes.snapshotBytes).toEqual({ min: 32, max: 128, final: 32 });
+
+    // When totalTicks is included in snapshotTicks and peak tick 12 is not sampled, max reflects sampled ticks only
+    const finalIncludedRes = runDeterminismCheck({
+      createSim: () => new VariableSnapshotKitSim(peakThenShrinkSize),
+      seed: 42,
+      config: SAMPLE_CFG,
+      totalTicks: 20,
+      commands: SAMPLE_CMDS,
+      snapshotTicks: [5, 20],
+    });
+    expect(finalIncludedRes.ok).toBe(true);
+    expect(finalIncludedRes.snapshotBytes).toEqual({ min: 32, max: 64, final: 32 });
+
+    // Monotonically growing sim where final tick is strictly larger than all intermediate snapshotTicks
+    const growingRes = runDeterminismCheck({
+      createSim: () => new VariableSnapshotKitSim((tick) => 28 + tick * 8),
+      seed: 42,
+      config: SAMPLE_CFG,
+      totalTicks: 16,
+      commands: SAMPLE_CMDS,
+      snapshotTicks: [4, 10],
+    });
+    expect(growingRes.ok).toBe(true);
+    expect(growingRes.snapshotBytes).toEqual({
+      min: 28 + 4 * 8,
+      max: 28 + 16 * 8,
+      final: 28 + 16 * 8,
+    });
   });
 });
