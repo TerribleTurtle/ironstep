@@ -77,6 +77,7 @@ export const WS_C2S_PAUSE = 0x04 as const;
 export const WS_C2S_REWIND_VOTE = 0x05 as const;
 export const WS_C2S_REWIND_CANCEL = 0x07 as const;
 export const WS_C2S_DISMISS_SAFE_SPOT = 0x08 as const;
+export const WS_C2S_SNAPSHOT_UPLOAD_LZ4 = 0x09 as const;
 export const WS_C2S_LOBBY_READY = 0x0b as const;
 export const WS_C2S_LOBBY_CONFIG = 0x0c as const;
 export const WS_C2S_LOBBY_START = 0x0d as const;
@@ -113,6 +114,12 @@ export const WS_ERR_INVALID_LOBBY = 6 as const;
 export type RoomRole = 'host' | 'guest' | 'spectator';
 export type RewindProposalReason = 'manual' | 'safe_spot' | 'desync';
 export type RtcSignalKind = 'ready' | 'offer' | 'answer' | 'ice' | 'bye';
+export type SnapshotCompression = 'none' | 'lz4';
+
+export interface EncodeClientSnapshotUploadOptions {
+  /** Opt-in snapshot wire compression (`'none'` default; `'lz4'` uses `WS_C2S_SNAPSHOT_UPLOAD_LZ4` when smaller, else raw). */
+  readonly compression?: SnapshotCompression;
+}
 
 const PAUSE_FLAG_FALSE = 0 as const;
 const PAUSE_FLAG_TRUE = 1 as const;
@@ -563,6 +570,8 @@ export interface JoinRoomResponse<TMatchStatus extends number = number> {
   readonly paused: boolean;
   readonly matchStatus: TMatchStatus;
   readonly inLobby?: boolean;
+  /** Optional server-advertised snapshot upload compression modes (e.g. `['lz4']`; absent on older servers). */
+  readonly snapshotUploadCompressions?: readonly SnapshotCompression[];
 }
 
 export interface RoomDesyncRecord<

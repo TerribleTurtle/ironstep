@@ -131,6 +131,8 @@ export class LockstepClient<
   private readonly fetchFn: RoomFetchFn;
   private readonly openSocketFn: OpenRoomSocketFn;
   private readonly catchupSnapshotCompression: CatchupSnapshotCompression;
+  private readonly snapshotUploadCompression: CatchupSnapshotCompression;
+  private serverSupportsLz4SnapshotUpload = false;
   private readonly defaultTickHz: number;
   private readonly pinnedTickHz: number | undefined;
   private readonly explicitHeartbeatIntervalTicks: number | undefined;
@@ -276,6 +278,7 @@ export class LockstepClient<
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.openSocketFn = options.openSocketFn ?? defaultOpenBrowserSocket;
     this.catchupSnapshotCompression = options.catchupSnapshotCompression ?? 'none';
+    this.snapshotUploadCompression = options.snapshotUploadCompression ?? 'none';
     this.defaultTickHz = validateTickHz(adapter.defaultTickHz ?? DEFAULT_TICK_HZ);
     this.pinnedTickHz =
       options.tickHz !== undefined ? validateTickHz(options.tickHz) : undefined;
@@ -410,8 +413,13 @@ export class LockstepClient<
       getHighestWsVerifiedTick: () => this.p2p.getHighestWsVerifiedTick(),
       encodeClientHeartbeatFrame: (input) =>
         this.adapter.protocol.encodeClientHeartbeatFrame(input),
-      encodeClientSnapshotUploadFrame: (input) =>
-        this.adapter.protocol.encodeClientSnapshotUploadFrame(input),
+      getEffectiveSnapshotUploadCompression: () =>
+        this.snapshotUploadCompression === 'lz4' &&
+        this.serverSupportsLz4SnapshotUpload
+          ? 'lz4'
+          : 'none',
+      encodeClientSnapshotUploadFrame: (input, options) =>
+        this.adapter.protocol.encodeClientSnapshotUploadFrame(input, options),
       parseRoomBugBundle: (raw) => this.adapter.protocol.parseRoomBugBundle(raw),
       onConfirmedAppliedTick: (verifiedTick, resolvedStatus) => {
         this.appliedTick = verifiedTick;
@@ -859,6 +867,8 @@ export class LockstepClient<
       }
 
       const joined = this.adapter.protocol.parseJoinRoomResponse(await joinRes.json());
+      this.serverSupportsLz4SnapshotUpload =
+        joined.snapshotUploadCompressions?.includes('lz4') === true;
       const decodedConfig = this.adapter.protocol.decodeConfig(
         hexToBytes(joined.configHex),
       );
@@ -1961,6 +1971,7 @@ export class LockstepClient<
     this.p2p.clearWarnedRoomKey();
     this.p2p.resetVerificationAndHintState(0, true);
     this.roomPlayerCount = 0;
+    this.serverSupportsLz4SnapshotUpload = false;
     this.rollbackClock.reset();
     this.peerLinkStates.clear();
     this.jitterBuffer.clear();

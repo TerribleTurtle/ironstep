@@ -18,11 +18,11 @@ import type {
   StateDigest,
 } from '../sim/types.ts';
 import { DirectSimHost } from './directSimHost.ts';
-import { startSimWorker } from './startSimWorker.ts';
+import { startAsyncSimWorker, startSimWorker } from './startSimWorker.ts';
 import type { DedicatedWorkerScopeLike } from './startSimWorker.ts';
 import { WorkerHost } from './workerHost.ts';
 import type { ViteHotLike, WorkerLike } from './workerHost.ts';
-import { WorkerRuntime } from './workerRuntime.ts';
+import { DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES, WorkerRuntime } from './workerRuntime.ts';
 import type {
   HostToWorkerMessage,
   RuntimeScheduler,
@@ -1553,5 +1553,382 @@ describe('WorkerRuntime & WorkerHost Wave 3.0 remote snapshot sync, guards, and 
     listener?.({ data: { type: 'dispose' } });
     expect(s2.listeners.size).toBe(0);
     expect(s2.getRemovedCount()).toBe(1);
+  });
+
+  it('startAsyncSimWorker buffers early init/loadSnapshot/step messages in FIFO order until createSim() resolves', async () => {
+    const createScope = () => {
+      const listeners = new Set<
+        (event: { readonly data: HostToWorkerMessage<TestConfig, TestCommand> }) => void
+      >();
+      const posted: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand, never>[] = [];
+      let removedCount = 0;
+      const scope: DedicatedWorkerScopeLike<TestConfig, TestCommand, TestWorldDelta> = {
+        postMessage(msg) {
+          posted.push(msg);
+        },
+        addEventListener(_type, listener) {
+          listeners.add(listener);
+        },
+        removeEventListener(_type, listener) {
+          if (listeners.delete(listener)) {
+            removedCount += 1;
+          }
+        },
+      };
+      const send = (msg: HostToWorkerMessage<TestConfig, TestCommand>): void => {
+        for (const fn of [...listeners]) {
+          fn({ data: msg });
+        }
+      };
+      return { scope, listeners, posted, send, getRemovedCount: () => removedCount };
+    };
+
+    // 1. Pre-ready FIFO buffering: init -> enqueue -> stepOnce -> stepOnce -> exportState
+    const s1 = createScope();
+    let resolveSim!: (sim: DeterministicMockSim) => void;
+    const simPromise = new Promise<DeterministicMockSim>((resolve) => {
+      resolveSim = resolve;
+    });
+    const handle1 = startAsyncSimWorker(
+      () => simPromise,
+      { scheduler: new FakeScheduler() },
+      s1.scope,
+    );
+    expect(s1.listeners.size).toBe(1);
+
+    const cfg = createConfig(8);
+    s1.send({
+      type: 'init',
+      sessionId: 1,
+      seed: 42,
+      config: cfg,
+      clockMode: 'local',
+      paused: true,
+    });
+    s1.send({
+      type: 'enqueue',
+      sessionId: 1,
+      command: { tick: 1, seq: 0, playerId: 1, kind: CMD_ADD_VALUE, delta: 7 },
+    });
+    s1.send({ type: 'stepOnce', sessionId: 1 });
+    s1.send({ type: 'stepOnce', sessionId: 1 });
+    expect(s1.posted).toHaveLength(0);
+
+    resolveSim(new DeterministicMockSim());
+    const rt1 = await handle1.ready;
+    expect(rt1).not.toBeNull();
+    expect(handle1.getError()).toBeNull();
+    expect(rt1?.getTelemetry().tick).toBe(2);
+    expect(s1.posted.filter((m) => m.type === 'frame').length).toBeGreaterThanOrEqual(2);
+
+    // 2. Pre-ready loadSnapshot also replays cleanly in FIFO order
+    const oracleSim = new DeterministicMockSim();
+    oracleSim.init(99, cfg);
+    oracleSim.step(1, []);
+    oracleSim.step(2, []);
+    const snapBytes = oracleSim.serialize();
+    const snapHash = oracleSim.hash().root;
+
+    const s2 = createScope();
+    let resolveSim2!: (sim: DeterministicMockSim) => void;
+    const handle2 = startAsyncSimWorker(
+      () => new Promise<DeterministicMockSim>((resolve) => { resolveSim2 = resolve; }),
+      { scheduler: new FakeScheduler() },
+      s2.scope,
+    );
+    s2.send({
+      type: 'loadSnapshot',
+      sessionId: 1,
+      seed: 99,
+      config: cfg,
+      snapshotTick: 2,
+      snapshot: snapBytes,
+      expectedRootHash: snapHash,
+      clockMode: 'remote',
+      paused: true,
+    });
+    s2.send({
+      type: 'remoteTick',
+      sessionId: 1,
+      branchId: 0,
+      tick: 3,
+      commands: [{ tick: 3, seq: 0, playerId: 1, kind: CMD_ADD_VALUE, delta: 5 }],
+    });
+    resolveSim2(new DeterministicMockSim());
+    const rt2 = await handle2.ready;
+    expect(rt2?.getTelemetry().tick).toBe(3);
+
+    // Dispose detaches listener cleanly once and clears handle.getRuntime()
+    expect(handle1.getRuntime()).toBe(rt1);
+    handle1.dispose();
+    handle1.dispose();
+    expect(handle1.getRuntime()).toBeNull();
+    expect(s1.listeners.size).toBe(0);
+    expect(s1.getRemovedCount()).toBe(1);
+
+    expect(handle2.getRuntime()).toBe(rt2);
+    s2.send({ type: 'dispose' });
+    expect(handle2.getRuntime()).toBeNull();
+    expect(s2.listeners.size).toBe(0);
+    expect(s2.getRemovedCount()).toBe(1);
+  });
+
+  it('startAsyncSimWorker surfaces async/sync createSim() errors cleanly and handles dispose-before-ready', async () => {
+    const createScope = () => {
+      const listeners = new Set<
+        (event: { readonly data: HostToWorkerMessage<TestConfig, TestCommand> }) => void
+      >();
+      const posted: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand, never>[] = [];
+      let removedCount = 0;
+      const scope: DedicatedWorkerScopeLike<TestConfig, TestCommand, TestWorldDelta> = {
+        postMessage(msg) {
+          posted.push(msg);
+        },
+        addEventListener(_type, listener) {
+          listeners.add(listener);
+        },
+        removeEventListener(_type, listener) {
+          if (listeners.delete(listener)) {
+            removedCount += 1;
+          }
+        },
+      };
+      const send = (msg: HostToWorkerMessage<TestConfig, TestCommand>): void => {
+        for (const fn of [...listeners]) {
+          fn({ data: msg });
+        }
+      };
+      return { scope, listeners, posted, send, getRemovedCount: () => removedCount };
+    };
+
+    // 1. Async rejection surfaces { type: 'error', sessionId: 0 } without unhandled rejection
+    const sFail = createScope();
+    let rejectSim!: (err: Error) => void;
+    const handleFail = startAsyncSimWorker(
+      () => new Promise<DeterministicMockSim>((_res, rej) => { rejectSim = rej; }),
+      { scheduler: new FakeScheduler() },
+      sFail.scope,
+    );
+    sFail.send({
+      type: 'init',
+      sessionId: 1,
+      seed: 1,
+      config: createConfig(4),
+      clockMode: 'local',
+      paused: true,
+    });
+    rejectSim(new Error('WASM instantiate failed'));
+    const rtFail = await handleFail.ready;
+    expect(rtFail).toBeNull();
+    expect(handleFail.getError()).toContain('WASM instantiate failed');
+    expect(sFail.posted).toEqual([
+      {
+        type: 'error',
+        sessionId: 0,
+        message: 'WASM instantiate failed',
+      },
+    ]);
+
+    // Subsequent init after failed bootstrap also surfaces the init error instead of hanging
+    sFail.send({
+      type: 'init',
+      sessionId: 2,
+      seed: 1,
+      config: createConfig(4),
+      clockMode: 'local',
+      paused: true,
+    });
+    expect(sFail.posted).toHaveLength(2);
+    expect(sFail.posted[1]).toEqual({
+      type: 'error',
+      sessionId: 0,
+      message: 'WASM instantiate failed',
+    });
+    sFail.send({ type: 'dispose' });
+    expect(sFail.listeners.size).toBe(0);
+
+    // 2. Synchronous throw in createSim() is also caught cleanly
+    const sSync = createScope();
+    const handleSync = startAsyncSimWorker(
+      () => {
+        throw new Error('sync bootstrap boom');
+      },
+      { scheduler: new FakeScheduler() },
+      sSync.scope,
+    );
+    expect(await handleSync.ready).toBeNull();
+    expect(handleSync.getError()).toContain('sync bootstrap boom');
+    expect(sSync.posted[0]).toEqual({
+      type: 'error',
+      sessionId: 0,
+      message: 'sync bootstrap boom',
+    });
+    handleSync.dispose();
+
+    // 3. Disposing before createSim() resolves drops buffered messages and never emits frames
+    const sCancel = createScope();
+    let resolveLate!: (sim: DeterministicMockSim) => void;
+    const handleCancel = startAsyncSimWorker(
+      () => new Promise<DeterministicMockSim>((res) => { resolveLate = res; }),
+      { scheduler: new FakeScheduler() },
+      sCancel.scope,
+    );
+    sCancel.send({
+      type: 'init',
+      sessionId: 1,
+      seed: 1,
+      config: createConfig(4),
+      clockMode: 'local',
+      paused: true,
+    });
+    handleCancel.dispose();
+    expect(sCancel.listeners.size).toBe(0);
+    resolveLate(new DeterministicMockSim());
+    expect(await handleCancel.ready).toBeNull();
+    expect(handleCancel.getRuntime()).toBeNull();
+    expect(sCancel.posted).toHaveLength(0);
+
+    // 4. Synchronous throw during FIFO drain disposes runtime, clears getRuntime(), and routes later init to initError
+    const drainListeners = new Set<
+      (event: { readonly data: HostToWorkerMessage<TestConfig, TestCommand> }) => void
+    >();
+    const drainPosted: WorkerToHostMessage<TestWorldDelta, undefined, TestCommand, never>[] = [];
+    const drainScope: DedicatedWorkerScopeLike<TestConfig, TestCommand, TestWorldDelta> = {
+      postMessage(msg) {
+        if (
+          msg.type === 'frame' ||
+          (msg.type === 'error' && msg.sessionId === 1)
+        ) {
+          throw new Error('drain postMessage boom');
+        }
+        drainPosted.push(msg);
+      },
+      addEventListener(_type, listener) {
+        drainListeners.add(listener);
+      },
+      removeEventListener(_type, listener) {
+        drainListeners.delete(listener);
+      },
+    };
+    let resolveDrainSim!: (sim: DeterministicMockSim) => void;
+    const handleDrainFail = startAsyncSimWorker(
+      () => new Promise<DeterministicMockSim>((res) => { resolveDrainSim = res; }),
+      { scheduler: new FakeScheduler() },
+      drainScope,
+    );
+    for (const fn of [...drainListeners]) {
+      fn({
+        data: {
+          type: 'init',
+          sessionId: 1,
+          seed: 1,
+          config: createConfig(4),
+          clockMode: 'local',
+          paused: true,
+        },
+      });
+    }
+    resolveDrainSim(new DeterministicMockSim());
+    expect(await handleDrainFail.ready).toBeNull();
+    expect(handleDrainFail.getRuntime()).toBeNull();
+    expect(handleDrainFail.getError()).toContain('drain postMessage boom');
+    expect(drainPosted).toEqual([
+      { type: 'error', sessionId: 0, message: 'drain postMessage boom' },
+    ]);
+    // Subsequent init MUST surface initError rather than dispatching to the dead runtime
+    for (const fn of [...drainListeners]) {
+      fn({
+        data: {
+          type: 'init',
+          sessionId: 2,
+          seed: 1,
+          config: createConfig(4),
+          clockMode: 'local',
+          paused: true,
+        },
+      });
+    }
+    expect(drainPosted).toHaveLength(2);
+    expect(drainPosted[1]).toEqual({
+      type: 'error',
+      sessionId: 0,
+      message: 'drain postMessage boom',
+    });
+    handleDrainFail.dispose();
+    expect(drainListeners.size).toBe(0);
+  });
+
+  it('defaults maxTotalSnapshotBytes to 16 MiB to cap large 2 MiB snapshots and exposes telemetry & opt-in budget warning', () => {
+    expect(DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES).toBe(16 * 1024 * 1024);
+
+    const LARGE_SNAP_BYTES = 2 * 1024 * 1024;
+    class LargeSnapshotSim implements SimModule<TestConfig, TestCommand, TestWorldDelta> {
+      public readonly simVersion = '0.1.0-large';
+      private tick = 0;
+      private readonly blob = new Uint8Array(LARGE_SNAP_BYTES);
+
+      public init(_seed: number, _config: TestConfig): void {
+        this.tick = 0;
+      }
+      public step(tick: number, _commands: readonly TestCommand[]): void {
+        this.tick = tick >>> 0;
+      }
+      public hash(): StateDigest {
+        return createStateDigest(this.tick, LARGE_SNAP_BYTES, 0, 0, 0);
+      }
+      public serialize(): Uint8Array {
+        return this.blob;
+      }
+      public deserialize(_bytes: Uint8Array): void {}
+      public getRenderBufferByteLength(): number {
+        return 0;
+      }
+      public packRenderFrame(): PackedFrameMeta<TestWorldDelta> {
+        return {
+          tick: this.tick,
+          branchId: 0,
+          activeUnits: 0,
+          worldVersion: 0,
+          worldDelta: null,
+          hashes: this.hash(),
+        };
+      }
+    }
+
+    const warnings: Array<{ readonly code: string; readonly measured: number; readonly threshold: number }> = [];
+    const runtime = new WorkerRuntime(
+      new LargeSnapshotSim(),
+      { postMessage() {} },
+      {
+        scheduler: new FakeScheduler(),
+        snapshotIntervalTicks: 1,
+        onBudgetWarning: (w) => {
+          warnings.push({ code: w.code, measured: w.measured, threshold: w.threshold });
+        },
+      },
+    );
+
+    runtime.handleMessage({
+      type: 'init',
+      sessionId: 1,
+      seed: 1,
+      config: createConfig(4),
+      clockMode: 'local',
+      paused: true,
+    });
+
+    // Save 12 x 2 MiB ring snapshots (would be 26 MiB uncapped; default 16 MiB cap retains at most 8 ring + 1 floor = 18 MiB)
+    for (let i = 0; i < 12; i += 1) {
+      runtime.handleMessage({ type: 'stepOnce', sessionId: 1 });
+    }
+
+    const tel = runtime.getTelemetry();
+    expect(tel.maxTotalSnapshotBytes).toBe(DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES);
+    expect(tel.snapshotCount).toBe(9);
+    expect(tel.snapshotTotalBytes).toBe(9 * LARGE_SNAP_BYTES);
+    expect(tel.snapshotByteEvictions).toBe(4);
+    expect(warnings.some((w) => w.code === 'snapshot_ring_budget_evicted')).toBe(true);
+
+    runtime.dispose();
   });
 });

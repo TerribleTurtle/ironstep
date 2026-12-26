@@ -92,6 +92,7 @@ export {
   WS_C2S_REWIND_VOTE,
   WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
   WS_ERR_INVALID_LOBBY,
@@ -148,6 +149,7 @@ export type {
   DefaultDigestSlotLabel,
   DigestSlotLabelsTuple,
   DigestSubsystemName,
+  EncodeClientSnapshotUploadOptions,
   JoinRoomResponse,
   LockstepTickIntervals,
   RewindProposalReason,
@@ -176,6 +178,7 @@ export type {
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
+  SnapshotCompression,
   TaggedClientWsFrame,
   TaggedServerWsFrame,
 } from './types.ts';

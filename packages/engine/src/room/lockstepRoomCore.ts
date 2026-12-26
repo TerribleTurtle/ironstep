@@ -1,6 +1,7 @@
 import {
   HEX_TOKEN_RE,
   WS_C2S_COMMANDS,
+  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
   WS_ERR_INVALID_LOBBY,
@@ -1167,6 +1168,59 @@ export class LockstepRoomCore<
       return;
     }
     const frameTag = bytes[0] ?? 0;
+    let snapshotQuotaAlreadyConsumed = false;
+
+    if (frameTag === WS_C2S_SNAPSHOT_UPLOAD_LZ4) {
+      if (
+        !this.requirePlayerRole(
+          peer,
+          attachment,
+          'Spectators cannot upload snapshots',
+        )
+      ) {
+        return;
+      }
+      if (this.lobby.inLobby) {
+        this.host.sendBinary(
+          peer,
+          this.adapter.protocol.encodeServerErrorFrame(
+            WS_ERR_INVALID_LOBBY,
+            'Cannot upload snapshots before match starts',
+          ),
+          'reliable',
+        );
+        return;
+      }
+      if (bytes.byteLength > 17) {
+        const hdrView = new DataView(
+          bytes.buffer,
+          bytes.byteOffset,
+          bytes.byteLength,
+        );
+        const preflight = this.consensus.preflightSnapshotUploadHeader(
+          attachment.slot,
+          hdrView.getUint32(1, true),
+          hdrView.getUint32(5, true),
+        );
+        if (!preflight.accepted) {
+          if (
+            preflight.reason !== undefined &&
+            preflight.reason !== 'stale_branch'
+          ) {
+            this.host.sendBinary(
+              peer,
+              this.adapter.protocol.encodeServerErrorFrame(
+                WS_ERR_INVALID_SNAPSHOT,
+                preflight.reason,
+              ),
+              'reliable',
+            );
+          }
+          return;
+        }
+        snapshotQuotaAlreadyConsumed = true;
+      }
+    }
 
     let tagged;
     try {
@@ -1384,6 +1438,7 @@ export class LockstepRoomCore<
           decoded.tick,
           decoded.rootHash,
           decoded.stateBlob,
+          snapshotQuotaAlreadyConsumed,
         );
         if (res.accepted) {
           this.recordPeerLinkActivitySync(attachment.slot);
@@ -2035,6 +2090,7 @@ export class LockstepRoomCore<
       paused: this.paused,
       matchStatus: this.matchStatus,
       ...(this.lobby.inLobby ? { inLobby: true } : {}),
+      snapshotUploadCompressions: ['lz4'],
     };
   }
 

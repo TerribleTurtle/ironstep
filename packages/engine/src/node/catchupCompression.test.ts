@@ -20,9 +20,15 @@ import type {
 import { LockstepClient } from '../net/index.ts';
 import type { RoomSocketConnection, RoomSocketHandlers } from '../net/index.ts';
 import {
+  NET_TUNING,
   SNAPSHOT_MODE_INLINE_LZ4,
   SNAPSHOT_MODE_INLINE_RAW,
+  WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
+  WS_ERR_BAD_FRAME,
+  WS_ERR_UNAUTHORIZED,
   sha256Bytes,
+  toUint8Array,
 } from '../protocol/index.ts';
 import type { CatchupSnapshotCompression } from '../protocol/index.ts';
 import { DirectSimHost } from '../runtime/index.ts';
@@ -336,6 +342,310 @@ describe('opt-in server-to-client catch-up snapshot compression & compatibility'
         expect(exp.tick).toBe(ref.tick);
         expect(digestsEqual(exp.hashes, ref.hashes)).toBe(true);
       }
+    } finally {
+      for (const dispose of disposables) {
+        dispose();
+      }
+      await server.close();
+      managedSql.close();
+    }
+  });
+
+  it('supports opt-in LZ4 client-to-server snapshot uploads with raw snapshotSha256 consensus, canonical raw SQLite storage, older-server fallback, and pre-decode security guards', async () => {
+    const baseOrigin = 'http://upload-compress.local';
+    const roomId = 'upload-lz4-compat';
+    const seed = 0x77112233;
+    const cfg: ArenaConfig = {
+      tickHz: 20,
+      playerCount: 3,
+      entityCount: 128,
+      gridWidth: 128,
+      gridHeight: 128,
+      enableSpatial: true,
+    };
+
+    const clock = new VirtualClockScheduler();
+    const managedSql = await openNodeSqliteRoomPort(':memory:');
+    const server = new NodeRoomServer({
+      adapter: createArenaServerAdapter(cfg, () => clock.now()),
+      openRoomSql: () => managedSql.port,
+      parseJoinRequest: parseArenaJoinRequest,
+      allowedOrigins: [baseOrigin],
+      nowMs: () => clock.now(),
+      setTimer: (cb, delayMs) => clock.setTimer(cb, delayMs),
+      clearTimer: (handle) => clock.clearTimer(handle),
+    });
+
+    const disposables: Array<() => void> = [];
+    const expectedRawSnapLen = 48 + cfg.entityCount * 16 + cfg.gridWidth * cfg.gridHeight;
+
+    const connectClient = async (opts: {
+      readonly displayName: string;
+      readonly snapshotUploadCompression?: CatchupSnapshotCompression;
+      readonly stripServerCapabilities?: boolean;
+      readonly onClientOutboundFrame?: (bytes: Uint8Array) => void;
+    }) => {
+      const sim = new BenchmarkArenaSim();
+      const errors: string[] = [];
+      let clientRef: LockstepClient<
+        ArenaConfig,
+        ArenaCmd,
+        ArenaJoinRequest,
+        ArenaDigestSlotLabel,
+        ArenaMatchStatus
+      > | null = null;
+
+      const host = new DirectSimHost(sim, {
+        scheduler: clock,
+        tickHz: cfg.tickHz,
+        onConfirmedTick: (ev) => {
+          const status = host.getFrontFrame()?.meta.hud ?? 0;
+          clientRef?.notifyConfirmedTick(
+            ev.sessionId,
+            ev.tick,
+            ev.branchId,
+            ev.hashes,
+            status,
+          );
+        },
+        onFrame: (frame, tel) => {
+          clientRef?.notifySimFrame(
+            tel.sessionId,
+            frame.meta.tick,
+            frame.meta.branchId,
+            frame.meta.hashes,
+            frame.meta.hud ?? 0,
+          );
+        },
+        onError: (msg) => {
+          errors.push(`host:${msg}`);
+          clientRef?.notifySimError(msg);
+        },
+      });
+
+      const baseOpenSocket = createDirectOpenSocketFn(server, baseOrigin);
+      const client = new LockstepClient<
+        ArenaConfig,
+        ArenaCmd,
+        ArenaJoinRequest,
+        ArenaDigestSlotLabel,
+        ArenaMatchStatus
+      >(host, createArenaClientAdapter(cfg), {
+        baseOrigin,
+        syncMode: 'lockstep',
+        ...(opts.snapshotUploadCompression !== undefined
+          ? { snapshotUploadCompression: opts.snapshotUploadCompression }
+          : {}),
+        snapshotUploadIntervalTicks: 20,
+        heartbeatIntervalTicks: 10,
+        autoUploadSnapshots: true,
+        createTabChannel: () => null,
+        tabProbeTimeoutMs: 0,
+        now: () => clock.now(),
+        scheduleInterval: (cb, ms) => clock.scheduleInterval(cb, ms),
+        scheduleTimeout: (cb, ms) => clock.scheduleTimeout(cb, ms),
+        fetchFn: async (input, init) => {
+          const res = await server.handleFetch(new Request(input, init), '127.0.0.1');
+          if (opts.stripServerCapabilities === true && new URL(input).pathname.endsWith('/join') && res.ok) {
+            const parsed: unknown = await res.json();
+            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+              const stripped: Record<string, unknown> = { ...parsed };
+              delete stripped['snapshotUploadCompressions'];
+              return Response.json(stripped, { status: res.status });
+            }
+          }
+          return res;
+        },
+        openSocketFn: (url, protocols, handlers) => {
+          const conn = baseOpenSocket(url, protocols, handlers);
+          return {
+            send(data) {
+              if (data instanceof Uint8Array) {
+                opts.onClientOutboundFrame?.(data.slice());
+              }
+              conn.send(data);
+            },
+            close(code, reason) {
+              conn.close(code, reason);
+            },
+          };
+        },
+        onError: (msg) => {
+          errors.push(`client:${msg}`);
+        },
+      });
+      clientRef = client;
+      disposables.push(() => {
+        client.dispose();
+        host.dispose();
+      });
+
+      await client.connect(roomId, {
+        seed,
+        playerCount: cfg.playerCount,
+        tickHz: cfg.tickHz,
+        entityCount: cfg.entityCount,
+        gridWidth: cfg.gridWidth,
+        gridHeight: cfg.gridHeight,
+        enableSpatial: cfg.enableSpatial,
+        displayName: opts.displayName,
+      });
+      await flushAsync(2);
+      await clock.advanceByAsync(200, 20);
+      return { sim, host, client, errors };
+    };
+
+    try {
+      const p1Uploads: Uint8Array[] = [];
+      const p1 = await connectClient({
+        displayName: 'HostLz4Uploader',
+        snapshotUploadCompression: 'lz4',
+        onClientOutboundFrame: (bytes) => {
+          if (
+            bytes[0] === WS_C2S_SNAPSHOT_UPLOAD ||
+            bytes[0] === WS_C2S_SNAPSHOT_UPLOAD_LZ4
+          ) {
+            p1Uploads.push(bytes);
+          }
+        },
+      });
+      // Slot 2 stays default raw ('none') and corroborates raw snapshotSha256
+      const p2 = await connectClient({ displayName: 'GuestRawCorroborator' });
+
+      for (let i = 0; i < 12; i += 1) {
+        p1.client.sendCommands([
+          { tick: 0, seq: 0, playerId: 1, kind: ARENA_CMD_IMPULSE, argA: 7, argB: -4 },
+        ]);
+        await clock.advanceByAsync(200, 20);
+      }
+
+      // 1. P1 sent compressed WS_C2S_SNAPSHOT_UPLOAD_LZ4 frames strictly smaller than raw
+      expect(p1Uploads.length).toBeGreaterThanOrEqual(1);
+      expect(p1Uploads.every((f) => f[0] === WS_C2S_SNAPSHOT_UPLOAD_LZ4)).toBe(true);
+      expect(p1Uploads[0]?.byteLength ?? Infinity).toBeLessThan(expectedRawSnapLen + 13);
+
+      // 2. Stored SQLite snapshot is verified=1 with canonical raw bytes & raw SHA-256
+      const storedRow = managedSql.port.queryOne(
+        'SELECT tick, state_blob, verified FROM snapshots WHERE verified = 1 ORDER BY tick DESC LIMIT 1',
+      );
+      expect(storedRow).not.toBeNull();
+      const storedBlob = storedRow?.['state_blob'];
+      expect(storedBlob).toBeInstanceOf(Uint8Array);
+      if (storedBlob instanceof Uint8Array) {
+        expect(storedBlob.byteLength).toBe(expectedRawSnapLen);
+      }
+
+      // 3. Late-joining slot 3 with older-server emulation (stripped join capabilities) falls back to raw 0x03 uploads
+      const p3Uploads: Uint8Array[] = [];
+      const p3 = await connectClient({
+        displayName: 'NewClientOldServerFallback',
+        snapshotUploadCompression: 'lz4',
+        stripServerCapabilities: true,
+        onClientOutboundFrame: (bytes) => {
+          if (
+            bytes[0] === WS_C2S_SNAPSHOT_UPLOAD ||
+            bytes[0] === WS_C2S_SNAPSHOT_UPLOAD_LZ4
+          ) {
+            p3Uploads.push(bytes);
+          }
+        },
+      });
+      expect(p3.client.getState().hydratedSnapshotTick).not.toBeNull();
+
+      // Disconnect slot 1 & 2 so slot 3 becomes uploader, then force an upload -> must emit raw 0x03
+      p1.client.disconnect();
+      p2.client.disconnect();
+      await clock.advanceByAsync(200, 20);
+      const uploaded = await p3.client.uploadSnapshotNow();
+      expect(uploaded).toBe(true);
+      expect(p3Uploads.length).toBeGreaterThanOrEqual(1);
+      expect(p3Uploads.every((f) => f[0] === WS_C2S_SNAPSHOT_UPLOAD)).toBe(true);
+      expect(p3.errors).toEqual([]);
+
+      // 4. Pre-decode security guards: spectator and zip-bomb LZ4 uploads are rejected cleanly
+      const specJoinRes = await server.handleFetch(
+        new Request(`${baseOrigin}/api/rooms/${roomId}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ spectator: true }),
+        }),
+        '127.0.0.1',
+      );
+      const specJoin = ARENA_PROTOCOL.parseJoinRoomResponse(await specJoinRes.json());
+      expect(specJoin.snapshotUploadCompressions).toEqual(['lz4']);
+
+      const specPair = createInMemoryPeerPair();
+      const specErrors: number[] = [];
+      const specClient = specPair.connectClient({
+        onOpen: () => {},
+        onMessage: (data) => {
+          if (typeof data !== 'string') {
+            const decoded = ARENA_PROTOCOL.decodeServerWsFrame(toUint8Array(data));
+            if (decoded.type === 'error') {
+              specErrors.push(decoded.errorCode);
+            }
+          }
+        },
+        onClose: () => {},
+        onError: () => {},
+      });
+      await server.attachWebSocket(roomId, specPair.serverSocket, {
+        protocolHeader: ARENA_PROTOCOL.buildClientWsProtocols(specJoin.sessionToken).join(', '),
+        originHeader: baseOrigin,
+        expectedOrigin: baseOrigin,
+        remoteIp: '127.0.0.1',
+      });
+      await flushAsync(2);
+
+      // Spectator sends zip-bomb LZ4 upload -> rejected with WS_ERR_UNAUTHORIZED before decompression
+      const bombFrame = new Uint8Array(24);
+      const bombView = new DataView(bombFrame.buffer);
+      bombFrame[0] = WS_C2S_SNAPSHOT_UPLOAD_LZ4;
+      bombView.setUint32(1, 0, true);
+      bombView.setUint32(5, 1, true);
+      bombView.setUint32(9, 1, true);
+      bombView.setUint32(13, NET_TUNING.maxSnapshotBytes + 1024, true);
+      specClient.send(bombFrame);
+      await flushAsync(2);
+      expect(specErrors).toContain(WS_ERR_UNAUTHORIZED);
+      specClient.close(1000, 'done');
+
+      // Active player sending zip-bomb LZ4 upload -> rejected with WS_ERR_BAD_FRAME
+      const core = server.getRoomCore(roomId);
+      expect(core).toBeDefined();
+      const p3State = p3.client.getState();
+      const p3ErrsBefore = p3.errors.length;
+      const badPlayerPair = createInMemoryPeerPair();
+      const badPlayerErrors: number[] = [];
+      const badPlayerConn = badPlayerPair.connectClient({
+        onOpen: () => {},
+        onMessage: (data) => {
+          if (typeof data !== 'string') {
+            const decoded = ARENA_PROTOCOL.decodeServerWsFrame(toUint8Array(data));
+            if (decoded.type === 'error') {
+              badPlayerErrors.push(decoded.errorCode);
+            }
+          }
+        },
+        onClose: () => {},
+        onError: () => {},
+      });
+      await server.attachWebSocket(roomId, badPlayerPair.serverSocket, {
+        protocolHeader: ARENA_PROTOCOL.buildClientWsProtocols(
+          p3.client.getSessionToken() ?? '',
+        ).join(', '),
+        originHeader: baseOrigin,
+        expectedOrigin: baseOrigin,
+        remoteIp: '127.0.0.1',
+      });
+      await flushAsync(2);
+      bombView.setUint32(1, p3State.branchId, true);
+      bombView.setUint32(5, Math.min(1, p3State.serverTick), true);
+      badPlayerConn.send(bombFrame);
+      await flushAsync(2);
+      expect(badPlayerErrors).toContain(WS_ERR_BAD_FRAME);
+      expect(p3ErrsBefore).toBe(0);
+      badPlayerConn.close(1000, 'done');
     } finally {
       for (const dispose of disposables) {
         dispose();

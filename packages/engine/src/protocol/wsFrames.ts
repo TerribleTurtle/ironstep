@@ -1,6 +1,11 @@
 import { decodeVarintU32, encodeVarintU32 } from '../sim/replayCodec.ts';
 import type { CommandPacket } from '../sim/replayCodec.ts';
 import type { BaseSimCommand } from '../sim/types.ts';
+import {
+  lz4CompressBlock,
+  lz4DecompressBlock,
+  lz4MaxCompressedSize,
+} from './lz4Block.ts';
 import { SNAPSHOT_SHA256_BYTES } from './sha256.ts';
 import {
   MAX_CONFIG_WIRE_BYTES,
@@ -21,6 +26,7 @@ import {
   WS_C2S_REWIND_VOTE,
   WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_S2C_CLOCK_PONG,
   WS_S2C_DESYNC_ALERT,
   WS_S2C_ERROR,
@@ -62,6 +68,7 @@ import type {
   DefaultDigestSlotLabel,
   DigestSlotLabelsTuple,
   DigestSubsystemName,
+  EncodeClientSnapshotUploadOptions,
   RewindProposalReason,
   RoomRole,
   RtcSignalKind,
@@ -223,6 +230,7 @@ export function encodeClientHeartbeatFrame(
 
 export function encodeClientSnapshotUploadFrame(
   upload: ClientSnapshotUploadPayload,
+  options?: EncodeClientSnapshotUploadOptions,
 ): Uint8Array {
   assertU32(upload.branchId, 'snapshotUpload.branchId');
   assertU32(upload.tick, 'snapshotUpload.tick');
@@ -234,6 +242,21 @@ export function encodeClientSnapshotUploadFrame(
     throw new RangeError(
       `Invalid snapshotUpload byteLength: ${upload.stateBlob.byteLength}`,
     );
+  }
+
+  if (options?.compression === 'lz4') {
+    const compressed = lz4CompressBlock(upload.stateBlob);
+    if (compressed.byteLength + 4 < upload.stateBlob.byteLength) {
+      const out = new Uint8Array(17 + compressed.byteLength);
+      const view = new DataView(out.buffer);
+      out[0] = WS_C2S_SNAPSHOT_UPLOAD_LZ4;
+      view.setUint32(1, upload.branchId >>> 0, true);
+      view.setUint32(5, upload.tick >>> 0, true);
+      view.setUint32(9, upload.rootHash >>> 0, true);
+      view.setUint32(13, upload.stateBlob.byteLength >>> 0, true);
+      out.set(compressed, 17);
+      return out;
+    }
   }
 
   const out = new Uint8Array(13 + upload.stateBlob.byteLength);
@@ -774,6 +797,49 @@ export function createWsFrameCodecs<
               tick: view.getUint32(5, true),
               rootHash: view.getUint32(9, true),
               stateBlob: bytes.slice(13),
+            },
+          };
+        }
+        case WS_C2S_SNAPSHOT_UPLOAD_LZ4: {
+          if (bytes.byteLength <= 17) {
+            throw new RangeError(
+              `Invalid LZ4 snapshotUpload frame length: ${bytes.byteLength}`,
+            );
+          }
+          const branchId = view.getUint32(1, true);
+          const tick = view.getUint32(5, true);
+          const rootHash = view.getUint32(9, true);
+          const uncompressedLen = view.getUint32(13, true);
+          if (
+            uncompressedLen === 0 ||
+            uncompressedLen > NET_TUNING.maxSnapshotBytes
+          ) {
+            throw new RangeError(
+              `Invalid LZ4 snapshotUpload uncompressed length: ${uncompressedLen}`,
+            );
+          }
+          const compressedLen = bytes.byteLength - 17;
+          if (
+            compressedLen > NET_TUNING.maxSnapshotBytes ||
+            compressedLen > lz4MaxCompressedSize(uncompressedLen)
+          ) {
+            throw new RangeError(
+              `Invalid LZ4 snapshotUpload compressed length: ${compressedLen}`,
+            );
+          }
+          const stateBlob = lz4DecompressBlock(
+            bytes.subarray(17),
+            uncompressedLen,
+            NET_TUNING.maxSnapshotBytes,
+          );
+          return {
+            kind: 'core',
+            frame: {
+              type: 'snapshotUpload',
+              branchId,
+              tick,
+              rootHash,
+              stateBlob,
             },
           };
         }

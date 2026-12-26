@@ -40,6 +40,7 @@ import type {
   DefaultDigestSlotLabel,
   DigestSlotLabelsTuple,
   DigestSubsystemName,
+  EncodeClientSnapshotUploadOptions,
   JoinRoomResponse,
   RewindProposalReason,
   RoomBugBundle,
@@ -144,7 +145,10 @@ export interface LockstepProtocolCodec<
   buildClientWsProtocols(sessionToken: string): string[];
   encodeClientCommandsFrame(packet: CommandPacket<TCmd>, config?: TConfig): Uint8Array;
   encodeClientHeartbeatFrame(hb: ClientHeartbeatPayload<TMatchStatus>): Uint8Array;
-  encodeClientSnapshotUploadFrame(upload: ClientSnapshotUploadPayload): Uint8Array;
+  encodeClientSnapshotUploadFrame(
+    upload: ClientSnapshotUploadPayload,
+    options?: EncodeClientSnapshotUploadOptions,
+  ): Uint8Array;
   encodeClientPauseFrame(branchId: number, paused: boolean): Uint8Array;
   encodeClientRewindVoteFrame(
     branchId: number,

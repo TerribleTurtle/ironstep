@@ -1,6 +1,8 @@
 import { sha256Bytes } from '../protocol/index.ts';
 import type {
+  CatchupSnapshotCompression,
   DefaultDigestSlotLabel,
+  EncodeClientSnapshotUploadOptions,
   RoomBugBundle,
   ServerDesyncAlertPayload,
 } from '../protocol/index.ts';
@@ -58,12 +60,16 @@ export interface ClientCheckpointCoordinatorDeps<
     readonly hashes: StateDigest;
     readonly snapshotSha256?: Uint8Array;
   }) => Uint8Array;
-  readonly encodeClientSnapshotUploadFrame: (input: {
-    readonly branchId: number;
-    readonly tick: number;
-    readonly rootHash: number;
-    readonly stateBlob: Uint8Array;
-  }) => Uint8Array;
+  readonly getEffectiveSnapshotUploadCompression: () => CatchupSnapshotCompression;
+  readonly encodeClientSnapshotUploadFrame: (
+    input: {
+      readonly branchId: number;
+      readonly tick: number;
+      readonly rootHash: number;
+      readonly stateBlob: Uint8Array;
+    },
+    options?: EncodeClientSnapshotUploadOptions,
+  ) => Uint8Array;
   readonly parseRoomBugBundle: (raw: unknown) => RoomBugBundle<TSlotLabel>;
   readonly onConfirmedAppliedTick: (
     verifiedTick: number,
@@ -472,13 +478,17 @@ export class ClientCheckpointCoordinator<
         }),
       );
 
+      const uploadCompression = this.deps.getEffectiveSnapshotUploadCompression();
       socket.send(
-        this.deps.encodeClientSnapshotUploadFrame({
-          branchId: exported.branchId,
-          tick: exported.tick,
-          rootHash: exported.hashes.root,
-          stateBlob: exported.snapshot,
-        }),
+        this.deps.encodeClientSnapshotUploadFrame(
+          {
+            branchId: exported.branchId,
+            tick: exported.tick,
+            rootHash: exported.hashes.root,
+            stateBlob: exported.snapshot,
+          },
+          uploadCompression === 'lz4' ? { compression: 'lz4' } : undefined,
+        ),
       );
       this.lastUploadedSnapshotTick = exported.tick;
       return true;

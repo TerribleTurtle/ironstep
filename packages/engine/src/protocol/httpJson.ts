@@ -14,6 +14,7 @@ import type {
   RoomBugBundle,
   RoomDesyncRecord,
   RoomSafeSpotRecord,
+  SnapshotCompression,
 } from './types.ts';
 
 export function parseBaseJoinRoomRequest(raw: unknown): BaseJoinRoomRequest {
@@ -76,6 +77,7 @@ export function parseJoinRoomResponse(
   const paused = raw['paused'];
   const matchStatus = raw['matchStatus'];
   const inLobby = raw['inLobby'];
+  const rawUploadCompressions = raw['snapshotUploadCompressions'];
 
   if (
     typeof roomId !== 'string' ||
@@ -90,9 +92,24 @@ export function parseJoinRoomResponse(
     typeof currentTick !== 'number' ||
     typeof paused !== 'boolean' ||
     typeof matchStatus !== 'number' ||
-    (inLobby !== undefined && typeof inLobby !== 'boolean')
+    (inLobby !== undefined && typeof inLobby !== 'boolean') ||
+    (rawUploadCompressions !== undefined && !Array.isArray(rawUploadCompressions))
   ) {
     throw new TypeError('Invalid JoinRoomResponse field types');
+  }
+
+  let snapshotUploadCompressions: SnapshotCompression[] | undefined;
+  if (rawUploadCompressions !== undefined) {
+    snapshotUploadCompressions = [];
+    for (let i = 0; i < rawUploadCompressions.length; i += 1) {
+      const item: unknown = rawUploadCompressions[i];
+      if (
+        (item === 'none' || item === 'lz4') &&
+        !snapshotUploadCompressions.includes(item)
+      ) {
+        snapshotUploadCompressions.push(item);
+      }
+    }
   }
 
   if (!isValidMatchStatus(matchStatus)) {
@@ -113,6 +130,9 @@ export function parseJoinRoomResponse(
     paused,
     matchStatus,
     ...(inLobby !== undefined ? { inLobby } : {}),
+    ...(snapshotUploadCompressions !== undefined
+      ? { snapshotUploadCompressions }
+      : {}),
   };
 }
 

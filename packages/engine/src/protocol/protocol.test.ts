@@ -20,6 +20,8 @@ import {
   SNAPSHOT_MODE_INLINE_RAW,
   SNAPSHOT_MODE_NONE,
   WS_C2S_RTC_SIGNAL,
+  WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
   createRtcFrameCodecs,
@@ -961,5 +963,110 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
     corruptedPayload[snapHeaderOffset + 20] = 0xff;
     corruptedPayload[snapHeaderOffset + 21] = 0xff;
     expect(() => ARENA_PROTOCOL.decodeCatchupBundle(corruptedPayload)).toThrow(RangeError);
+  });
+
+  it('supports opt-in LZ4 WS_C2S_SNAPSHOT_UPLOAD_LZ4 with default raw fallback, zip-bomb guards, and JoinRoomResponse capability parsing', () => {
+    const compressibleBlob = new Uint8Array(4096);
+    for (let i = 0; i < compressibleBlob.byteLength; i += 1) {
+      compressibleBlob[i] = i % 23 === 0 ? 7 : 0;
+    }
+
+    const upload = {
+      branchId: 5,
+      tick: 320,
+      rootHash: 0xdeadbeef,
+      stateBlob: compressibleBlob,
+    };
+
+    // 1. Default (omitted or 'none') emits raw WS_C2S_SNAPSHOT_UPLOAD (0x03)
+    const rawFrame = ARENA_PROTOCOL.encodeClientSnapshotUploadFrame(upload);
+    const noneFrame = ARENA_PROTOCOL.encodeClientSnapshotUploadFrame(upload, {
+      compression: 'none',
+    });
+    expect(rawFrame[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD);
+    expect(noneFrame).toEqual(rawFrame);
+
+    // 2. Opt-in LZ4 emits smaller WS_C2S_SNAPSHOT_UPLOAD_LZ4 (0x09) and decodes to identical raw stateBlob
+    const lz4Frame = ARENA_PROTOCOL.encodeClientSnapshotUploadFrame(upload, {
+      compression: 'lz4',
+    });
+    expect(lz4Frame[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD_LZ4);
+    expect(lz4Frame.byteLength).toBeLessThan(rawFrame.byteLength);
+
+    const decoded = ARENA_PROTOCOL.decodeClientWsFrame(lz4Frame);
+    expect(decoded).toEqual({
+      type: 'snapshotUpload',
+      branchId: 5,
+      tick: 320,
+      rootHash: 0xdeadbeef,
+      stateBlob: compressibleBlob,
+    });
+
+    // 3. Incompressible/tiny blob auto-falls back to raw WS_C2S_SNAPSHOT_UPLOAD (0x03)
+    const tinyUpload = {
+      branchId: 5,
+      tick: 321,
+      rootHash: 0x11223344,
+      stateBlob: new Uint8Array([1, 2, 3, 4, 5]),
+    };
+    const tinyRaw = ARENA_PROTOCOL.encodeClientSnapshotUploadFrame(tinyUpload);
+    const tinyLz4 = ARENA_PROTOCOL.encodeClientSnapshotUploadFrame(tinyUpload, {
+      compression: 'lz4',
+    });
+    expect(tinyLz4[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD);
+    expect(tinyLz4).toEqual(tinyRaw);
+
+    // 4. Zip-bomb, zero uncompressedLen, truncated frame, and corrupt payload MUST throw RangeError
+    expect(() =>
+      ARENA_PROTOCOL.decodeClientWsFrame(lz4Frame.subarray(0, 17)),
+    ).toThrow(RangeError);
+
+    const zipBomb = lz4Frame.slice();
+    new DataView(zipBomb.buffer).setUint32(
+      13,
+      NET_TUNING.maxSnapshotBytes + 1,
+      true,
+    );
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(zipBomb)).toThrow(RangeError);
+
+    const zeroLen = lz4Frame.slice();
+    new DataView(zeroLen.buffer).setUint32(13, 0, true);
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(zeroLen)).toThrow(RangeError);
+
+    const corrupted = lz4Frame.slice();
+    corrupted[17] = 0xff;
+    corrupted[18] = 0xff;
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(corrupted)).toThrow(RangeError);
+
+    // 5. parseJoinRoomResponse parses optional snapshotUploadCompressions (forward-compat filtering + older-server omission)
+    const baseJoin = {
+      roomId: 'lz4-room_1',
+      slot: 1,
+      playerUid: 'uid-1',
+      sessionToken: '0123456789abcdef',
+      role: 'host',
+      simVersion: '1.0.0',
+      seed: 7,
+      configHex: '00',
+      branchId: 0,
+      currentTick: 0,
+      paused: false,
+      matchStatus: 0,
+    };
+    const oldServerJoin = ARENA_PROTOCOL.parseJoinRoomResponse(baseJoin);
+    expect(oldServerJoin.snapshotUploadCompressions).toBeUndefined();
+
+    const newServerJoin = ARENA_PROTOCOL.parseJoinRoomResponse({
+      ...baseJoin,
+      snapshotUploadCompressions: ['lz4', 'future-codec'],
+    });
+    expect(newServerJoin.snapshotUploadCompressions).toEqual(['lz4']);
+
+    expect(() =>
+      ARENA_PROTOCOL.parseJoinRoomResponse({
+        ...baseJoin,
+        snapshotUploadCompressions: 'lz4',
+      }),
+    ).toThrow(TypeError);
   });
 });

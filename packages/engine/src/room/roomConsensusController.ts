@@ -488,12 +488,49 @@ export class RoomConsensusController<
     }
   }
 
+  public preflightSnapshotUploadHeader(
+    uploaderSlot: number,
+    branchId: number,
+    tick: number,
+  ): UploadSnapshotRpcResult {
+    const { state, peers } = this.deps;
+    if ((branchId >>> 0) !== state.branchId) {
+      return { accepted: false, reason: 'stale_branch' };
+    }
+    if (this.activeDesync !== null) {
+      return { accepted: false, reason: 'Room is halted due to active desync' };
+    }
+    const designated = peers.getDesignatedUploaderSlot();
+    if (designated !== 0 && uploaderSlot !== designated) {
+      return {
+        accepted: false,
+        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
+      };
+    }
+    const targetTick = tick >>> 0;
+    const currentTick = state.currentTick;
+    if (targetTick > currentTick) {
+      return {
+        accepted: false,
+        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${currentTick})`,
+      };
+    }
+    if (!this.consumeSnapshotUploadQuota()) {
+      return {
+        accepted: false,
+        reason: 'Snapshot upload rate limit exceeded',
+      };
+    }
+    return { accepted: true };
+  }
+
   public acceptPeerSnapshotSync(
     uploaderSlot: number,
     branchId: number,
     tick: number,
     rootHash: number,
     stateBlob: Uint8Array,
+    quotaAlreadyConsumed = false,
   ): UploadSnapshotRpcResult {
     const { state, peers, adapter, store } = this.deps;
     const roomBranchId = state.branchId;
@@ -525,7 +562,7 @@ export class RoomConsensusController<
       };
     }
 
-    if (!this.consumeSnapshotUploadQuota()) {
+    if (!quotaAlreadyConsumed && !this.consumeSnapshotUploadQuota()) {
       return {
         accepted: false,
         reason: 'Snapshot upload rate limit exceeded',

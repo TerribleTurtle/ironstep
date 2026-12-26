@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { BaseSimCommand, StateDigest } from './types.ts';
 import { createStateDigest, fnv1aI32, FNV1A_OFFSET_BASIS } from './hash.ts';
 import { Prng } from './prng.ts';
-import { Timeline, compareCommands } from './timeline.ts';
+import {
+  DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES,
+  Timeline,
+  compareCommands,
+} from './timeline.ts';
 
 const PBT_TIMELINE_CORPUS = [
   { seed: 701, maxSnapshots: 1, maxTick: 60, commands: 45, branches: 3 },
@@ -318,6 +322,33 @@ describe('timeline.ts command log, snapshot ring buffer, and branchId rewind', (
     timeline.branchAt(15);
     expect(timeline.listSnapshotTicks()).toEqual([0]);
     expect(timeline.getTotalSnapshotBytes()).toBe(100);
+    expect(timeline.getMaxTotalSnapshotBytes()).toBe(250);
+    // 3 byte-cap events: tick 10 evicted, tick 20 evicted, tick 40 oversized skipped
+    expect(timeline.getSnapshotByteEvictions()).toBe(3);
+
+    // Default Timeline enforces DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES (16 MiB)
+    const defaultTimeline = new Timeline<TestCmd>({ maxSnapshots: 128 });
+    expect(DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES).toBe(16 * 1024 * 1024);
+    expect(defaultTimeline.getMaxTotalSnapshotBytes()).toBe(
+      DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES,
+    );
+    expect(defaultTimeline.getSnapshotByteEvictions()).toBe(0);
+
+    // Count-based maxSnapshots evictions must NOT increment snapshotByteEvictions
+    const countLimited = new Timeline<TestCmd>({
+      maxSnapshots: 2,
+      maxTotalSnapshotBytes: 1024,
+    });
+    countLimited.saveSnapshot(0, new Uint8Array(10), dummyHashes);
+    countLimited.saveSnapshot(1, new Uint8Array(10), dummyHashes);
+    countLimited.saveSnapshot(2, new Uint8Array(10), dummyHashes);
+    countLimited.saveSnapshot(3, new Uint8Array(10), dummyHashes);
+    expect(countLimited.listSnapshotTicks()).toEqual([0, 2, 3]);
+    expect(countLimited.getSnapshotByteEvictions()).toBe(0);
+
+    // clear() and hydrateFromSnapshot() reset snapshotByteEvictions
+    timeline.clear(0);
+    expect(timeline.getSnapshotByteEvictions()).toBe(0);
   });
 
   it('satisfies canonical ordering, range-partition, snapshot-ring, and branch-replay properties across a deterministic PBT corpus', () => {

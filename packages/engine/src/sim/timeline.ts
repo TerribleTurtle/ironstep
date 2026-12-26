@@ -8,9 +8,11 @@ export interface TimelineSnapshot {
   readonly hashes: StateDigest;
 }
 
+export const DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES = 16_777_216 as const;
+
 export interface TimelineOptions {
   readonly maxSnapshots?: number;
-  /** Optional byte budget for non-floor ring snapshots (evicts oldest ring snapshots to stay within budget). */
+  /** Optional byte budget for non-floor ring snapshots (defaults to `16 MiB`; evicts oldest ring snapshots to stay within budget). */
   readonly maxTotalSnapshotBytes?: number;
   readonly initialBranchId?: number;
 }
@@ -46,24 +48,23 @@ export function compareCommands(a: BaseSimCommand, b: BaseSimCommand): number {
  */
 export class Timeline<TCmd extends BaseSimCommand> {
   private readonly maxSnapshots: number;
-  private readonly maxTotalSnapshotBytes: number | undefined;
+  private readonly maxTotalSnapshotBytes: number;
   private _branchId: number;
   private _minReplayableTick = 0;
   private commands: TCmd[] = [];
   private floorSnapshot: TimelineSnapshot | null = null;
   private ringSnapshots: TimelineSnapshot[] = [];
   private ringTotalBytes = 0;
+  private snapshotByteEvictions = 0;
 
   public constructor(options: TimelineOptions = {}) {
     const maxSnapshots = options.maxSnapshots ?? 64;
     if (!Number.isInteger(maxSnapshots) || maxSnapshots < 1) {
       throw new RangeError(`Timeline maxSnapshots must be >= 1, got ${maxSnapshots}`);
     }
-    const maxTotalSnapshotBytes = options.maxTotalSnapshotBytes;
-    if (
-      maxTotalSnapshotBytes !== undefined &&
-      (!Number.isInteger(maxTotalSnapshotBytes) || maxTotalSnapshotBytes < 1)
-    ) {
+    const maxTotalSnapshotBytes =
+      options.maxTotalSnapshotBytes ?? DEFAULT_TIMELINE_MAX_TOTAL_SNAPSHOT_BYTES;
+    if (!Number.isInteger(maxTotalSnapshotBytes) || maxTotalSnapshotBytes < 1) {
       throw new RangeError(
         `Timeline maxTotalSnapshotBytes must be >= 1, got ${maxTotalSnapshotBytes}`,
       );
@@ -194,6 +195,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
     this.commands.length = 0;
     this.ringSnapshots.length = 0;
     this.ringTotalBytes = 0;
+    this.snapshotByteEvictions = 0;
     this._branchId = nextBranch;
     this._minReplayableTick = floorTick;
     this.floorSnapshot = {
@@ -233,11 +235,9 @@ export class Timeline<TCmd extends BaseSimCommand> {
       return;
     }
 
-    if (
-      this.maxTotalSnapshotBytes !== undefined &&
-      snap.bytes.byteLength > this.maxTotalSnapshotBytes
-    ) {
+    if (snap.bytes.byteLength > this.maxTotalSnapshotBytes) {
       // Never wipe valid historical ring snapshots when a single snapshot exceeds the ring byte cap
+      this.snapshotByteEvictions += 1;
       return;
     }
 
@@ -266,18 +266,23 @@ export class Timeline<TCmd extends BaseSimCommand> {
       this.ringTotalBytes += snap.bytes.byteLength;
     }
 
-    while (
-      ring.length > this.maxSnapshots ||
-      (this.maxTotalSnapshotBytes !== undefined &&
-        ring.length > 0 &&
-        this.ringTotalBytes > this.maxTotalSnapshotBytes)
-    ) {
+    while (ring.length > this.maxSnapshots) {
       const evicted = ring.shift();
       if (evicted !== undefined) {
         this.ringTotalBytes = Math.max(
           0,
           this.ringTotalBytes - evicted.bytes.byteLength,
         );
+      }
+    }
+    while (ring.length > 0 && this.ringTotalBytes > this.maxTotalSnapshotBytes) {
+      const evicted = ring.shift();
+      if (evicted !== undefined) {
+        this.ringTotalBytes = Math.max(
+          0,
+          this.ringTotalBytes - evicted.bytes.byteLength,
+        );
+        this.snapshotByteEvictions += 1;
       }
     }
   }
@@ -308,6 +313,16 @@ export class Timeline<TCmd extends BaseSimCommand> {
   /** Return total byte length of all stored snapshots (pinned floor + ring buffer) in O(1). */
   public getTotalSnapshotBytes(): number {
     return this.ringTotalBytes + (this.floorSnapshot?.bytes.byteLength ?? 0);
+  }
+
+  /** Return configured non-floor snapshot ring byte budget cap in O(1). */
+  public getMaxTotalSnapshotBytes(): number {
+    return this.maxTotalSnapshotBytes;
+  }
+
+  /** Return cumulative count of ring snapshots evicted or skipped due to `maxTotalSnapshotBytes` in O(1). */
+  public getSnapshotByteEvictions(): number {
+    return this.snapshotByteEvictions;
   }
 
   /** List all available snapshot ticks in strictly ascending order. */
@@ -389,6 +404,7 @@ export class Timeline<TCmd extends BaseSimCommand> {
     this.commands.length = 0;
     this.ringSnapshots.length = 0;
     this.ringTotalBytes = 0;
+    this.snapshotByteEvictions = 0;
     this.floorSnapshot = null;
     this._minReplayableTick = 0;
     this._branchId = branchId >>> 0;
