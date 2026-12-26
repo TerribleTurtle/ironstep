@@ -1,6 +1,7 @@
 import type { StateDigest } from '../sim/types.ts';
 import {
   DEFAULT_DIGEST_SLOT_LABELS,
+  NET_TUNING,
   isPlainRecord,
   isU8MatchStatus,
   sanitizeDisplayName,
@@ -78,6 +79,8 @@ export function parseJoinRoomResponse(
   const matchStatus = raw['matchStatus'];
   const inLobby = raw['inLobby'];
   const rawUploadCompressions = raw['snapshotUploadCompressions'];
+  const rawMaxSnapshotBytes = raw['maxSnapshotBytes'];
+  const rawSnapshotUploadChunkBytes = raw['snapshotUploadChunkBytes'];
 
   if (
     typeof roomId !== 'string' ||
@@ -93,7 +96,17 @@ export function parseJoinRoomResponse(
     typeof paused !== 'boolean' ||
     typeof matchStatus !== 'number' ||
     (inLobby !== undefined && typeof inLobby !== 'boolean') ||
-    (rawUploadCompressions !== undefined && !Array.isArray(rawUploadCompressions))
+    (rawUploadCompressions !== undefined && !Array.isArray(rawUploadCompressions)) ||
+    (rawMaxSnapshotBytes !== undefined &&
+      (typeof rawMaxSnapshotBytes !== 'number' ||
+        !Number.isInteger(rawMaxSnapshotBytes) ||
+        rawMaxSnapshotBytes < 1 ||
+        rawMaxSnapshotBytes > NET_TUNING.maxChunkedSnapshotBytes)) ||
+    (rawSnapshotUploadChunkBytes !== undefined &&
+      (typeof rawSnapshotUploadChunkBytes !== 'number' ||
+        !Number.isInteger(rawSnapshotUploadChunkBytes) ||
+        rawSnapshotUploadChunkBytes < 1024 ||
+        rawSnapshotUploadChunkBytes > NET_TUNING.maxSnapshotBytes))
   ) {
     throw new TypeError('Invalid JoinRoomResponse field types');
   }
@@ -132,6 +145,12 @@ export function parseJoinRoomResponse(
     ...(inLobby !== undefined ? { inLobby } : {}),
     ...(snapshotUploadCompressions !== undefined
       ? { snapshotUploadCompressions }
+      : {}),
+    ...(rawMaxSnapshotBytes !== undefined
+      ? { maxSnapshotBytes: rawMaxSnapshotBytes }
+      : {}),
+    ...(rawSnapshotUploadChunkBytes !== undefined
+      ? { snapshotUploadChunkBytes: rawSnapshotUploadChunkBytes }
       : {}),
   };
 }

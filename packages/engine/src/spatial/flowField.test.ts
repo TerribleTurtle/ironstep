@@ -353,4 +353,114 @@ describe('flowField.ts breachable octile Dijkstra flow field', () => {
       }
     }
   });
+
+  it('produces bit-exact integrationField, flowDir, and hash on coalesced updateDirty() across randomized wall/breach/impassable/goal mutations', () => {
+    const scenarios = [
+      { seed: 7001, width: 12, height: 12, goals: 1, rounds: 40 },
+      { seed: 7002, width: 16, height: 11, goals: 3, rounds: 40 },
+      { seed: 7003, width: 24, height: 24, goals: 2, rounds: 35 },
+      { seed: 7004, width: 1, height: 14, goals: 2, rounds: 20 },
+    ] as const;
+
+    for (const sc of scenarios) {
+      const rng = new Prng(sc.seed);
+      const inc = new FlowField(sc.width, sc.height);
+      const ref = new FlowField(sc.width, sc.height);
+
+      for (let i = 0; i < inc.size; i++) {
+        const c = PBT_COST_PALETTE[rng.nextInt(PBT_COST_PALETTE.length)] ?? COST_OPEN;
+        const norm = c === 0 ? COST_OPEN : c;
+        inc.costField[i] = norm;
+        ref.costField[i] = norm;
+      }
+
+      const goals: number[] = [];
+      for (let g = 0; g < sc.goals; g++) {
+        goals.push(rng.nextInt(inc.size));
+      }
+
+      inc.compute(goals);
+      ref.compute(goals);
+      expect(inc.hash()).toBe(ref.hash());
+
+      // No-op updateDirty should touch 0 cells
+      expect(inc.updateDirty(goals)).toBe(0);
+      expect(inc.hash()).toBe(ref.hash());
+
+      for (let r = 0; r < sc.rounds; r++) {
+        // Coalesce 1..8 mutations (including brush rectangles, goal tiles, impassable toggles, and raw costField + markDirtyCell)
+        const edits = 1 + rng.nextInt(8);
+        for (let e = 0; e < edits; e++) {
+          const x = rng.nextInt(sc.width);
+          const y = rng.nextInt(sc.height);
+          const rawC = PBT_COST_PALETTE[rng.nextInt(PBT_COST_PALETTE.length)] ?? COST_OPEN;
+          if (e === 0 && r % 7 === 0) {
+            // Exercise direct costField write + markDirtyCell (including raw 0 cost)
+            const idx = y * sc.width + x;
+            inc.costField[idx] = rawC;
+            ref.costField[idx] = rawC;
+            inc.markDirtyCell(idx);
+          } else {
+            inc.setCost(x, y, rawC);
+            ref.setCost(x, y, rawC);
+          }
+        }
+
+        // Occasionally mutate a goal tile directly (impassable <-> passable)
+        if (r % 5 === 0) {
+          const gCell = goals[r % goals.length] ?? 0;
+          const gx = gCell % sc.width;
+          const gy = Math.trunc(gCell / sc.width);
+          const nextCost = (r & 1) === 0 ? COST_IMPASSABLE : COST_OPEN;
+          inc.setCost(gx, gy, nextCost);
+          ref.setCost(gx, gy, nextCost);
+        }
+
+        // Occasionally permute goals or switch goals to verify automatic fallback
+        const passGoals =
+          r % 13 === 0
+            ? [rng.nextInt(inc.size)]
+            : r % 4 === 0
+              ? [...goals].reverse()
+              : goals;
+        if (r % 13 === 0) {
+          goals.length = 0;
+          goals.push(passGoals[0] ?? 0);
+        }
+
+        inc.updateDirty(passGoals);
+        ref.compute(passGoals);
+
+        expect(inc.integrationField).toEqual(ref.integrationField);
+        expect(inc.flowDir).toEqual(ref.flowDir);
+        expect(inc.hash()).toBe(ref.hash());
+        expect(inc.getDirtyCellCount()).toBe(0);
+      }
+    }
+  });
+
+  it('repairs a localized wall brush on 128x128 while touching far fewer cells than a full rebuild', () => {
+    const inc = new FlowField(128, 128);
+    const ref = new FlowField(128, 128);
+    const goal = 64 * 128 + 64;
+    inc.compute([goal]);
+    ref.compute([goal]);
+
+    // Paint a small wall patch far from the center so its shadow cone is small
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        inc.setCost(110 + dx, 64 + dy, COST_WALL);
+        ref.setCost(110 + dx, 64 + dy, COST_WALL);
+      }
+    }
+    expect(inc.getDirtyCellCount()).toBe(25);
+    const updated = inc.updateDirty([goal]);
+    ref.compute([goal]);
+
+    expect(updated).toBeGreaterThan(25);
+    expect(updated).toBeLessThan(inc.size / 4);
+    expect(inc.integrationField).toEqual(ref.integrationField);
+    expect(inc.flowDir).toEqual(ref.flowDir);
+    expect(inc.hash()).toBe(ref.hash());
+  });
 });

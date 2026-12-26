@@ -4,7 +4,10 @@ import {
   LOCKSTEP_CATCHUP_MAGIC,
   createCatchupBundleCodecs,
 } from './catchupBundle.ts';
-import type { EncodeCatchupBundleOptions } from './catchupBundle.ts';
+import type {
+  DecodeCatchupBundleOptions,
+  EncodeCatchupBundleOptions,
+} from './catchupBundle.ts';
 import {
   parseJoinRoomResponse,
   parseRoomBugBundle,
@@ -40,6 +43,7 @@ import type {
   DefaultDigestSlotLabel,
   DigestSlotLabelsTuple,
   DigestSubsystemName,
+  EncodeClientSnapshotUploadChunkOptions,
   EncodeClientSnapshotUploadOptions,
   JoinRoomResponse,
   RewindProposalReason,
@@ -75,6 +79,7 @@ import {
   encodeClientRewindCancelFrame,
   encodeClientRewindVoteFrame,
   encodeClientRtcSignalFrame,
+  encodeClientSnapshotUploadChunkFrames,
   encodeClientSnapshotUploadFrame,
   encodeServerClockPongFrame,
   encodeServerErrorFrame,
@@ -149,6 +154,10 @@ export interface LockstepProtocolCodec<
     upload: ClientSnapshotUploadPayload,
     options?: EncodeClientSnapshotUploadOptions,
   ): Uint8Array;
+  encodeClientSnapshotUploadChunkFrames(
+    upload: ClientSnapshotUploadPayload,
+    options?: EncodeClientSnapshotUploadChunkOptions,
+  ): Uint8Array[];
   encodeClientPauseFrame(branchId: number, paused: boolean): Uint8Array;
   encodeClientRewindVoteFrame(
     branchId: number,
@@ -232,6 +241,7 @@ export interface LockstepProtocolCodec<
   ): Uint8Array;
   decodeCatchupBundle(
     bytes: Uint8Array,
+    options?: DecodeCatchupBundleOptions,
   ): RoomCatchupBundle<TConfig, TCmd, TMatchStatus>;
   expandCatchupTickEntries(
     bundle: RoomCatchupBundle<TConfig, TCmd, TMatchStatus>,
@@ -399,6 +409,7 @@ export function createLockstepProtocolCodec<
     encodeClientHeartbeatFrame: (hb: ClientHeartbeatPayload<number>) =>
       encodeClientHeartbeatFrame(hb, (raw) => spec.isValidMatchStatus(raw)),
     encodeClientSnapshotUploadFrame,
+    encodeClientSnapshotUploadChunkFrames,
     encodeClientPauseFrame,
     encodeClientRewindVoteFrame,
     encodeClientRewindCancelFrame,

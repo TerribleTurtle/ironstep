@@ -24,8 +24,10 @@ import {
   SNAPSHOT_MODE_INLINE_LZ4,
   SNAPSHOT_MODE_INLINE_RAW,
   WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
   WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_ERR_BAD_FRAME,
+  WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
   sha256Bytes,
   toUint8Array,
@@ -646,6 +648,323 @@ describe('opt-in server-to-client catch-up snapshot compression & compatibility'
       expect(badPlayerErrors).toContain(WS_ERR_BAD_FRAME);
       expect(p3ErrsBefore).toBe(0);
       badPlayerConn.close(1000, 'done');
+    } finally {
+      for (const dispose of disposables) {
+        dispose();
+      }
+      await server.close();
+      managedSql.close();
+    }
+  });
+
+  it('transfers >4 MiB snapshots end-to-end via chunked WS uploads (<= 512 KiB/frame), raw sha256 consensus, LZ4 catch-up, and survives chaos faults', async () => {
+    // 4.3 MiB raw snapshot (strictly exceeding NET_TUNING.maxSnapshotBytes = 4 MiB)
+    const LARGE_RAW_BYTES = 4 * 1024 * 1024 + 300_000;
+    const ROOM_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+    const seed = 0x51a9c0de;
+    const cfg: ArenaConfig = {
+      tickHz: 20,
+      playerCount: 3,
+      entityCount: 256,
+      gridWidth: 32,
+      gridHeight: 32,
+      enableSpatial: false,
+    };
+
+    const clock = new VirtualClockScheduler();
+    const managedSql = await openNodeSqliteRoomPort(':memory:');
+    const roomId = 'large-chunk-room-1';
+    const baseOrigin = 'http://large-chunk.local';
+    const disposables: Array<() => void> = [];
+
+    // Pad BenchmarkArenaSim snapshots with deterministic compressible tail to >4 MiB
+    // while keeping valid BenchmarkArenaSim header bytes [0..48] intact.
+    class PaddedLargeArenaSim extends BenchmarkArenaSim {
+      public override getMaxSnapshotByteLength(): number {
+        return LARGE_RAW_BYTES;
+      }
+
+      public override serializeInto(dest: Uint8Array): number {
+        const written = super.serializeInto(dest);
+        dest.fill(0, written, LARGE_RAW_BYTES);
+        // Deterministic compressible pattern + tick stamp at tail so sha256 changes per tick
+        for (let i = written; i < LARGE_RAW_BYTES; i += 4096) {
+          dest[i] = (this.getTick() + (i >>> 12)) & 0xff;
+        }
+        return LARGE_RAW_BYTES;
+      }
+
+      public override serialize(): Uint8Array {
+        const out = new Uint8Array(LARGE_RAW_BYTES);
+        this.serializeInto(out);
+        return out;
+      }
+
+      public override deserializeInPlace(bytes: Uint8Array): void {
+        if (bytes.byteLength !== LARGE_RAW_BYTES) {
+          throw new RangeError(
+            `Expected ${LARGE_RAW_BYTES} B padded snapshot, got ${bytes.byteLength}`,
+          );
+        }
+        const coreLen = 48 + cfg.entityCount * 16;
+        super.deserializeInPlace(bytes.subarray(0, coreLen));
+      }
+
+      public override deserialize(bytes: Uint8Array): void {
+        this.deserializeInPlace(bytes);
+      }
+    }
+
+    const server = new NodeRoomServer({
+      adapter: createArenaServerAdapter(cfg, () => clock.now()),
+      openRoomSql: () => managedSql.port,
+      parseJoinRequest: parseArenaJoinRequest,
+      allowedOrigins: [baseOrigin],
+      maxSnapshotBytes: ROOM_MAX_SNAPSHOT_BYTES,
+      nowMs: () => clock.now(),
+      setTimer: (cb, delayMs) => clock.setTimer(cb, delayMs),
+      clearTimer: (handle) => clock.clearTimer(handle),
+    });
+
+    const connectLargePeer = async (
+      displayName: string,
+      onOutbound?: (bytes: Uint8Array) => void,
+    ) => {
+      const sim = new PaddedLargeArenaSim();
+      const errors: string[] = [];
+      let clientRef: LockstepClient<
+        ArenaConfig,
+        ArenaCmd,
+        ArenaJoinRequest,
+        ArenaDigestSlotLabel,
+        ArenaMatchStatus
+      > | null = null;
+
+      const host = new DirectSimHost(sim, {
+        scheduler: clock,
+        tickHz: cfg.tickHz,
+        maxTotalSnapshotBytes: 16 * 1024 * 1024,
+        onConfirmedTick: (ev) => {
+          const status = host.getFrontFrame()?.meta.hud ?? 0;
+          clientRef?.notifyConfirmedTick(
+            ev.sessionId,
+            ev.tick,
+            ev.branchId,
+            ev.hashes,
+            status,
+          );
+        },
+        onFrame: (frame, tel) => {
+          clientRef?.notifySimFrame(
+            tel.sessionId,
+            frame.meta.tick,
+            frame.meta.branchId,
+            frame.meta.hashes,
+            frame.meta.hud ?? 0,
+          );
+        },
+        onError: (msg) => {
+          errors.push(`host:${msg}`);
+          clientRef?.notifySimError(msg);
+        },
+      });
+
+      const baseOpenSocket = createDirectOpenSocketFn(server, baseOrigin);
+      const client = new LockstepClient<
+        ArenaConfig,
+        ArenaCmd,
+        ArenaJoinRequest,
+        ArenaDigestSlotLabel,
+        ArenaMatchStatus
+      >(host, createArenaClientAdapter(cfg), {
+        baseOrigin,
+        now: () => clock.now(),
+        scheduleInterval: (cb, ms) => clock.scheduleInterval(cb, ms),
+        scheduleTimeout: (cb, ms) => clock.scheduleTimeout(cb, ms),
+        snapshotUploadIntervalTicks: 12,
+        heartbeatIntervalTicks: 4,
+        catchupSnapshotCompression: 'lz4',
+        snapshotUploadCompression: 'lz4',
+        maxSnapshotBytes: ROOM_MAX_SNAPSHOT_BYTES,
+        onError: (msg) => errors.push(msg),
+        fetchFn: async (input, init) => {
+          const res = await server.handleFetch(new Request(input, init), '127.0.0.1');
+          return res;
+        },
+        openSocketFn: (wsUrl, protocols, handlers) => {
+          const rawConn = baseOpenSocket(wsUrl, protocols, handlers);
+          return {
+            send: (data) => {
+              if (typeof data !== 'string' && onOutbound !== undefined) {
+                onOutbound(toUint8Array(data));
+              }
+              rawConn.send(data);
+            },
+            close: (code, reason) => rawConn.close(code, reason),
+          };
+        },
+      });
+      clientRef = client;
+      disposables.push(() => {
+        client.dispose();
+        host.dispose();
+      });
+      await client.connect(roomId, {
+        seed,
+        playerCount: cfg.playerCount,
+        tickHz: cfg.tickHz,
+        entityCount: cfg.entityCount,
+        gridWidth: cfg.gridWidth,
+        gridHeight: cfg.gridHeight,
+        enableSpatial: cfg.enableSpatial,
+        displayName,
+      });
+      await flushAsync(2);
+      await clock.advanceByAsync(200, 20);
+      return { host, client, errors };
+    };
+
+    try {
+      const p1ChunkFrames: Uint8Array[] = [];
+      const p1 = await connectLargePeer('LargeHost1', (bytes) => {
+        if (bytes[0] === WS_C2S_SNAPSHOT_UPLOAD_CHUNK) {
+          p1ChunkFrames.push(bytes);
+        }
+      });
+      const p2 = await connectLargePeer('LargeGuest2');
+
+      for (let i = 0; i < 10; i += 1) {
+        p1.client.sendCommands([
+          { tick: 0, seq: 0, playerId: 1, kind: ARENA_CMD_IMPULSE, argA: 5, argB: -3 },
+        ]);
+        await clock.advanceByAsync(160, 20);
+      }
+
+      // 1. P1 automatically chunked the >4 MiB upload into <= 512 KiB + 26 B WS frames
+      expect(p1ChunkFrames.length).toBeGreaterThanOrEqual(1);
+      for (const frame of p1ChunkFrames) {
+        expect(frame[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD_CHUNK);
+        expect(frame.byteLength).toBeLessThanOrEqual(
+          NET_TUNING.snapshotUploadChunkBytes + 26,
+        );
+      }
+      expect(p1.errors).toEqual([]);
+      expect(p2.errors).toEqual([]);
+
+      // 2. Canonical raw 4.3 MiB snapshot is verified=1 in SQLite after P1+P2 raw sha256 consensus
+      const verifiedRow = managedSql.port.queryOne(
+        'SELECT tick, state_blob, verified FROM snapshots WHERE verified = 1 ORDER BY tick DESC LIMIT 1',
+      );
+      expect(verifiedRow).not.toBeNull();
+      const storedBlob = verifiedRow?.['state_blob'];
+      expect(storedBlob).toBeInstanceOf(Uint8Array);
+      if (storedBlob instanceof Uint8Array) {
+        expect(storedBlob.byteLength).toBe(LARGE_RAW_BYTES);
+      }
+
+      // 3. P3 late-joins via GET /catchup?snapshotCompression=lz4 and hydrates the >4 MiB snapshot
+      const p3 = await connectLargePeer('LargeLateJoin3');
+      expect(p3.client.getState().hydratedSnapshotTick).not.toBeNull();
+      expect(p3.errors).toEqual([]);
+
+      // 4. Chaos fault checks: out-of-order chunk, zip-bomb chunk, and disconnect-mid-upload recovery
+      const rawCatchup = await server.handleFetch(
+        new Request(`${baseOrigin}/api/rooms/${roomId}/catchup?snapshotCompression=lz4`),
+        '127.0.0.1',
+      );
+      expect(rawCatchup?.status).toBe(200);
+      const rawCatchupBytes = new Uint8Array(await rawCatchup!.arrayBuffer());
+      // Default 4 MiB decoder still refuses >4 MiB snapshot (backward-compatible zip-bomb guard)
+      expect(() => ARENA_PROTOCOL.decodeCatchupBundle(rawCatchupBytes)).toThrow(
+        RangeError,
+      );
+      const optInDecoded = ARENA_PROTOCOL.decodeCatchupBundle(rawCatchupBytes, {
+        maxSnapshotBytes: ROOM_MAX_SNAPSHOT_BYTES,
+      });
+      expect(optInDecoded.snapshot?.stateBlob.byteLength).toBe(LARGE_RAW_BYTES);
+
+      // Re-attach slot 1 on a raw chaos socket to inject out-of-order, zip-bomb, and partial chunks
+      const chaosJoinRes = await server.handleFetch(
+        new Request(`${baseOrigin}/api/rooms/${roomId}/join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionToken: p1.client.getSessionToken() ?? '' }),
+        }),
+        '127.0.0.1',
+      );
+      expect(chaosJoinRes?.status).toBe(200);
+      const chaosJoin = ARENA_PROTOCOL.parseJoinRoomResponse(
+        await chaosJoinRes!.json(),
+      );
+      expect(chaosJoin.maxSnapshotBytes).toBe(ROOM_MAX_SNAPSHOT_BYTES);
+      expect(chaosJoin.snapshotUploadChunkBytes).toBe(
+        NET_TUNING.snapshotUploadChunkBytes,
+      );
+
+      const chaosPair = createInMemoryPeerPair();
+      const chaosErrors: number[] = [];
+      const chaosConn = chaosPair.connectClient({
+        onOpen: () => {},
+        onMessage: (data) => {
+          if (typeof data !== 'string') {
+            const d = ARENA_PROTOCOL.decodeServerWsFrame(toUint8Array(data));
+            if (d.type === 'error') chaosErrors.push(d.errorCode);
+          }
+        },
+        onClose: () => {},
+        onError: () => {},
+      });
+      await server.attachWebSocket(roomId, chaosPair.serverSocket, {
+        protocolHeader: ARENA_PROTOCOL.buildClientWsProtocols(
+          chaosJoin.sessionToken,
+        ).join(', '),
+        originHeader: baseOrigin,
+        expectedOrigin: baseOrigin,
+        remoteIp: '127.0.0.1',
+      });
+      await flushAsync(2);
+
+      // Out-of-order chunk #1 with no active transfer -> WS_ERR_INVALID_SNAPSHOT
+      const oooChunk = new Uint8Array(40);
+      const oooView = new DataView(oooChunk.buffer);
+      oooChunk[0] = WS_C2S_SNAPSHOT_UPLOAD_CHUNK;
+      oooChunk[1] = 0;
+      oooView.setUint32(2, chaosJoin.branchId, true);
+      oooView.setUint32(6, chaosJoin.currentTick, true);
+      oooView.setUint32(10, 0x1234, true);
+      oooView.setUint32(14, 2048, true);
+      oooView.setUint32(18, 2048, true);
+      oooView.setUint16(22, 1, true);
+      oooView.setUint16(24, 2, true);
+      chaosConn.send(oooChunk);
+
+      // Zip-bomb chunk declaring > ROOM_MAX_SNAPSHOT_BYTES -> WS_ERR_INVALID_SNAPSHOT pre-decode
+      const bombChunk = oooChunk.slice();
+      const bombView = new DataView(bombChunk.buffer);
+      bombView.setUint32(14, ROOM_MAX_SNAPSHOT_BYTES + 1024, true);
+      bombView.setUint32(18, ROOM_MAX_SNAPSHOT_BYTES + 1024, true);
+      bombView.setUint16(22, 0, true);
+      bombView.setUint16(24, 2, true);
+      chaosConn.send(bombChunk);
+
+      // Start a valid 2-chunk transfer (chunk #0) then disconnect abruptly -> server must clean pending buffer
+      const partialChunk = oooChunk.slice();
+      const partialView = new DataView(partialChunk.buffer);
+      partialView.setUint32(14, 2048, true);
+      partialView.setUint32(18, 2048, true);
+      partialView.setUint16(22, 0, true);
+      partialView.setUint16(24, 2, true);
+      chaosConn.send(partialChunk);
+      await flushAsync(2);
+      expect(chaosErrors.filter((c) => c === WS_ERR_INVALID_SNAPSHOT).length).toBe(2);
+
+      // Disconnect slot 1 abruptly mid-upload -> slot 2 becomes uploader and uploads cleanly!
+      chaosConn.close(1000, 'mid-upload-drop');
+      await clock.advanceByAsync(200, 20);
+      const p2Uploaded = await p2.client.uploadSnapshotNow();
+      expect(p2Uploaded).toBe(true);
+      expect(p2.errors).toEqual([]);
+      expect(p3.errors).toEqual([]);
     } finally {
       for (const dispose of disposables) {
         dispose();

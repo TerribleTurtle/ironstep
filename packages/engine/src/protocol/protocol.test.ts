@@ -21,6 +21,7 @@ import {
   SNAPSHOT_MODE_NONE,
   WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
   WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
@@ -1066,6 +1067,165 @@ describe('headless engine /protocol length-prefixed framing & tickHz scaling', (
       ARENA_PROTOCOL.parseJoinRoomResponse({
         ...baseJoin,
         snapshotUploadCompressions: 'lz4',
+      }),
+    ).toThrow(TypeError);
+  });
+
+  it('supports chunked >4 MiB WS_C2S_SNAPSHOT_UPLOAD_CHUNK frames, zip-bomb bounds, and opt-in >4 MiB catch-up decoding', () => {
+    // 4.2 MiB raw snapshot (strictly breaching NET_TUNING.maxSnapshotBytes = 4 MiB)
+    const largeRaw = new Uint8Array(4 * 1024 * 1024 + 200_000);
+    for (let i = 0; i < largeRaw.byteLength; i += 1) {
+      largeRaw[i] = i % 37 === 0 ? (i & 0xff) : 0;
+    }
+
+    const largeUpload = {
+      branchId: 9,
+      tick: 512,
+      rootHash: 0xfeedface,
+      stateBlob: largeRaw,
+    };
+
+    // Single-frame encoder MUST still reject >4 MiB to protect older servers
+    expect(() =>
+      ARENA_PROTOCOL.encodeClientSnapshotUploadFrame(largeUpload, {
+        compression: 'lz4',
+      }),
+    ).toThrow(RangeError);
+
+    // Chunked LZ4 encoder emits <= 512 KiB + 26 B frames that decode cleanly
+    const lz4Chunks = ARENA_PROTOCOL.encodeClientSnapshotUploadChunkFrames(
+      largeUpload,
+      { compression: 'lz4' },
+    );
+    expect(lz4Chunks.length).toBeGreaterThanOrEqual(1);
+    for (let i = 0; i < lz4Chunks.length; i += 1) {
+      const f = lz4Chunks[i]!;
+      expect(f[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD_CHUNK);
+      expect(f.byteLength).toBeLessThanOrEqual(
+        NET_TUNING.snapshotUploadChunkBytes + 26,
+      );
+      const decoded = ARENA_PROTOCOL.decodeClientWsFrame(f);
+      expect(decoded.type).toBe('snapshotUploadChunk');
+      if (decoded.type === 'snapshotUploadChunk') {
+        expect(decoded.branchId).toBe(9);
+        expect(decoded.tick).toBe(512);
+        expect(decoded.rootHash).toBe(0xfeedface);
+        expect(decoded.compression).toBe('lz4');
+        expect(decoded.totalRawBytes).toBe(largeRaw.byteLength);
+        expect(decoded.chunkIndex).toBe(i);
+        expect(decoded.chunkCount).toBe(lz4Chunks.length);
+      }
+    }
+
+    // Chunked raw encoder emits 9 chunks of <= 512 KiB and reassembles bit-exact
+    const rawChunks = ARENA_PROTOCOL.encodeClientSnapshotUploadChunkFrames(
+      largeUpload,
+      { compression: 'none' },
+    );
+    expect(rawChunks.length).toBe(
+      Math.ceil(largeRaw.byteLength / NET_TUNING.snapshotUploadChunkBytes),
+    );
+    const assembled = new Uint8Array(largeRaw.byteLength);
+    let off = 0;
+    for (const f of rawChunks) {
+      const decoded = ARENA_PROTOCOL.decodeClientWsFrame(f);
+      expect(decoded.type).toBe('snapshotUploadChunk');
+      if (decoded.type === 'snapshotUploadChunk') {
+        assembled.set(decoded.chunkData, off);
+        off += decoded.chunkData.byteLength;
+      }
+    }
+    expect(off).toBe(largeRaw.byteLength);
+    expect(assembled).toEqual(largeRaw);
+
+    // Zip-bomb & malformed chunk header rejections
+    const firstChunk = lz4Chunks[0]!;
+    const badFlags = firstChunk.slice();
+    badFlags[1] = 0x02;
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(badFlags)).toThrow(RangeError);
+
+    const overMaxRaw = firstChunk.slice();
+    new DataView(overMaxRaw.buffer).setUint32(
+      14,
+      NET_TUNING.maxChunkedSnapshotBytes + 1,
+      true,
+    );
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(overMaxRaw)).toThrow(RangeError);
+
+    const badIndex = firstChunk.slice();
+    new DataView(badIndex.buffer).setUint16(22, lz4Chunks.length, true);
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(badIndex)).toThrow(RangeError);
+
+    const tooManyChunks = firstChunk.slice();
+    new DataView(tooManyChunks.buffer).setUint16(
+      24,
+      NET_TUNING.maxSnapshotUploadChunks + 1,
+      true,
+    );
+    expect(() => ARENA_PROTOCOL.decodeClientWsFrame(tooManyChunks)).toThrow(RangeError);
+
+    // Catch-up bundle >4 MiB: default decode rejects (preserves 4 MiB ceiling), opt-in maxSnapshotBytes succeeds
+    const largeBundleBytes = ARENA_PROTOCOL.encodeCatchupBundle(
+      {
+        simVersion: '1.0.0',
+        seed: 42,
+        config: { tickHz: 20, playerCount: 2, mapName: 'large-chunk-arena' },
+        branchId: 9,
+        currentTick: 512,
+        paused: false,
+        matchStatus: 0,
+        snapshot: {
+          tick: 512,
+          branchId: 9,
+          rootHash: 0xfeedface,
+          stateBlob: largeRaw,
+        },
+        tickCommands: [],
+        safeSpots: [],
+      },
+      { snapshotCompression: 'lz4' },
+    );
+    expect(() => ARENA_PROTOCOL.decodeCatchupBundle(largeBundleBytes)).toThrow(
+      RangeError,
+    );
+    const decodedLarge = ARENA_PROTOCOL.decodeCatchupBundle(largeBundleBytes, {
+      maxSnapshotBytes: 8 * 1024 * 1024,
+    });
+    expect(decodedLarge.snapshot?.stateBlob).toEqual(largeRaw);
+
+    // parseJoinRoomResponse parses optional maxSnapshotBytes and snapshotUploadChunkBytes
+    const baseJoin = {
+      roomId: 'chunk-room_1',
+      slot: 1,
+      playerUid: 'uid-1',
+      sessionToken: '0123456789abcdef',
+      role: 'host',
+      simVersion: '1.0.0',
+      seed: 7,
+      configHex: '00',
+      branchId: 0,
+      currentTick: 0,
+      paused: false,
+      matchStatus: 0,
+    };
+    const oldJoin = ARENA_PROTOCOL.parseJoinRoomResponse(baseJoin);
+    expect(oldJoin.maxSnapshotBytes).toBeUndefined();
+    expect(oldJoin.snapshotUploadChunkBytes).toBeUndefined();
+
+    const newJoin = ARENA_PROTOCOL.parseJoinRoomResponse({
+      ...baseJoin,
+      maxSnapshotBytes: 8 * 1024 * 1024,
+      snapshotUploadChunkBytes: NET_TUNING.snapshotUploadChunkBytes,
+    });
+    expect(newJoin.maxSnapshotBytes).toBe(8 * 1024 * 1024);
+    expect(newJoin.snapshotUploadChunkBytes).toBe(
+      NET_TUNING.snapshotUploadChunkBytes,
+    );
+
+    expect(() =>
+      ARENA_PROTOCOL.parseJoinRoomResponse({
+        ...baseJoin,
+        maxSnapshotBytes: NET_TUNING.maxChunkedSnapshotBytes + 1,
       }),
     ).toThrow(TypeError);
   });

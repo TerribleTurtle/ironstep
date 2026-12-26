@@ -46,6 +46,11 @@ export interface EncodeCatchupBundleOptions {
   readonly snapshotCompression?: CatchupSnapshotCompression;
 }
 
+export interface DecodeCatchupBundleOptions {
+  /** Maximum accepted raw snapshot byte length (`1..NET_TUNING.maxChunkedSnapshotBytes`, default `NET_TUNING.maxSnapshotBytes` = 4 MiB). */
+  readonly maxSnapshotBytes?: number;
+}
+
 export interface CatchupCodecDeps<
   TConfig,
   TCmd extends BaseSimCommand,
@@ -340,7 +345,19 @@ export function createCatchupBundleCodecs<
 
     decodeCatchupBundle(
       bytes: Uint8Array,
+      options?: DecodeCatchupBundleOptions,
     ): RoomCatchupBundle<TConfig, TCmd, TMatchStatus> {
+      const maxSnapshotBytes =
+        options?.maxSnapshotBytes ?? NET_TUNING.maxSnapshotBytes;
+      if (
+        !Number.isInteger(maxSnapshotBytes) ||
+        maxSnapshotBytes < 1 ||
+        maxSnapshotBytes > NET_TUNING.maxChunkedSnapshotBytes
+      ) {
+        throw new RangeError(
+          `Invalid decodeCatchupBundle maxSnapshotBytes: ${maxSnapshotBytes}`,
+        );
+      }
       if (bytes.byteLength < 8) {
         throw new RangeError(`Catch-up bundle too short (${bytes.byteLength} B)`);
       }
@@ -422,7 +439,7 @@ export function createCatchupBundleCodecs<
         off += 16;
         if (
           blobLen === 0 ||
-          blobLen > NET_TUNING.maxSnapshotBytes ||
+          blobLen > maxSnapshotBytes ||
           off + blobLen > bytes.byteLength
         ) {
           throw new RangeError(`Invalid catch-up snapshot blob length: ${blobLen}`);
@@ -446,7 +463,7 @@ export function createCatchupBundleCodecs<
         off += 20;
         if (
           uncompressedLen === 0 ||
-          uncompressedLen > NET_TUNING.maxSnapshotBytes
+          uncompressedLen > maxSnapshotBytes
         ) {
           throw new RangeError(
             `Invalid catch-up LZ4 uncompressed snapshot length: ${uncompressedLen}`,
@@ -454,7 +471,7 @@ export function createCatchupBundleCodecs<
         }
         if (
           compressedLen === 0 ||
-          compressedLen > NET_TUNING.maxSnapshotBytes ||
+          compressedLen > maxSnapshotBytes ||
           compressedLen > lz4MaxCompressedSize(uncompressedLen) ||
           off + compressedLen > bytes.byteLength
         ) {
@@ -465,7 +482,7 @@ export function createCatchupBundleCodecs<
         const stateBlob = lz4DecompressBlock(
           bytes.subarray(off, off + compressedLen),
           uncompressedLen,
-          NET_TUNING.maxSnapshotBytes,
+          maxSnapshotBytes,
         );
         snapshot = {
           tick: snapTick,

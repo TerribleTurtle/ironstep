@@ -280,7 +280,7 @@ export class TidebreakSim
     }
 
     this.syncFlowCosts();
-    this.rebuildFlows(true, true);
+    this.rebuildFlows(true, true, true);
   }
 
   private addStruct(kind: number, team: number, tx: number, ty: number, maxHp: number): void {
@@ -344,17 +344,19 @@ export class TidebreakSim
     }
   }
 
-  private rebuildFlows(enemy: boolean, friendly: boolean): void {
+  private rebuildFlows(enemy: boolean, friendly: boolean, forceFull = false): void {
     const g = this.gridSize;
     const center = (g >> 1) * g + (g >> 1);
     if (enemy) {
-      this.enemyFlow.compute([center]);
+      if (forceFull) this.enemyFlow.compute([center]);
+      else this.enemyFlow.updateDirty([center]);
       this.enemyFlowDirty = false;
     }
     if (friendly) {
       const cell = clampInt(this.beaconY, 1, g - 2) * g + clampInt(this.beaconX, 1, g - 2);
       const goal = (this.friendlyFlow.costField[cell] ?? COST_IMPASSABLE) !== COST_IMPASSABLE ? cell : center;
-      this.friendlyFlow.compute([goal]);
+      if (forceFull) this.friendlyFlow.compute([goal]);
+      else this.friendlyFlow.updateDirty([goal]);
       this.friendlyFlowDirty = false;
     }
   }
@@ -414,15 +416,15 @@ export class TidebreakSim
             const cur = this.grid[cell] ?? TILE_EMPTY;
             if (paint && cur === TILE_EMPTY && this.resources >= TIDEBREAK_TUNING.wallCostPerTile) {
               this.grid[cell] = TILE_WALL_MAX_HP;
-              this.enemyFlow.costField[cell] = COST_WALL;
-              this.friendlyFlow.costField[cell] = COST_IMPASSABLE;
+              this.enemyFlow.setCost(px, py, COST_WALL);
+              this.friendlyFlow.setCost(px, py, COST_IMPASSABLE);
               this.resources -= TIDEBREAK_TUNING.wallCostPerTile;
               this.wallCount += 1;
               terrainChanged = true;
             } else if (!paint && isWallCell(cur)) {
               this.grid[cell] = TILE_EMPTY;
-              this.enemyFlow.costField[cell] = COST_OPEN;
-              this.friendlyFlow.costField[cell] = COST_OPEN;
+              this.enemyFlow.setCost(px, py, COST_OPEN);
+              this.friendlyFlow.setCost(px, py, COST_OPEN);
               this.resources += TIDEBREAK_TUNING.wallRefundPerTile;
               this.wallCount -= 1;
               terrainChanged = true;
@@ -584,6 +586,7 @@ export class TidebreakSim
     const cx = g >> 1;
     const cy = g >> 1;
     const cellStart = this.spatialGrid.cellStart;
+    const cellCursor = this.spatialGrid.cellCursor;
     const sortedIds = this.spatialGrid.sortedUnitIds;
     const grid = this.grid;
     const uxArr = this.unitExtra;
@@ -614,7 +617,7 @@ export class TidebreakSim
 
       const cell = ty * g + tx;
       const start = cellStart[cell] ?? 0;
-      const end = cellStart[cell + 1] ?? 0;
+      const end = cellCursor[cell] ?? 0;
       let sepX = 0;
       let sepY = 0;
       let engaged = false;
@@ -675,7 +678,9 @@ export class TidebreakSim
           if (rem <= 0) {
             grid[nCell] = TILE_EMPTY;
             this.enemyFlow.costField[nCell] = COST_OPEN;
+            this.enemyFlow.markDirtyCell(nCell);
             this.friendlyFlow.costField[nCell] = COST_OPEN;
+            this.friendlyFlow.markDirtyCell(nCell);
             this.wallCount -= 1;
             terrainBreached = true;
           } else {
@@ -918,7 +923,7 @@ export class TidebreakSim
     this.enemyUnits = eCount;
     this.fxCount = 0;
     this.syncFlowCosts();
-    this.rebuildFlows(true, true);
+    this.rebuildFlows(true, true, true);
   }
 
   public deserialize(bytes: Uint8Array): void {

@@ -6,8 +6,10 @@ import {
   MAX_RTC_SIGNAL_BYTES,
   NET_TUNING,
   WS_C2S_RTC_SIGNAL,
+  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
   WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_ERR_BAD_FRAME,
+  WS_ERR_INVALID_SNAPSHOT,
   WS_ERR_UNAUTHORIZED,
   WS_S2C_RTC_SIGNAL,
   createLockstepProtocolCodec,
@@ -791,6 +793,50 @@ describe('LockstepRoomDO authenticated unicast RTC signaling & 64/5s rate limit'
           .map((f) => RTC_DO_PROTOCOL.decodeServerWsFrame(f))
           .filter((f) => f.type === 'error');
         expect(errFrames.some((f) => f.errorCode === WS_ERR_BAD_FRAME)).toBe(true);
+
+        // Multi-chunk WS_C2S_SNAPSHOT_UPLOAD_CHUNK (0x0a) also verifies via canonical raw sha256 on LockstepRoomDO
+        expect(j1.maxSnapshotBytes).toBe(NET_TUNING.maxSnapshotBytes);
+        expect(j1.snapshotUploadChunkBytes).toBe(NET_TUNING.snapshotUploadChunkBytes);
+        await doInstance.stepAuthoritativeTicks(4);
+        const rawSnap8 = new Uint8Array(6144);
+        const snapDv8 = new DataView(rawSnap8.buffer);
+        snapDv8.setUint32(0, j1.seed >>> 0, true);
+        snapDv8.setUint32(4, 8, true);
+        snapDv8.setUint32(8, 2, true);
+        for (let i = 12; i < rawSnap8.byteLength; i += 1) {
+          rawSnap8[i] = (i * 131 + 17) & 0xff;
+        }
+        const chunkFrames = RTC_DO_PROTOCOL.encodeClientSnapshotUploadChunkFrames(
+          { branchId: 0, tick: 8, rootHash: 0x87654321, stateBlob: rawSnap8 },
+          { compression: 'none', chunkBytes: 2048 },
+        );
+        expect(chunkFrames).toHaveLength(3);
+        for (const f of chunkFrames) {
+          expect(f[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD_CHUNK);
+          await doInstance.webSocketMessage(ws1, f.buffer.slice(0));
+        }
+        const hb2Tick8 = RTC_DO_PROTOCOL.encodeClientHeartbeatFrame({
+          branchId: 0,
+          tick: 8,
+          matchStatus: 0,
+          hashes: { root: 0x87654321, slots: [1, 2, 3, 4, 5] },
+          snapshotSha256: sha256Bytes(rawSnap8),
+        });
+        await doInstance.webSocketMessage(ws2, hb2Tick8.buffer.slice(0));
+        expect((await doInstance.getRoomInspection()).snapshotTicks).toEqual([4, 8]);
+
+        // Oversized chunk header > maxSnapshotBytes is rejected pre-decode with WS_ERR_INVALID_SNAPSHOT
+        doInstance.clearSent(ws1);
+        const badChunk = chunkFrames[0]!.slice();
+        const bcdv = new DataView(badChunk.buffer);
+        bcdv.setUint32(14, NET_TUNING.maxSnapshotBytes + 1024, true);
+        bcdv.setUint32(18, NET_TUNING.maxSnapshotBytes + 1024, true);
+        await doInstance.webSocketMessage(ws1, badChunk.buffer.slice(0));
+        const chunkErrs = doInstance
+          .getSent(ws1)
+          .map((f) => RTC_DO_PROTOCOL.decodeServerWsFrame(f))
+          .filter((f) => f.type === 'error');
+        expect(chunkErrs.some((f) => f.errorCode === WS_ERR_INVALID_SNAPSHOT)).toBe(true);
       } finally {
         await doInstance.webSocketClose(ws1, 1000, 'cleanup', true);
         await doInstance.webSocketClose(ws2, 1000, 'cleanup', true);

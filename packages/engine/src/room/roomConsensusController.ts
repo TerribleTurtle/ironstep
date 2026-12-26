@@ -2,12 +2,15 @@ import {
   NET_TUNING,
   WS_ERR_INVALID_SNAPSHOT,
   countMaskBits,
+  lz4DecompressBlock,
   sha256Bytes,
 } from '../protocol/index.ts';
 import type {
+  ClientSnapshotUploadChunkPayload,
   DefaultDigestSlotLabel,
   DigestSubsystemName,
   RoomDesyncRecord,
+  SnapshotCompression,
 } from '../protocol/index.ts';
 import type { BaseSimConfig, StateDigest } from '../sim/types.ts';
 import type {
@@ -35,6 +38,24 @@ interface RateTokenBucketState {
   tokens: number;
   lastMs: number;
   lastTick: number;
+}
+
+interface PendingChunkedSnapshotUpload {
+  readonly uploaderSlot: number;
+  readonly branchId: number;
+  readonly tick: number;
+  readonly rootHash: number;
+  readonly compression: SnapshotCompression;
+  readonly totalRawBytes: number;
+  readonly totalWireBytes: number;
+  readonly chunkCount: number;
+  nextChunkIndex: number;
+  receivedBytes: number;
+  readonly wireBuffer: Uint8Array;
+}
+
+export interface SnapshotChunkAcceptResult extends UploadSnapshotRpcResult {
+  readonly completed: boolean;
 }
 
 const MAX_TRACKED_HEARTBEAT_TICKS = 64 as const;
@@ -94,6 +115,7 @@ export interface RoomConsensusControllerDeps<
   readonly peers: RoomPeerView<TPeer>;
   readonly adapter: RoomConsensusAdapterView<TConfig, TSlotLabel, TMatchStatus>;
   readonly store: RoomConsensusStoreView;
+  readonly maxSnapshotBytes: number;
   readonly resolveRoomTickHz: () => number;
   readonly commitSnapshotUpsert: (input: UpsertSnapshotInput) => void;
   readonly commitDesyncHalt: (
@@ -136,6 +158,7 @@ export class RoomConsensusController<
     Map<number, PeerHeartbeatReport<TMatchStatus>>
   >();
   private activeDesync: RoomDesyncRecord<TSlotLabel> | null = null;
+  private pendingChunkUpload: PendingChunkedSnapshotUpload | null = null;
 
   public constructor(
     deps: RoomConsensusControllerDeps<TConfig, TSlotLabel, TMatchStatus, TPeer>,
@@ -151,11 +174,21 @@ export class RoomConsensusController<
     this.activeDesync = desync;
   }
 
+  public clearPendingChunkUpload(forSlot?: number): void {
+    if (
+      forSlot === undefined ||
+      this.pendingChunkUpload?.uploaderSlot === forSlot
+    ) {
+      this.pendingChunkUpload = null;
+    }
+  }
+
   public clearOnConfigUpdate(): void {
     this.tickHeartbeats.clear();
     this.heartbeatTicksBySlot.clear();
     this.heartbeatBucketsBySlot.clear();
     this.snapshotUploadBucket = null;
+    this.pendingChunkUpload = null;
   }
 
   public resetForNewBranch(): void {
@@ -164,6 +197,7 @@ export class RoomConsensusController<
     this.heartbeatTicksBySlot.clear();
     this.heartbeatBucketsBySlot.clear();
     this.snapshotUploadBucket = null;
+    this.pendingChunkUpload = null;
   }
 
   public consumeHeartbeatQuota(slot: number): boolean {
@@ -524,6 +558,252 @@ export class RoomConsensusController<
     return { accepted: true };
   }
 
+  public preflightSnapshotUploadChunkHeader(
+    uploaderSlot: number,
+    branchId: number,
+    tick: number,
+    totalRawBytes: number,
+    totalWireBytes: number,
+    chunkIndex: number,
+    chunkCount: number,
+  ): UploadSnapshotRpcResult {
+    const { state, peers, maxSnapshotBytes } = this.deps;
+    const roomBranchId = state.branchId;
+    if ((branchId >>> 0) !== roomBranchId) {
+      return { accepted: false, reason: 'stale_branch' };
+    }
+    if (this.activeDesync !== null) {
+      return { accepted: false, reason: 'Room is halted due to active desync' };
+    }
+    const designated = peers.getDesignatedUploaderSlot();
+    if (designated !== 0 && uploaderSlot !== designated) {
+      return {
+        accepted: false,
+        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
+      };
+    }
+    const targetTick = tick >>> 0;
+    const currentTick = state.currentTick;
+    if (targetTick > currentTick) {
+      return {
+        accepted: false,
+        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${currentTick})`,
+      };
+    }
+    if (totalRawBytes === 0 || totalRawBytes > maxSnapshotBytes) {
+      return {
+        accepted: false,
+        reason: `Chunked snapshot totalRawBytes (${totalRawBytes}) exceeds maxSnapshotBytes (${maxSnapshotBytes})`,
+      };
+    }
+    if (totalWireBytes === 0 || totalWireBytes > maxSnapshotBytes) {
+      return {
+        accepted: false,
+        reason: `Chunked snapshot totalWireBytes (${totalWireBytes}) exceeds maxSnapshotBytes (${maxSnapshotBytes})`,
+      };
+    }
+    if (
+      chunkCount === 0 ||
+      chunkCount > NET_TUNING.maxSnapshotUploadChunks ||
+      chunkIndex >= chunkCount
+    ) {
+      return {
+        accepted: false,
+        reason: `Invalid chunked snapshot index/count (${chunkIndex}/${chunkCount})`,
+      };
+    }
+    if (chunkIndex === 0) {
+      if (!this.consumeSnapshotUploadQuota()) {
+        return {
+          accepted: false,
+          reason: 'Snapshot upload rate limit exceeded',
+        };
+      }
+      return { accepted: true };
+    }
+    const pending = this.pendingChunkUpload;
+    if (
+      pending === null ||
+      pending.uploaderSlot !== uploaderSlot ||
+      pending.branchId !== roomBranchId ||
+      pending.tick !== targetTick ||
+      pending.totalRawBytes !== totalRawBytes ||
+      pending.totalWireBytes !== totalWireBytes ||
+      pending.chunkCount !== chunkCount ||
+      pending.nextChunkIndex !== chunkIndex
+    ) {
+      return {
+        accepted: false,
+        reason: `Unexpected snapshot upload chunk #${chunkIndex} for tick ${targetTick}`,
+      };
+    }
+    return { accepted: true };
+  }
+
+  public acceptPeerSnapshotChunkSync(
+    uploaderSlot: number,
+    chunk: ClientSnapshotUploadChunkPayload,
+    quotaAlreadyConsumed = false,
+  ): SnapshotChunkAcceptResult {
+    const { state, peers, maxSnapshotBytes } = this.deps;
+    const roomBranchId = state.branchId;
+    const targetBranch = chunk.branchId >>> 0;
+    const targetTick = chunk.tick >>> 0;
+    if (targetBranch !== roomBranchId) {
+      return { accepted: false, completed: false, reason: 'stale_branch' };
+    }
+    if (this.activeDesync !== null) {
+      this.pendingChunkUpload = null;
+      return {
+        accepted: false,
+        completed: false,
+        reason: 'Room is halted due to active desync',
+      };
+    }
+    const designated = peers.getDesignatedUploaderSlot();
+    if (designated !== 0 && uploaderSlot !== designated) {
+      return {
+        accepted: false,
+        completed: false,
+        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
+      };
+    }
+    if (targetTick > state.currentTick) {
+      return {
+        accepted: false,
+        completed: false,
+        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${state.currentTick})`,
+      };
+    }
+    if (
+      chunk.totalRawBytes === 0 ||
+      chunk.totalRawBytes > maxSnapshotBytes ||
+      chunk.totalWireBytes === 0 ||
+      chunk.totalWireBytes > maxSnapshotBytes
+    ) {
+      this.pendingChunkUpload = null;
+      return {
+        accepted: false,
+        completed: false,
+        reason: `Chunked snapshot byteLength (${chunk.totalRawBytes}) exceeds maxSnapshotBytes (${maxSnapshotBytes})`,
+      };
+    }
+
+    let pending: PendingChunkedSnapshotUpload;
+    if (chunk.chunkIndex === 0) {
+      if (!quotaAlreadyConsumed && !this.consumeSnapshotUploadQuota()) {
+        return {
+          accepted: false,
+          completed: false,
+          reason: 'Snapshot upload rate limit exceeded',
+        };
+      }
+      if (chunk.chunkData.byteLength > chunk.totalWireBytes) {
+        this.pendingChunkUpload = null;
+        return {
+          accepted: false,
+          completed: false,
+          reason: 'Chunk payload exceeds declared totalWireBytes',
+        };
+      }
+      const wireBuffer = new Uint8Array(chunk.totalWireBytes);
+      wireBuffer.set(chunk.chunkData, 0);
+      pending = {
+        uploaderSlot,
+        branchId: targetBranch,
+        tick: targetTick,
+        rootHash: chunk.rootHash >>> 0,
+        compression: chunk.compression,
+        totalRawBytes: chunk.totalRawBytes,
+        totalWireBytes: chunk.totalWireBytes,
+        chunkCount: chunk.chunkCount,
+        nextChunkIndex: 1,
+        receivedBytes: chunk.chunkData.byteLength,
+        wireBuffer,
+      };
+      this.pendingChunkUpload = pending;
+    } else {
+      const active = this.pendingChunkUpload;
+      if (
+        active === null ||
+        active.uploaderSlot !== uploaderSlot ||
+        active.branchId !== targetBranch ||
+        active.tick !== targetTick ||
+        active.rootHash !== (chunk.rootHash >>> 0) ||
+        active.compression !== chunk.compression ||
+        active.totalRawBytes !== chunk.totalRawBytes ||
+        active.totalWireBytes !== chunk.totalWireBytes ||
+        active.chunkCount !== chunk.chunkCount ||
+        active.nextChunkIndex !== chunk.chunkIndex
+      ) {
+        this.pendingChunkUpload = null;
+        return {
+          accepted: false,
+          completed: false,
+          reason: `Out-of-order or mismatched snapshot chunk #${chunk.chunkIndex}`,
+        };
+      }
+      if (
+        active.receivedBytes + chunk.chunkData.byteLength >
+        active.totalWireBytes
+      ) {
+        this.pendingChunkUpload = null;
+        return {
+          accepted: false,
+          completed: false,
+          reason: 'Assembled snapshot chunks exceed declared totalWireBytes',
+        };
+      }
+      active.wireBuffer.set(chunk.chunkData, active.receivedBytes);
+      active.receivedBytes += chunk.chunkData.byteLength;
+      active.nextChunkIndex += 1;
+      pending = active;
+    }
+
+    if (pending.nextChunkIndex < pending.chunkCount) {
+      return { accepted: true, completed: false };
+    }
+
+    this.pendingChunkUpload = null;
+    if (pending.receivedBytes !== pending.totalWireBytes) {
+      return {
+        accepted: false,
+        completed: false,
+        reason: `Assembled snapshot wire bytes (${pending.receivedBytes}) != declared totalWireBytes (${pending.totalWireBytes})`,
+      };
+    }
+
+    let rawStateBlob: Uint8Array;
+    if (pending.compression === 'lz4') {
+      try {
+        rawStateBlob = lz4DecompressBlock(
+          pending.wireBuffer,
+          pending.totalRawBytes,
+          maxSnapshotBytes,
+        );
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          accepted: false,
+          completed: false,
+          reason: `Failed to decompress chunked LZ4 snapshot: ${msg}`,
+        };
+      }
+    } else {
+      rawStateBlob = pending.wireBuffer;
+    }
+
+    const res = this.acceptPeerSnapshotSync(
+      uploaderSlot,
+      pending.branchId,
+      pending.tick,
+      pending.rootHash,
+      rawStateBlob,
+      true,
+    );
+    return { ...res, completed: res.accepted };
+  }
+
   public acceptPeerSnapshotSync(
     uploaderSlot: number,
     branchId: number,
@@ -555,10 +835,10 @@ export class RoomConsensusController<
         reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${currentTick})`,
       };
     }
-    if (stateBlob.byteLength > NET_TUNING.maxSnapshotBytes) {
+    if (stateBlob.byteLength > this.deps.maxSnapshotBytes) {
       return {
         accepted: false,
-        reason: `Snapshot stateBlob byteLength (${stateBlob.byteLength}) exceeds maxSnapshotBytes (${NET_TUNING.maxSnapshotBytes})`,
+        reason: `Snapshot stateBlob byteLength (${stateBlob.byteLength}) exceeds maxSnapshotBytes (${this.deps.maxSnapshotBytes})`,
       };
     }
 

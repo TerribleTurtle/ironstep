@@ -414,8 +414,10 @@ export class BenchmarkArenaSim
         const cx = clampInt(cmd.argA, 1, Math.max(1, gw - 2));
         const cy = clampInt(cmd.argB, 1, Math.max(1, gh - 2));
         const idx = cy * gw + cx;
-        if (idx !== this.goalCellIndex) {
-          this.wallMask[idx] = this.wallMask[idx] === 1 ? 0 : 1;
+        if (cx < gw && cy < gh && idx !== this.goalCellIndex) {
+          const nextWall = this.wallMask[idx] === 1 ? 0 : 1;
+          this.wallMask[idx] = nextWall;
+          this.flowField.setCost(cx, cy, nextWall === 1 ? COST_WALL : COST_OPEN);
           this.wallToggleCount = (this.wallToggleCount + 1) | 0;
           this.flowDirty = true;
         }
@@ -424,8 +426,9 @@ export class BenchmarkArenaSim
       }
     }
 
-    if (this.flowDirty) {
-      this.rebuildFlowField();
+    if (this.flowDirty && this.flowField !== null) {
+      this.flowField.updateDirty([this.goalCellIndex]);
+      this.flowDirty = false;
     }
 
     const ff = this.flowField;

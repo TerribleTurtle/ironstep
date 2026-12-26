@@ -315,6 +315,8 @@ export interface LockstepClientOptions<
   readonly catchupSnapshotCompression?: CatchupSnapshotCompression | undefined;
   /** Opt-in client-to-server snapshot upload compression (`'none'` default; `'lz4'` compresses `WS_C2S_SNAPSHOT_UPLOAD` when server advertises support). */
   readonly snapshotUploadCompression?: CatchupSnapshotCompression | undefined;
+  /** Maximum raw snapshot size accepted on catch-up & chunked uploads (`1,024..NET_TUNING.maxChunkedSnapshotBytes`, defaults to `4 MiB`). */
+  readonly maxSnapshotBytes?: number | undefined;
   /** Rollback tuning forwarded when `syncMode === 'rollback'`. */
   readonly rollback?: RollbackConfig | undefined;
   /** Opt-in `2–4P` WebRTC DataChannel P2P transport (defaults to `false` — pure WS relay). */

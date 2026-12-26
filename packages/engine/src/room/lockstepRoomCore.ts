@@ -1,6 +1,8 @@
 import {
   HEX_TOKEN_RE,
+  NET_TUNING,
   WS_C2S_COMMANDS,
+  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
   WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
@@ -140,6 +142,8 @@ export interface LockstepRoomCoreOptions<
   readonly host: RoomHostPort<TPeer>;
   readonly roomIdLabel?: string;
   readonly maxConnectedSpectators?: number;
+  /** Maximum raw snapshot size accepted by this room (`1,024..NET_TUNING.maxChunkedSnapshotBytes`, defaults to `NET_TUNING.maxSnapshotBytes` = 4 MiB). */
+  readonly maxSnapshotBytes?: number;
   readonly nowMs?: () => number;
   readonly quota?: RoomQuotaPort;
 }
@@ -174,6 +178,7 @@ export class LockstepRoomCore<
 
   private readonly host: RoomHostPort<TPeer>;
   private readonly maxConnectedSpectators: number;
+  private readonly maxSnapshotBytes: number;
   private readonly nowMsOverride: (() => number) | undefined;
   private readonly store: RoomSqlStore;
   private readonly peers: RoomPeerRegistry<TPeer>;
@@ -240,12 +245,24 @@ export class LockstepRoomCore<
         `Invalid maxConnectedSpectators: ${adapter.maxConnectedSpectators} (expected integer >= 0)`,
       );
     }
+    const rawMaxSnapshotBytes =
+      options.maxSnapshotBytes ?? NET_TUNING.maxSnapshotBytes;
+    if (
+      !Number.isInteger(rawMaxSnapshotBytes) ||
+      rawMaxSnapshotBytes < 1024 ||
+      rawMaxSnapshotBytes > NET_TUNING.maxChunkedSnapshotBytes
+    ) {
+      throw new RangeError(
+        `Invalid maxSnapshotBytes: ${options.maxSnapshotBytes} (expected integer in 1024..${NET_TUNING.maxChunkedSnapshotBytes})`,
+      );
+    }
     this.adapter = adapter;
     this.host = host;
     this.maxConnectedSpectators =
       options.maxConnectedSpectators ??
       adapter.maxConnectedSpectators ??
       DEFAULT_MAX_CONNECTED_SPECTATORS;
+    this.maxSnapshotBytes = rawMaxSnapshotBytes;
     this.nowMsOverride = options.nowMs;
     this.roomIdLabel = options.roomIdLabel ?? 'room';
     this.simVersion = adapter.simVersion;
@@ -326,6 +343,7 @@ export class LockstepRoomCore<
       peers: this.peers,
       adapter: this.adapter,
       store: this.store,
+      maxSnapshotBytes: this.maxSnapshotBytes,
       resolveRoomTickHz: () => this.resolveRoomTickHz(),
       commitSnapshotUpsert: (input) => {
         this.store.transactionSync(() => {
@@ -1220,6 +1238,60 @@ export class LockstepRoomCore<
         }
         snapshotQuotaAlreadyConsumed = true;
       }
+    } else if (frameTag === WS_C2S_SNAPSHOT_UPLOAD_CHUNK) {
+      if (
+        !this.requirePlayerRole(
+          peer,
+          attachment,
+          'Spectators cannot upload snapshots',
+        )
+      ) {
+        return;
+      }
+      if (this.lobby.inLobby) {
+        this.host.sendBinary(
+          peer,
+          this.adapter.protocol.encodeServerErrorFrame(
+            WS_ERR_INVALID_LOBBY,
+            'Cannot upload snapshots before match starts',
+          ),
+          'reliable',
+        );
+        return;
+      }
+      if (bytes.byteLength > 26) {
+        const hdrView = new DataView(
+          bytes.buffer,
+          bytes.byteOffset,
+          bytes.byteLength,
+        );
+        const preflight = this.consensus.preflightSnapshotUploadChunkHeader(
+          attachment.slot,
+          hdrView.getUint32(2, true),
+          hdrView.getUint32(6, true),
+          hdrView.getUint32(14, true),
+          hdrView.getUint32(18, true),
+          hdrView.getUint16(22, true),
+          hdrView.getUint16(24, true),
+        );
+        if (!preflight.accepted) {
+          if (
+            preflight.reason !== undefined &&
+            preflight.reason !== 'stale_branch'
+          ) {
+            this.host.sendBinary(
+              peer,
+              this.adapter.protocol.encodeServerErrorFrame(
+                WS_ERR_INVALID_SNAPSHOT,
+                preflight.reason,
+              ),
+              'reliable',
+            );
+          }
+          return;
+        }
+        snapshotQuotaAlreadyConsumed = hdrView.getUint16(22, true) === 0;
+      }
     }
 
     let tagged;
@@ -1438,6 +1510,47 @@ export class LockstepRoomCore<
           decoded.tick,
           decoded.rootHash,
           decoded.stateBlob,
+          snapshotQuotaAlreadyConsumed,
+        );
+        if (res.accepted) {
+          this.recordPeerLinkActivitySync(attachment.slot);
+        } else if (res.reason !== undefined && res.reason !== 'stale_branch') {
+          this.host.sendBinary(
+            peer,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_SNAPSHOT,
+              res.reason,
+            ),
+            'reliable',
+          );
+        }
+        return;
+      }
+
+      case 'snapshotUploadChunk': {
+        if (
+          !this.requirePlayerRole(
+            peer,
+            attachment,
+            'Spectators cannot upload snapshots',
+          )
+        ) {
+          return;
+        }
+        if (this.lobby.inLobby) {
+          this.host.sendBinary(
+            peer,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_LOBBY,
+              'Cannot upload snapshots before match starts',
+            ),
+            'reliable',
+          );
+          return;
+        }
+        const res = this.consensus.acceptPeerSnapshotChunkSync(
+          attachment.slot,
+          decoded,
           snapshotQuotaAlreadyConsumed,
         );
         if (res.accepted) {
@@ -1785,6 +1898,7 @@ export class LockstepRoomCore<
     }
 
     if (attachment !== null && attachment.slot >= 1) {
+      this.consensus.clearPendingChunkUpload(attachment.slot);
       this.adapter.onPeerDisconnect?.({
         peer,
         slot: attachment.slot,
@@ -2091,6 +2205,8 @@ export class LockstepRoomCore<
       matchStatus: this.matchStatus,
       ...(this.lobby.inLobby ? { inLobby: true } : {}),
       snapshotUploadCompressions: ['lz4'],
+      maxSnapshotBytes: this.maxSnapshotBytes,
+      snapshotUploadChunkBytes: NET_TUNING.snapshotUploadChunkBytes,
     };
   }
 

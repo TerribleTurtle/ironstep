@@ -174,7 +174,8 @@ function computePercentile(sortedAsc: readonly number[], p: number): number {
 export function computeFlowFieldRamBytes(gridSize: number): number {
   const cells = gridSize * gridSize;
   // costField(u8) + integrationField(u32) + flowDir(u8) + heapCost(u32) + heapCell(i32) + heapPos(i32)
-  return cells * (1 + 4 + 1 + 4 + 4 + 4);
+  // + dirtyCells(i32) + invalidQueue(i32) + touchedForDir(i32) + cellFlags(u8)
+  return cells * (1 + 4 + 1 + 4 + 4 + 4 + 4 + 4 + 4 + 1);
 }
 
 export function computeSpatialGridRamBytes(
@@ -182,8 +183,8 @@ export function computeSpatialGridRamBytes(
   maxUnits: number,
 ): number {
   const cells = gridSize * gridSize;
-  // unitCell(i32) + sortedUnitIds(i32) + cellCounts(i32) + cellCursor(i32) + cellStart(i32, cells+1)
-  return maxUnits * 8 + (cells * 3 + 1) * 4;
+  // unitCell(i32) + sortedUnitIds(i32) + cellCounts(i32) + cellCursor(i32) + cellStart(i32, cells+1) + touchedCells(i32, min(cells, maxUnits))
+  return maxUnits * 8 + (cells * 3 + 1 + Math.min(cells, maxUnits)) * 4;
 }
 
 /**
@@ -1024,7 +1025,7 @@ export function formatStep6cMarkdownReport(report: Step6cBenchmarkReport): strin
     '',
     `- **7b Wire Snapshot Compression Gate (\`>= 512 KB\` raw or \`> 500 ms\` on 10 Mbps 4G):** At \`10,000\` entities on \`64x64\`, raw snapshots are \`${snap10kKb} KB\` (\`${snap10k4gMs} ms\` on 10 Mbps 4G) — **below** the threshold, so raw inline snapshots remain the default. At large-grid scale (\`512x512 · 25k entities\`), raw snapshots reach \`${largePeakRawKb} KB\` (\`${largePeakRaw4gMs} ms\` on 4G), crossing the gate; opt-in server-to-client LZ4 catch-up compression (\`?snapshotCompression=lz4\`) shrinks that payload to \`${largePeakLz4Kb} KB\` (\`${largePeakLz44gMs} ms\` on 4G, \`${largePeakSavingsPct}%\` savings) with \`0\` runtime dependencies and full older-client compatibility.`,
     `- **7c R2 Snapshot Offload / DO RSS Gate (\`> 1.5–2 MB\` compressed snapshot or \`> 50 MB\` DO isolate RSS):** Even at \`50,000\` commands (\`~60 min\` intense play), \`exportBugBundle()\` estimated DO working set is \`${peakBundleMb} MB\` — **well below** the \`50 MB\` DO RSS gate (\`${CF_DO_ISOLATE_RAM_MIB} MiB\` isolate ceiling).`,
-    '- **7d Rust/WASM Core Gate (`> 20k–25k` agents AND `step() > 60%` budget AND `> 10–20 MB` snapshots):** Evaluate against the `512x512 · 25k`-entity rows in Table 1b; `SpatialGrid.rebuild()` prefix sum scales `O(cellCount)` at `512x512` (`262,144` cells), making sparse cell clearing and opt-in WASM parity benchmarking (Wave 6) the next targeted levers.',
+    '- **7d Rust/WASM Core & Extreme-Scale Spatial Gate (`> 20k–25k` agents AND `step() > 60%` budget AND `> 4 MiB` snapshots):** `SpatialGrid.rebuild()` uses hybrid `O(activeCount)` sparse cell clearing when `activeCount <= cellCount / 8`, `FlowField.updateDirty()` performs bit-exact coalesced dirty-region repairs, and opt-in chunked WS snapshot uploads (`WS_C2S_SNAPSHOT_UPLOAD_CHUNK = 0x0a`, `<= 512 KiB/frame`) + opt-in `maxSnapshotBytes` (`<= 16 MiB`) handle snapshots above the `4 MiB` default ceiling while preserving raw `snapshotSha256` consensus.',
     '',
   );
 

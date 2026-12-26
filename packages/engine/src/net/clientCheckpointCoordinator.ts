@@ -1,7 +1,8 @@
-import { sha256Bytes } from '../protocol/index.ts';
+import { NET_TUNING, sha256Bytes } from '../protocol/index.ts';
 import type {
   CatchupSnapshotCompression,
   DefaultDigestSlotLabel,
+  EncodeClientSnapshotUploadChunkOptions,
   EncodeClientSnapshotUploadOptions,
   RoomBugBundle,
   ServerDesyncAlertPayload,
@@ -61,6 +62,8 @@ export interface ClientCheckpointCoordinatorDeps<
     readonly snapshotSha256?: Uint8Array;
   }) => Uint8Array;
   readonly getEffectiveSnapshotUploadCompression: () => CatchupSnapshotCompression;
+  readonly getSnapshotUploadChunkBytes: () => number;
+  readonly getEffectiveMaxSnapshotBytes: () => number;
   readonly encodeClientSnapshotUploadFrame: (
     input: {
       readonly branchId: number;
@@ -70,6 +73,15 @@ export interface ClientCheckpointCoordinatorDeps<
     },
     options?: EncodeClientSnapshotUploadOptions,
   ) => Uint8Array;
+  readonly encodeClientSnapshotUploadChunkFrames: (
+    input: {
+      readonly branchId: number;
+      readonly tick: number;
+      readonly rootHash: number;
+      readonly stateBlob: Uint8Array;
+    },
+    options?: EncodeClientSnapshotUploadChunkOptions,
+  ) => Uint8Array[];
   readonly parseRoomBugBundle: (raw: unknown) => RoomBugBundle<TSlotLabel>;
   readonly onConfirmedAppliedTick: (
     verifiedTick: number,
@@ -479,17 +491,62 @@ export class ClientCheckpointCoordinator<
       );
 
       const uploadCompression = this.deps.getEffectiveSnapshotUploadCompression();
-      socket.send(
-        this.deps.encodeClientSnapshotUploadFrame(
-          {
-            branchId: exported.branchId,
-            tick: exported.tick,
-            rootHash: exported.hashes.root,
-            stateBlob: exported.snapshot,
-          },
+      const uploadPayload = {
+        branchId: exported.branchId,
+        tick: exported.tick,
+        rootHash: exported.hashes.root,
+        stateBlob: exported.snapshot,
+      };
+      const serverChunkBytes = this.deps.getSnapshotUploadChunkBytes();
+      const maxSnapshotBytes = this.deps.getEffectiveMaxSnapshotBytes();
+
+      if (exported.snapshot.byteLength <= NET_TUNING.maxSnapshotBytes) {
+        const singleFrame = this.deps.encodeClientSnapshotUploadFrame(
+          uploadPayload,
           uploadCompression === 'lz4' ? { compression: 'lz4' } : undefined,
-        ),
-      );
+        );
+        if (
+          serverChunkBytes === 0 ||
+          singleFrame.byteLength <= serverChunkBytes + 17
+        ) {
+          socket.send(singleFrame);
+        } else {
+          const chunkFrames = this.deps.encodeClientSnapshotUploadChunkFrames(
+            uploadPayload,
+            {
+              compression: uploadCompression,
+              chunkBytes: serverChunkBytes,
+              maxSnapshotBytes,
+            },
+          );
+          for (let i = 0; i < chunkFrames.length; i += 1) {
+            const frame = chunkFrames[i];
+            if (frame !== undefined) {
+              socket.send(frame);
+            }
+          }
+        }
+      } else {
+        if (serverChunkBytes === 0) {
+          throw new RangeError(
+            `Snapshot byteLength (${exported.snapshot.byteLength}) exceeds single-frame maxSnapshotBytes (${NET_TUNING.maxSnapshotBytes}) and server does not advertise chunked uploads`,
+          );
+        }
+        const chunkFrames = this.deps.encodeClientSnapshotUploadChunkFrames(
+          uploadPayload,
+          {
+            compression: uploadCompression,
+            chunkBytes: serverChunkBytes,
+            maxSnapshotBytes,
+          },
+        );
+        for (let i = 0; i < chunkFrames.length; i += 1) {
+          const frame = chunkFrames[i];
+          if (frame !== undefined) {
+            socket.send(frame);
+          }
+        }
+      }
       this.lastUploadedSnapshotTick = exported.tick;
       return true;
     } catch (err: unknown) {

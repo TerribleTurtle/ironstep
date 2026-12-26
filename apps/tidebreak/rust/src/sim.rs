@@ -356,7 +356,7 @@ impl TidebreakSim {
         }
 
         self.sync_flow_costs();
-        self.rebuild_flows(true, true);
+        self.rebuild_flows(true, true, true);
         self.initialized = true;
         Ok(())
     }
@@ -418,11 +418,15 @@ impl TidebreakSim {
         }
     }
 
-    fn rebuild_flows(&mut self, enemy: bool, friendly: bool) {
+    fn rebuild_flows(&mut self, enemy: bool, friendly: bool, force_full: bool) {
         let g = self.grid_size;
         let center = (g >> 1) * g + (g >> 1);
         if enemy {
-            self.enemy_flow.compute(&[center]);
+            if force_full {
+                self.enemy_flow.compute(&[center]);
+            } else {
+                let _ = self.enemy_flow.update_dirty(&[center]);
+            }
             self.enemy_flow_dirty = false;
         }
         if friendly {
@@ -433,7 +437,11 @@ impl TidebreakSim {
             } else {
                 center
             };
-            self.friendly_flow.compute(&[goal]);
+            if force_full {
+                self.friendly_flow.compute(&[goal]);
+            } else {
+                let _ = self.friendly_flow.update_dirty(&[goal]);
+            }
             self.friendly_flow_dirty = false;
         }
     }
@@ -466,15 +474,15 @@ impl TidebreakSim {
                         let cur = self.grid[cell];
                         if paint && cur == TILE_EMPTY && self.resources >= 2 {
                             self.grid[cell] = TILE_WALL_MAX_HP;
-                            self.enemy_flow.cost_field[cell] = COST_WALL;
-                            self.friendly_flow.cost_field[cell] = COST_IMPASSABLE;
+                            self.enemy_flow.set_cost_cell(cell, COST_WALL);
+                            self.friendly_flow.set_cost_cell(cell, COST_IMPASSABLE);
                             self.resources -= 2;
                             self.wall_count += 1;
                             terrain_ch = true;
                         } else if !paint && is_wall(cur) {
                             self.grid[cell] = TILE_EMPTY;
-                            self.enemy_flow.cost_field[cell] = COST_OPEN;
-                            self.friendly_flow.cost_field[cell] = COST_OPEN;
+                            self.enemy_flow.set_cost_cell(cell, COST_OPEN);
+                            self.friendly_flow.set_cost_cell(cell, COST_OPEN);
                             self.resources += 1;
                             self.wall_count -= 1;
                             terrain_ch = true;
@@ -526,7 +534,7 @@ impl TidebreakSim {
 
         self.apply_commands(commands);
         if self.enemy_flow_dirty || self.friendly_flow_dirty {
-            self.rebuild_flows(self.enemy_flow_dirty, self.friendly_flow_dirty);
+            self.rebuild_flows(self.enemy_flow_dirty, self.friendly_flow_dirty, false);
             self.rebuilt_flow_this_tick = true;
         }
         self.wave = 1 + (self.tick / 200);
@@ -694,7 +702,7 @@ impl TidebreakSim {
             let cell = ty as usize * g + tx as usize;
             let (start, end) = (
                 self.spatial_grid.cell_start[cell] as usize,
-                self.spatial_grid.cell_start[cell + 1] as usize,
+                self.spatial_grid.cell_cursor[cell] as usize,
             );
             let (mut sepx, mut sepy, mut engaged, mut checked) = (0i32, 0i32, false, 0usize);
 
@@ -776,8 +784,8 @@ impl TidebreakSim {
                     let rem = i32::from(dest) - if kind == UNIT_BREACHER { 18 } else { 6 };
                     if rem <= 0 {
                         self.grid[n_cell] = TILE_EMPTY;
-                        self.enemy_flow.cost_field[n_cell] = COST_OPEN;
-                        self.friendly_flow.cost_field[n_cell] = COST_OPEN;
+                        self.enemy_flow.set_cost_cell(n_cell, COST_OPEN);
+                        self.friendly_flow.set_cost_cell(n_cell, COST_OPEN);
                         self.wall_count -= 1;
                         terrain_br = true;
                     } else {
@@ -1067,7 +1075,7 @@ impl TidebreakSim {
         self.enemy_units = ec;
         self.fx_count = 0;
         self.sync_flow_costs();
-        self.rebuild_flows(true, true);
+        self.rebuild_flows(true, true, true);
         self.initialized = true;
         Ok(())
     }

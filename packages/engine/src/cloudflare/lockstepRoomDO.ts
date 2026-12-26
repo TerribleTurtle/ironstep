@@ -57,6 +57,11 @@ export type {
   UploadSnapshotRpcResult,
 };
 
+export interface LockstepRoomDOOptions {
+  /** Maximum raw snapshot size accepted by this Durable Object room (`1,024..NET_TUNING.maxChunkedSnapshotBytes`, defaults to `4 MiB`). */
+  readonly maxSnapshotBytes?: number;
+}
+
 export interface LockstepRoomEnv {
   readonly QUOTA_DO?: QuotaNamespaceBinding | undefined;
 }
@@ -109,6 +114,7 @@ export class LockstepRoomDO<
       TCustomC2S,
       WebSocket
     >,
+    options?: LockstepRoomDOOptions,
   ) {
     super(ctx, env);
     this.adapter = adapter;
@@ -134,6 +140,9 @@ export class LockstepRoomDO<
       adapter,
       sql: sqlPort,
       quota: quotaTracker,
+      ...(options?.maxSnapshotBytes !== undefined
+        ? { maxSnapshotBytes: options.maxSnapshotBytes }
+        : {}),
       host: {
         getOpenPeers: () => {
           const all = this.ctx.getWebSockets();

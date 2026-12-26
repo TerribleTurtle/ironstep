@@ -7,6 +7,7 @@ export {
 } from './catchupBundle.ts';
 export type {
   CatchupSnapshotCompression,
+  DecodeCatchupBundleOptions,
   EncodeCatchupBundleOptions,
 } from './catchupBundle.ts';
 
@@ -92,6 +93,7 @@ export {
   WS_C2S_REWIND_VOTE,
   WS_C2S_RTC_SIGNAL,
   WS_C2S_SNAPSHOT_UPLOAD,
+  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
   WS_C2S_SNAPSHOT_UPLOAD_LZ4,
   WS_ERR_BAD_FRAME,
   WS_ERR_DISALLOWED_CMD,
@@ -143,12 +145,14 @@ export type {
   ClientHeartbeatPayload,
   ClientLobbyConfigPayload,
   ClientRtcSignalPayload,
+  ClientSnapshotUploadChunkPayload,
   ClientSnapshotUploadPayload,
   CoreClientWsFrame,
   CoreServerWsFrame,
   DefaultDigestSlotLabel,
   DigestSlotLabelsTuple,
   DigestSubsystemName,
+  EncodeClientSnapshotUploadChunkOptions,
   EncodeClientSnapshotUploadOptions,
   JoinRoomResponse,
   LockstepTickIntervals,
