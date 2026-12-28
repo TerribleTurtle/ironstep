@@ -205,7 +205,8 @@ function mountTidebreak(): void {
   let driver: PresentationDriver<TidebreakWorldDelta, TidebreakHudState> | null =
     null;
   let lastVpSyncMs = 0;
-  let lastProbeMs = 0;
+  let lastHudUpdateMs = 0;
+  let hasProbedOnce = false;
   let probeInFlight = false;
   let sessionEpoch = 0;
 
@@ -280,7 +281,7 @@ function mountTidebreak(): void {
   const runProbe = (): void => {
     if (host === null || host.isDisposed() || probeInFlight) return;
     probeInFlight = true;
-    lastProbeMs = performance.now();
+    hasProbedOnce = true;
     void host
       .exportState()
       .then((exp) => {
@@ -291,6 +292,10 @@ function mountTidebreak(): void {
           lz4Bytes: compressed.byteLength,
           lz4Ms: Math.max(0, performance.now() - t0),
         });
+        if (lastHud !== null) {
+          lastHudUpdateMs = performance.now();
+          hud.update(lastHud, lastTelemetry, lastFps, lastDigest?.root ?? 0);
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -311,6 +316,8 @@ function mountTidebreak(): void {
     lastHud = null;
     lastTelemetry = null;
     lastDigest = null;
+    lastHudUpdateMs = 0;
+    hasProbedOnce = false;
     hud.setPaused(false);
     hud.setProbeStats(null);
     hud.setCoopState(null, null);
@@ -399,11 +406,18 @@ function mountTidebreak(): void {
           syncViewport(false);
         }
         if (lastHud !== null) {
-          hud.update(lastHud, lastTelemetry, info.fps, lastDigest?.root ?? 0);
+          const now = performance.now();
+          if (
+            lastHud.matchStatus !== MATCH_ACTIVE ||
+            now - lastHudUpdateMs >= 160
+          ) {
+            lastHudUpdateMs = now;
+            hud.update(lastHud, lastTelemetry, info.fps, lastDigest?.root ?? 0);
+          }
         }
         if (
           activeMode === 'solo' &&
-          performance.now() - lastProbeMs > 4_000 &&
+          !hasProbedOnce &&
           lastHud !== null &&
           lastHud.tick >= 10
         ) {

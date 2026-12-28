@@ -568,7 +568,7 @@ export class BreakingPointHud {
       ['4G (10 Mbps) Join', `${join4gSec.toFixed(2)} s`, join4gSec > 3],
       [
         'Snapshot Ring',
-        `${fmtMb(ringBytes)} / ${fmtMb(ringCap)} (evict ${telemetry?.snapshotByteEvictions ?? 0})`,
+        `${fmtMb(ringBytes)} (${fmtMb(ringCap)} ring + floor, evict ${telemetry?.snapshotByteEvictions ?? 0})`,
       ],
       [
         'Kills / Walls',

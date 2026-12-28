@@ -9,7 +9,6 @@ import {
   Sprite,
   Texture,
 } from 'pixi.js';
-import { lerpQ10ToFloat } from '@terribleturtles/ironstep/runtime';
 import { FX_STRIDE_I32, Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import type { RenderFrame, RendererModule } from '@terribleturtles/ironstep/sim';
 import {
@@ -96,6 +95,8 @@ export class PixiTidebreakRenderer
   private terrainTex: Texture | null = null;
   private terrainSprite: Sprite | null = null;
   private terrainSize = 0;
+  private pendingTerrainGrid: Uint8Array | null = null;
+  private lastTerrainUploadMs = 0;
 
   private unitContainer: ParticleContainer<Particle> | null = null;
   private unitPool: Particle[] = [];
@@ -299,25 +300,46 @@ export class PixiTidebreakRenderer
     };
   }
 
+  private flushTerrainUpload(grid: Uint8Array): void {
+    if (
+      this.terrainCtx === null ||
+      this.terrainImg === null ||
+      this.terrainPx === null ||
+      this.terrainTex === null
+    ) {
+      return;
+    }
+    const px = this.terrainPx;
+    const len = Math.min(grid.length, px.length);
+    const halfHp = TILE_WALL_MAX_HP >> 1;
+    for (let i = 0; i < len; i += 1) {
+      const v = grid[i]!;
+      px[i] =
+        v === TILE_EMPTY
+          ? PX_EMPTY
+          : v === TILE_CORE
+            ? PX_CORE
+            : v === TILE_HIVE
+              ? PX_HIVE
+              : v > halfHp
+                ? PX_WALL
+                : PX_WALL_DMG;
+    }
+    this.terrainCtx.putImageData(this.terrainImg, 0, 0);
+    this.terrainTex.source.update();
+    this.lastTerrainUploadMs = performance.now();
+  }
+
   private applyWorldDelta(delta: TidebreakWorldDelta): void {
     this.ensureTerrain(delta.gridSize);
-    if (delta.grid !== null && this.terrainCtx !== null && this.terrainImg !== null && this.terrainPx !== null && this.terrainTex !== null) {
-      const len = Math.min(delta.grid.length, this.terrainPx.length);
-      for (let i = 0; i < len; i += 1) {
-        const v = delta.grid[i] ?? TILE_EMPTY;
-        this.terrainPx[i] =
-          v === TILE_EMPTY
-            ? PX_EMPTY
-            : v === TILE_CORE
-              ? PX_CORE
-              : v === TILE_HIVE
-                ? PX_HIVE
-                : v > TILE_WALL_MAX_HP >> 1
-                  ? PX_WALL
-                  : PX_WALL_DMG;
+    if (delta.grid !== null) {
+      const now = performance.now();
+      if (this.lastTerrainUploadMs === 0 || now - this.lastTerrainUploadMs >= 150) {
+        this.pendingTerrainGrid = null;
+        this.flushTerrainUpload(delta.grid);
+      } else {
+        this.pendingTerrainGrid = delta.grid;
       }
-      this.terrainCtx.putImageData(this.terrainImg, 0, 0);
-      this.terrainTex.source.update();
     }
 
     const g = this.structsGfx;
@@ -381,6 +403,14 @@ export class PixiTidebreakRenderer
       return;
     }
     if (meta.worldDelta !== null) this.applyWorldDelta(meta.worldDelta);
+    if (
+      this.pendingTerrainGrid !== null &&
+      performance.now() - this.lastTerrainUploadMs >= 150
+    ) {
+      const pending = this.pendingTerrainGrid;
+      this.pendingTerrainGrid = null;
+      this.flushTerrainUpload(pending);
+    }
     this.renderedFrameCount += 1;
     if (this.trauma > 0) {
       this.shakePhase += 1;
@@ -392,21 +422,28 @@ export class PixiTidebreakRenderer
     if (pc !== null && this.unitTextures.length >= 4) {
       const words = new Int32Array(unitBuf);
       const count = Math.min(meta.activeUnits, Math.floor(words.length / UNIT_STRIDE_I32), this.unitPool.length);
-      const [texF, texE, texB, texFl] = [this.unitTextures[0]!, this.unitTextures[1]!, this.unitTextures[2]!, this.unitTextures[3]!];
+      const texF = this.unitTextures[0]!;
+      const texE = this.unitTextures[1]!;
+      const texB = this.unitTextures[2]!;
+      const texFl = this.unitTextures[3]!;
+      const pool = this.unitPool;
+      const invQ = TILE_PX / Q10_SCALE;
       for (let i = 0; i < count; i += 1) {
         const b = i * UNIT_STRIDE_I32;
-        const p = this.unitPool[i];
-        if (p === undefined) break;
-        p.x = lerpQ10ToFloat(words[b] ?? 0, words[b + 2] ?? 0, alpha, TILE_PX);
-        p.y = lerpQ10ToFloat(words[b + 1] ?? 0, words[b + 3] ?? 0, alpha, TILE_PX);
-        const flags = words[b + 4] ?? 0;
-        p.texture = ((flags >>> 6) & 1) !== 0
+        const p = pool[i]!;
+        const px = words[b]!;
+        const py = words[b + 1]!;
+        p.x = (px + (words[b + 2]! - px) * alpha) * invQ;
+        p.y = (py + (words[b + 3]! - py) * alpha) * invQ;
+        const flags = words[b + 4]!;
+        const nextTex = ((flags >>> 6) & 1) !== 0
           ? texFl
           : (flags & 0x3) === TEAM_FRIENDLY
             ? texF
             : ((flags >>> 2) & 0xf) === UNIT_BREACHER
               ? texB
               : texE;
+        if (p.texture !== nextTex) p.texture = nextTex;
       }
       for (let i = count; i < this.prevVisible; i += 1) {
         const p = this.unitPool[i];
