@@ -880,7 +880,7 @@ impl TidebreakSim {
                 let rad_x = (rdx * Q10_SCALE) / r_len;
                 let rad_y = (rdy * Q10_SCALE) / r_len;
                 let dot = (sx * rad_x + sy * rad_y) >> Q10_SHIFT;
-                if dot >= 780 {
+                if dot >= 450 {
                     let step_x = if rad_x > 256 {
                         1
                     } else if rad_x < -256 {
@@ -895,9 +895,11 @@ impl TidebreakSim {
                     } else {
                         0
                     };
-                    let probe_x = clamp_int(tx + step_x, 0, gi - 1) as usize;
-                    let probe_y = clamp_int(ty + step_y, 0, gi - 1) as usize;
-                    if !is_wall(self.grid[probe_y * g + probe_x]) {
+                    let p1x = clamp_int(tx + step_x, 0, gi - 1) as usize;
+                    let p1y = clamp_int(ty + step_y, 0, gi - 1) as usize;
+                    let p2x = clamp_int(tx + step_x * 2, 0, gi - 1) as usize;
+                    let p2y = clamp_int(ty + step_y * 2, 0, gi - 1) as usize;
+                    if !is_wall(self.grid[p1y * g + p1x]) && !is_wall(self.grid[p2y * g + p2x]) {
                         sx = rad_x;
                         sy = rad_y;
                     }

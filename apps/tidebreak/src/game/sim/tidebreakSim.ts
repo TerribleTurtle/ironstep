@@ -771,10 +771,17 @@ export class TidebreakSim
         const radX = Math.trunc((rdx * Q10_SCALE) / rLen);
         const radY = Math.trunc((rdy * Q10_SCALE) / rLen);
         const dot = (steerX * radX + steerY * radY) >> Q10_SHIFT;
-        if (dot >= 780) {
-          const probeX = clampInt(tx + (radX > 256 ? 1 : radX < -256 ? -1 : 0), 0, g - 1);
-          const probeY = clampInt(ty + (radY > 256 ? 1 : radY < -256 ? -1 : 0), 0, g - 1);
-          if (!isWallCell(grid[probeY * g + probeX] ?? TILE_EMPTY)) {
+        if (dot >= 450) {
+          const stepX = radX > 256 ? 1 : radX < -256 ? -1 : 0;
+          const stepY = radY > 256 ? 1 : radY < -256 ? -1 : 0;
+          const p1x = clampInt(tx + stepX, 0, g - 1);
+          const p1y = clampInt(ty + stepY, 0, g - 1);
+          const p2x = clampInt(tx + stepX * 2, 0, g - 1);
+          const p2y = clampInt(ty + stepY * 2, 0, g - 1);
+          if (
+            !isWallCell(grid[p1y * g + p1x] ?? TILE_EMPTY) &&
+            !isWallCell(grid[p2y * g + p2x] ?? TILE_EMPTY)
+          ) {
             steerX = radX;
             steerY = radY;
           }
