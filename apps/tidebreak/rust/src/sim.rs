@@ -862,6 +862,48 @@ impl TidebreakSim {
                 self.enemy_flow.sample_q10(tx, ty)
             };
 
+            let (goal_base_x, goal_base_y) = if team == TEAM_FRIENDLY {
+                (self.beacon_x, self.beacon_y)
+            } else {
+                (cx, cy)
+            };
+            let spread_ang = (i * 7) & 255;
+            let goal_x = goal_base_x + (cos_q10(spread_ang) >> 7);
+            let goal_y = goal_base_y + (sin_q10(spread_ang) >> 7);
+            let rdx = goal_x - tx;
+            let rdy = goal_y - ty;
+            let arx = if rdx < 0 { -rdx } else { rdx };
+            let ary = if rdy < 0 { -rdy } else { rdy };
+            let (r_max, r_min) = if arx > ary { (arx, ary) } else { (ary, arx) };
+            let r_len = r_max + ((r_min * 3) >> 3);
+            if r_len > 2 {
+                let rad_x = (rdx * Q10_SCALE) / r_len;
+                let rad_y = (rdy * Q10_SCALE) / r_len;
+                let dot = (sx * rad_x + sy * rad_y) >> Q10_SHIFT;
+                if dot >= 780 {
+                    let step_x = if rad_x > 256 {
+                        1
+                    } else if rad_x < -256 {
+                        -1
+                    } else {
+                        0
+                    };
+                    let step_y = if rad_y > 256 {
+                        1
+                    } else if rad_y < -256 {
+                        -1
+                    } else {
+                        0
+                    };
+                    let probe_x = clamp_int(tx + step_x, 0, gi - 1) as usize;
+                    let probe_y = clamp_int(ty + step_y, 0, gi - 1) as usize;
+                    if !is_wall(self.grid[probe_y * g + probe_x]) {
+                        sx = rad_x;
+                        sy = rad_y;
+                    }
+                }
+            }
+
             if team == TEAM_FRIENDLY {
                 let bdx = tx - self.beacon_x;
                 let bdy = ty - self.beacon_y;

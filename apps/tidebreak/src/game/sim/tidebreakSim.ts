@@ -753,6 +753,34 @@ export class TidebreakSim
       let steerX = this.flowVec[0] ?? 0;
       let steerY = this.flowVec[1] ?? 0;
 
+      // Replace 8-direction octile quantization with smooth 360-degree radial steering in open water
+      // while preserving exact FlowField pathing whenever routing around walls.
+      const goalBaseX = team === TEAM_FRIENDLY ? this.beaconX : cx;
+      const goalBaseY = team === TEAM_FRIENDLY ? this.beaconY : cy;
+      const spreadAng = (i * 7) & 255;
+      const goalX = goalBaseX + ((COS_LUT_Q10[spreadAng] ?? 0) >> 7);
+      const goalY = goalBaseY + ((SIN_LUT_Q10[spreadAng] ?? 0) >> 7);
+      const rdx = goalX - tx;
+      const rdy = goalY - ty;
+      const arx = rdx < 0 ? -rdx : rdx;
+      const ary = rdy < 0 ? -rdy : rdy;
+      const rMax = arx > ary ? arx : ary;
+      const rMin = arx > ary ? ary : arx;
+      const rLen = rMax + ((rMin * 3) >> 3);
+      if (rLen > 2) {
+        const radX = Math.trunc((rdx * Q10_SCALE) / rLen);
+        const radY = Math.trunc((rdy * Q10_SCALE) / rLen);
+        const dot = (steerX * radX + steerY * radY) >> Q10_SHIFT;
+        if (dot >= 780) {
+          const probeX = clampInt(tx + (radX > 256 ? 1 : radX < -256 ? -1 : 0), 0, g - 1);
+          const probeY = clampInt(ty + (radY > 256 ? 1 : radY < -256 ? -1 : 0), 0, g - 1);
+          if (!isWallCell(grid[probeY * g + probeX] ?? TILE_EMPTY)) {
+            steerX = radX;
+            steerY = radY;
+          }
+        }
+      }
+
       if (team === TEAM_FRIENDLY) {
         const bdx = tx - this.beaconX;
         const bdy = ty - this.beaconY;
