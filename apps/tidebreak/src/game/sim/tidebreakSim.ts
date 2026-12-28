@@ -27,6 +27,8 @@ import {
   SpatialGrid,
 } from '@terribleturtles/ironstep/spatial';
 import {
+  CMD_DROP_BOMB,
+  CMD_DROP_LURE,
   CMD_ERASE_WALL,
   CMD_PAINT_WALL,
   CMD_PLACE_SPAWNER,
@@ -34,6 +36,9 @@ import {
   CMD_SET_BEACON,
   DEFAULT_GRID_SIZE,
   DEFAULT_UNIT_CAP,
+  FX_BOMB_BLAST,
+  FX_LURE_DROP,
+  FX_SPAWN_PULSE,
   FX_TURRET_PULSE,
   MATCH_ACTIVE,
   MATCH_DEFEAT,
@@ -43,6 +48,7 @@ import {
   MAX_STRUCTURES,
   SNAPSHOT_HEADER_BYTES,
   STRUCT_HIVE,
+  STRUCT_LURE,
   STRUCT_SPAWNER,
   STRUCT_STRIDE_I32,
   STRUCT_TURRET,
@@ -148,6 +154,9 @@ export class TidebreakSim
   private readonly fxBuf = new Int32Array(MAX_FX_EVENTS_PER_TICK * FX_STRIDE_I32);
   private fxCount = 0;
   private readonly flowVec = new Int32Array(2);
+  private readonly activeLureSlots = new Int32Array(16);
+  private readonly activeLureX = new Int32Array(16);
+  private readonly activeLureY = new Int32Array(16);
 
   private viewport: TidebreakViewportRect = {
     minX: 0,
@@ -264,8 +273,18 @@ export class TidebreakSim
       const sb = (i & 3) * STRUCT_STRIDE_I32;
       const sx = this.structs[sb + ST_X] ?? cx;
       const sy = this.structs[sb + ST_Y] ?? cy;
-      const ux = clampInt((sx + this.prng.nextRange(-spreadF, spreadF)) * Q10_SCALE + this.prng.nextInt(Q10_SCALE), Q10_SCALE, maxCoord);
-      const uy = clampInt((sy + this.prng.nextRange(-spreadF, spreadF)) * Q10_SCALE + this.prng.nextInt(Q10_SCALE), Q10_SCALE, maxCoord);
+      const ang = this.prng.nextInt(256);
+      const dist = (this.prng.nextInt(spreadF + 1) + this.prng.nextInt(spreadF + 1)) >> 1;
+      const ux = clampInt(
+        sx * Q10_SCALE + (COS_LUT_Q10[ang] ?? 0) * dist + this.prng.nextInt(Q10_SCALE) - Q10_HALF,
+        Q10_SCALE,
+        maxCoord,
+      );
+      const uy = clampInt(
+        sy * Q10_SCALE + (SIN_LUT_Q10[ang] ?? 0) * dist + this.prng.nextInt(Q10_SCALE) - Q10_HALF,
+        Q10_SCALE,
+        maxCoord,
+      );
       this.spawnUnit(TEAM_FRIENDLY, UNIT_SWARMER, ux, uy, i & 3);
     }
 
@@ -274,9 +293,19 @@ export class TidebreakSim
       const sb = hIdx * STRUCT_STRIDE_I32;
       const hx = this.structs[sb + ST_X] ?? 8;
       const hy = this.structs[sb + ST_Y] ?? 8;
-      const ux = clampInt((hx + this.prng.nextRange(-spreadE, spreadE)) * Q10_SCALE + this.prng.nextInt(Q10_SCALE), Q10_SCALE, maxCoord);
-      const uy = clampInt((hy + this.prng.nextRange(-spreadE, spreadE)) * Q10_SCALE + this.prng.nextInt(Q10_SCALE), Q10_SCALE, maxCoord);
-      this.spawnUnit(TEAM_ENEMY, i % 6 === 0 ? UNIT_BREACHER : UNIT_SWARMER, ux, uy, hIdx);
+      const ang = this.prng.nextInt(256);
+      const dist = (this.prng.nextInt(spreadE + 1) + this.prng.nextInt(spreadE + 1)) >> 1;
+      const ux = clampInt(
+        hx * Q10_SCALE + (COS_LUT_Q10[ang] ?? 0) * dist + this.prng.nextInt(Q10_SCALE) - Q10_HALF,
+        Q10_SCALE,
+        maxCoord,
+      );
+      const uy = clampInt(
+        hy * Q10_SCALE + (SIN_LUT_Q10[ang] ?? 0) * dist + this.prng.nextInt(Q10_SCALE) - Q10_HALF,
+        Q10_SCALE,
+        maxCoord,
+      );
+      this.spawnUnit(TEAM_ENEMY, i % 7 === 0 ? UNIT_BREACHER : UNIT_SWARMER, ux, uy, hIdx);
     }
 
     this.syncFlowCosts();
@@ -450,6 +479,87 @@ export class TidebreakSim
           );
           worldChanged = true;
         }
+      } else if (cmd.kind === CMD_DROP_BOMB) {
+        if (this.resources >= TIDEBREAK_TUNING.bombCost) {
+          this.resources -= TIDEBREAK_TUNING.bombCost;
+          const bxQ = (tx << Q10_SHIFT) + Q10_HALF;
+          const byQ = (ty << Q10_SHIFT) + Q10_HALF;
+          const pushQ = TIDEBREAK_TUNING.bombPushRadiusTiles * Q10_SCALE;
+          const pushR2 = (TIDEBREAK_TUNING.bombPushRadiusTiles * 64) * (TIDEBREAK_TUNING.bombPushRadiusTiles * 64);
+          const killR2 = (TIDEBREAK_TUNING.bombKillRadiusTiles * 64) * (TIDEBREAK_TUNING.bombKillRadiusTiles * 64);
+          let blasted = 0;
+          for (let u = 0; u < this.activeUnits; u += 1) {
+            const ue = u * UNIT_EXTRA_STRIDE_I32;
+            const uhp = this.unitExtra[ue + UE_HP] ?? 0;
+            if (uhp <= 0) continue;
+            const dx = (this.posX[u] ?? 0) - bxQ;
+            const dy = (this.posY[u] ?? 0) - byQ;
+            const adx = dx < 0 ? -dx : dx;
+            const ady = dy < 0 ? -dy : dy;
+            if (adx > pushQ || ady > pushQ) continue;
+            const dxS = dx >> 4;
+            const dyS = dy >> 4;
+            const d2 = dxS * dxS + dyS * dyS;
+            if (d2 > pushR2) continue;
+            if (((this.unitExtra[ue + UE_META] ?? 0) & 0x3) === TEAM_ENEMY && d2 <= killR2) {
+              this.unitExtra[ue + UE_HP] = uhp - TIDEBREAK_TUNING.bombDamage;
+              this.unitExtra[ue + UE_FLASH] = ((this.unitExtra[ue + UE_FLASH] ?? 0) & ~0xff) | 8;
+              blasted += 1;
+            }
+            const magX = 360 - Math.min(280, adx >> 7);
+            const magY = 360 - Math.min(280, ady >> 7);
+            const kx = dx > 0 ? magX : dx < 0 ? -magX : (u & 1) === 0 ? 220 : -220;
+            const ky = dy > 0 ? magY : dy < 0 ? -magY : (u & 2) === 0 ? 220 : -220;
+            this.unitExtra[ue + UE_VX] = clampInt((this.unitExtra[ue + UE_VX] ?? 0) + kx, -480, 480);
+            this.unitExtra[ue + UE_VY] = clampInt((this.unitExtra[ue + UE_VY] ?? 0) + ky, -480, 480);
+          }
+          if (this.fxCount < MAX_FX_EVENTS_PER_TICK) {
+            const fb = this.fxCount * FX_STRIDE_I32;
+            this.fxBuf[fb] = FX_BOMB_BLAST;
+            this.fxBuf[fb + 1] = bxQ;
+            this.fxBuf[fb + 2] = byQ;
+            this.fxBuf[fb + 3] = pushQ;
+            this.fxBuf[fb + 4] = blasted;
+            this.fxBuf[fb + 5] = 0;
+            this.fxCount += 1;
+          }
+        }
+      } else if (cmd.kind === CMD_DROP_LURE) {
+        if (this.resources >= TIDEBREAK_TUNING.lureCost && (this.grid[ty * g + tx] ?? 0) === TILE_EMPTY) {
+          let reused = -1;
+          for (let s = 0; s < this.structureCount; s += 1) {
+            const sb = s * STRUCT_STRIDE_I32;
+            if (((this.structs[sb + ST_KIND_TEAM] ?? 0) & 0xff) === STRUCT_LURE && (this.structs[sb + ST_HP] ?? 0) <= 0) {
+              reused = s;
+              break;
+            }
+          }
+          if (reused >= 0 || this.structureCount < MAX_STRUCTURES) {
+            this.resources -= TIDEBREAK_TUNING.lureCost;
+            if (reused >= 0) {
+              const sb = reused * STRUCT_STRIDE_I32;
+              this.structs[sb + ST_KIND_TEAM] = (STRUCT_LURE & 0xff) | ((TEAM_FRIENDLY & 0xff) << 8);
+              this.structs[sb + ST_X] = tx;
+              this.structs[sb + ST_Y] = ty;
+              this.structs[sb + ST_HP] = TIDEBREAK_TUNING.lureMaxHp;
+              this.structs[sb + ST_MAX_HP] = TIDEBREAK_TUNING.lureMaxHp;
+              this.structs[sb + ST_CD] = 0;
+            } else {
+              this.addStruct(STRUCT_LURE, TEAM_FRIENDLY, tx, ty, TIDEBREAK_TUNING.lureMaxHp);
+            }
+            if (this.fxCount < MAX_FX_EVENTS_PER_TICK) {
+              const fb = this.fxCount * FX_STRIDE_I32;
+              this.fxBuf[fb] = FX_LURE_DROP;
+              this.fxBuf[fb + 1] = (tx << Q10_SHIFT) + Q10_HALF;
+              this.fxBuf[fb + 2] = (ty << Q10_SHIFT) + Q10_HALF;
+              this.fxBuf[fb + 3] = TIDEBREAK_TUNING.lureRangeTiles * Q10_SCALE;
+              this.fxBuf[fb + 4] = 0;
+              this.fxBuf[fb + 5] = 0;
+              this.fxCount += 1;
+            }
+            worldChanged = true;
+          }
+        }
       }
     }
 
@@ -474,6 +584,9 @@ export class TidebreakSim
     }
 
     this.wave = (1 + Math.trunc(this.tick / TIDEBREAK_TUNING.wavePeriodTicks)) >>> 0;
+    if (this.tick % TIDEBREAK_TUNING.passiveFluxIntervalTicks === 0) {
+      this.resources += TIDEBREAK_TUNING.passiveFluxAmount;
+    }
     this.spatialGrid.rebuild(this.posX, this.posY, this.activeUnits);
     this.stepStructures();
     this.stepUnits();
@@ -566,6 +679,16 @@ export class TidebreakSim
           this.spawnUnit(TEAM_FRIENDLY, UNIT_SWARMER, ux, uy, s);
           n += 1;
         }
+        if (n > 0 && (this.tick + s * 5) % 20 === 0 && this.fxCount < MAX_FX_EVENTS_PER_TICK) {
+          const fb = this.fxCount * FX_STRIDE_I32;
+          this.fxBuf[fb] = FX_SPAWN_PULSE;
+          this.fxBuf[fb + 1] = (sx << Q10_SHIFT) + Q10_HALF;
+          this.fxBuf[fb + 2] = (sy << Q10_SHIFT) + Q10_HALF;
+          this.fxBuf[fb + 3] = n;
+          this.fxBuf[fb + 4] = 0;
+          this.fxBuf[fb + 5] = 0;
+          this.fxCount += 1;
+        }
       } else if (kind === STRUCT_HIVE && shouldSpawn) {
         const enemyBatch = batchBase + clampInt(this.wave - 1, 0, 24);
         let n = 0;
@@ -594,6 +717,21 @@ export class TidebreakSim
     let terrainBreached = false;
     let hiveDestroyed = false;
 
+    let lureCount = 0;
+    for (let s = 0; s < this.structureCount && lureCount < 16; s += 1) {
+      const sb = s * STRUCT_STRIDE_I32;
+      if (((this.structs[sb + ST_KIND_TEAM] ?? 0) & 0xff) === STRUCT_LURE && (this.structs[sb + ST_HP] ?? 0) > 0) {
+        this.activeLureSlots[lureCount] = s;
+        this.activeLureX[lureCount] = this.structs[sb + ST_X] ?? 0;
+        this.activeLureY[lureCount] = this.structs[sb + ST_Y] ?? 0;
+        lureCount += 1;
+      }
+    }
+    const beaconOrbitR2 = TIDEBREAK_TUNING.beaconOrbitRadiusTiles * TIDEBREAK_TUNING.beaconOrbitRadiusTiles;
+    const beaconInnerR2 = TIDEBREAK_TUNING.beaconInnerRadiusTiles * TIDEBREAK_TUNING.beaconInnerRadiusTiles;
+    const lureRangeR2 = TIDEBREAK_TUNING.lureRangeTiles * TIDEBREAK_TUNING.lureRangeTiles;
+    const lureFeedR2 = TIDEBREAK_TUNING.lureFeedRadiusTiles * TIDEBREAK_TUNING.lureFeedRadiusTiles;
+
     for (let i = 0; i < this.activeUnits; i += 1) {
       const px = this.posX[i] ?? 0;
       const py = this.posY[i] ?? 0;
@@ -615,6 +753,65 @@ export class TidebreakSim
       let steerX = this.flowVec[0] ?? 0;
       let steerY = this.flowVec[1] ?? 0;
 
+      if (team === TEAM_FRIENDLY) {
+        const bdx = tx - this.beaconX;
+        const bdy = ty - this.beaconY;
+        const bd2 = bdx * bdx + bdy * bdy;
+        if (bd2 <= beaconOrbitR2) {
+          steerX = (-bdy * 64) | 0;
+          steerY = (bdx * 64) | 0;
+          if (bd2 < beaconInnerR2) {
+            if (bdx === 0 && bdy === 0) {
+              const oa = (i * 19) & 255;
+              steerX = (steerX + ((COS_LUT_Q10[oa] ?? 0) >> 1)) | 0;
+              steerY = (steerY + ((SIN_LUT_Q10[oa] ?? 0) >> 1)) | 0;
+            } else {
+              steerX = (steerX + bdx * 110) | 0;
+              steerY = (steerY + bdy * 110) | 0;
+            }
+          }
+        }
+      } else if (lureCount > 0) {
+        let bestIdx = -1;
+        let bestD2 = lureRangeR2 + 1;
+        for (let l = 0; l < lureCount; l += 1) {
+          const slot = this.activeLureSlots[l] ?? 0;
+          if ((this.structs[slot * STRUCT_STRIDE_I32 + ST_HP] ?? 0) <= 0) continue;
+          const ldx = (this.activeLureX[l] ?? 0) - tx;
+          const ldy = (this.activeLureY[l] ?? 0) - ty;
+          const d2 = ldx * ldx + ldy * ldy;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestIdx = l;
+          }
+        }
+        if (bestIdx >= 0) {
+          const ldx = (this.activeLureX[bestIdx] ?? 0) - tx;
+          const ldy = (this.activeLureY[bestIdx] ?? 0) - ty;
+          if (bestD2 <= lureFeedR2) {
+            steerX = (-ldy * 96 + ldx * 32) | 0;
+            steerY = (ldx * 96 + ldy * 32) | 0;
+            if (((this.tick + i) & 3) === 0) {
+              const sb = (this.activeLureSlots[bestIdx] ?? 0) * STRUCT_STRIDE_I32;
+              const nextLureHp = (this.structs[sb + ST_HP] ?? 0) - 1;
+              if (nextLureHp <= 0) {
+                this.structs[sb + ST_HP] = 0;
+                hiveDestroyed = true;
+              } else {
+                this.structs[sb + ST_HP] = nextLureHp;
+              }
+            }
+          } else {
+            steerX = clampInt(ldx * 48, -1024, 1024);
+            steerY = clampInt(ldy * 48, -1024, 1024);
+          }
+        }
+      }
+
+      const wAng = ((i * 13) + (this.tick >>> 2)) & 255;
+      steerX = (steerX + ((COS_LUT_Q10[wAng] ?? 0) >> 2)) | 0;
+      steerY = (steerY + ((SIN_LUT_Q10[wAng] ?? 0) >> 2)) | 0;
+
       const cell = ty * g + tx;
       const start = cellStart[cell] ?? 0;
       const end = cellCursor[cell] ?? 0;
@@ -623,7 +820,7 @@ export class TidebreakSim
       let engaged = false;
       let checked = 0;
 
-      for (let k = start; k < end && checked < 4; k += 1) {
+      for (let k = start; k < end && checked < 6; k += 1) {
         const other = sortedIds[k] ?? 0;
         if (other === i) continue;
         const oe = other * UNIT_EXTRA_STRIDE_I32;
@@ -644,16 +841,18 @@ export class TidebreakSim
         }
         const dx = px - (this.posX[other] ?? 0);
         const dy = py - (this.posY[other] ?? 0);
-        sepX = (sepX + (dx > 0 ? 96 : dx < 0 ? -96 : (i & 1) === 0 ? 48 : -48)) | 0;
-        sepY = (sepY + (dy > 0 ? 96 : dy < 0 ? -96 : (i & 2) === 0 ? 48 : -48)) | 0;
+        sepX = (sepX + (dx > 0 ? 240 : dx < 0 ? -240 : (i & 1) === 0 ? 120 : -120)) | 0;
+        sepY = (sepY + (dy > 0 ? 240 : dy < 0 ? -240 : (i & 2) === 0 ? 120 : -120)) | 0;
       }
 
-      const speed =
+      const baseSpeed =
         team === TEAM_FRIENDLY
           ? TIDEBREAK_TUNING.friendlySpeedQ10
           : kind === UNIT_BREACHER
             ? TIDEBREAK_TUNING.enemyBreacherSpeedQ10
             : TIDEBREAK_TUNING.enemySwarmerSpeedQ10;
+      const jitter = (((Math.imul(i, 2654435761) >>> 24) & 63) - 32);
+      const speed = (baseSpeed + ((baseSpeed * jitter) >> 8)) | 0;
       steerX = (steerX + sepX) | 0;
       steerY = (steerY + sepY) | 0;
       let vx = (mulQ10(uxArr[e + UE_VX] ?? 0, 560) + mulQ10(steerX, speed)) | 0;
@@ -745,8 +944,8 @@ export class TidebreakSim
 
     if (terrainBreached) {
       this.terrainVersion = (this.terrainVersion + 1) >>> 0;
-      this.enemyFlowDirty = true;
-      this.friendlyFlowDirty = true;
+      this.rebuildFlows(true, true, false);
+      this.rebuiltFlowThisTick = true;
     }
     if (hiveDestroyed) this.worldVersion = (this.worldVersion + 1) >>> 0;
   }

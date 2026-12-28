@@ -30,6 +30,7 @@ const UNIT_BREACHER: i32 = 1;
 const STRUCT_SPAWNER: i32 = 1;
 const STRUCT_TURRET: i32 = 2;
 const STRUCT_HIVE: i32 = 3;
+const STRUCT_LURE: i32 = 4;
 const MATCH_ACTIVE: u32 = 0;
 const MATCH_VICTORY: u32 = 1;
 const MATCH_DEFEAT: u32 = 2;
@@ -39,7 +40,12 @@ const CMD_ERASE_WALL: i32 = 2;
 const CMD_SET_BEACON: i32 = 3;
 const CMD_PLACE_SPAWNER: i32 = 4;
 const CMD_PLACE_TURRET: i32 = 5;
+const CMD_DROP_BOMB: i32 = 6;
+const CMD_DROP_LURE: i32 = 7;
 const FX_TURRET_PULSE: i32 = 1;
+const FX_BOMB_BLAST: i32 = 2;
+const FX_SPAWN_PULSE: i32 = 3;
+const FX_LURE_DROP: i32 = 4;
 
 const SNAPSHOT_MAGIC: u32 = 0x4b42_4454;
 const SNAPSHOT_VERSION: u32 = 1;
@@ -125,7 +131,7 @@ pub struct TidebreakSim {
     unit_extra: Vec<i32>,
     pub structs: [i32; MAX_STRUCTURES * STRUCT_STRIDE],
 
-    turret_query_out: [i32; 24],
+    turret_query_out: [i32; 32],
     pub fx_buf: Vec<i32>,
     pub fx_count: usize,
 }
@@ -151,9 +157,9 @@ impl TidebreakSim {
             friendly_units: 0,
             enemy_units: 0,
             structure_count: 0,
-            core_hp: 20_000,
-            core_max_hp: 20_000,
-            resources: 600,
+            core_hp: 60_000,
+            core_max_hp: 60_000,
+            resources: 2_000,
             wave: 1,
             kills: 0,
             wall_count: 0,
@@ -173,7 +179,7 @@ impl TidebreakSim {
             pos_y: Vec::new(),
             unit_extra: Vec::new(),
             structs: [0; MAX_STRUCTURES * STRUCT_STRIDE],
-            turret_query_out: [0; 24],
+            turret_query_out: [0; 32],
             fx_buf: vec![0; MAX_FX_EVENTS * FX_STRIDE_I32],
             fx_count: 0,
         }
@@ -236,9 +242,9 @@ impl TidebreakSim {
         self.friendly_units = 0;
         self.enemy_units = 0;
         self.structure_count = 0;
-        self.core_hp = 20_000;
-        self.core_max_hp = 20_000;
-        self.resources = 600;
+        self.core_hp = 60_000;
+        self.core_max_hp = 60_000;
+        self.resources = 2_000;
         self.wave = 1;
         self.kills = 0;
         self.wall_count = 0;
@@ -316,13 +322,17 @@ impl TidebreakSim {
         for i in 0..init_f {
             let sb = (i & 3) * STRUCT_STRIDE;
             let (sx, sy) = (self.structs[sb + ST_X], self.structs[sb + ST_Y]);
+            let ang = self.prng.next_int(256) as usize;
+            let dist = (self.prng.next_int((sf + 1) as u64) as i32
+                + self.prng.next_int((sf + 1) as u64) as i32)
+                >> 1;
             let ux = clamp_int(
-                (sx + self.prng.next_range(-sf, sf)) * Q10_SCALE + self.prng.next_int(1024) as i32,
+                sx * Q10_SCALE + cos_q10(ang) * dist + self.prng.next_int(1024) as i32 - Q10_HALF,
                 Q10_SCALE,
                 max_c,
             );
             let uy = clamp_int(
-                (sy + self.prng.next_range(-sf, sf)) * Q10_SCALE + self.prng.next_int(1024) as i32,
+                sy * Q10_SCALE + sin_q10(ang) * dist + self.prng.next_int(1024) as i32 - Q10_HALF,
                 Q10_SCALE,
                 max_c,
             );
@@ -332,19 +342,23 @@ impl TidebreakSim {
             let h_idx = 8 + (i % 6);
             let sb = h_idx * STRUCT_STRIDE;
             let (hx, hy) = (self.structs[sb + ST_X], self.structs[sb + ST_Y]);
+            let ang = self.prng.next_int(256) as usize;
+            let dist = (self.prng.next_int((se + 1) as u64) as i32
+                + self.prng.next_int((se + 1) as u64) as i32)
+                >> 1;
             let ux = clamp_int(
-                (hx + self.prng.next_range(-se, se)) * Q10_SCALE + self.prng.next_int(1024) as i32,
+                hx * Q10_SCALE + cos_q10(ang) * dist + self.prng.next_int(1024) as i32 - Q10_HALF,
                 Q10_SCALE,
                 max_c,
             );
             let uy = clamp_int(
-                (hy + self.prng.next_range(-se, se)) * Q10_SCALE + self.prng.next_int(1024) as i32,
+                hy * Q10_SCALE + sin_q10(ang) * dist + self.prng.next_int(1024) as i32 - Q10_HALF,
                 Q10_SCALE,
                 max_c,
             );
             self.spawn_unit(
                 TEAM_ENEMY,
-                if i % 6 == 0 {
+                if i.is_multiple_of(7) {
                     UNIT_BREACHER
                 } else {
                     UNIT_SWARMER
@@ -472,11 +486,11 @@ impl TidebreakSim {
                         }
                         let cell = py as usize * gu + px as usize;
                         let cur = self.grid[cell];
-                        if paint && cur == TILE_EMPTY && self.resources >= 2 {
+                        if paint && cur == TILE_EMPTY && self.resources >= 1 {
                             self.grid[cell] = TILE_WALL_MAX_HP;
                             self.enemy_flow.set_cost_cell(cell, COST_WALL);
                             self.friendly_flow.set_cost_cell(cell, COST_IMPASSABLE);
-                            self.resources -= 2;
+                            self.resources -= 1;
                             self.wall_count += 1;
                             terrain_ch = true;
                         } else if !paint && is_wall(cur) {
@@ -512,6 +526,120 @@ impl TidebreakSim {
                     );
                     world_ch = true;
                 }
+            } else if cmd.kind == CMD_DROP_BOMB {
+                if self.resources >= 60 {
+                    self.resources -= 60;
+                    let bxq = (tx << Q10_SHIFT) + Q10_HALF;
+                    let byq = (ty << Q10_SHIFT) + Q10_HALF;
+                    let push_q = 30 * Q10_SCALE;
+                    let push_r2: i32 = (30 * 64) * (30 * 64);
+                    let kill_r2: i32 = (16 * 64) * (16 * 64);
+                    let mut blasted: i32 = 0;
+                    for u in 0..self.active_units {
+                        let ue = u * UNIT_EXTRA_STRIDE;
+                        let uhp = self.unit_extra[ue + UE_HP];
+                        if uhp <= 0 {
+                            continue;
+                        }
+                        let dx = self.pos_x[u] - bxq;
+                        let dy = self.pos_y[u] - byq;
+                        let adx = if dx < 0 { -dx } else { dx };
+                        let ady = if dy < 0 { -dy } else { dy };
+                        if adx > push_q || ady > push_q {
+                            continue;
+                        }
+                        let dxs = dx >> 4;
+                        let dys = dy >> 4;
+                        let d2 = dxs * dxs + dys * dys;
+                        if d2 > push_r2 {
+                            continue;
+                        }
+                        if (self.unit_extra[ue + UE_META] & 0x3) == TEAM_ENEMY && d2 <= kill_r2 {
+                            self.unit_extra[ue + UE_HP] = uhp - 160;
+                            self.unit_extra[ue + UE_FLASH] =
+                                (self.unit_extra[ue + UE_FLASH] & !0xff) | 8;
+                            blasted += 1;
+                        }
+                        let mag_x = 360 - (adx >> 7).min(280);
+                        let mag_y = 360 - (ady >> 7).min(280);
+                        let kx = if dx > 0 {
+                            mag_x
+                        } else if dx < 0 {
+                            -mag_x
+                        } else if (u & 1) == 0 {
+                            220
+                        } else {
+                            -220
+                        };
+                        let ky = if dy > 0 {
+                            mag_y
+                        } else if dy < 0 {
+                            -mag_y
+                        } else if (u & 2) == 0 {
+                            220
+                        } else {
+                            -220
+                        };
+                        self.unit_extra[ue + UE_VX] =
+                            clamp_int(self.unit_extra[ue + UE_VX] + kx, -480, 480);
+                        self.unit_extra[ue + UE_VY] =
+                            clamp_int(self.unit_extra[ue + UE_VY] + ky, -480, 480);
+                    }
+                    if self.fx_count < MAX_FX_EVENTS {
+                        let fb = self.fx_count * FX_STRIDE_I32;
+                        self.fx_buf[fb..fb + 6].copy_from_slice(&[
+                            FX_BOMB_BLAST,
+                            bxq,
+                            byq,
+                            push_q,
+                            blasted,
+                            0,
+                        ]);
+                        self.fx_count += 1;
+                    }
+                }
+            } else if cmd.kind == CMD_DROP_LURE {
+                let cell = ty as usize * gu + tx as usize;
+                if self.resources >= 40 && self.grid[cell] == TILE_EMPTY {
+                    let mut reused: Option<usize> = None;
+                    for s in 0..self.structure_count {
+                        let sb = s * STRUCT_STRIDE;
+                        if (self.structs[sb + ST_KT] & 0xff) == STRUCT_LURE
+                            && self.structs[sb + ST_HP] <= 0
+                        {
+                            reused = Some(s);
+                            break;
+                        }
+                    }
+                    if reused.is_some() || self.structure_count < MAX_STRUCTURES {
+                        self.resources -= 40;
+                        if let Some(s) = reused {
+                            let sb = s * STRUCT_STRIDE;
+                            self.structs[sb + ST_KT] =
+                                (STRUCT_LURE & 0xff) | ((TEAM_FRIENDLY & 0xff) << 8);
+                            self.structs[sb + ST_X] = tx;
+                            self.structs[sb + ST_Y] = ty;
+                            self.structs[sb + ST_HP] = 650;
+                            self.structs[sb + ST_MAX_HP] = 650;
+                            self.structs[sb + ST_CD] = 0;
+                        } else {
+                            self.add_struct(STRUCT_LURE, TEAM_FRIENDLY, tx, ty, 650);
+                        }
+                        if self.fx_count < MAX_FX_EVENTS {
+                            let fb = self.fx_count * FX_STRIDE_I32;
+                            self.fx_buf[fb..fb + 6].copy_from_slice(&[
+                                FX_LURE_DROP,
+                                (tx << Q10_SHIFT) + Q10_HALF,
+                                (ty << Q10_SHIFT) + Q10_HALF,
+                                56 * Q10_SCALE,
+                                0,
+                                0,
+                            ]);
+                            self.fx_count += 1;
+                        }
+                        world_ch = true;
+                    }
+                }
             }
         }
         if terrain_ch {
@@ -538,6 +666,9 @@ impl TidebreakSim {
             self.rebuilt_flow_this_tick = true;
         }
         self.wave = 1 + (self.tick / 200);
+        if self.tick.is_multiple_of(10) {
+            self.resources += 8;
+        }
         self.spatial_grid
             .rebuild(&self.pos_x, &self.pos_y, self.active_units);
         self.step_structures();
@@ -587,7 +718,7 @@ impl TidebreakSim {
                 let found = self.spatial_grid.query_radius(
                     cxq,
                     cyq,
-                    12 * Q10_SCALE,
+                    24 * Q10_SCALE,
                     &self.pos_x,
                     &self.pos_y,
                     &mut self.turret_query_out,
@@ -601,14 +732,14 @@ impl TidebreakSim {
                     {
                         continue;
                     }
-                    self.unit_extra[e + UE_HP] -= 32;
+                    self.unit_extra[e + UE_HP] -= 40;
                     self.unit_extra[e + UE_FLASH] = (self.unit_extra[e + UE_FLASH] & !0xff) | 4;
                     lx = self.pos_x[uid];
                     ly = self.pos_y[uid];
                     hits += 1;
                 }
                 if hits > 0 {
-                    self.structs[b + ST_CD] = 12;
+                    self.structs[b + ST_CD] = 8;
                     if self.fx_count < MAX_FX_EVENTS {
                         let fb = self.fx_count * FX_STRIDE_I32;
                         self.fx_buf[fb..fb + 6].copy_from_slice(&[
@@ -640,6 +771,21 @@ impl TidebreakSim {
                     );
                     self.spawn_unit(TEAM_FRIENDLY, UNIT_SWARMER, ux, uy, s);
                     n += 1;
+                }
+                if n > 0
+                    && (self.tick as usize + s * 5).is_multiple_of(20)
+                    && self.fx_count < MAX_FX_EVENTS
+                {
+                    let fb = self.fx_count * FX_STRIDE_I32;
+                    self.fx_buf[fb..fb + 6].copy_from_slice(&[
+                        FX_SPAWN_PULSE,
+                        (sx << Q10_SHIFT) + Q10_HALF,
+                        (sy << Q10_SHIFT) + Q10_HALF,
+                        n as i32,
+                        0,
+                        0,
+                    ]);
+                    self.fx_count += 1;
                 }
             } else if kind == STRUCT_HIVE && spawn_now {
                 let eb = batch + clamp_int(self.wave as i32 - 1, 0, 24) as usize;
@@ -674,6 +820,23 @@ impl TidebreakSim {
         let (min_c, max_c, cx, cy) = (Q10_SCALE, (gi - 1) * Q10_SCALE - 1, gi >> 1, gi >> 1);
         let (mut terrain_br, mut hive_dead) = (false, false);
 
+        let mut lure_slots = [0usize; 16];
+        let mut lure_x = [0i32; 16];
+        let mut lure_y = [0i32; 16];
+        let mut lure_count = 0usize;
+        for s in 0..self.structure_count {
+            if lure_count >= 16 {
+                break;
+            }
+            let sb = s * STRUCT_STRIDE;
+            if (self.structs[sb + ST_KT] & 0xff) == STRUCT_LURE && self.structs[sb + ST_HP] > 0 {
+                lure_slots[lure_count] = s;
+                lure_x[lure_count] = self.structs[sb + ST_X];
+                lure_y[lure_count] = self.structs[sb + ST_Y];
+                lure_count += 1;
+            }
+        }
+
         for i in 0..self.active_units {
             let (px, py, e) = (self.pos_x[i], self.pos_y[i], i * UNIT_EXTRA_STRIDE);
             self.unit_extra[e + UE_PREV_X] = px;
@@ -699,6 +862,68 @@ impl TidebreakSim {
                 self.enemy_flow.sample_q10(tx, ty)
             };
 
+            if team == TEAM_FRIENDLY {
+                let bdx = tx - self.beacon_x;
+                let bdy = ty - self.beacon_y;
+                let bd2 = bdx * bdx + bdy * bdy;
+                if bd2 <= 196 {
+                    sx = (-bdy).wrapping_mul(64);
+                    sy = bdx.wrapping_mul(64);
+                    if bd2 < 25 {
+                        if bdx == 0 && bdy == 0 {
+                            let oa = (i * 19) & 255;
+                            sx = sx.wrapping_add(cos_q10(oa) >> 1);
+                            sy = sy.wrapping_add(sin_q10(oa) >> 1);
+                        } else {
+                            sx = sx.wrapping_add(bdx.wrapping_mul(110));
+                            sy = sy.wrapping_add(bdy.wrapping_mul(110));
+                        }
+                    }
+                }
+            } else if lure_count > 0 {
+                let mut best_idx: isize = -1;
+                let mut best_d2: i32 = 3_137;
+                for l in 0..lure_count {
+                    let slot = lure_slots[l];
+                    if self.structs[slot * STRUCT_STRIDE + ST_HP] <= 0 {
+                        continue;
+                    }
+                    let ldx = lure_x[l] - tx;
+                    let ldy = lure_y[l] - ty;
+                    let d2 = ldx * ldx + ldy * ldy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_idx = l as isize;
+                    }
+                }
+                if best_idx >= 0 {
+                    let bi = best_idx as usize;
+                    let ldx = lure_x[bi] - tx;
+                    let ldy = lure_y[bi] - ty;
+                    if best_d2 <= 36 {
+                        sx = (-ldy).wrapping_mul(96).wrapping_add(ldx.wrapping_mul(32));
+                        sy = ldx.wrapping_mul(96).wrapping_add(ldy.wrapping_mul(32));
+                        if ((self.tick.wrapping_add(i as u32)) & 3) == 0 {
+                            let sb = lure_slots[bi] * STRUCT_STRIDE;
+                            let next_hp = self.structs[sb + ST_HP] - 1;
+                            if next_hp <= 0 {
+                                self.structs[sb + ST_HP] = 0;
+                                hive_dead = true;
+                            } else {
+                                self.structs[sb + ST_HP] = next_hp;
+                            }
+                        }
+                    } else {
+                        sx = clamp_int(ldx.wrapping_mul(48), -1024, 1024);
+                        sy = clamp_int(ldy.wrapping_mul(48), -1024, 1024);
+                    }
+                }
+            }
+
+            let w_ang = ((i * 13).wrapping_add((self.tick >> 2) as usize)) & 255;
+            sx = sx.wrapping_add(cos_q10(w_ang) >> 2);
+            sy = sy.wrapping_add(sin_q10(w_ang) >> 2);
+
             let cell = ty as usize * g + tx as usize;
             let (start, end) = (
                 self.spatial_grid.cell_start[cell] as usize,
@@ -707,7 +932,7 @@ impl TidebreakSim {
             let (mut sepx, mut sepy, mut engaged, mut checked) = (0i32, 0i32, false, 0usize);
 
             for k in start..end {
-                if checked >= 4 {
+                if checked >= 6 {
                     break;
                 }
                 let other = self.spatial_grid.sorted_unit_ids[k] as usize;
@@ -734,32 +959,34 @@ impl TidebreakSim {
                 }
                 let (dx, dy) = (px - self.pos_x[other], py - self.pos_y[other]);
                 sepx = sepx.wrapping_add(if dx > 0 {
-                    96
+                    240
                 } else if dx < 0 {
-                    -96
+                    -240
                 } else if (i & 1) == 0 {
-                    48
+                    120
                 } else {
-                    -48
+                    -120
                 });
                 sepy = sepy.wrapping_add(if dy > 0 {
-                    96
+                    240
                 } else if dy < 0 {
-                    -96
+                    -240
                 } else if (i & 2) == 0 {
-                    48
+                    120
                 } else {
-                    -48
+                    -120
                 });
             }
 
-            let speed = if team == TEAM_FRIENDLY {
+            let base_speed: i32 = if team == TEAM_FRIENDLY {
                 196
             } else if kind == UNIT_BREACHER {
                 140
             } else {
                 176
             };
+            let jitter = ((((i as u32).wrapping_mul(2_654_435_761) >> 24) & 63) as i32) - 32;
+            let speed = base_speed.wrapping_add((base_speed * jitter) >> 8);
             sx = sx.wrapping_add(sepx);
             sy = sy.wrapping_add(sepy);
             let mut vx = mul_q10(self.unit_extra[e + UE_VX], 560).wrapping_add(mul_q10(sx, speed));
@@ -768,8 +995,8 @@ impl TidebreakSim {
                 vx >>= 1;
                 vy >>= 1;
             }
-            vx = clamp_int(vx, -320, 320);
-            vy = clamp_int(vy, -320, 320);
+            vx = clamp_int(vx, -360, 360);
+            vy = clamp_int(vy, -360, 360);
 
             let (nx, ny) = (
                 clamp_int(px.wrapping_add(vx), min_c, max_c),
@@ -853,8 +1080,8 @@ impl TidebreakSim {
 
         if terrain_br {
             self.terrain_version = self.terrain_version.wrapping_add(1);
-            self.enemy_flow_dirty = true;
-            self.friendly_flow_dirty = true;
+            self.rebuild_flows(true, true, false);
+            self.rebuilt_flow_this_tick = true;
         }
         if hive_dead {
             self.world_version = self.world_version.wrapping_add(1);

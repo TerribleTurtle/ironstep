@@ -10,7 +10,7 @@ import type {
   SfxTailLayer,
   SfxTransientLayer,
 } from '@terribleturtles/ironstep/runtime';
-import { FX_TURRET_PULSE } from '../sim/config.ts';
+import { FX_BOMB_BLAST, FX_LURE_DROP, FX_TURRET_PULSE } from '../sim/config.ts';
 
 export type {
   SfxBodyLayer,
@@ -29,6 +29,8 @@ export type TidebreakSfxCueId =
   | 'beacon'
   | 'build'
   | 'turret_pulse'
+  | 'bomb_blast'
+  | 'lure_drop'
   | 'swarm_clash'
   | 'hive_destroyed'
   | 'core_breach'
@@ -189,6 +191,58 @@ export const TIDEBREAK_SFX_CONFIG = {
       attackSec: 0.003,
     },
   },
+  bomb_blast: {
+    id: 'bomb_blast',
+    priority: 'critical',
+    minIntervalMs: 120,
+    gain: 0.58,
+    detuneJitterRatio: 0.03,
+    transient: {
+      noise: 'pink',
+      filterType: 'bandpass',
+      filterFreqHz: 920,
+      filterQ: 1.1,
+      durationSec: 0.03,
+      gain: 0.65,
+    },
+    body: {
+      oscType: 'sine',
+      startFreqHz: 155,
+      endFreqHz: 38,
+      durationSec: 0.34,
+      gain: 0.92,
+      attackSec: 0.003,
+    },
+    tail: {
+      noise: 'brown',
+      filterType: 'lowpass',
+      startFreqHz: 520,
+      endFreqHz: 65,
+      filterQ: 1.0,
+      durationSec: 0.42,
+      gain: 0.68,
+    },
+  },
+  lure_drop: {
+    id: 'lure_drop',
+    priority: 'combat',
+    minIntervalMs: 100,
+    gain: 0.28,
+    detuneJitterRatio: 0.02,
+    body: {
+      oscType: 'sine',
+      startFreqHz: 480,
+      endFreqHz: 720,
+      durationSec: 0.18,
+      gain: 0.72,
+      attackSec: 0.006,
+      chordSteps: [
+        { offsetSec: 0, freqRatio: 1.0, durationSec: 0.14, gainScale: 0.72 },
+        { offsetSec: 0.055, freqRatio: 1.25, durationSec: 0.16, gainScale: 0.78 },
+        { offsetSec: 0.11, freqRatio: 1.5, durationSec: 0.18, gainScale: 0.65 },
+      ],
+    },
+  },
   swarm_clash: {
     id: 'swarm_clash',
     priority: 'ambient',
@@ -338,6 +392,8 @@ export const TIDEBREAK_SFX_CUE_IDS = [
   'beacon',
   'build',
   'turret_pulse',
+  'bomb_blast',
+  'lure_drop',
   'swarm_clash',
   'hive_destroyed',
   'core_breach',
@@ -346,5 +402,8 @@ export const TIDEBREAK_SFX_CUE_IDS = [
 ] as const satisfies readonly TidebreakSfxCueId[];
 
 export function getTidebreakSfxCueForFxKind(fxKind: number): TidebreakSfxCueId | null {
-  return fxKind === FX_TURRET_PULSE ? 'turret_pulse' : null;
+  if (fxKind === FX_TURRET_PULSE) return 'turret_pulse';
+  if (fxKind === FX_BOMB_BLAST) return 'bomb_blast';
+  if (fxKind === FX_LURE_DROP) return 'lure_drop';
+  return null;
 }

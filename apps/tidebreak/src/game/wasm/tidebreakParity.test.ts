@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import { runCrossSimParityCheck } from '../../../../../packages/wasm-sim/src/parityHarness.ts';
 import {
+  CMD_DROP_BOMB,
+  CMD_DROP_LURE,
   CMD_ERASE_WALL,
   CMD_PAINT_WALL,
   CMD_PLACE_SPAWNER,
@@ -83,6 +85,28 @@ function buildMixedCommands(tick: number, gridSize: number): readonly TidebreakC
       argA: cx + ((tick * 3) % 16) - 8,
       argB: cy + ((tick * 9) % 16) - 8,
       argC: 2,
+    });
+  }
+  if (tick % 89 === 0) {
+    cmds.push({
+      tick,
+      seq: 4,
+      playerId: 1,
+      kind: CMD_DROP_LURE,
+      argA: cx + ((tick * 7) % 20) - 10,
+      argB: cy + ((tick * 5) % 20) - 10,
+      argC: 0,
+    });
+  }
+  if (tick % 113 === 0) {
+    cmds.push({
+      tick,
+      seq: 5,
+      playerId: 1,
+      kind: CMD_DROP_BOMB,
+      argA: cx + ((tick * 3) % 16) - 8,
+      argB: cy + ((tick * 11) % 16) - 8,
+      argC: 0,
     });
   }
   return cmds;

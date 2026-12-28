@@ -14,6 +14,8 @@ import { TidebreakRoomClient } from './game/net/tidebreakRoomClient.ts';
 import type { TidebreakRoomState } from './game/net/tidebreakRoomClient.ts';
 import { PixiTidebreakRenderer } from './game/render/tidebreakRenderer.ts';
 import {
+  CMD_DROP_BOMB,
+  CMD_DROP_LURE,
   CMD_ERASE_WALL,
   CMD_PAINT_WALL,
   CMD_PLACE_SPAWNER,
@@ -26,6 +28,7 @@ import {
   MAX_UNIT_CAP,
   MIN_UNIT_CAP,
   TIDEBREAK_TICK_HZ,
+  TIDEBREAK_TUNING,
   createDefaultTidebreakConfig,
 } from './game/sim/config.ts';
 import type {
@@ -139,6 +142,10 @@ function toolToCommandKind(tool: TidebreakTool): number {
       return CMD_PLACE_SPAWNER;
     case 'turret':
       return CMD_PLACE_TURRET;
+    case 'bomb':
+      return CMD_DROP_BOMB;
+    case 'lure':
+      return CMD_DROP_LURE;
   }
 }
 
@@ -207,7 +214,8 @@ function mountTidebreak(): void {
   let panning = false;
   let panX = 0;
   let panY = 0;
-  let lastPaintKey = '';
+  let lastPaintTileX = -1;
+  let lastPaintTileY = -1;
 
   const toolColor = (t: TidebreakTool): number =>
     t === 'erase'
@@ -216,7 +224,24 @@ function mountTidebreak(): void {
         ? 0x22d3ee
         : t === 'turret'
           ? 0xf59e0b
-          : 0x10b981;
+          : t === 'bomb'
+            ? 0xf97316
+            : t === 'lure'
+              ? 0x34d399
+              : 0x38bdf8;
+
+  const toolHoverRadius = (t: TidebreakTool): number =>
+    t === 'wall' || t === 'erase'
+      ? brushRadius
+      : t === 'beacon'
+        ? TIDEBREAK_TUNING.beaconOrbitRadiusTiles
+        : t === 'turret'
+          ? 24
+          : t === 'bomb'
+            ? TIDEBREAK_TUNING.bombKillRadiusTiles
+            : t === 'lure'
+              ? TIDEBREAK_TUNING.lureRangeTiles
+              : 3;
 
   const enqueueAt = (
     tool: TidebreakTool,
@@ -588,7 +613,8 @@ function mountTidebreak(): void {
         enqueueAt('beacon', tileX, tileY);
       } else if (e.button === 0) {
         painting = selectedTool === 'wall' || selectedTool === 'erase';
-        lastPaintKey = `${tileX},${tileY}`;
+        lastPaintTileX = tileX;
+        lastPaintTileY = tileY;
         enqueueAt(selectedTool, tileX, tileY);
       }
     },
@@ -612,15 +638,22 @@ function mountTidebreak(): void {
       renderer.setBrushHover(
         tileX,
         tileY,
-        selectedTool === 'wall' || selectedTool === 'erase' ? brushRadius : 2,
+        toolHoverRadius(selectedTool),
         toolColor(selectedTool),
       );
-      if (painting) {
-        const k = `${tileX},${tileY}`;
-        if (k !== lastPaintKey) {
-          lastPaintKey = k;
-          enqueueAt(selectedTool, tileX, tileY);
+      if (painting && (tileX !== lastPaintTileX || tileY !== lastPaintTileY)) {
+        const dx = tileX - lastPaintTileX;
+        const dy = tileY - lastPaintTileY;
+        const dist = Math.hypot(dx, dy);
+        const stepSize = Math.max(1, brushRadius * 0.75);
+        const steps = Math.min(24, Math.max(1, Math.ceil(dist / stepSize)));
+        for (let s = 1; s <= steps; s += 1) {
+          const ix = Math.round(lastPaintTileX + (dx * s) / steps);
+          const iy = Math.round(lastPaintTileY + (dy * s) / steps);
+          enqueueAt(selectedTool, ix, iy);
         }
+        lastPaintTileX = tileX;
+        lastPaintTileY = tileY;
       }
     },
     listenerOpts,
@@ -659,6 +692,8 @@ function mountTidebreak(): void {
         Digit3: 'beacon',
         Digit4: 'spawner',
         Digit5: 'turret',
+        Digit6: 'bomb',
+        Digit7: 'lure',
       };
       const mapped = toolMap[e.code];
       if (mapped !== undefined) {
