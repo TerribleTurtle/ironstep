@@ -8,7 +8,6 @@ import {
   Rectangle,
   Sprite,
   Texture,
-  TextureSource,
 } from 'pixi.js';
 import { lerpQ10ToFloat } from '@terribleturtles/ironstep/runtime';
 import { FX_STRIDE_I32, Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
@@ -138,7 +137,7 @@ export class PixiTidebreakRenderer
     this.app.stage.addChild(this.world);
     this.ensureTerrain(DEFAULT_GRID_SIZE);
 
-    const atlasSrc = new TextureSource({ resource: createNeonAtlas(), scaleMode: 'linear' });
+    const atlasSrc = new CanvasSource({ resource: createNeonAtlas(), scaleMode: 'linear' });
     this.unitTextures = [0, 1, 2, 3].map(
       (i) => new Texture({ source: atlasSrc, frame: new Rectangle(i * ATLAS_SLOT_PX, 0, ATLAS_SLOT_PX, ATLAS_SLOT_PX) }),
     );

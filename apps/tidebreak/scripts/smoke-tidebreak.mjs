@@ -11,6 +11,7 @@ import {
   startHeadlessChrome,
   waitForHttp,
 } from '../../../scripts/browser/cdpHarness.mjs';
+import { decodePng } from '../../../scripts/browser/pngPixels.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
@@ -192,6 +193,32 @@ async function runSoloAndAudioSmoke(debugPort, origin, expectWasm) {
     if (!hudText.includes('Step ms') || !hudText.includes('Digest Root')) {
       throw new Error(`Breaking-Point HUD missing expected metrics: ${hudText.slice(0, 120)}`);
     }
+
+    // Verify 50k ParticleContainer units actually upload & render bright cyan/rose pixels on the arena
+    const shot = await tab.cdp.send('Page.captureScreenshot', { format: 'png' });
+    const png = decodePng(Buffer.from(shot.data, 'base64'));
+    let cyanUnitPx = 0;
+    let roseUnitPx = 0;
+    const x0 = Math.floor(png.width * 0.15);
+    const x1 = Math.floor(png.width * 0.72);
+    const y0 = Math.floor(png.height * 0.12);
+    const y1 = Math.floor(png.height * 0.92);
+    for (let y = y0; y < y1; y += 2) {
+      for (let x = x0; x < x1; x += 2) {
+        const idx = (y * png.width + x) * 4;
+        const r = png.rgba[idx];
+        const g = png.rgba[idx + 1];
+        const b = png.rgba[idx + 2];
+        if (b >= 140 && g >= 120 && r < 110) cyanUnitPx += 1;
+        else if (r >= 150 && b >= 70 && g < 130) roseUnitPx += 1;
+      }
+    }
+    if (cyanUnitPx < 250 || roseUnitPx < 250) {
+      throw new Error(
+        `Rendered arena missing swarm unit pixels (cyan=${cyanUnitPx}, rose=${roseUnitPx}; expected >=250 each)`,
+      );
+    }
+
     if (tab.pageErrors.length > 0 || tab.failedResponses.length > 0) {
       throw new Error(
         `Solo smoke errors: page=${tab.pageErrors.join('; ')} net=${tab.failedResponses.join('; ')}`,
