@@ -66,6 +66,20 @@ export {
 } from './sha256.ts';
 
 export {
+  SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES,
+  WS_SNAPSHOT_UPLOAD_HEADER_BYTES,
+  WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES,
+  materializeSingleFrameSnapshotUpload,
+  peekClientSnapshotUpload,
+  peekWsFrameOpcode,
+} from './wsFrames.ts';
+export type {
+  PeekedClientSnapshotUpload,
+  PeekedSingleSnapshotUpload,
+  PeekedSnapshotUploadChunk,
+} from './wsFrames.ts';
+
+export {
   CLOSE_REASON_SUPERSEDED,
   DEFAULT_DIGEST_SLOT_LABELS,
   DEFAULT_WS_KEEPALIVE_PING,

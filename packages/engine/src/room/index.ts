@@ -131,6 +131,35 @@ export type {
 } from './roomRewindVote.ts';
 
 export {
+  RoomSnapshotUploadManager,
+  consumeDualClockTokenBucket,
+} from './roomSnapshotUploadManager.ts';
+export type {
+  RateTokenBucketState,
+  SnapshotUploadGateContext,
+  SnapshotUploadStageResult,
+} from './roomSnapshotUploadManager.ts';
+
+export { RoomConsensusController } from './roomConsensusController.ts';
+export type {
+  ConsensusOutcome,
+  RoomConsensusAdapterView,
+  RoomConsensusControllerDeps,
+  RoomConsensusPeerView,
+  RoomConsensusStoreView,
+} from './roomConsensusController.ts';
+
+export {
+  CONTROL_FRAME_RATE_LIMIT_MAX,
+  CONTROL_FRAME_RATE_LIMIT_WINDOW_MS,
+  RTC_SIGNAL_RATE_LIMIT_MAX,
+  RTC_SIGNAL_RATE_LIMIT_WINDOW_MS,
+  RoomFrameDispatcher,
+  SAFE_SPOT_DISMISS_RATE_LIMIT_MAX,
+} from './roomFrameDispatcher.ts';
+export type { RoomFrameDispatcherDeps } from './roomFrameDispatcher.ts';
+
+export {
   clearAllSnapshotsSync,
   clearRoomDesyncSync,
   deleteSnapshotAtTickSync,

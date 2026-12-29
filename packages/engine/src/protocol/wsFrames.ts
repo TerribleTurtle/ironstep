@@ -90,6 +90,7 @@ import type {
   ServerSafeSpotDismissedPayload,
   ServerSafeSpotPayload,
   ServerWelcomePayload,
+  SnapshotCompression,
   TaggedClientWsFrame,
   TaggedServerWsFrame,
 } from './types.ts';
@@ -108,9 +109,270 @@ const REWIND_PROPOSAL_FLAG_CANCELLED = 0x10 as const;
 const REWIND_PROPOSAL_FLAG_HAS_DECLINED = 0x20 as const;
 const REWIND_PROPOSAL_RESERVED_MASK = 0xc0 as const;
 
+export const WS_SNAPSHOT_UPLOAD_HEADER_BYTES = 13 as const;
+export const WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES = 17 as const;
 export const SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES = 26 as const;
 const SNAPSHOT_CHUNK_FLAG_LZ4 = 0x01 as const;
 const SNAPSHOT_CHUNK_RESERVED_MASK = 0xfe as const;
+
+export interface PeekedSingleSnapshotUpload {
+  readonly kind: 'single';
+  readonly compression: SnapshotCompression;
+  readonly branchId: number;
+  readonly tick: number;
+  readonly rootHash: number;
+  readonly uncompressedByteLength: number;
+  readonly wirePayload: Uint8Array;
+}
+
+export interface PeekedSnapshotUploadChunk {
+  readonly kind: 'chunk';
+  readonly compression: SnapshotCompression;
+  readonly branchId: number;
+  readonly tick: number;
+  readonly rootHash: number;
+  readonly totalRawBytes: number;
+  readonly totalWireBytes: number;
+  readonly chunkIndex: number;
+  readonly chunkCount: number;
+  readonly chunkData: Uint8Array;
+}
+
+export type PeekedClientSnapshotUpload =
+  | PeekedSingleSnapshotUpload
+  | PeekedSnapshotUploadChunk;
+
+function readU16LE(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8)) >>> 0;
+}
+
+function readU32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset] ?? 0) |
+    ((bytes[offset + 1] ?? 0) << 8) |
+    ((bytes[offset + 2] ?? 0) << 16) |
+    ((bytes[offset + 3] ?? 0) << 24)
+  ) >>> 0;
+}
+
+/**
+ * Return the leading WebSocket binary opcode byte (`0..255`), or `null` on an empty buffer.
+ */
+export function peekWsFrameOpcode(bytes: Uint8Array): number | null {
+  return bytes.byteLength > 0 ? (bytes[0] ?? 0) : null;
+}
+
+/**
+ * Zero-copy, zero-`DataView` header peeker for client snapshot upload frames
+ * (`WS_C2S_SNAPSHOT_UPLOAD`, `WS_C2S_SNAPSHOT_UPLOAD_LZ4`, `WS_C2S_SNAPSHOT_UPLOAD_CHUNK`).
+ *
+ * Returns `null` for empty or non-snapshot frames, throws `RangeError` on truncated or
+ * out-of-bounds snapshot wire headers, and never allocates payload copies or runs LZ4 decompression.
+ */
+export function peekClientSnapshotUpload(
+  bytes: Uint8Array,
+): PeekedClientSnapshotUpload | null {
+  if (bytes.byteLength < 1) {
+    return null;
+  }
+  const tag = bytes[0] ?? 0;
+  switch (tag) {
+    case WS_C2S_SNAPSHOT_UPLOAD: {
+      if (
+        bytes.byteLength <= WS_SNAPSHOT_UPLOAD_HEADER_BYTES ||
+        bytes.byteLength - WS_SNAPSHOT_UPLOAD_HEADER_BYTES >
+          NET_TUNING.maxSnapshotBytes
+      ) {
+        throw new RangeError(
+          `Invalid snapshotUpload frame length: ${bytes.byteLength}`,
+        );
+      }
+      return {
+        kind: 'single',
+        compression: 'none',
+        branchId: readU32LE(bytes, 1),
+        tick: readU32LE(bytes, 5),
+        rootHash: readU32LE(bytes, 9),
+        uncompressedByteLength:
+          bytes.byteLength - WS_SNAPSHOT_UPLOAD_HEADER_BYTES,
+        wirePayload: bytes.subarray(WS_SNAPSHOT_UPLOAD_HEADER_BYTES),
+      };
+    }
+    case WS_C2S_SNAPSHOT_UPLOAD_LZ4: {
+      if (bytes.byteLength <= WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES) {
+        throw new RangeError(
+          `Invalid LZ4 snapshotUpload frame length: ${bytes.byteLength}`,
+        );
+      }
+      const branchId = readU32LE(bytes, 1);
+      const tick = readU32LE(bytes, 5);
+      const rootHash = readU32LE(bytes, 9);
+      const uncompressedLen = readU32LE(bytes, 13);
+      if (
+        uncompressedLen === 0 ||
+        uncompressedLen > NET_TUNING.maxSnapshotBytes
+      ) {
+        throw new RangeError(
+          `Invalid LZ4 snapshotUpload uncompressed length: ${uncompressedLen}`,
+        );
+      }
+      const compressedLen =
+        bytes.byteLength - WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES;
+      if (
+        compressedLen > NET_TUNING.maxSnapshotBytes ||
+        compressedLen > lz4MaxCompressedSize(uncompressedLen)
+      ) {
+        throw new RangeError(
+          `Invalid LZ4 snapshotUpload compressed length: ${compressedLen}`,
+        );
+      }
+      return {
+        kind: 'single',
+        compression: 'lz4',
+        branchId,
+        tick,
+        rootHash,
+        uncompressedByteLength: uncompressedLen,
+        wirePayload: bytes.subarray(WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES),
+      };
+    }
+    case WS_C2S_SNAPSHOT_UPLOAD_CHUNK: {
+      if (bytes.byteLength <= SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES) {
+        throw new RangeError(
+          `Invalid snapshotUploadChunk frame length: ${bytes.byteLength}`,
+        );
+      }
+      const flags = bytes[1] ?? 0;
+      if ((flags & SNAPSHOT_CHUNK_RESERVED_MASK) !== 0) {
+        throw new RangeError(
+          `Invalid snapshotUploadChunk flags: 0x${flags.toString(16)}`,
+        );
+      }
+      const compression: SnapshotCompression =
+        (flags & SNAPSHOT_CHUNK_FLAG_LZ4) !== 0 ? 'lz4' : 'none';
+      const branchId = readU32LE(bytes, 2);
+      const tick = readU32LE(bytes, 6);
+      const rootHash = readU32LE(bytes, 10);
+      const totalRawBytes = readU32LE(bytes, 14);
+      const totalWireBytes = readU32LE(bytes, 18);
+      const chunkIndex = readU16LE(bytes, 22);
+      const chunkCount = readU16LE(bytes, 24);
+      const chunkLen = bytes.byteLength - SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES;
+
+      if (
+        totalRawBytes === 0 ||
+        totalRawBytes > NET_TUNING.maxChunkedSnapshotBytes
+      ) {
+        throw new RangeError(
+          `Invalid snapshotUploadChunk totalRawBytes: ${totalRawBytes}`,
+        );
+      }
+      if (
+        totalWireBytes === 0 ||
+        totalWireBytes > NET_TUNING.maxChunkedSnapshotBytes
+      ) {
+        throw new RangeError(
+          `Invalid snapshotUploadChunk totalWireBytes: ${totalWireBytes}`,
+        );
+      }
+      if (compression === 'none' && totalWireBytes !== totalRawBytes) {
+        throw new RangeError(
+          `Mismatched raw snapshotUploadChunk wire/raw lengths: ${totalWireBytes} != ${totalRawBytes}`,
+        );
+      }
+      if (
+        compression === 'lz4' &&
+        totalWireBytes > lz4MaxCompressedSize(totalRawBytes)
+      ) {
+        throw new RangeError(
+          `Invalid LZ4 snapshotUploadChunk totalWireBytes: ${totalWireBytes}`,
+        );
+      }
+      if (
+        chunkCount === 0 ||
+        chunkCount > NET_TUNING.maxSnapshotUploadChunks ||
+        chunkIndex >= chunkCount
+      ) {
+        throw new RangeError(
+          `Invalid snapshotUploadChunk index/count: ${chunkIndex}/${chunkCount}`,
+        );
+      }
+      if (
+        chunkLen > NET_TUNING.snapshotUploadChunkBytes ||
+        chunkLen > totalWireBytes
+      ) {
+        throw new RangeError(
+          `Invalid snapshotUploadChunk payload length: ${chunkLen}`,
+        );
+      }
+      return {
+        kind: 'chunk',
+        compression,
+        branchId,
+        tick,
+        rootHash,
+        totalRawBytes,
+        totalWireBytes,
+        chunkIndex,
+        chunkCount,
+        chunkData: bytes.subarray(SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Materialize a peeked single-frame snapshot upload (`0x03` raw copy or `0x09` LZ4 decompression)
+ * after room eligibility, quota, and `maxUncompressedBytes` checks pass.
+ */
+export function materializeSingleFrameSnapshotUpload(
+  peeked: PeekedSingleSnapshotUpload,
+  maxUncompressedBytes: number = NET_TUNING.maxSnapshotBytes,
+): ClientSnapshotUploadPayload {
+  if (
+    !Number.isInteger(maxUncompressedBytes) ||
+    maxUncompressedBytes < 1 ||
+    maxUncompressedBytes > NET_TUNING.maxSnapshotBytes
+  ) {
+    throw new RangeError(
+      `Invalid maxUncompressedBytes: ${maxUncompressedBytes}`,
+    );
+  }
+  if (
+    peeked.uncompressedByteLength === 0 ||
+    peeked.uncompressedByteLength > maxUncompressedBytes
+  ) {
+    throw new RangeError(
+      `Snapshot uncompressedByteLength (${peeked.uncompressedByteLength}) exceeds maxUncompressedBytes (${maxUncompressedBytes})`,
+    );
+  }
+  if (peeked.compression === 'lz4') {
+    const stateBlob = lz4DecompressBlock(
+      peeked.wirePayload,
+      peeked.uncompressedByteLength,
+      maxUncompressedBytes,
+    );
+    return {
+      branchId: peeked.branchId,
+      tick: peeked.tick,
+      rootHash: peeked.rootHash,
+      stateBlob,
+    };
+  }
+  if (peeked.wirePayload.byteLength !== peeked.uncompressedByteLength) {
+    throw new RangeError(
+      `Mismatched raw snapshotUpload wirePayload length: ${peeked.wirePayload.byteLength} != ${peeked.uncompressedByteLength}`,
+    );
+  }
+  return {
+    branchId: peeked.branchId,
+    tick: peeked.tick,
+    rootHash: peeked.rootHash,
+    stateBlob: peeked.wirePayload.slice(),
+  };
+}
 
 function encodeRoleCode(role: RoomRole): number {
   switch (role) {
@@ -270,7 +532,6 @@ function encodeRtcSignalFrame(
 
 function decodeRtcSignalFrame(
   bytes: Uint8Array,
-  view: DataView,
   maxPlayers: number,
   slotLabel: string,
 ): {
@@ -288,7 +549,7 @@ function decodeRtcSignalFrame(
   assertByteRange(slot, 1, maxPlayers, slotLabel);
   const signalKind = decodeRtcSignalKindCode(bytes[2] ?? 0);
   assertReservedZero(bytes[3] ?? 0, 'rtcSignal reserved byte');
-  const payloadByteLen = view.getUint16(8, true);
+  const payloadByteLen = readU16LE(bytes, 8);
   if (
     payloadByteLen > MAX_RTC_SIGNAL_BYTES ||
     bytes.byteLength !== 10 + payloadByteLen
@@ -298,7 +559,7 @@ function decodeRtcSignalFrame(
     );
   }
   return {
-    branchId: view.getUint32(4, true),
+    branchId: readU32LE(bytes, 4),
     slot,
     signalKind,
     payload: bytes.slice(10, 10 + payloadByteLen),
@@ -349,7 +610,6 @@ function encodeValidatedConfig<TConfig>(
 
 function decodeValidatedConfigTail<TConfig>(
   bytes: Uint8Array,
-  view: DataView,
   headerBytes: number,
   lenOffset: number,
   decodeConfig: (bytes: Uint8Array) => TConfig,
@@ -360,7 +620,7 @@ function decodeValidatedConfigTail<TConfig>(
       `Truncated ${label} frame header (${bytes.byteLength} B)`,
     );
   }
-  const configByteLen = view.getUint16(lenOffset, true);
+  const configByteLen = readU16LE(bytes, lenOffset);
   if (
     configByteLen === 0 ||
     configByteLen > MAX_CONFIG_WIRE_BYTES ||
@@ -428,25 +688,29 @@ export function encodeClientSnapshotUploadFrame(
   if (options?.compression === 'lz4') {
     const compressed = lz4CompressBlock(upload.stateBlob);
     if (compressed.byteLength + 4 < upload.stateBlob.byteLength) {
-      const out = new Uint8Array(17 + compressed.byteLength);
+      const out = new Uint8Array(
+        WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES + compressed.byteLength,
+      );
       const view = new DataView(out.buffer);
       out[0] = WS_C2S_SNAPSHOT_UPLOAD_LZ4;
       view.setUint32(1, upload.branchId >>> 0, true);
       view.setUint32(5, upload.tick >>> 0, true);
       view.setUint32(9, upload.rootHash >>> 0, true);
       view.setUint32(13, upload.stateBlob.byteLength >>> 0, true);
-      out.set(compressed, 17);
+      out.set(compressed, WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES);
       return out;
     }
   }
 
-  const out = new Uint8Array(13 + upload.stateBlob.byteLength);
+  const out = new Uint8Array(
+    WS_SNAPSHOT_UPLOAD_HEADER_BYTES + upload.stateBlob.byteLength,
+  );
   const view = new DataView(out.buffer);
   out[0] = WS_C2S_SNAPSHOT_UPLOAD;
   view.setUint32(1, upload.branchId >>> 0, true);
   view.setUint32(5, upload.tick >>> 0, true);
   view.setUint32(9, upload.rootHash >>> 0, true);
-  out.set(upload.stateBlob, 13);
+  out.set(upload.stateBlob, WS_SNAPSHOT_UPLOAD_HEADER_BYTES);
   return out;
 }
 
@@ -952,7 +1216,6 @@ export function createWsFrameCodecs<
         throw new RangeError('Empty client binary frame');
       }
       const tag = bytes[0] ?? 0;
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
       switch (tag) {
         case WS_C2S_COMMANDS: {
@@ -978,17 +1241,17 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'heartbeat',
-              branchId: view.getUint32(2, true),
-              tick: view.getUint32(6, true),
+              branchId: readU32LE(bytes, 2),
+              tick: readU32LE(bytes, 6),
               matchStatus,
               hashes: {
-                root: view.getUint32(10, true),
+                root: readU32LE(bytes, 10),
                 slots: [
-                  view.getUint32(14, true),
-                  view.getUint32(18, true),
-                  view.getUint32(22, true),
-                  view.getUint32(26, true),
-                  view.getUint32(30, true),
+                  readU32LE(bytes, 14),
+                  readU32LE(bytes, 18),
+                  readU32LE(bytes, 22),
+                  readU32LE(bytes, 26),
+                  readU32LE(bytes, 30),
                 ],
               },
               ...(hasSnapshotSha256
@@ -997,149 +1260,40 @@ export function createWsFrameCodecs<
             },
           };
         }
-        case WS_C2S_SNAPSHOT_UPLOAD: {
-          if (
-            bytes.byteLength <= 13 ||
-            bytes.byteLength - 13 > NET_TUNING.maxSnapshotBytes
-          ) {
-            throw new RangeError(
-              `Invalid snapshotUpload frame length: ${bytes.byteLength}`,
-            );
-          }
-          return {
-            kind: 'core',
-            frame: {
-              type: 'snapshotUpload',
-              branchId: view.getUint32(1, true),
-              tick: view.getUint32(5, true),
-              rootHash: view.getUint32(9, true),
-              stateBlob: bytes.slice(13),
-            },
-          };
-        }
+        case WS_C2S_SNAPSHOT_UPLOAD:
         case WS_C2S_SNAPSHOT_UPLOAD_LZ4: {
-          if (bytes.byteLength <= 17) {
+          const peeked = peekClientSnapshotUpload(bytes);
+          if (peeked === null || peeked.kind !== 'single') {
             throw new RangeError(
-              `Invalid LZ4 snapshotUpload frame length: ${bytes.byteLength}`,
+              `Invalid snapshotUpload frame opcode: 0x${tag.toString(16)}`,
             );
           }
-          const branchId = view.getUint32(1, true);
-          const tick = view.getUint32(5, true);
-          const rootHash = view.getUint32(9, true);
-          const uncompressedLen = view.getUint32(13, true);
-          if (
-            uncompressedLen === 0 ||
-            uncompressedLen > NET_TUNING.maxSnapshotBytes
-          ) {
-            throw new RangeError(
-              `Invalid LZ4 snapshotUpload uncompressed length: ${uncompressedLen}`,
-            );
-          }
-          const compressedLen = bytes.byteLength - 17;
-          if (
-            compressedLen > NET_TUNING.maxSnapshotBytes ||
-            compressedLen > lz4MaxCompressedSize(uncompressedLen)
-          ) {
-            throw new RangeError(
-              `Invalid LZ4 snapshotUpload compressed length: ${compressedLen}`,
-            );
-          }
-          const stateBlob = lz4DecompressBlock(
-            bytes.subarray(17),
-            uncompressedLen,
-            NET_TUNING.maxSnapshotBytes,
-          );
+          const payload = materializeSingleFrameSnapshotUpload(peeked);
           return {
             kind: 'core',
             frame: {
               type: 'snapshotUpload',
-              branchId,
-              tick,
-              rootHash,
-              stateBlob,
+              ...payload,
             },
           };
         }
         case WS_C2S_SNAPSHOT_UPLOAD_CHUNK: {
-          if (bytes.byteLength <= SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES) {
+          const peeked = peekClientSnapshotUpload(bytes);
+          if (peeked === null || peeked.kind !== 'chunk') {
             throw new RangeError(
-              `Invalid snapshotUploadChunk frame length: ${bytes.byteLength}`,
+              `Invalid snapshotUploadChunk frame opcode: 0x${tag.toString(16)}`,
             );
           }
-          const flags = bytes[1] ?? 0;
-          if ((flags & SNAPSHOT_CHUNK_RESERVED_MASK) !== 0) {
-            throw new RangeError(
-              `Invalid snapshotUploadChunk flags: 0x${flags.toString(16)}`,
-            );
-          }
-          const compression =
-            (flags & SNAPSHOT_CHUNK_FLAG_LZ4) !== 0 ? 'lz4' : 'none';
-          const branchId = view.getUint32(2, true);
-          const tick = view.getUint32(6, true);
-          const rootHash = view.getUint32(10, true);
-          const totalRawBytes = view.getUint32(14, true);
-          const totalWireBytes = view.getUint32(18, true);
-          const chunkIndex = view.getUint16(22, true);
-          const chunkCount = view.getUint16(24, true);
-          const chunkLen = bytes.byteLength - SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES;
-
-          if (
-            totalRawBytes === 0 ||
-            totalRawBytes > NET_TUNING.maxChunkedSnapshotBytes
-          ) {
-            throw new RangeError(
-              `Invalid snapshotUploadChunk totalRawBytes: ${totalRawBytes}`,
-            );
-          }
-          if (
-            totalWireBytes === 0 ||
-            totalWireBytes > NET_TUNING.maxChunkedSnapshotBytes
-          ) {
-            throw new RangeError(
-              `Invalid snapshotUploadChunk totalWireBytes: ${totalWireBytes}`,
-            );
-          }
-          if (compression === 'none' && totalWireBytes !== totalRawBytes) {
-            throw new RangeError(
-              `Mismatched raw snapshotUploadChunk wire/raw lengths: ${totalWireBytes} != ${totalRawBytes}`,
-            );
-          }
-          if (
-            compression === 'lz4' &&
-            totalWireBytes > lz4MaxCompressedSize(totalRawBytes)
-          ) {
-            throw new RangeError(
-              `Invalid LZ4 snapshotUploadChunk totalWireBytes: ${totalWireBytes}`,
-            );
-          }
-          if (
-            chunkCount === 0 ||
-            chunkCount > NET_TUNING.maxSnapshotUploadChunks ||
-            chunkIndex >= chunkCount
-          ) {
-            throw new RangeError(
-              `Invalid snapshotUploadChunk index/count: ${chunkIndex}/${chunkCount}`,
-            );
-          }
-          if (
-            chunkLen > NET_TUNING.snapshotUploadChunkBytes ||
-            chunkLen > totalWireBytes
-          ) {
-            throw new RangeError(
-              `Invalid snapshotUploadChunk payload length: ${chunkLen}`,
-            );
-          }
-
           const payload: ClientSnapshotUploadChunkPayload = {
-            branchId,
-            tick,
-            rootHash,
-            compression,
-            totalRawBytes,
-            totalWireBytes,
-            chunkIndex,
-            chunkCount,
-            chunkData: bytes.slice(SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES),
+            branchId: peeked.branchId,
+            tick: peeked.tick,
+            rootHash: peeked.rootHash,
+            compression: peeked.compression,
+            totalRawBytes: peeked.totalRawBytes,
+            totalWireBytes: peeked.totalWireBytes,
+            chunkIndex: peeked.chunkIndex,
+            chunkCount: peeked.chunkCount,
+            chunkData: peeked.chunkData.slice(),
           };
           return {
             kind: 'core',
@@ -1155,7 +1309,7 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'pause',
-              branchId: view.getUint32(2, true),
+              branchId: readU32LE(bytes, 2),
               paused: readWireBoolFlag(bytes[1] ?? 0, 'pause flag'),
             },
           };
@@ -1170,8 +1324,8 @@ export function createWsFrameCodecs<
           }
           const pause = decodePauseFlagCode(rawFlags & 0x03, 'rewindVote');
           const reason = decodeRewindReasonCode((rawFlags >>> 2) & 0x03, 'rewindVote');
-          const branchId = view.getUint32(2, true);
-          const targetTick = view.getUint32(6, true);
+          const branchId = readU32LE(bytes, 2);
+          const targetTick = readU32LE(bytes, 6);
           return {
             kind: 'core',
             frame: {
@@ -1189,7 +1343,7 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'rewindCancel',
-              branchId: view.getUint32(1, true),
+              branchId: readU32LE(bytes, 1),
             },
           };
         }
@@ -1199,8 +1353,8 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'dismissSafeSpot',
-              branchId: view.getUint32(1, true),
-              safeSpotId: view.getUint32(5, true),
+              branchId: readU32LE(bytes, 1),
+              safeSpotId: readU32LE(bytes, 5),
             },
           };
         }
@@ -1210,7 +1364,7 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'lobbyReady',
-              branchId: view.getUint32(2, true),
+              branchId: readU32LE(bytes, 2),
               ready: readWireBoolFlag(bytes[1] ?? 0, 'lobbyReady flag'),
             },
           };
@@ -1218,7 +1372,6 @@ export function createWsFrameCodecs<
         case WS_C2S_LOBBY_CONFIG: {
           const decodedConfig = decodeValidatedConfigTail(
             bytes,
-            view,
             11,
             9,
             deps.decodeConfig,
@@ -1228,8 +1381,8 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'lobbyConfig',
-              branchId: view.getUint32(1, true),
-              seed: view.getUint32(5, true),
+              branchId: readU32LE(bytes, 1),
+              seed: readU32LE(bytes, 5),
               config: decodedConfig,
             },
           };
@@ -1240,7 +1393,7 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'lobbyStart',
-              branchId: view.getUint32(1, true),
+              branchId: readU32LE(bytes, 1),
             },
           };
         }
@@ -1250,7 +1403,7 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'returnToLobby',
-              branchId: view.getUint32(1, true),
+              branchId: readU32LE(bytes, 1),
             },
           };
         }
@@ -1260,16 +1413,15 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'clockPing',
-              branchId: view.getUint32(1, true),
-              seq: view.getUint32(5, true),
-              clientSendMs: view.getUint32(9, true),
+              branchId: readU32LE(bytes, 1),
+              seq: readU32LE(bytes, 5),
+              clientSendMs: readU32LE(bytes, 9),
             },
           };
         }
         case WS_C2S_RTC_SIGNAL: {
           const sig = decodeRtcSignalFrame(
             bytes,
-            view,
             deps.maxPlayers,
             'rtcSignal.toSlot',
           );
@@ -1465,7 +1617,6 @@ export function createWsFrameCodecs<
         throw new RangeError('Empty server binary frame');
       }
       const tag = bytes[0] ?? 0;
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
       switch (tag) {
         case WS_S2C_TICK: {
@@ -1489,7 +1640,6 @@ export function createWsFrameCodecs<
         case WS_S2C_WELCOME: {
           const decodedConfig = decodeValidatedConfigTail(
             bytes,
-            view,
             23,
             21,
             deps.decodeConfig,
@@ -1518,9 +1668,9 @@ export function createWsFrameCodecs<
               matchStatus,
               connectedMask: bytes[5] ?? 0,
               uploaderSlot: bytes[6] ?? 0,
-              seed: view.getUint32(9, true),
-              branchId: view.getUint32(13, true),
-              currentTick: view.getUint32(17, true),
+              seed: readU32LE(bytes, 9),
+              branchId: readU32LE(bytes, 13),
+              currentTick: readU32LE(bytes, 17),
               config: decodedConfig,
             },
           };
@@ -1534,8 +1684,8 @@ export function createWsFrameCodecs<
               paused: readWireBoolFlag(bytes[1] ?? 0, 'pauseState paused flag'),
               matchStatus: assertMatchStatus(bytes[2] ?? 0),
               actorSlot: bytes[3] ?? 0,
-              branchId: view.getUint32(4, true),
-              currentTick: view.getUint32(8, true),
+              branchId: readU32LE(bytes, 4),
+              currentTick: readU32LE(bytes, 8),
             },
           };
         }
@@ -1576,8 +1726,8 @@ export function createWsFrameCodecs<
               ...(pause !== undefined ? { pause } : {}),
               ...(reason !== undefined ? { reason } : {}),
               ...(cancelled ? { cancelled: true } : {}),
-              branchId: view.getUint32(5, true),
-              targetTick: view.getUint32(9, true),
+              branchId: readU32LE(bytes, 5),
+              targetTick: readU32LE(bytes, 9),
             },
           };
         }
@@ -1594,8 +1744,8 @@ export function createWsFrameCodecs<
               type: 'remoteBranch',
               paused,
               actorSlot: bytes[2] ?? 0,
-              branchId: view.getUint32(4, true),
-              targetTick: view.getUint32(8, true),
+              branchId: readU32LE(bytes, 4),
+              targetTick: readU32LE(bytes, 8),
             },
           };
         }
@@ -1608,8 +1758,8 @@ export function createWsFrameCodecs<
               connectedMask: bytes[1] ?? 0,
               uploaderSlot: bytes[2] ?? 0,
               playerCount: bytes[3] ?? 0,
-              branchId: view.getUint32(4, true),
-              currentTick: view.getUint32(8, true),
+              branchId: readU32LE(bytes, 4),
+              currentTick: readU32LE(bytes, 8),
             },
           };
         }
@@ -1623,9 +1773,9 @@ export function createWsFrameCodecs<
             frame: {
               type: 'safeSpot',
               disconnectedSlot: bytes[1] ?? 0,
-              safeSpotId: view.getUint32(4, true),
-              branchId: view.getUint32(8, true),
-              tick: view.getUint32(12, true),
+              safeSpotId: readU32LE(bytes, 4),
+              branchId: readU32LE(bytes, 8),
+              tick: readU32LE(bytes, 12),
             },
           };
         }
@@ -1638,10 +1788,10 @@ export function createWsFrameCodecs<
               slotA: bytes[1] ?? 0,
               slotB: bytes[2] ?? 0,
               subsystem: decodeSubsystemSlotCode(bytes[3] ?? 0, deps.digestSlotLabels),
-              branchId: view.getUint32(4, true),
-              tick: view.getUint32(8, true),
-              hashA: view.getUint32(12, true),
-              hashB: view.getUint32(16, true),
+              branchId: readU32LE(bytes, 4),
+              tick: readU32LE(bytes, 8),
+              hashA: readU32LE(bytes, 12),
+              hashB: readU32LE(bytes, 16),
             },
           };
         }
@@ -1667,8 +1817,8 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'hashCheck',
-              branchId: view.getUint32(1, true),
-              tick: view.getUint32(5, true),
+              branchId: readU32LE(bytes, 1),
+              tick: readU32LE(bytes, 5),
             },
           };
         }
@@ -1687,7 +1837,7 @@ export function createWsFrameCodecs<
           );
           const spectatorCount = bytes[2] ?? 0;
           const entryCount = bytes[3] ?? 0;
-          const branchId = view.getUint32(4, true);
+          const branchId = readU32LE(bytes, 4);
           const { players, nextOffset } = readPlayerDirectoryRecords(
             bytes,
             8,
@@ -1733,15 +1883,14 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'safeSpotDismissed',
-              branchId: view.getUint32(1, true),
-              safeSpotId: view.getUint32(5, true),
+              branchId: readU32LE(bytes, 1),
+              safeSpotId: readU32LE(bytes, 5),
             },
           };
         }
         case WS_S2C_ROOM_RESET: {
           const decodedConfig = decodeValidatedConfigTail(
             bytes,
-            view,
             14,
             12,
             deps.decodeConfig,
@@ -1757,8 +1906,8 @@ export function createWsFrameCodecs<
               type: 'roomReset',
               actorSlot,
               paused,
-              seed: view.getUint32(4, true),
-              branchId: view.getUint32(8, true),
+              seed: readU32LE(bytes, 4),
+              branchId: readU32LE(bytes, 8),
               config: decodedConfig,
             },
           };
@@ -1778,15 +1927,14 @@ export function createWsFrameCodecs<
               type: 'lobbyState',
               inLobby: (rawFlags & 0x01) !== 0,
               readyMask: bytes[2] ?? 0,
-              branchId: view.getUint32(4, true),
-              countdownMs: view.getUint32(8, true),
+              branchId: readU32LE(bytes, 4),
+              countdownMs: readU32LE(bytes, 8),
             },
           };
         }
         case WS_S2C_LOBBY_CONFIG: {
           const decodedConfig = decodeValidatedConfigTail(
             bytes,
-            view,
             14,
             12,
             deps.decodeConfig,
@@ -1802,8 +1950,8 @@ export function createWsFrameCodecs<
             frame: {
               type: 'lobbyConfig',
               actorSlot,
-              branchId: view.getUint32(4, true),
-              seed: view.getUint32(8, true),
+              branchId: readU32LE(bytes, 4),
+              seed: readU32LE(bytes, 8),
               config: decodedConfig,
             },
           };
@@ -1814,17 +1962,16 @@ export function createWsFrameCodecs<
             kind: 'core',
             frame: {
               type: 'clockPong',
-              branchId: view.getUint32(1, true),
-              seq: view.getUint32(5, true),
-              clientSendMs: view.getUint32(9, true),
-              serverTick: view.getUint32(13, true),
+              branchId: readU32LE(bytes, 1),
+              seq: readU32LE(bytes, 5),
+              clientSendMs: readU32LE(bytes, 9),
+              serverTick: readU32LE(bytes, 13),
             },
           };
         }
         case WS_S2C_RTC_SIGNAL: {
           const sig = decodeRtcSignalFrame(
             bytes,
-            view,
             deps.maxPlayers,
             'rtcSignal.fromSlot',
           );

@@ -52,7 +52,11 @@ import {
   createInMemoryPeerPair,
   openNodeSqliteRoomPort,
 } from './index.ts';
-import type { NodeWebSocketLike, RoomLockstepAdapter } from './index.ts';
+import type {
+  NodeWebSocketLike,
+  NodeWsUpgradeContext,
+  RoomLockstepAdapter,
+} from './index.ts';
 
 interface CounterConfig extends BaseSimConfig {
   readonly tickHz: 20;
@@ -386,13 +390,22 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       if (!isPlainRecord(joinedRaw)) return;
       const token = String(joinedRaw['sessionToken']);
 
-      // Cross-origin browser WS without expectedOrigin fails closed (403)
-      const badOriginAuth = await server.authenticateWsUpgrade('real-room', {
-        protocolHeader: `lockstep.v1, token.${token}`,
-        originHeader: 'https://evil.example',
-      });
-      expect(badOriginAuth.ok).toBe(false);
-      if (!badOriginAuth.ok) {
+      // Cross-origin browser WS without expectedOrigin fails closed (403) without invoking upgrade callback
+      let badOriginUpgradeCalled = false;
+      const badOriginAuth = await server.withWsUpgrade(
+        'real-room',
+        {
+          protocolHeader: `lockstep.v1, token.${token}`,
+          originHeader: 'https://evil.example',
+        },
+        () => {
+          badOriginUpgradeCalled = true;
+          return null;
+        },
+      );
+      expect(badOriginUpgradeCalled).toBe(false);
+      expect(badOriginAuth.accepted).toBe(false);
+      if (!badOriginAuth.accepted) {
         expect(badOriginAuth.status).toBe(403);
       }
 
@@ -1198,32 +1211,37 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
         typeof req.headers['origin'] === 'string' ? req.headers['origin'] : null;
 
       void (async () => {
-        const auth = await roomServer.authenticateWsUpgrade(roomId, {
-          protocolHeader,
-          originHeader,
-          expectedOrigin: url.origin,
-          remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
-        });
-        if (!auth.ok) {
-          socket.write(`HTTP/1.1 ${auth.status} Rejected\r\n\r\n`);
+        let upgraded = false;
+        const attached = await roomServer.withWsUpgrade(
+          roomId,
+          {
+            protocolHeader,
+            originHeader,
+            expectedOrigin: url.origin,
+            remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
+          },
+          (ctx) => {
+            const accept = createHash('sha1')
+              .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+              .digest('base64');
+            const headers = [
+              'HTTP/1.1 101 Switching Protocols',
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Accept: ${accept}`,
+            ];
+            if (ctx.selectedProtocol !== null) {
+              headers.push(`Sec-WebSocket-Protocol: ${ctx.selectedProtocol}`);
+            }
+            upgraded = true;
+            socket.write(`${headers.join('\r\n')}\r\n\r\n`);
+            return adaptRfc6455Socket(socket, head);
+          },
+        );
+        if (!attached.accepted && !upgraded) {
+          socket.write(`HTTP/1.1 ${attached.status} Rejected\r\n\r\n`);
           socket.destroy();
-          return;
         }
-        const accept = createHash('sha1')
-          .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-          .digest('base64');
-        const headers = [
-          'HTTP/1.1 101 Switching Protocols',
-          'Upgrade: websocket',
-          'Connection: Upgrade',
-          `Sec-WebSocket-Accept: ${accept}`,
-        ];
-        if (auth.selectedProtocol !== null) {
-          headers.push(`Sec-WebSocket-Protocol: ${auth.selectedProtocol}`);
-        }
-        socket.write(`${headers.join('\r\n')}\r\n\r\n`);
-        const wsAdapter = adaptRfc6455Socket(socket, head);
-        roomServer.attachAuthenticatedWebSocket(wsAdapter, auth);
       })();
     });
 
@@ -1260,13 +1278,17 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
         const res = await fetch(`${baseOrigin}/api/rooms/ghost-probe-999/${action}`);
         expect(res.status).toBe(404);
       }
-      const wsGhostAuth = await roomServer.authenticateWsUpgrade('ghost-ws-888', {
-        authorizationHeader: `Bearer ${'a'.repeat(64)}`,
-        originHeader: baseOrigin,
-        expectedOrigin: baseOrigin,
-      });
-      expect(wsGhostAuth.ok).toBe(false);
-      if (!wsGhostAuth.ok) {
+      const wsGhostAuth = await roomServer.withWsUpgrade(
+        'ghost-ws-888',
+        {
+          authorizationHeader: `Bearer ${'a'.repeat(64)}`,
+          originHeader: baseOrigin,
+          expectedOrigin: baseOrigin,
+        },
+        () => null,
+      );
+      expect(wsGhostAuth.accepted).toBe(false);
+      if (!wsGhostAuth.accepted) {
         expect(wsGhostAuth.status).toBe(404);
       }
       expect(readdirSync(tempDir)).toEqual([]);
@@ -1766,26 +1788,36 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       const joined = COUNTER_PROTOCOL.parseJoinRoomResponse(await joinRes.json());
 
       // 1. Missing WS Origin must fail closed with 403 (matching Cloudflare roomEdgeRouter)
-      const missingOriginAuth = await server.authenticateWsUpgrade('parity-room', {
-        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joined.sessionToken).join(', '),
-        expectedOrigin: baseOrigin,
-      });
+      const missingOriginAuth = await server.withWsUpgrade(
+        'parity-room',
+        {
+          protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joined.sessionToken).join(', '),
+          expectedOrigin: baseOrigin,
+        },
+        () => null,
+      );
       expect(missingOriginAuth).toEqual({
-        ok: false,
+        accepted: false,
         status: 403,
         error: 'Cross-origin WebSocket upgrade rejected',
       });
 
       // 2. Substring Sec-WebSocket-Protocol (e.g. "super-counter.v1-beta") must NOT match "counter.v1"
-      const substringProtoAuth = await server.authenticateWsUpgrade('parity-room', {
-        protocolHeader: `super-${COUNTER_PROTOCOL.wsSubprotocol}-beta, token.${joined.sessionToken}`,
-        originHeader: baseOrigin,
-        expectedOrigin: baseOrigin,
-      });
-      expect(substringProtoAuth.ok).toBe(true);
-      if (substringProtoAuth.ok) {
-        expect(substringProtoAuth.selectedProtocol).toBeNull();
-      }
+      let capturedCtx: NodeWsUpgradeContext | null = null;
+      await server.withWsUpgrade(
+        'parity-room',
+        {
+          protocolHeader: `super-${COUNTER_PROTOCOL.wsSubprotocol}-beta, token.${joined.sessionToken}`,
+          originHeader: baseOrigin,
+          expectedOrigin: baseOrigin,
+        },
+        (ctx) => {
+          capturedCtx = ctx;
+          return null;
+        },
+      );
+      expect(capturedCtx).not.toBeNull();
+      expect(capturedCtx!.selectedProtocol).toBeNull();
 
       // 3. handleNodeRequest rejects bad route / CSRF / wrong Content-Type BEFORE awaiting request body end!
       const sendStalledPost = (
@@ -2154,13 +2186,17 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       expect(rlHttp.status).toBe(429);
       expect(rlHttp.headers.get('Retry-After')).toBe('60');
 
-      const rlWs = await server.authenticateWsUpgrade('spec-35-room', {
-        protocolHeader: `counter.v1, token.${'a'.repeat(64)}`,
-        originHeader: 'https://frontend.example.test',
-        expectedOrigin: baseOrigin,
-      });
+      const rlWs = await server.withWsUpgrade(
+        'spec-35-room',
+        {
+          protocolHeader: `counter.v1, token.${'a'.repeat(64)}`,
+          originHeader: 'https://frontend.example.test',
+          expectedOrigin: baseOrigin,
+        },
+        () => null,
+      );
       expect(rlWs).toEqual({
-        ok: false,
+        accepted: false,
         status: 429,
         error: 'Rate limit exceeded',
         retryAfterSeconds: 60,
@@ -2217,19 +2253,23 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
         }),
       );
       const sp36Join = COUNTER_PROTOCOL.parseJoinRoomResponse(await sp36Res.json());
-      const sp36Upgrade = await server.authenticateWsUpgrade('spec-35-room', {
-        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(sp36Join.sessionToken).join(', '),
-        originHeader: 'https://frontend.example.test',
-        expectedOrigin: baseOrigin,
-      });
+      const sp36Upgrade = await server.withWsUpgrade(
+        'spec-35-room',
+        {
+          protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(sp36Join.sessionToken).join(', '),
+          originHeader: 'https://frontend.example.test',
+          expectedOrigin: baseOrigin,
+        },
+        () => null,
+      );
       expect(sp36Upgrade).toEqual({
-        ok: false,
+        accepted: false,
         status: 503,
         error: 'Room spectator capacity reached',
         retryAfterSeconds: 60,
       });
 
-      // 5. Unexpected storage throw in authenticateWsUpgrade closes socket 1011 and rethrows (never mapped to 404!)
+      // 5. Unexpected storage throw in withWsUpgrade / attachWebSocket closes socket 1011 and rethrows (never mapped to 404!)
       failNextOpenRoomId = 'boom-room';
       let closedCode = 0;
       const errSock: NodeWebSocketLike = {
@@ -2267,7 +2307,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
     }
   });
 
-  it('pins activeJoins during authenticateWsUpgrade to prevent idle eviction from closing SQLite mid-login, and survives concurrent server.close()', async () => {
+  it('pins activeJoins during withWsUpgrade to prevent idle eviction from closing SQLite mid-login, and survives concurrent server.close()', async () => {
     let nowMs = 50_000;
     const tempDir = mkdtempSync(join(tmpdir(), 'ironstep-node-ws-pin-'));
     const storage = createDirectorySqliteRoomStorage(tempDir);
@@ -2300,29 +2340,37 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
 
       // Start WS upgrade auth on idle-room-a (suspends on WebCrypto sha256TokenBytes)
       // while synchronously invoking getOrOpenRoom('contender-room-b') at maxRooms=1 (which runs evictIdleRooms() BEFORE any await!)
-      const wsAuthPromise = server.authenticateWsUpgrade('idle-room-a', {
-        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinA.sessionToken).join(', '),
-        originHeader: origin,
-        expectedOrigin: origin,
-      });
+      let seenIdentity: NodeWsUpgradeContext['identity'] | null = null;
+      const wsAuthPromise = server.withWsUpgrade(
+        'idle-room-a',
+        {
+          protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinA.sessionToken).join(', '),
+          originHeader: origin,
+          expectedOrigin: origin,
+        },
+        (ctx) => {
+          seenIdentity = ctx.identity;
+          return null;
+        },
+      );
       await expect(
         server.getOrOpenRoom('contender-room-b'),
       ).rejects.toThrow('[ROOM_CAPACITY_LIMITED]');
 
-      const wsAuth = await wsAuthPromise;
+      await wsAuthPromise;
 
       // In-flight WS login on idle-room-a MUST succeed instead of crashing on a closed DatabaseSync!
-      expect(wsAuth.ok).toBe(true);
-      if (wsAuth.ok) {
-        expect(wsAuth.identity.slot).toBe(1);
-        expect(wsAuth.identity.role).toBe('host');
-      }
+      expect(seenIdentity).toEqual({
+        slot: 1,
+        playerUid: joinA.playerUid,
+        role: 'host',
+      });
 
-      // Once authenticateWsUpgrade finished (and no socket attached), activeJoins returned to 0 so idle eviction now works
+      // Once withWsUpgrade finished (and upgrade returned null), activeJoins returned to 0 so idle eviction now works
       expect(server.evictIdleRooms(nowMs)).toBe(1);
       expect(server.activeRoomCount).toBe(0);
 
-      // Re-open idle-room-a from disk, start another authenticateWsUpgrade, and concurrently shut down server.close()
+      // Re-open idle-room-a from disk, start another withWsUpgrade, and concurrently shut down server.close()
       // while token hashing is suspended -> must NOT throw ERR_INVALID_STATE: database is not open!
       const reopenStatus = await server.handleFetch(
         new Request(`${origin}/api/rooms/idle-room-a/status`),
@@ -2331,15 +2379,19 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       expect(reopenStatus.status).toBe(200);
       expect(server.activeRoomCount).toBe(1);
 
-      const closingWsAuthPromise = server.authenticateWsUpgrade('idle-room-a', {
-        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinA.sessionToken).join(', '),
-        originHeader: origin,
-        expectedOrigin: origin,
-      });
+      const closingWsAuthPromise = server.withWsUpgrade(
+        'idle-room-a',
+        {
+          protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(joinA.sessionToken).join(', '),
+          originHeader: origin,
+          expectedOrigin: origin,
+        },
+        () => null,
+      );
       await server.close();
       const closingWsAuth = await closingWsAuthPromise;
-      expect(closingWsAuth.ok).toBe(false);
-      if (!closingWsAuth.ok) {
+      expect(closingWsAuth.accepted).toBe(false);
+      if (!closingWsAuth.accepted) {
         expect(closingWsAuth.status).toBe(503);
       }
     } finally {
@@ -2553,6 +2605,236 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       p1.dispose();
       p2.dispose();
       p3.dispose();
+      await server.close();
+    }
+  });
+
+  it('T3 withWsUpgrade transaction unpins on abort/sync-throw/async-reject, blocks concurrent evictIdleRooms across async upgrade, hides LockstepRoomCore, and rejects double-attach', async () => {
+    let nowMs = 100_000;
+    let rateLimitWsCalls = 0;
+    const server = new NodeRoomServer({
+      adapter: createServerAdapter(),
+      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
+      parseJoinRequest: parseBaseJoinRoomRequest,
+      idleEvictMs: 1_000,
+      nowMs: () => nowMs,
+      checkRateLimit: ({ action }) => {
+        if (action === 'ws') {
+          rateLimitWsCalls += 1;
+        }
+        return { allowed: true };
+      },
+    });
+
+    try {
+      // Split-lease / replay side-channels are structurally absent from NodeRoomServer
+      expect('authenticateWsUpgrade' in server).toBe(false);
+      expect('attachAuthenticatedWebSocket' in server).toBe(false);
+
+      const origin = 'http://node.local';
+      const createRoomAndJoin = async (roomId: string) => {
+        const res = await server.handleFetch(
+          new Request(`${origin}/api/rooms/${roomId}/join`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ playerCount: 2, seed: 777 }),
+          }),
+          '127.0.0.1',
+        );
+        expect(res.status).toBe(200);
+        return COUNTER_PROTOCOL.parseJoinRoomResponse(await res.json());
+      };
+
+      const headersFor = (token: string) => ({
+        protocolHeader: COUNTER_PROTOCOL.buildClientWsProtocols(token).join(', '),
+        originHeader: origin,
+        expectedOrigin: origin,
+      });
+
+      // 1a. Abort (upgrade returns null) unpins activeJoins and never leaks LockstepRoomCore
+      const jAbort = await createRoomAndJoin('t3-abort-room');
+      nowMs += 5_000;
+      const seenContexts: NodeWsUpgradeContext[] = [];
+      const abortRes = await server.withWsUpgrade(
+        't3-abort-room',
+        headersFor(jAbort.sessionToken),
+        (ctx) => {
+          seenContexts.push(ctx);
+          return null;
+        },
+      );
+      expect(abortRes.accepted).toBe(false);
+      expect(seenContexts).toHaveLength(1);
+      const inspectedCtx = seenContexts[0]!;
+      expect('core' in inspectedCtx).toBe(false);
+      expect(Object.isFrozen(inspectedCtx)).toBe(true);
+      expect(Object.isFrozen(inspectedCtx.identity)).toBe(true);
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      expect(server.activeRoomCount).toBe(0);
+
+      // 1b. Synchronous throw inside upgrade(ctx) unpins activeJoins
+      const jSyncThrow = await createRoomAndJoin('t3-syncthrow-room');
+      nowMs += 5_000;
+      await expect(
+        server.withWsUpgrade(
+          't3-syncthrow-room',
+          headersFor(jSyncThrow.sessionToken),
+          () => {
+            throw new Error('upgrade_sync_boom');
+          },
+        ),
+      ).rejects.toThrow('upgrade_sync_boom');
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      expect(server.activeRoomCount).toBe(0);
+
+      // 1c. Async rejection inside upgrade(ctx) unpins activeJoins
+      const jAsyncThrow = await createRoomAndJoin('t3-asyncthrow-room');
+      nowMs += 5_000;
+      await expect(
+        server.withWsUpgrade(
+          't3-asyncthrow-room',
+          headersFor(jAsyncThrow.sessionToken),
+          async () => {
+            await Promise.resolve();
+            throw new Error('upgrade_async_boom');
+          },
+        ),
+      ).rejects.toThrow('upgrade_async_boom');
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      expect(server.activeRoomCount).toBe(0);
+
+      // 2. Concurrent evictIdleRooms() during async upgrade(ctx) handshake is blocked until socket attaches
+      const jAsyncOk = await createRoomAndJoin('t3-async-ok');
+      await createRoomAndJoin('t3-other-room');
+      nowMs += 5_000;
+
+      const pair = createInMemoryPeerPair();
+      const clientMessages: Uint8Array[] = [];
+      const clientCloses: number[] = [];
+      const clientConn = pair.connectClient({
+        onOpen: () => {},
+        onMessage: (d) => {
+          if (d instanceof Uint8Array) {
+            clientMessages.push(d.slice());
+          }
+        },
+        onClose: (code) => clientCloses.push(code),
+        onError: () => {},
+      });
+
+      let releaseHandshake!: () => void;
+      const handshakeBarrier = new Promise<void>((resolve) => {
+        releaseHandshake = resolve;
+      });
+      let notifyEnteredUpgrade!: () => void;
+      const enteredUpgradePromise = new Promise<void>((resolve) => {
+        notifyEnteredUpgrade = resolve;
+      });
+
+      const pendingUpgrade = server.withWsUpgrade(
+        't3-async-ok',
+        headersFor(jAsyncOk.sessionToken),
+        async (ctx) => {
+          expect(ctx.roomId).toBe('t3-async-ok');
+          expect(ctx.selectedProtocol).toBe(COUNTER_PROTOCOL.wsSubprotocol);
+          notifyEnteredUpgrade();
+          await handshakeBarrier;
+          return pair.serverSocket;
+        },
+      );
+
+      await enteredUpgradePromise;
+
+      // t3-other-room evicts (1), while t3-async-ok stays pinned across the async handshake!
+      expect(server.evictIdleRooms(nowMs)).toBe(1);
+      expect(server.getRoomCore('t3-other-room')).toBeUndefined();
+      expect(server.getRoomCore('t3-async-ok')).toBeDefined();
+
+      releaseHandshake();
+      const attachedRes = await pendingUpgrade;
+      expect(attachedRes).toEqual({
+        accepted: true,
+        identity: {
+          slot: 1,
+          playerUid: jAsyncOk.playerUid,
+          role: 'host',
+        },
+        selectedProtocol: COUNTER_PROTOCOL.wsSubprotocol,
+      });
+      await flushMicrotasks();
+      expect(clientMessages[0]?.[0]).toBe(0x12); // WELCOME received
+
+      // 3. Double-attach rejection: attempting to attach the SAME live serverSocket again
+      //    (either to the same room or a second room) is rejected with 400 without adding duplicate
+      //    listeners or closing the active session, and every upgrade attempt runs checkRateLimit!
+      const jRoom2 = await createRoomAndJoin('t3-second-room');
+      const rlBeforeDouble = rateLimitWsCalls;
+
+      const doubleSameRoom = await server.withWsUpgrade(
+        't3-async-ok',
+        headersFor(jAsyncOk.sessionToken),
+        () => pair.serverSocket,
+      );
+      expect(doubleSameRoom).toEqual({
+        accepted: false,
+        status: 400,
+        error: 'WebSocket is already attached to a room',
+      });
+
+      const doubleOtherRoom = await server.attachWebSocket(
+        't3-second-room',
+        pair.serverSocket,
+        headersFor(jRoom2.sessionToken),
+      );
+      expect(doubleOtherRoom).toEqual({
+        accepted: false,
+        status: 400,
+        error: 'WebSocket is already attached to a room',
+      });
+      expect(rateLimitWsCalls).toBe(rlBeforeDouble + 2);
+      expect(clientCloses).toEqual([]);
+      expect(server.getRoomCore('t3-async-ok')?.getConnectedPlayerCount()).toBe(1);
+      expect(server.getRoomCore('t3-second-room')?.getConnectedPlayerCount()).toBe(0);
+
+      // Sending a keepalive ping proves only ONE message listener was wired on pair.serverSocket
+      let pongCount = 0;
+      const pair2 = createInMemoryPeerPair();
+      const conn2 = pair2.connectClient({
+        onOpen: () => {},
+        onMessage: (d) => {
+          if (d === COUNTER_PROTOCOL.keepalivePong) {
+            pongCount += 1;
+          }
+        },
+        onClose: () => {},
+        onError: () => {},
+      });
+      expect(
+        (
+          await server.attachWebSocket(
+            't3-second-room',
+            pair2.serverSocket,
+            headersFor(jRoom2.sessionToken),
+          )
+        ).accepted,
+      ).toBe(true);
+      await server.attachWebSocket(
+        't3-second-room',
+        pair2.serverSocket,
+        headersFor(jRoom2.sessionToken),
+      );
+      conn2.send(COUNTER_PROTOCOL.keepalivePing);
+      await flushMicrotasks();
+      expect(pongCount).toBe(1);
+
+      // Clean disconnect releases connected player and allows idle eviction
+      conn2.close(1000, 'done');
+      clientConn.close(1000, 'done');
+      await flushMicrotasks();
+      nowMs += 5_000;
+      expect(server.evictIdleRooms(nowMs)).toBe(2);
+      expect(server.activeRoomCount).toBe(0);
+    } finally {
       await server.close();
     }
   });

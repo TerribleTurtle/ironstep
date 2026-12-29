@@ -130,7 +130,7 @@ export type {
   NodeRoomServerOptions,
   NodeRoomSqlOpenContext,
   NodeWsAttachResult,
-  NodeWsUpgradeAuthResult,
+  NodeWsUpgradeContext,
   NodeWsUpgradeHeaders,
 } from './nodeRoomServer.ts';
 

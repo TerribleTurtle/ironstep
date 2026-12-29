@@ -25,9 +25,9 @@ packages/
 │       │                     # opt-in 2–4P P2P + WS fallback, auto-frozen desync bundles, opt-in P2P budget warning), RtcPeerMesh (browserRtcAdapter),
 │       │                     # PeerLink* types, RollbackClockController, createLockstepHostBridge, createLockstepClientAdapter, resolveP2pPreference,
 │       │                     # summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
-│       ├── room/             # Internal runtime-free LockstepRoomCore (RoomPeerRegistry, RoomConsensusController, RoomCommandQueue, RoomLobbyController,
-│       │                     # RoomSqlPort, RoomHostPort, roomHttpCore structural HTTP/WS ingress checks, FrameDeliveryMode, LobbyLaunchPolicy,
-│       │                     # PeerLinkTracker, RTC signaling; 0 cloudflare:* / 0 node:*)
+│       ├── room/             # Internal runtime-free LockstepRoomCore (RoomPeerRegistry, RoomConsensusController, RoomSnapshotUploadManager,
+│       │                     # RoomFrameDispatcher, RoomCommandQueue, RoomLobbyController, RoomSqlPort, RoomHostPort, roomHttpCore structural HTTP/WS
+│       │                     # ingress checks, FrameDeliveryMode, LobbyLaunchPolicy, PeerLinkTracker, RTC signaling; 0 cloudflare:* / 0 node:*)
 │       ├── cloudflare/       # Hibernating SQLite LockstepRoomDO (over LockstepRoomCore, RoomLockstepAdapter),
 │       │                     # QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
 │       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, NodeRoomRegistry, nodeHttpUtil strict Host whitelist, attachNodeHttpUpgrade,

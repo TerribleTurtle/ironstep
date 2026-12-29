@@ -1,17 +1,8 @@
 import {
   HEX_TOKEN_RE,
   NET_TUNING,
-  WS_C2S_COMMANDS,
-  WS_C2S_SNAPSHOT_UPLOAD_CHUNK,
-  WS_C2S_SNAPSHOT_UPLOAD_LZ4,
-  WS_ERR_BAD_FRAME,
-  WS_ERR_DISALLOWED_CMD,
-  WS_ERR_INVALID_LOBBY,
-  WS_ERR_INVALID_REWIND,
   WS_ERR_INVALID_SNAPSHOT,
-  WS_ERR_UNAUTHORIZED,
   bytesToHex,
-  coerceBinaryPayload,
   countMaskBits,
   formatDefaultPlayerName,
   formatDisconnectSafeSpotReason,
@@ -33,12 +24,12 @@ import { DEFAULT_TICK_HZ, validateTickHz } from '../sim/types.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
+  StateDigest,
 } from '../sim/types.ts';
 import type {
   CatchupQueryOptions,
   CreateOrJoinRoomOptions,
   FrameDeliveryMode,
-  RoomCustomFrameContext,
   RoomHostPort,
   RoomInspectionSummary,
   RoomLockstepAdapter,
@@ -55,6 +46,14 @@ import type {
 } from './peerLinkTracker.ts';
 import { RoomCommandQueue } from './roomCommandQueue.ts';
 import { RoomConsensusController } from './roomConsensusController.ts';
+import type { ConsensusOutcome } from './roomConsensusController.ts';
+import {
+  CLOCK_PING_COOLDOWN_MS,
+  CONTROL_FRAME_RATE_LIMIT_MAX,
+  RTC_SIGNAL_RATE_LIMIT_MAX,
+  RTC_SIGNAL_RATE_LIMIT_WINDOW_MS,
+  RoomFrameDispatcher,
+} from './roomFrameDispatcher.ts';
 import {
   createRoomCapacityLimitedError,
   createRoomFullError,
@@ -72,17 +71,17 @@ import { RoomMetronome } from './roomMetronome.ts';
 import { RoomPeerRegistry, createRoomStateView } from './roomPeerRegistry.ts';
 import { RoomRewindVoteState } from './roomRewindVote.ts';
 import type { RewindVoteOutcome } from './roomRewindVote.ts';
+import { RoomSnapshotUploadManager } from './roomSnapshotUploadManager.ts';
+import type { SnapshotUploadStageResult } from './roomSnapshotUploadManager.ts';
 import { RoomSqlStore } from './roomStore.ts';
 import type { RoomSqlPort } from './sqlPort.ts';
 
-export const CLOCK_PING_COOLDOWN_MS = 250 as const;
-export const RTC_SIGNAL_RATE_LIMIT_MAX = 64 as const;
-export const RTC_SIGNAL_RATE_LIMIT_WINDOW_MS = 5000 as const;
+export {
+  CLOCK_PING_COOLDOWN_MS,
+  RTC_SIGNAL_RATE_LIMIT_MAX,
+  RTC_SIGNAL_RATE_LIMIT_WINDOW_MS,
+};
 export const DEFAULT_MAX_CONNECTED_SPECTATORS = 32 as const;
-
-const CONTROL_FRAME_RATE_LIMIT_MAX = 16 as const;
-const SAFE_SPOT_DISMISS_RATE_LIMIT_MAX = 32 as const;
-const CONTROL_FRAME_RATE_LIMIT_WINDOW_MS = 5000 as const;
 
 export function createUninitializedRoomInspection<
   TSlotLabel extends string = DefaultDigestSlotLabel,
@@ -188,10 +187,19 @@ export class LockstepRoomCore<
   private readonly rewindVote: RoomRewindVoteState;
   private readonly peerLinkTracker: ServerPeerLinkTracker;
   private readonly commandQueue: RoomCommandQueue<TConfig, TCmd>;
+  private readonly snapshotUploads: RoomSnapshotUploadManager;
   private readonly consensus: RoomConsensusController<
     TConfig,
     TSlotLabel,
     TMatchStatus,
+    TPeer
+  >;
+  private readonly frameDispatcher: RoomFrameDispatcher<
+    TConfig,
+    TCmd,
+    TSlotLabel,
+    TMatchStatus,
+    TCustomC2S,
     TPeer
   >;
 
@@ -210,10 +218,6 @@ export class LockstepRoomCore<
 
   private pendingRoomInit: Promise<void> | null = null;
   private hasUnpersistedQuietTick = false;
-
-  private readonly lastClockPingByUid = new Map<string, number>();
-  private readonly rtcSignalTimestampsByUid = new Map<string, number[]>();
-  private readonly controlFrameTimestampsByKey = new Map<string, number[]>();
 
   public constructor(
     options: LockstepRoomCoreOptions<
@@ -333,6 +337,7 @@ export class LockstepRoomCore<
       nowMs: () => this.nowMs(),
     });
 
+    this.snapshotUploads = new RoomSnapshotUploadManager(this.maxSnapshotBytes);
     this.consensus = new RoomConsensusController<
       TConfig,
       TSlotLabel,
@@ -343,63 +348,6 @@ export class LockstepRoomCore<
       peers: this.peers,
       adapter: this.adapter,
       store: this.store,
-      maxSnapshotBytes: this.maxSnapshotBytes,
-      resolveRoomTickHz: () => this.resolveRoomTickHz(),
-      commitSnapshotUpsert: (input) => {
-        this.store.transactionSync(() => {
-          this.store.upsertSnapshot(input);
-          this.store.updateCurrentTick(this.currentTick);
-          this.store.pruneSnapshots();
-        });
-        this.hasUnpersistedQuietTick = false;
-      },
-      commitDesyncHalt: (desyncRecord, hashA, hashB) => {
-        this.paused = true;
-        this.pausedBySlot = 0;
-        this.store.transactionSync(() => {
-          this.store.deleteSnapshotAtTick(desyncRecord.tick);
-          this.store.upsertRoomDesync(desyncRecord);
-          this.persistRoomMetaSync();
-        });
-        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
-        this.metronome.stop(false);
-        this.broadcastBinary(
-          this.adapter.protocol.encodeServerDesyncAlertFrame({
-            slotA: desyncRecord.slotA,
-            slotB: desyncRecord.slotB,
-            subsystem: desyncRecord.subsystem,
-            branchId: desyncRecord.branchId,
-            tick: desyncRecord.tick,
-            hashA,
-            hashB,
-          }),
-        );
-        this.broadcastBinary(
-          this.adapter.protocol.encodeServerPauseStateFrame({
-            paused: true,
-            matchStatus: this.matchStatus,
-            actorSlot: 0,
-            branchId: this.branchId,
-            currentTick: this.currentTick,
-          }),
-        );
-      },
-      commitMatchEndedConsensus: (actorSlot, reportedStatus) => {
-        this.matchStatus = reportedStatus;
-        this.paused = true;
-        this.pausedBySlot = 0;
-        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
-        this.metronome.stop(true);
-        this.broadcastBinary(
-          this.adapter.protocol.encodeServerPauseStateFrame({
-            paused: true,
-            matchStatus: this.matchStatus,
-            actorSlot,
-            branchId: this.branchId,
-            currentTick: this.currentTick,
-          }),
-        );
-      },
     });
     const validateLobby = adapter.validateLobbyConfig;
     this.lobby = new RoomLobbyController<TConfig, TPeer>({
@@ -418,7 +366,7 @@ export class LockstepRoomCore<
       getMaxClaimedPlayerSlot: () => this.store.getMaxClaimedPlayerSlot(),
       ...hostTimers,
       requirePlayerRole: (peer, attachment, msg) =>
-        this.requirePlayerRole(peer, attachment, msg),
+        this.frameDispatcher.requirePlayerRole(peer, attachment, msg),
       encodePlayerDirectoryFrame: (connectedMask) =>
         this.encodePlayerDirectoryFrameSync(connectedMask),
       persistLobbyColumns: (inLobby, readyMask, launchAtMs) =>
@@ -430,6 +378,7 @@ export class LockstepRoomCore<
         this.seed = nextSeed;
         this.roomConfig = validatedConfig;
         this.consensus.clearOnConfigUpdate();
+        this.snapshotUploads.reset();
       },
       onMatchLaunch: (actorSlot) => {
         this.paused = false;
@@ -465,7 +414,7 @@ export class LockstepRoomCore<
         });
       },
       consumeReadyQuota: (playerUid) =>
-        this.consumeControlFrameQuota(
+        this.frameDispatcher.consumeControlFrameQuota(
           'lobbyReady',
           playerUid,
           this.nowMs(),
@@ -473,6 +422,104 @@ export class LockstepRoomCore<
         ),
     });
     this.rewindVote = new RoomRewindVoteState(adapter.protocol.maxPlayers);
+    this.frameDispatcher = new RoomFrameDispatcher<
+      TConfig,
+      TCmd,
+      TSlotLabel,
+      TMatchStatus,
+      TCustomC2S,
+      TPeer
+    >({
+      adapter: this.adapter,
+      snapshotUploads: this.snapshotUploads,
+      isAcceptingMessages: () => !this.disposed && this.initialized,
+      recordWsQuota: () => {
+        this.quota?.recordWsMessage();
+      },
+      readPeerAttachment: (peer) => this.peers.readPeerAttachment(peer),
+      findOpenPeerBySlot: (slot) => this.peers.findOpenPeerBySlot(slot),
+      getDesignatedUploaderSlot: () => this.peers.getDesignatedUploaderSlot(),
+      getConnectedPlayerMask: () => this.peers.getConnectedPlayerMask(),
+      sendText: (peer, text) => this.host.sendText(peer, text),
+      sendBinary: (peer, bytes, delivery) =>
+        this.host.sendBinary(peer, bytes, delivery ?? 'reliable'),
+      broadcastBinary: (bytes, excludePeer, delivery) =>
+        this.broadcastBinary(bytes, excludePeer, delivery),
+      getRoomId: () => this.roomIdLabel,
+      getSeed: () => this.seed,
+      getConfig: () => this.roomConfig,
+      getBranchId: () => this.branchId,
+      getCurrentTick: () => this.currentTick,
+      isPaused: () => this.paused,
+      getMatchStatus: () => this.matchStatus,
+      isEndedMatchContinueEnabled: () => this.endedMatchContinueEnabled,
+      hasActiveDesync: () => this.consensus.getActiveDesync() !== null,
+      isInLobby: () => this.lobby.inLobby,
+      shouldRunMetronome: () => this.shouldRunMetronome(),
+      resolveRoomTickHz: () => this.resolveRoomTickHz(),
+      nowMs: () => this.nowMs(),
+      onEnableEndedMatchContinueSync: (actorSlot) => {
+        if (
+          this.consensus.getActiveDesync() !== null ||
+          this.matchStatus === this.adapter.activeMatchStatus
+        ) {
+          return;
+        }
+        this.endedMatchContinueEnabled = true;
+        this.setPausedStateSync(false, actorSlot);
+      },
+      onSetPausedStateSync: (nextPaused, actorSlot) =>
+        this.setPausedStateSync(nextPaused, actorSlot),
+      onResetRoomMatchSync: (input) => this.resetRoomMatchSync(input),
+      onCommandsFrame: (playerSlot, commands, requestedTick) => {
+        this.enqueueAuthoritativeCommandsSync(
+          playerSlot,
+          commands,
+          undefined,
+          requestedTick,
+        );
+      },
+      onHeartbeatFrame: (slot, tick, hashes, reportedStatus, snapshotSha256) => {
+        this.processHeartbeatFrameSync(
+          slot,
+          tick,
+          hashes,
+          reportedStatus,
+          snapshotSha256,
+        );
+      },
+      onStagedSnapshotReady: (staged) =>
+        this.commitStagedSnapshotUploadSync(staged),
+      onRecordPeerLinkActivity: (slot, heartbeatLagTicks) =>
+        this.recordPeerLinkActivitySync(slot, heartbeatLagTicks),
+      onSyncMetronome: () => this.syncMetronome(),
+      isDuplicateRewindVote: (input) => this.rewindVote.isDuplicateVote(input),
+      onProcessRewindVote: (voterSlot, branchId, rawTargetTick, pause, reason) =>
+        this.processRewindVoteSync(
+          voterSlot,
+          branchId,
+          rawTargetTick,
+          pause,
+          reason,
+        ),
+      onProcessRewindCancel: (actorSlot, branchId) =>
+        this.processRewindCancelSync(actorSlot, branchId),
+      onDismissSafeSpot: (safeSpotId) => this.dismissSafeSpotSync(safeSpotId),
+      onLobbyReady: (peer, attachment, branchId, ready) =>
+        this.lobby.handleReadyFrame(peer, attachment, branchId, ready),
+      onLobbyConfig: (peer, attachment, branchId, rawSeed, incomingConfig) =>
+        this.lobby.handleConfigFrame(
+          peer,
+          attachment,
+          branchId,
+          rawSeed,
+          incomingConfig,
+        ),
+      onLobbyStart: (peer, attachment, branchId) =>
+        this.lobby.handleStartFrame(peer, attachment, branchId),
+      onReturnToLobby: (peer, attachment, branchId) =>
+        this.lobby.handleReturnToLobbyFrame(peer, attachment, branchId),
+    });
   }
 
   public isInitialized(): boolean {
@@ -525,9 +572,8 @@ export class LockstepRoomCore<
     }
     this.quota?.flush();
     this.peers.clear();
-    this.lastClockPingByUid.clear();
-    this.rtcSignalTimestampsByUid.clear();
-    this.controlFrameTimestampsByKey.clear();
+    this.snapshotUploads.reset();
+    this.frameDispatcher.clear();
   }
 
   public rehydrateFromStorageSync(): void {
@@ -619,9 +665,7 @@ export class LockstepRoomCore<
           });
           this.branchId = nextBranchId;
           this.currentTick = maxPersistedTick;
-          this.commandQueue.clear();
-          this.rewindVote.clear();
-          this.consensus.resetForNewBranch();
+          this.resetBranchSubsystems();
           this.consensus.setActiveDesync(
             this.store.readRoomDesync(
               nextBranchId,
@@ -916,13 +960,33 @@ export class LockstepRoomCore<
     if (this.lobby.inLobby) {
       return { accepted: false, reason: 'Room is in waiting room' };
     }
-    return this.consensus.acceptPeerSnapshotSync(
-      auth.slot,
-      branchId,
-      tick,
-      rootHash,
-      stateBlob,
+    const staged = this.snapshotUploads.stageDirectUpload(
+      {
+        uploaderSlot: auth.slot,
+        designatedUploaderSlot: this.peers.getDesignatedUploaderSlot(),
+        roomBranchId: this.branchId,
+        currentTick: this.currentTick,
+        hasActiveDesync: this.consensus.getActiveDesync() !== null,
+        nowMs: this.nowMs(),
+        tickHz: this.resolveRoomTickHz(),
+      },
+      {
+        branchId,
+        tick,
+        rootHash,
+        stateBlob,
+      },
     );
+    if (staged.kind !== 'ready') {
+      return {
+        accepted: false,
+        reason:
+          staged.kind === 'rejected'
+            ? staged.reason
+            : 'Invalid snapshot upload frame',
+      };
+    }
+    return this.commitStagedSnapshotUploadSync(staged);
   }
 
   public async exportBugBundle(
@@ -1147,532 +1211,9 @@ export class LockstepRoomCore<
   public handlePeerMessage(
     peer: TPeer,
     message: ArrayBuffer | Uint8Array | string,
-    _delivery: FrameDeliveryMode = 'reliable',
+    delivery: FrameDeliveryMode = 'reliable',
   ): void {
-    if (this.disposed || !this.initialized) {
-      return;
-    }
-    this.quota?.recordWsMessage();
-    if (typeof message === 'string') {
-      if (message === this.adapter.protocol.keepalivePing) {
-        this.host.sendText(peer, this.adapter.protocol.keepalivePong);
-      }
-      return;
-    }
-
-    const attachment = this.peers.readPeerAttachment(peer);
-    if (attachment === null) {
-      this.sendErrorFrame(peer, WS_ERR_UNAUTHORIZED, 'Missing WebSocket attachment');
-      return;
-    }
-
-    const bytes = coerceBinaryPayload(message);
-    if (bytes === null) {
-      this.sendErrorFrame(peer, WS_ERR_BAD_FRAME, 'Unsupported binary frame payload');
-      return;
-    }
-    const frameTag = bytes[0] ?? 0;
-    let snapshotQuotaAlreadyConsumed = false;
-
-    if (
-      frameTag === WS_C2S_SNAPSHOT_UPLOAD_LZ4 ||
-      frameTag === WS_C2S_SNAPSHOT_UPLOAD_CHUNK
-    ) {
-      if (
-        !this.requireActiveMatchPlayer(
-          peer,
-          attachment,
-          'Spectators cannot upload snapshots',
-          'Cannot upload snapshots before match starts',
-        )
-      ) {
-        return;
-      }
-      const isChunk = frameTag === WS_C2S_SNAPSHOT_UPLOAD_CHUNK;
-      const minHeaderBytes = isChunk ? 26 : 17;
-      if (bytes.byteLength > minHeaderBytes) {
-        const hdrView = new DataView(
-          bytes.buffer,
-          bytes.byteOffset,
-          bytes.byteLength,
-        );
-        const preflight = isChunk
-          ? this.consensus.preflightSnapshotUploadChunkHeader(
-              attachment.slot,
-              hdrView.getUint32(2, true),
-              hdrView.getUint32(6, true),
-              hdrView.getUint32(14, true),
-              hdrView.getUint32(18, true),
-              hdrView.getUint16(22, true),
-              hdrView.getUint16(24, true),
-            )
-          : this.consensus.preflightSnapshotUploadHeader(
-              attachment.slot,
-              hdrView.getUint32(1, true),
-              hdrView.getUint32(5, true),
-            );
-        if (!preflight.accepted) {
-          if (
-            preflight.reason !== undefined &&
-            preflight.reason !== 'stale_branch'
-          ) {
-            this.sendErrorFrame(peer, WS_ERR_INVALID_SNAPSHOT, preflight.reason);
-          }
-          return;
-        }
-        snapshotQuotaAlreadyConsumed = isChunk
-          ? hdrView.getUint16(22, true) === 0
-          : true;
-      }
-    }
-
-    let tagged;
-    try {
-      tagged = this.adapter.protocol.decodeClientWsFrameTagged(
-        bytes,
-        this.roomConfig,
-      );
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const code =
-        frameTag === WS_C2S_COMMANDS && msg.includes('disallowed')
-          ? WS_ERR_DISALLOWED_CMD
-          : WS_ERR_BAD_FRAME;
-      this.sendErrorFrame(peer, code, msg);
-      return;
-    }
-
-    if (tagged.kind === 'custom') {
-      if (this.adapter.handleCustomFrame === undefined) {
-        this.sendErrorFrame(
-          peer,
-          WS_ERR_BAD_FRAME,
-          `Unsupported custom client frame opcode: 0x${tagged.opcode.toString(16)}`,
-        );
-        return;
-      }
-      const customCtx: RoomCustomFrameContext<TConfig, TMatchStatus, TPeer> = {
-        peer,
-        attachment,
-        roomId: this.roomIdLabel,
-        seed: this.seed,
-        config: this.roomConfig,
-        branchId: this.branchId,
-        currentTick: this.currentTick,
-        paused: this.paused,
-        matchStatus: this.matchStatus,
-        endedMatchContinueEnabled: this.endedMatchContinueEnabled,
-        hasActiveDesync: this.consensus.getActiveDesync() !== null,
-        requirePlayerRole: (unauthorizedMessage) =>
-          this.requirePlayerRole(peer, attachment, unauthorizedMessage),
-        sendBinary: (targetPeer, payload, delivery) =>
-          this.host.sendBinary(targetPeer, payload, delivery ?? 'reliable'),
-        sendError: (errorCode, errorMessage) =>
-          this.sendErrorFrame(peer, errorCode, errorMessage),
-        broadcastBinary: (payload, excludePeer, delivery) =>
-          this.broadcastBinary(payload, excludePeer, delivery),
-        setPausedStateSync: (nextPaused, actorSlot) =>
-          this.setPausedStateSync(nextPaused, actorSlot),
-        enableEndedMatchContinueSync: (actorSlot) => {
-          if (
-            this.consensus.getActiveDesync() !== null ||
-            this.matchStatus === this.adapter.activeMatchStatus
-          ) {
-            return;
-          }
-          this.endedMatchContinueEnabled = true;
-          this.setPausedStateSync(false, actorSlot);
-        },
-        resetRoomSync: (input) => this.resetRoomMatchSync(input),
-      };
-      try {
-        this.adapter.handleCustomFrame(tagged.frame, customCtx);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.sendErrorFrame(peer, WS_ERR_BAD_FRAME, msg);
-      }
-      return;
-    }
-
-    const decoded = tagged.frame;
-    switch (decoded.type) {
-      case 'commands': {
-        if (
-          !this.requireActiveMatchPlayer(
-            peer,
-            attachment,
-            'Spectators cannot enqueue simulation commands',
-            'Match has not started yet',
-          )
-        ) {
-          return;
-        }
-        if (decoded.packet.branchId !== this.branchId) {
-          return;
-        }
-        try {
-          this.enqueueAuthoritativeCommandsSync(
-            attachment.slot,
-            decoded.packet.commands,
-            undefined,
-            decoded.packet.tick,
-          );
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const code = msg.includes('disallowed')
-            ? WS_ERR_DISALLOWED_CMD
-            : WS_ERR_BAD_FRAME;
-          this.sendErrorFrame(peer, code, msg);
-          return;
-        }
-        this.recordPeerLinkActivitySync(attachment.slot);
-        this.syncMetronome();
-        return;
-      }
-
-      case 'heartbeat': {
-        if (
-          !this.requireActiveMatchPlayer(
-            peer,
-            attachment,
-            'Spectators cannot report simulation heartbeats',
-            'Match has not started yet',
-          )
-        ) {
-          return;
-        }
-        if (
-          decoded.branchId !== this.branchId ||
-          decoded.tick > this.currentTick
-        ) {
-          return;
-        }
-        const hbWindowTicks = Math.max(
-          128,
-          resolveLockstepTickIntervals(this.resolveRoomTickHz())
-            .snapshotUploadIntervalTicks,
-        );
-        const minHeartbeatTick =
-          this.currentTick > hbWindowTicks
-            ? (this.currentTick - hbWindowTicks) >>> 0
-            : 0;
-        if (decoded.tick < minHeartbeatTick) {
-          return;
-        }
-        if (!this.consensus.consumeHeartbeatQuota(attachment.slot)) {
-          return;
-        }
-        this.consensus.handlePeerHeartbeatSync(
-          attachment.slot,
-          decoded.tick,
-          decoded.hashes,
-          decoded.matchStatus,
-          decoded.snapshotSha256,
-        );
-        this.recordPeerLinkActivitySync(
-          attachment.slot,
-          Math.max(0, this.currentTick - decoded.tick),
-        );
-        return;
-      }
-
-      case 'snapshotUpload':
-      case 'snapshotUploadChunk': {
-        if (
-          !this.requireActiveMatchPlayer(
-            peer,
-            attachment,
-            'Spectators cannot upload snapshots',
-            'Cannot upload snapshots before match starts',
-          )
-        ) {
-          return;
-        }
-        const res =
-          decoded.type === 'snapshotUpload'
-            ? this.consensus.acceptPeerSnapshotSync(
-                attachment.slot,
-                decoded.branchId,
-                decoded.tick,
-                decoded.rootHash,
-                decoded.stateBlob,
-                snapshotQuotaAlreadyConsumed,
-              )
-            : this.consensus.acceptPeerSnapshotChunkSync(
-                attachment.slot,
-                decoded,
-                snapshotQuotaAlreadyConsumed,
-              );
-        this.reportSnapshotUploadResult(peer, attachment.slot, res);
-        return;
-      }
-
-      case 'pause': {
-        if (
-          !this.requireActiveMatchPlayer(
-            peer,
-            attachment,
-            'Spectators cannot toggle pause',
-            'Match has not started yet',
-          )
-        ) {
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        if (!decoded.paused && this.consensus.getActiveDesync() !== null) {
-          this.sendErrorFrame(
-            peer,
-            WS_ERR_BAD_FRAME,
-            'Room is halted due to desync; rewind to recover',
-          );
-          return;
-        }
-        if (
-          !decoded.paused &&
-          this.matchStatus !== this.adapter.activeMatchStatus &&
-          !this.endedMatchContinueEnabled
-        ) {
-          this.sendErrorFrame(
-            peer,
-            WS_ERR_BAD_FRAME,
-            'Match has ended; continue in sandbox or reset to unpause',
-          );
-          return;
-        }
-        if (decoded.paused === this.paused) {
-          return;
-        }
-        if (
-          !this.consumeControlFrameQuota(
-            'pause',
-            attachment.playerUid,
-            this.nowMs(),
-            CONTROL_FRAME_RATE_LIMIT_MAX,
-          )
-        ) {
-          return;
-        }
-        this.setPausedStateSync(decoded.paused, attachment.slot);
-        return;
-      }
-
-      case 'rewindVote': {
-        if (
-          !this.requireActiveMatchPlayer(
-            peer,
-            attachment,
-            'Spectators cannot vote to rewind',
-            'Cannot rewind before match starts',
-          )
-        ) {
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        const connectedMask = this.peers.getConnectedPlayerMask();
-        if (
-          this.rewindVote.isDuplicateVote({
-            voterSlot: attachment.slot,
-            branchId: decoded.branchId,
-            currentBranchId: this.branchId,
-            rawTargetTick: decoded.targetTick,
-            currentTick: this.currentTick,
-            connectedPlayerCount: countMaskBits(connectedMask),
-            connectedPlayerMask: connectedMask,
-            ...(decoded.pause !== undefined ? { pause: decoded.pause } : {}),
-            ...(decoded.reason !== undefined ? { reason: decoded.reason } : {}),
-          })
-        ) {
-          return;
-        }
-        if (
-          !this.consumeControlFrameQuota(
-            'rewindVote',
-            attachment.playerUid,
-            this.nowMs(),
-            CONTROL_FRAME_RATE_LIMIT_MAX,
-          )
-        ) {
-          return;
-        }
-        try {
-          this.processRewindVoteSync(
-            attachment.slot,
-            decoded.branchId,
-            decoded.targetTick,
-            decoded.pause,
-            decoded.reason,
-          );
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.sendErrorFrame(peer, WS_ERR_INVALID_REWIND, msg);
-        }
-        return;
-      }
-
-      case 'rewindCancel': {
-        if (
-          !this.requirePlayerRole(
-            peer,
-            attachment,
-            'Spectators cannot cancel or decline rewinds',
-          )
-        ) {
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        this.processRewindCancelSync(attachment.slot, decoded.branchId);
-        return;
-      }
-
-      case 'dismissSafeSpot': {
-        if (
-          !this.requirePlayerRole(
-            peer,
-            attachment,
-            'Spectators cannot dismiss Safe-Spots',
-          )
-        ) {
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        if (
-          !this.consumeControlFrameQuota(
-            'dismissSafeSpot',
-            attachment.playerUid,
-            this.nowMs(),
-            SAFE_SPOT_DISMISS_RATE_LIMIT_MAX,
-          )
-        ) {
-          return;
-        }
-        this.dismissSafeSpotSync(decoded.safeSpotId);
-        return;
-      }
-
-      case 'lobbyReady': {
-        this.lobby.handleReadyFrame(peer, attachment, decoded.branchId, decoded.ready);
-        return;
-      }
-
-      case 'lobbyConfig': {
-        this.lobby.handleConfigFrame(
-          peer,
-          attachment,
-          decoded.branchId,
-          decoded.seed,
-          decoded.config,
-        );
-        return;
-      }
-
-      case 'lobbyStart': {
-        this.lobby.handleStartFrame(peer, attachment, decoded.branchId);
-        return;
-      }
-
-      case 'returnToLobby': {
-        this.lobby.handleReturnToLobbyFrame(peer, attachment, decoded.branchId);
-        return;
-      }
-
-      case 'clockPing': {
-        if (
-          !this.requirePlayerRole(
-            peer,
-            attachment,
-            'Spectators cannot send clock pings',
-          )
-        ) {
-          return;
-        }
-        if (!this.shouldRunMetronome() || decoded.branchId !== this.branchId) {
-          return;
-        }
-        this.recordPeerLinkActivitySync(attachment.slot);
-        const now = this.nowMs();
-        const lastPingMs = this.lastClockPingByUid.get(attachment.playerUid);
-        if (lastPingMs !== undefined && now - lastPingMs < CLOCK_PING_COOLDOWN_MS) {
-          return;
-        }
-        if (this.lastClockPingByUid.size >= 128) {
-          for (const [uid, ts] of this.lastClockPingByUid) {
-            if (now - ts >= CLOCK_PING_COOLDOWN_MS) {
-              this.lastClockPingByUid.delete(uid);
-            }
-          }
-        }
-        this.lastClockPingByUid.set(attachment.playerUid, now);
-        this.host.sendBinary(
-          peer,
-          this.adapter.protocol.encodeServerClockPongFrame({
-            branchId: this.branchId,
-            seq: decoded.seq,
-            clientSendMs: decoded.clientSendMs,
-            serverTick: this.currentTick,
-          }),
-          'reliable',
-        );
-        return;
-      }
-
-      case 'rtcSignal': {
-        if (
-          !this.requirePlayerRole(
-            peer,
-            attachment,
-            'Spectators cannot relay WebRTC signaling',
-          )
-        ) {
-          return;
-        }
-        if (decoded.branchId !== this.branchId) {
-          return;
-        }
-        const playerCount = this.adapter.getPlayerCount(this.roomConfig);
-        if (decoded.toSlot < 1 || decoded.toSlot > playerCount) {
-          this.sendErrorFrame(
-            peer,
-            WS_ERR_BAD_FRAME,
-            `Invalid rtcSignal target slot: ${decoded.toSlot}`,
-          );
-          return;
-        }
-        if (decoded.toSlot === attachment.slot) {
-          this.sendErrorFrame(
-            peer,
-            WS_ERR_BAD_FRAME,
-            'Cannot relay WebRTC signaling to self',
-          );
-          return;
-        }
-        if (!this.consumeRtcSignalQuota(attachment.playerUid, this.nowMs())) {
-          return;
-        }
-        const targetPeer = this.peers.findOpenPeerBySlot(decoded.toSlot);
-        if (targetPeer === null) {
-          return;
-        }
-        this.host.sendBinary(
-          targetPeer,
-          this.adapter.protocol.encodeServerRtcSignalFrame({
-            branchId: this.branchId,
-            fromSlot: attachment.slot,
-            signalKind: decoded.signalKind,
-            payload: decoded.payload,
-          }),
-          'reliable',
-        );
-        return;
-      }
-    }
+    this.frameDispatcher.handlePeerMessage(peer, message, delivery);
   }
 
   public handlePeerClose(
@@ -1698,7 +1239,7 @@ export class LockstepRoomCore<
     }
 
     if (attachment !== null && attachment.slot >= 1) {
-      this.consensus.clearPendingChunkUpload(attachment.slot);
+      this.snapshotUploads.clearPendingForSlot(attachment.slot);
       this.adapter.onPeerDisconnect?.({
         peer,
         slot: attachment.slot,
@@ -1858,15 +1399,12 @@ export class LockstepRoomCore<
     this.roomConfig = input.config;
     this.branchId = nextBranchId;
     this.currentTick = 0;
-    this.hasUnpersistedQuietTick = false;
     this.paused = nextPaused;
     this.pausedBySlot = nextPausedBySlot;
     this.matchStatus = activeStatus;
     this.endedMatchContinueEnabled = false;
     this.lobby.resetState(enterLobby);
-    this.commandQueue.clear();
-    this.rewindVote.clear();
-    this.consensus.resetForNewBranch();
+    this.resetBranchSubsystems();
     this.adapter.onRoomReset?.(input.config);
     const shouldRun = this.shouldRunMetronome();
     this.peerLinkTracker.reset(
@@ -1963,24 +1501,179 @@ export class LockstepRoomCore<
     return this.adapter.nowMs !== undefined ? this.adapter.nowMs() : Date.now();
   }
 
-  private requirePlayerRole(
-    peer: TPeer,
-    attachment: SocketAttachment,
-    unauthorizedMessage: string,
-  ): boolean {
-    const playerCount = this.adapter.getPlayerCount(this.roomConfig);
-    if (!isActivePlayerAttachment(attachment, playerCount)) {
-      this.host.sendBinary(
-        peer,
-        this.adapter.protocol.encodeServerErrorFrame(
-          WS_ERR_UNAUTHORIZED,
-          unauthorizedMessage,
-        ),
-        'reliable',
-      );
-      return false;
+  private resetBranchSubsystems(): void {
+    this.hasUnpersistedQuietTick = false;
+    this.commandQueue.clear();
+    this.rewindVote.clear();
+    this.consensus.resetForNewBranch();
+    this.snapshotUploads.reset();
+  }
+
+  private processHeartbeatFrameSync(
+    slot: number,
+    tick: number,
+    hashes: StateDigest,
+    reportedStatus: TMatchStatus,
+    snapshotSha256: Uint8Array | undefined,
+  ): void {
+    if (!this.consensus.consumeHeartbeatQuota(slot)) {
+      return;
     }
-    return true;
+    const outcome = this.consensus.evaluatePeerHeartbeat(
+      slot,
+      tick,
+      hashes,
+      reportedStatus,
+      snapshotSha256,
+    );
+    if (outcome !== null) {
+      this.applyConsensusOutcomeSync(outcome);
+    }
+    this.recordPeerLinkActivitySync(
+      slot,
+      Math.max(0, this.currentTick - tick),
+    );
+  }
+
+  private commitStagedSnapshotUploadSync(
+    staged: Extract<SnapshotUploadStageResult, { readonly kind: 'ready' }>,
+  ): UploadSnapshotRpcResult {
+    const outcome = this.consensus.evaluateSnapshotUpload(
+      staged.uploaderSlot,
+      staged.branchId,
+      staged.tick,
+      staged.rootHash,
+      staged.stateBlob,
+    );
+    return this.applyConsensusOutcomeSync(outcome);
+  }
+
+  private applyConsensusOutcomeSync(
+    outcome: ConsensusOutcome<TSlotLabel, TMatchStatus>,
+  ): UploadSnapshotRpcResult {
+    switch (outcome.kind) {
+      case 'desync': {
+        this.paused = true;
+        this.pausedBySlot = 0;
+        this.snapshotUploads.clearPendingForSlot();
+        this.store.transactionSync(() => {
+          this.store.deleteSnapshotAtTick(outcome.desyncRecord.tick);
+          this.store.upsertRoomDesync(outcome.desyncRecord);
+          this.persistRoomMetaSync();
+        });
+        this.peerLinkTracker.setActiveTicking(false, this.nowMs());
+        this.metronome.stop(false);
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerDesyncAlertFrame({
+            slotA: outcome.desyncRecord.slotA,
+            slotB: outcome.desyncRecord.slotB,
+            subsystem: outcome.desyncRecord.subsystem,
+            branchId: outcome.desyncRecord.branchId,
+            tick: outcome.desyncRecord.tick,
+            hashA: outcome.hashA,
+            hashB: outcome.hashB,
+          }),
+        );
+        this.broadcastBinary(
+          this.adapter.protocol.encodeServerPauseStateFrame({
+            paused: true,
+            matchStatus: this.matchStatus,
+            actorSlot: 0,
+            branchId: this.branchId,
+            currentTick: this.currentTick,
+          }),
+        );
+        return outcome.rejectReason !== undefined
+          ? { accepted: false, reason: outcome.rejectReason }
+          : { accepted: false };
+      }
+
+      case 'reject_unverified_snapshot': {
+        this.store.deleteSnapshotAtTick(outcome.tick);
+        const uploaderPeer = this.peers.findOpenPeerBySlot(
+          outcome.uploaderSlot,
+        );
+        if (uploaderPeer !== null) {
+          this.peers.sendBinary(
+            uploaderPeer,
+            this.adapter.protocol.encodeServerErrorFrame(
+              WS_ERR_INVALID_SNAPSHOT,
+              `Snapshot stateBlob SHA-256 rejected by peer slot ${outcome.rejectedBySlot}`,
+            ),
+            'reliable',
+          );
+        }
+        return { accepted: false };
+      }
+
+      case 'snapshot_verification_updated': {
+        this.store.updateSnapshotVerification(
+          outcome.tick,
+          outcome.voterMask,
+          outcome.verified,
+        );
+        if (outcome.matchEnded !== undefined) {
+          this.commitMatchEndedConsensusSync(
+            outcome.matchEnded.actorSlot,
+            outcome.matchEnded.reportedStatus,
+          );
+        }
+        return { accepted: true };
+      }
+
+      case 'match_ended': {
+        this.commitMatchEndedConsensusSync(
+          outcome.actorSlot,
+          outcome.reportedStatus,
+        );
+        return { accepted: true };
+      }
+
+      case 'snapshot_accepted': {
+        this.store.transactionSync(() => {
+          this.store.upsertSnapshot(outcome.upsert);
+          this.store.updateCurrentTick(this.currentTick);
+          this.store.pruneSnapshots();
+        });
+        this.hasUnpersistedQuietTick = false;
+        if (outcome.requestHashCheck) {
+          this.broadcastBinary(
+            this.adapter.protocol.encodeServerHashCheckFrame(
+              outcome.upsert.branchId,
+              outcome.upsert.tick,
+            ),
+          );
+        }
+        return { accepted: true };
+      }
+
+      case 'snapshot_rejected': {
+        if (outcome.deleteUnverifiedAtTick !== undefined) {
+          this.store.deleteSnapshotAtTick(outcome.deleteUnverifiedAtTick);
+        }
+        return { accepted: false, reason: outcome.reason };
+      }
+    }
+  }
+
+  private commitMatchEndedConsensusSync(
+    actorSlot: number,
+    reportedStatus: TMatchStatus,
+  ): void {
+    this.matchStatus = reportedStatus;
+    this.paused = true;
+    this.pausedBySlot = 0;
+    this.peerLinkTracker.setActiveTicking(false, this.nowMs());
+    this.metronome.stop(true);
+    this.broadcastBinary(
+      this.adapter.protocol.encodeServerPauseStateFrame({
+        paused: true,
+        matchStatus: this.matchStatus,
+        actorSlot,
+        branchId: this.branchId,
+        currentTick: this.currentTick,
+      }),
+    );
   }
 
   private buildJoinResponse(
@@ -2008,108 +1701,6 @@ export class LockstepRoomCore<
       maxSnapshotBytes: this.maxSnapshotBytes,
       snapshotUploadChunkBytes: NET_TUNING.snapshotUploadChunkBytes,
     };
-  }
-
-  private sendErrorFrame(peer: TPeer, errorCode: number, message: string): void {
-    this.host.sendBinary(
-      peer,
-      this.adapter.protocol.encodeServerErrorFrame(errorCode, message),
-      'reliable',
-    );
-  }
-
-  private requireActiveMatchPlayer(
-    peer: TPeer,
-    attachment: SocketAttachment,
-    spectatorMsg: string,
-    lobbyMsg: string,
-  ): boolean {
-    if (!this.requirePlayerRole(peer, attachment, spectatorMsg)) {
-      return false;
-    }
-    if (this.lobby.inLobby) {
-      this.sendErrorFrame(peer, WS_ERR_INVALID_LOBBY, lobbyMsg);
-      return false;
-    }
-    return true;
-  }
-
-  private reportSnapshotUploadResult(
-    peer: TPeer,
-    slot: number,
-    res: UploadSnapshotRpcResult,
-  ): void {
-    if (res.accepted) {
-      this.recordPeerLinkActivitySync(slot);
-    } else if (res.reason !== undefined && res.reason !== 'stale_branch') {
-      this.sendErrorFrame(peer, WS_ERR_INVALID_SNAPSHOT, res.reason);
-    }
-  }
-
-  private consumeSlidingWindowQuota(
-    buckets: Map<string, number[]>,
-    key: string,
-    nowMs: number,
-    windowMs: number,
-    maxPerWindow: number,
-    maxBuckets: number,
-  ): boolean {
-    const cutoff = nowMs - windowMs;
-    let timestamps = buckets.get(key);
-    if (timestamps === undefined) {
-      if (buckets.size >= maxBuckets) {
-        for (const [entryKey, list] of buckets) {
-          const newest = list[list.length - 1];
-          if (newest === undefined || newest <= cutoff) {
-            buckets.delete(entryKey);
-          }
-        }
-      }
-      timestamps = [];
-      buckets.set(key, timestamps);
-    }
-    let dropCount = 0;
-    while (
-      dropCount < timestamps.length &&
-      (timestamps[dropCount] ?? 0) <= cutoff
-    ) {
-      dropCount++;
-    }
-    if (dropCount > 0) {
-      timestamps.splice(0, dropCount);
-    }
-    if (timestamps.length >= maxPerWindow) {
-      return false;
-    }
-    timestamps.push(nowMs);
-    return true;
-  }
-
-  private consumeRtcSignalQuota(playerUid: string, nowMs: number): boolean {
-    return this.consumeSlidingWindowQuota(
-      this.rtcSignalTimestampsByUid,
-      playerUid,
-      nowMs,
-      RTC_SIGNAL_RATE_LIMIT_WINDOW_MS,
-      RTC_SIGNAL_RATE_LIMIT_MAX,
-      32,
-    );
-  }
-
-  private consumeControlFrameQuota(
-    actionKey: string,
-    playerUid: string,
-    nowMs: number,
-    maxPerWindow: number,
-  ): boolean {
-    return this.consumeSlidingWindowQuota(
-      this.controlFrameTimestampsByKey,
-      `${actionKey}:${playerUid}`,
-      nowMs,
-      CONTROL_FRAME_RATE_LIMIT_WINDOW_MS,
-      maxPerWindow,
-      128,
-    );
   }
 
   private readPlayerProfilesSync(connectedMask: number): RoomPlayerProfile[] {
@@ -2470,14 +2061,11 @@ export class LockstepRoomCore<
 
     this.branchId = nextBranchId;
     this.currentTick = targetTick;
-    this.hasUnpersistedQuietTick = false;
     this.paused = nextPaused;
     this.pausedBySlot = nextPausedBySlot;
     this.matchStatus = activeStatus;
     this.endedMatchContinueEnabled = false;
-    this.commandQueue.clear();
-    this.rewindVote.clear();
-    this.consensus.resetForNewBranch();
+    this.resetBranchSubsystems();
     this.peerLinkTracker.onRewind(
       this.nowMs(),
       this.shouldRunMetronome(excludePeer),

@@ -56,6 +56,13 @@ import type {
 } from './types.ts';
 import {
   SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES,
+  WS_SNAPSHOT_UPLOAD_HEADER_BYTES,
+  WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES,
+  materializeSingleFrameSnapshotUpload,
+  peekClientSnapshotUpload,
+  peekWsFrameOpcode,
+} from './index.ts';
+import {
   createWsFrameCodecs,
   encodeClientClockPingFrame,
   encodeClientDismissSafeSpotFrame,
@@ -1577,5 +1584,137 @@ describe('wsFrames seeded codec property & fuzzing suite', () => {
         MAX_PLAYERS,
       ),
     ).toThrow(/Invalid rtcSignal payload byteLength/);
+  });
+
+  it('peeks snapshot upload headers zero-copy with non-zero byteOffset views and defers single-frame materialization', () => {
+    expect(WS_SNAPSHOT_UPLOAD_HEADER_BYTES).toBe(13);
+    expect(WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES).toBe(17);
+    expect(SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES).toBe(26);
+
+    expect(peekWsFrameOpcode(new Uint8Array(0))).toBeNull();
+    const pauseFrame = encodeClientPauseFrame(7, true);
+    expect(peekWsFrameOpcode(pauseFrame)).toBe(WS_C2S_PAUSE);
+    expect(peekClientSnapshotUpload(new Uint8Array(0))).toBeNull();
+    expect(peekClientSnapshotUpload(pauseFrame)).toBeNull();
+
+    // High-bit u32 values inside a non-zero byteOffset subarray view
+    const rawBlob = new Uint8Array(256);
+    for (let i = 0; i < rawBlob.byteLength; i += 1) {
+      rawBlob[i] = (i & 3) === 0 ? 0x5a : 0x11;
+    }
+    const rawFrame = encodeClientSnapshotUploadFrame({
+      branchId: 0x80000001,
+      tick: 0xf00d1234,
+      rootHash: 0xdeadbeef,
+      stateBlob: rawBlob,
+    });
+    const paddedRaw = new Uint8Array(rawFrame.byteLength + 10);
+    paddedRaw.set(rawFrame, 5);
+    const offsetRawView = paddedRaw.subarray(5, 5 + rawFrame.byteLength);
+
+    expect(peekWsFrameOpcode(offsetRawView)).toBe(WS_C2S_SNAPSHOT_UPLOAD);
+    const peekedRaw = peekClientSnapshotUpload(offsetRawView);
+    expect(peekedRaw).not.toBeNull();
+    expect(peekedRaw?.kind).toBe('single');
+    if (peekedRaw === null || peekedRaw.kind !== 'single') {
+      throw new Error('Expected single peeked raw upload');
+    }
+    expect(peekedRaw.compression).toBe('none');
+    expect(peekedRaw.branchId).toBe(0x80000001);
+    expect(peekedRaw.tick).toBe(0xf00d1234);
+    expect(peekedRaw.rootHash).toBe(0xdeadbeef);
+    expect(peekedRaw.uncompressedByteLength).toBe(rawBlob.byteLength);
+    // Zero-copy view over underlying ArrayBuffer
+    expect(peekedRaw.wirePayload.buffer).toBe(paddedRaw.buffer);
+    expect(peekedRaw.wirePayload.byteOffset).toBe(5 + WS_SNAPSHOT_UPLOAD_HEADER_BYTES);
+
+    // Materializing creates an owned detached copy and enforces custom maxUncompressedBytes
+    expect(() => materializeSingleFrameSnapshotUpload(peekedRaw, 128)).toThrow(
+      /exceeds maxUncompressedBytes/,
+    );
+    const materializedRaw = materializeSingleFrameSnapshotUpload(peekedRaw);
+    expect(materializedRaw.stateBlob.buffer).not.toBe(paddedRaw.buffer);
+    expect(materializedRaw.stateBlob).toEqual(rawBlob);
+
+    // LZ4 single-frame peek does NOT decompress until materializeSingleFrameSnapshotUpload is called
+    const lz4Frame = encodeClientSnapshotUploadFrame(
+      {
+        branchId: 0x90000002,
+        tick: 42,
+        rootHash: 0xcafebabe,
+        stateBlob: rawBlob,
+      },
+      { compression: 'lz4' },
+    );
+    expect(lz4Frame[0]).toBe(WS_C2S_SNAPSHOT_UPLOAD_LZ4);
+    const paddedLz4 = new Uint8Array(lz4Frame.byteLength + 6);
+    paddedLz4.set(lz4Frame, 3);
+    const offsetLz4View = paddedLz4.subarray(3, 3 + lz4Frame.byteLength);
+
+    const peekedLz4 = peekClientSnapshotUpload(offsetLz4View);
+    if (peekedLz4 === null || peekedLz4.kind !== 'single') {
+      throw new Error('Expected single peeked LZ4 upload');
+    }
+    expect(peekedLz4.compression).toBe('lz4');
+    expect(peekedLz4.branchId).toBe(0x90000002);
+    expect(peekedLz4.tick).toBe(42);
+    expect(peekedLz4.rootHash).toBe(0xcafebabe);
+    expect(peekedLz4.uncompressedByteLength).toBe(rawBlob.byteLength);
+    expect(peekedLz4.wirePayload.buffer).toBe(paddedLz4.buffer);
+    expect(peekedLz4.wirePayload.byteOffset).toBe(
+      3 + WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES,
+    );
+    expect(() => materializeSingleFrameSnapshotUpload(peekedLz4, 64)).toThrow(
+      /exceeds maxUncompressedBytes/,
+    );
+    const materializedLz4 = materializeSingleFrameSnapshotUpload(peekedLz4);
+    expect(materializedLz4.stateBlob).toEqual(rawBlob);
+
+    // Corrupting LZ4 compressed stream still allows header peek (zero decompression!) and throws only on materialize
+    const corruptedLz4 = lz4Frame.slice();
+    corruptedLz4.fill(0xff, WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES);
+    const peekedCorrupt = peekClientSnapshotUpload(corruptedLz4);
+    if (peekedCorrupt === null || peekedCorrupt.kind !== 'single') {
+      throw new Error('Expected header peek to succeed before LZ4 decompression');
+    }
+    expect(peekedCorrupt.tick).toBe(42);
+    expect(() => materializeSingleFrameSnapshotUpload(peekedCorrupt)).toThrow(
+      RangeError,
+    );
+
+    // Chunked snapshot upload peek returns zero-copy chunkData view
+    const chunkBlob = new Uint8Array(2500);
+    for (let i = 0; i < chunkBlob.byteLength; i += 1) {
+      chunkBlob[i] = (i * 19) & 0xff;
+    }
+    const chunks = encodeClientSnapshotUploadChunkFrames(
+      {
+        branchId: 0xabcdef01,
+        tick: 99,
+        rootHash: 0x13572468,
+        stateBlob: chunkBlob,
+      },
+      { chunkBytes: 1024, compression: 'none' },
+    );
+    expect(chunks).toHaveLength(3);
+    const c1 = chunks[1]!;
+    const paddedChunk = new Uint8Array(c1.byteLength + 8);
+    paddedChunk.set(c1, 4);
+    const offsetChunkView = paddedChunk.subarray(4, 4 + c1.byteLength);
+    const peekedChunk = peekClientSnapshotUpload(offsetChunkView);
+    if (peekedChunk === null || peekedChunk.kind !== 'chunk') {
+      throw new Error('Expected chunk peeked upload');
+    }
+    expect(peekedChunk.branchId).toBe(0xabcdef01);
+    expect(peekedChunk.tick).toBe(99);
+    expect(peekedChunk.rootHash).toBe(0x13572468);
+    expect(peekedChunk.chunkIndex).toBe(1);
+    expect(peekedChunk.chunkCount).toBe(3);
+    expect(peekedChunk.totalRawBytes).toBe(2500);
+    expect(peekedChunk.totalWireBytes).toBe(2500);
+    expect(peekedChunk.chunkData.buffer).toBe(paddedChunk.buffer);
+    expect(peekedChunk.chunkData.byteOffset).toBe(
+      4 + SNAPSHOT_UPLOAD_CHUNK_HEADER_BYTES,
+    );
   });
 });

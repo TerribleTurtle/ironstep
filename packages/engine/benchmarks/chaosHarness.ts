@@ -1095,19 +1095,22 @@ export class PacketImpairmentProxy {
 
       const protocolHeader = protocols.join(', ');
       void server
-        .authenticateWsUpgrade(roomId, {
-          protocolHeader,
-          originHeader: baseOrigin,
-          expectedOrigin: baseOrigin,
-          remoteIp: '127.0.0.1',
-        })
-        .then((auth) => {
+        .withWsUpgrade(
+          roomId,
+          {
+            protocolHeader,
+            originHeader: baseOrigin,
+            expectedOrigin: baseOrigin,
+            remoteIp: '127.0.0.1',
+          },
+          () => (clientClosed ? null : serverSocket),
+        )
+        .then((res) => {
           if (clientClosed) return;
-          if (!auth.ok) {
-            closeClientImmediately(1008, auth.error);
+          if (!res.accepted) {
+            closeClientImmediately(1008, res.error);
             return;
           }
-          server.attachAuthenticatedWebSocket(serverSocket, auth);
           const openDelay = sampleDelay();
           clock.setTimeout(() => {
             if (clientClosed) return;

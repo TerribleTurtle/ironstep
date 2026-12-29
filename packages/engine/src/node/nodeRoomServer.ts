@@ -52,30 +52,6 @@ const DEFAULT_RETRY_AFTER_SECONDS = Number.parseInt(
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
   10,
 );
-const PINNED_UPGRADE_ARMED = new WeakSet<object>();
-const PINNED_AUTH_LEASES = new WeakMap<object, () => void>();
-
-/**
- * Internal package-only hook arming a 1-shot `activeJoins` pin for the immediate next
- * `authenticateWsUpgrade()` call on a `NodeRoomServer` instance.
- */
-export function armNextNodeWsUpgradePin(roomServer: object): void {
-  PINNED_UPGRADE_ARMED.add(roomServer);
-}
-
-/**
- * Release any `activeJoins` pin attached to an authenticated `NodeWsUpgradeAuthResult`.
- */
-export function releaseNodeWsUpgradePin(auth: object | null | undefined): void {
-  if (auth === null || auth === undefined) {
-    return;
-  }
-  const release = PINNED_AUTH_LEASES.get(auth);
-  if (release !== undefined) {
-    PINNED_AUTH_LEASES.delete(auth);
-    release();
-  }
-}
 
 function resolveRateLimitRetryAfterSeconds(
   retryAfterSeconds: number | undefined,
@@ -129,35 +105,11 @@ export interface NodeRoomRateLimitDecision {
   readonly retryAfterSeconds?: number;
 }
 
-export type NodeWsUpgradeAuthResult<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TJoinReq extends BaseJoinRoomRequest = BaseJoinRoomRequest,
-  TSlotLabel extends string = DefaultDigestSlotLabel,
-  TMatchStatus extends number = number,
-  TCustomC2S = never,
-> =
-  | {
-      readonly ok: true;
-      readonly roomId: string;
-      readonly core: LockstepRoomCore<
-        TConfig,
-        TCmd,
-        TJoinReq,
-        TSlotLabel,
-        TMatchStatus,
-        TCustomC2S,
-        NodeWebSocketLike
-      >;
-      readonly identity: SocketAttachment;
-      readonly selectedProtocol: string | null;
-    }
-  | {
-      readonly ok: false;
-      readonly status: 400 | 401 | 403 | 404 | 429 | 503;
-      readonly error: string;
-      readonly retryAfterSeconds?: number;
-    };
+export interface NodeWsUpgradeContext {
+  readonly roomId: string;
+  readonly identity: SocketAttachment;
+  readonly selectedProtocol: string | null;
+}
 
 export type NodeWsAttachResult =
   | {
@@ -169,6 +121,7 @@ export type NodeWsAttachResult =
       readonly accepted: false;
       readonly status: 400 | 401 | 403 | 404 | 429 | 503;
       readonly error: string;
+      readonly retryAfterSeconds?: number;
     };
 
 export interface NodeRoomServerOptions<
@@ -275,6 +228,7 @@ export class NodeRoomServer<
     TMatchStatus,
     TCustomC2S
   >;
+  private readonly attachedSockets = new WeakSet<NodeWebSocketLike>();
 
   public constructor(
     options: NodeRoomServerOptions<
@@ -372,55 +326,26 @@ export class NodeRoomServer<
     return entry.core;
   }
 
-  public async authenticateWsUpgrade(
+  /**
+   * Scoped WebSocket upgrade & attach transaction owning the room's `activeJoins`
+   * eviction pin across async token verification, handshake completion (`upgrade`),
+   * and peer attachment.
+   *
+   * Never exposes internal `LockstepRoomCore` references or detachable auth leases:
+   * returning `null` or throwing inside `upgrade` automatically releases the pin.
+   */
+  public async withWsUpgrade(
     roomId: string,
     headers: NodeWsUpgradeHeaders,
-  ): Promise<
-    NodeWsUpgradeAuthResult<
-      TConfig,
-      TCmd,
-      TJoinReq,
-      TSlotLabel,
-      TMatchStatus,
-      TCustomC2S
-    >
-  > {
-    const holdPinOnSuccess = PINNED_UPGRADE_ARMED.delete(this);
-    const { auth, releasePin } = await this.authenticateWsUpgradeInternal(
-      roomId,
-      headers,
-      holdPinOnSuccess,
-    );
-    if (holdPinOnSuccess && auth.ok) {
-      PINNED_AUTH_LEASES.set(auth, releasePin);
-    }
-    return auth;
-  }
-
-  private async authenticateWsUpgradeInternal(
-    roomId: string,
-    headers: NodeWsUpgradeHeaders,
-    holdPinOnSuccess: boolean,
-  ): Promise<{
-    readonly auth: NodeWsUpgradeAuthResult<
-      TConfig,
-      TCmd,
-      TJoinReq,
-      TSlotLabel,
-      TMatchStatus,
-      TCustomC2S
-    >;
-    readonly releasePin: () => void;
-  }> {
-    const noopRelease = (): void => {};
+    upgrade: (
+      context: NodeWsUpgradeContext,
+    ) => NodeWebSocketLike | null | Promise<NodeWebSocketLike | null>,
+  ): Promise<NodeWsAttachResult> {
     if (!isValidRoomId(roomId)) {
       return {
-        auth: {
-          ok: false,
-          status: 400,
-          error: 'Invalid roomId (expected 3..32 [A-Za-z0-9_-] chars)',
-        },
-        releasePin: noopRelease,
+        accepted: false,
+        status: 400,
+        error: 'Invalid roomId (expected 3..32 [A-Za-z0-9_-] chars)',
       };
     }
 
@@ -433,12 +358,9 @@ export class NodeRoomServer<
       )
     ) {
       return {
-        auth: {
-          ok: false,
-          status: 403,
-          error: 'Cross-origin WebSocket upgrade rejected',
-        },
-        releasePin: noopRelease,
+        accepted: false,
+        status: 403,
+        error: 'Cross-origin WebSocket upgrade rejected',
       };
     }
 
@@ -448,12 +370,9 @@ export class NodeRoomServer<
     );
     if (token === null) {
       return {
-        auth: {
-          ok: false,
-          status: 401,
-          error: 'Missing or malformed session token',
-        },
-        releasePin: noopRelease,
+        accepted: false,
+        status: 401,
+        error: 'Missing or malformed session token',
       };
     }
 
@@ -470,15 +389,12 @@ export class NodeRoomServer<
       });
       if (!decision.allowed) {
         return {
-          auth: {
-            ok: false,
-            status: decision.status ?? 429,
-            error: decision.message ?? 'Rate limit exceeded',
-            retryAfterSeconds: resolveRateLimitRetryAfterSeconds(
-              decision.retryAfterSeconds,
-            ),
-          },
-          releasePin: noopRelease,
+          accepted: false,
+          status: decision.status ?? 429,
+          error: decision.message ?? 'Rate limit exceeded',
+          retryAfterSeconds: resolveRateLimitRetryAfterSeconds(
+            decision.retryAfterSeconds,
+          ),
         };
       }
     }
@@ -500,61 +416,45 @@ export class NodeRoomServer<
         rpcErr.code === 'ROOM_RATE_LIMITED'
       ) {
         return {
-          auth: {
-            ok: false,
-            status: rpcErr.status === 429 ? 429 : 503,
-            error: rpcErr.message,
-            retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
-          },
-          releasePin: noopRelease,
+          accepted: false,
+          status: rpcErr.status === 429 ? 429 : 503,
+          error: rpcErr.message,
+          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         };
       }
       if (rpcErr.code === 'ROOM_NOT_INITIALIZED') {
         return {
-          auth: {
-            ok: false,
-            status: 404,
-            error: rpcErr.message,
-          },
-          releasePin: noopRelease,
+          accepted: false,
+          status: 404,
+          error: rpcErr.message,
         };
       }
       throw err;
     }
     if (entry === null) {
       return {
-        auth: {
-          ok: false,
-          status: 404,
-          error: 'Room has not been initialized yet; POST /join first',
-        },
-        releasePin: noopRelease,
+        accepted: false,
+        status: 404,
+        error: 'Room has not been initialized yet; POST /join first',
       };
     }
 
     const pinnedEntry = entry;
-    let transferredPin = false;
     try {
       const identity = await pinnedEntry.core.authenticateSessionToken(token);
       if (pinnedEntry.disposed) {
         return {
-          auth: {
-            ok: false,
-            status: 503,
-            error: 'Room unavailable',
-            retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
-          },
-          releasePin: noopRelease,
+          accepted: false,
+          status: 503,
+          error: 'Room unavailable',
+          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         };
       }
       if (identity === null) {
         return {
-          auth: {
-            ok: false,
-            status: 401,
-            error: 'Invalid room session token',
-          },
-          releasePin: noopRelease,
+          accepted: false,
+          status: 401,
+          error: 'Invalid room session token',
         };
       }
       if (
@@ -564,13 +464,10 @@ export class NodeRoomServer<
         )
       ) {
         return {
-          auth: {
-            ok: false,
-            status: 503,
-            error: 'Room spectator capacity reached',
-            retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
-          },
-          releasePin: noopRelease,
+          accepted: false,
+          status: 503,
+          error: 'Room spectator capacity reached',
+          retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
         };
       }
 
@@ -579,45 +476,39 @@ export class NodeRoomServer<
         this.options.adapter.protocol.wsSubprotocol,
       );
 
-      if (!holdPinOnSuccess) {
+      const frozenIdentity: SocketAttachment = Object.freeze({
+        slot: identity.slot,
+        playerUid: identity.playerUid,
+        role: identity.role,
+      });
+      const context: NodeWsUpgradeContext = Object.freeze({
+        roomId,
+        identity: frozenIdentity,
+        selectedProtocol,
+      });
+
+      const socket = await upgrade(context);
+      if (socket === null) {
         return {
-          auth: {
-            ok: true,
-            roomId,
-            core: pinnedEntry.core,
-            identity,
-            selectedProtocol,
-          },
-          releasePin: noopRelease,
+          accepted: false,
+          status: 400,
+          error: 'WebSocket upgrade aborted before attach',
         };
       }
 
-      transferredPin = true;
-      let released = false;
-      const releasePin = (): void => {
-        if (released) return;
-        released = true;
-        pinnedEntry.activeJoins = Math.max(0, pinnedEntry.activeJoins - 1);
-      };
-      return {
-        auth: {
-          ok: true,
-          roomId,
-          core: pinnedEntry.core,
-          identity,
-          selectedProtocol,
-        },
-        releasePin,
-      };
+      return this.attachPinnedWebSocket(
+        pinnedEntry,
+        socket,
+        frozenIdentity,
+        selectedProtocol,
+      );
     } finally {
-      if (!transferredPin) {
-        pinnedEntry.activeJoins = Math.max(0, pinnedEntry.activeJoins - 1);
-      }
+      pinnedEntry.activeJoins = Math.max(0, pinnedEntry.activeJoins - 1);
     }
   }
 
   /**
-   * Authenticate and attach an upgraded WebSocket (`ws` or WHATWG-compatible) to a room.
+   * Authenticate and attach an already-upgraded WebSocket (`ws` or WHATWG-compatible) to a room.
    * Rejects unauthenticated or uninitialized rooms by closing the socket with code `1008`.
    */
   public async attachWebSocket(
@@ -625,72 +516,55 @@ export class NodeRoomServer<
     socket: NodeWebSocketLike,
     headers: NodeWsUpgradeHeaders,
   ): Promise<NodeWsAttachResult> {
-    let auth: NodeWsUpgradeAuthResult<
+    let upgradeEntered = false;
+    let res: NodeWsAttachResult;
+    try {
+      res = await this.withWsUpgrade(roomId, headers, () => {
+        upgradeEntered = true;
+        return socket;
+      });
+    } catch (err: unknown) {
+      if (!this.attachedSockets.has(socket)) {
+        try {
+          socket.close(1011, 'Internal Server Error');
+        } catch {
+          // Ignore already-closed socket
+        }
+      }
+      throw err;
+    }
+
+    if (!res.accepted && !upgradeEntered && !this.attachedSockets.has(socket)) {
+      try {
+        socket.close(1008, res.error.slice(0, 120));
+      } catch {
+        // Ignore already-closed socket
+      }
+    }
+    return res;
+  }
+
+  private attachPinnedWebSocket(
+    entry: ManagedRoomEntry<
       TConfig,
       TCmd,
       TJoinReq,
       TSlotLabel,
       TMatchStatus,
       TCustomC2S
-    >;
-    let releasePin: () => void;
-    try {
-      const lease = await this.authenticateWsUpgradeInternal(
-        roomId,
-        headers,
-        true,
-      );
-      auth = lease.auth;
-      releasePin = lease.releasePin;
-    } catch (err: unknown) {
-      try {
-        socket.close(1011, 'Internal Server Error');
-      } catch {
-        // Ignore already-closed socket
-      }
-      throw err;
-    }
-
-    try {
-      if (!auth.ok) {
-        try {
-          socket.close(1008, auth.error.slice(0, 120));
-        } catch {
-          // Ignore already-closed socket
-        }
-        return {
-          accepted: false,
-          status: auth.status,
-          error: auth.error,
-        };
-      }
-
-      return this.attachAuthenticatedWebSocket(socket, auth);
-    } finally {
-      releasePin();
-    }
-  }
-
-  /**
-   * Attach an upgraded WebSocket using a result already returned by
-   * `authenticateWsUpgrade()`, avoiding duplicate token checks and duplicate
-   * `checkRateLimit` accounting on HTTP `upgrade` -> `101` flows.
-   */
-  public attachAuthenticatedWebSocket(
-    socket: NodeWebSocketLike,
-    auth: Extract<
-      NodeWsUpgradeAuthResult<
-        TConfig,
-        TCmd,
-        TJoinReq,
-        TSlotLabel,
-        TMatchStatus,
-        TCustomC2S
-      >,
-      { readonly ok: true }
     >,
+    socket: NodeWebSocketLike,
+    identity: SocketAttachment,
+    selectedProtocol: string | null,
   ): NodeWsAttachResult {
-    const { roomId } = auth;
+    if (this.attachedSockets.has(socket)) {
+      return {
+        accepted: false,
+        status: 400,
+        error: 'WebSocket is already attached to a room',
+      };
+    }
+
     if (socket.readyState !== NODE_WS_READY_STATE_OPEN) {
       return {
         accepted: false,
@@ -699,8 +573,7 @@ export class NodeRoomServer<
       };
     }
 
-    const entry = this.registry.getEntry(roomId);
-    if (entry === undefined || entry.disposed || entry.core !== auth.core) {
+    if (entry.disposed || this.registry.getEntry(entry.roomId) !== entry) {
       try {
         socket.close(1011, 'Room unavailable');
       } catch {
@@ -708,14 +581,15 @@ export class NodeRoomServer<
       }
       return {
         accepted: false,
-        status: 404,
+        status: 503,
         error: 'Room unavailable',
+        retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
       };
     }
 
     if (
       !entry.core.canAcceptAuthenticatedPeer(
-        auth.identity,
+        identity,
         this.maxConnectedSpectators,
         socket,
       )
@@ -729,19 +603,22 @@ export class NodeRoomServer<
         accepted: false,
         status: 503,
         error: 'Room spectator capacity reached',
+        retryAfterSeconds: DEFAULT_RETRY_AFTER_SECONDS,
       };
     }
 
-    const isPlayerSocket = auth.identity.role !== 'spectator';
+    const isPlayerSocket = identity.role !== 'spectator';
     if (isPlayerSocket) {
       entry.lastActivityAtMs = this.registry.nowMs();
     }
+    this.attachedSockets.add(socket);
     entry.sockets.add(socket);
 
     let closeHandled = false;
     const handleDisconnectOnce = (code: number, reason: string): void => {
       if (closeHandled) return;
       closeHandled = true;
+      this.attachedSockets.delete(socket);
       entry.sockets.delete(socket);
       if (entry.disposed) return;
       if (isPlayerSocket) {
@@ -766,12 +643,11 @@ export class NodeRoomServer<
       },
     });
 
-    entry.core.attachAuthenticatedPeer(socket, auth.identity);
-    releaseNodeWsUpgradePin(auth);
+    entry.core.attachAuthenticatedPeer(socket, identity);
     return {
       accepted: true,
-      identity: auth.identity,
-      selectedProtocol: auth.selectedProtocol,
+      identity,
+      selectedProtocol,
     };
   }
 
