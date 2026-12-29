@@ -11,6 +11,16 @@ export type {
   RoomSocketHandlers,
 } from './browserSocket.ts';
 
+export {
+  FifoDelayQueue,
+  createImpairedOpenSocketFn,
+} from './fifoDelayQueue.ts';
+export type {
+  FifoDelayScheduler,
+  ImpairedOpenSocketOptions,
+  ImpairedSocketDirection,
+} from './fifoDelayQueue.ts';
+
 export { TickJitterBuffer } from './jitterBuffer.ts';
 export type {
   TickJitterBufferCallbacks,

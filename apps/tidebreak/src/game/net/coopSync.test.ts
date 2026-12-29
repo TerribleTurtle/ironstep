@@ -2,7 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { LockstepClient, createLockstepClientAdapter } from '@terribleturtles/ironstep/net';
+import {
+  FifoDelayQueue,
+  LockstepClient,
+  createLockstepClientAdapter,
+} from '@terribleturtles/ironstep/net';
 import type { RoomSocketConnection, RoomSocketHandlers } from '@terribleturtles/ironstep/net';
 import { createInMemoryPeerPair } from '@terribleturtles/ironstep/node';
 import {
@@ -44,7 +48,6 @@ import { createTidebreakSim } from '../sim/tidebreakSim.ts';
 import { WasmTidebreakRuntime } from '../wasm/wasmTidebreakSim.ts';
 import type { TidebreakNetworkProfile } from './impairment.ts';
 import {
-  FifoTransportDelayQueue,
   TIDEBREAK_NETWORK_PROFILES,
   computeTransferDelayMs,
   createImpairedOpenSocketFn,
@@ -242,7 +245,7 @@ describe('apps/tidebreak /node server, impairment helpers & mixed JS+WASM 50k co
     expect(computeTransferDelayMs(2_260_000, 0, 0)).toBe(0);
 
     const order: number[] = [];
-    const queue = new FifoTransportDelayQueue();
+    const queue = new FifoDelayQueue();
     await new Promise<void>((resolveDone) => {
       queue.enqueue(20, () => order.push(1));
       queue.enqueue(5, () => order.push(2));

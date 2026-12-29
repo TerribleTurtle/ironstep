@@ -1,0 +1,13 @@
+[package]
+name = "ironstep-wasm-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-dependency deterministic Rust core (FNV-1a hashing, SplitMix32/xoshiro128** PRNG, octile FlowField, hybrid SpatialGrid, and SlotRegistry) shared by Ironstep WASM simulations."
+
+[lib]
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[dependencies]

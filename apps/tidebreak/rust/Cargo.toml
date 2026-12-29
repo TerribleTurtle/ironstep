@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [dependencies]
+ironstep-wasm-core = { path = "../../../packages/ironstep-wasm-core" }
 
 [profile.release]
 opt-level = 3

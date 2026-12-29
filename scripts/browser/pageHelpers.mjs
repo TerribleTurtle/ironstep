@@ -1,4 +1,4 @@
-import { pollUntil } from './cdpHarness.mjs';
+import { CdpSession, pollUntil } from './cdpHarness.mjs';
 import { decodePng } from './pngPixels.mjs';
 
 export const PINNED_VERIFY_SEED = '1337';
@@ -57,6 +57,80 @@ export async function evalJs(cdp, expression) {
     throw new Error(desc);
   }
   return res.result?.value;
+}
+
+export async function openCdpTab(
+  debugPort,
+  url,
+  {
+    readyExpression = null,
+    readyTimeoutMs = 12_000,
+    monitorNetwork = false,
+    ignoreFailedResponse = null,
+  } = {},
+) {
+  const res = await fetch(
+    `http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(url)}`,
+    { method: 'PUT' },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to open CDP tab for ${url}: HTTP ${res.status}`);
+  }
+  const created = await res.json();
+  const cdp = new CdpSession(created.webSocketDebuggerUrl);
+  try {
+    await cdp.connect();
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    const pageErrors = [];
+    const failedResponses = [];
+    cdp.on('Runtime.exceptionThrown', (evt) => {
+      pageErrors.push(
+        evt.exceptionDetails?.exception?.description ??
+          evt.exceptionDetails?.text ??
+          'exception',
+      );
+    });
+    if (monitorNetwork) {
+      await cdp.send('Network.enable');
+      cdp.on('Runtime.consoleAPICalled', (evt) => {
+        if (evt.type === 'error') {
+          pageErrors.push(
+            (evt.args ?? []).map((a) => a.value ?? a.description ?? '').join(' '),
+          );
+        }
+      });
+      cdp.on('Network.responseReceived', (evt) => {
+        const status = evt.response?.status ?? 0;
+        const respUrl = evt.response?.url ?? '';
+        if (
+          status >= 400 &&
+          !(typeof ignoreFailedResponse === 'function' && ignoreFailedResponse(respUrl, status))
+        ) {
+          failedResponses.push(`${status} ${respUrl}`);
+        }
+      });
+    }
+    if (typeof readyExpression === 'string' && readyExpression.length > 0) {
+      await pollUntil(
+        () => evalJs(cdp, readyExpression),
+        { timeoutMs: readyTimeoutMs, description: `${readyExpression} on ${url}` },
+      );
+    }
+    return { cdp, targetId: created.id, pageErrors, failedResponses };
+  } catch (err) {
+    cdp.close();
+    await fetch(`http://127.0.0.1:${debugPort}/json/close/${created.id}`).catch(() => {});
+    throw err;
+  }
+}
+
+export async function closeCdpTab(debugPort, tab) {
+  if (!tab) return;
+  tab.cdp?.close();
+  if (tab.targetId) {
+    await fetch(`http://127.0.0.1:${debugPort}/json/close/${tab.targetId}`).catch(() => {});
+  }
 }
 
 export async function waitFrames(cdp, count = 4) {

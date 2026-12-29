@@ -7,7 +7,7 @@
   "description": "Isolated opt-in Rust/WASM simulation workspace and JS-vs-WASM parity/benchmark harness.",
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
-    "check:rust": "cargo fmt --check && cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings && cargo test",
+    "check:rust": "cargo fmt --manifest-path ../ironstep-wasm-core/Cargo.toml --check && cargo clippy --manifest-path ../ironstep-wasm-core/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings && cargo test --manifest-path ../ironstep-wasm-core/Cargo.toml && cargo fmt --check && cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings && cargo test",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --config vitest.config.ts",
     "test:wasm": "npm run build:wasm && npm run test",

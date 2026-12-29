@@ -524,6 +524,10 @@ const DEFAULT_TAB_MESSAGE_PREFIX: "ls"
 const DEFAULT_TAB_PROBE_TIMEOUT_MS: 100
 const DEFAULT_TAB_SESSION_CHANNEL_NAME: "lockstep.room.tabs.v1"
 interface ExportedLockstepReplay: { branchId: number; bytes: Uint8Array<ArrayBufferLike>; seed: number; tick: number; usedCatchupHistory: boolean }
+class FifoDelayQueue: new (schedulerOrNow?: (() => number) | FifoDelayScheduler): FifoDelayQueue -> { clear: () => void; dispose: () => void; enqueue: (delayMs: number, fn: () => void, allowMicrotask?: boolean) => number; isEmpty: () => boolean }
+interface FifoDelayScheduler: { now: () => number; scheduleTimeout: (cb: () => void, delayMs: number) => () => void }
+interface ImpairedOpenSocketOptions: { allowSyncFastPath?: boolean; baseOpenSocket?: (wsUrl: string, protocols: readonly string[], handlers: RoomSocketHandlers) => RoomSocketConnection | Promise<RoomSocketConnection>; sampleDelayMs: (direction: ImpairedSocketDirection, byteLength: number) => number; scheduler?: FifoDelayScheduler | (() => number) }
+type ImpairedSocketDirection = "up" | "down"
 interface LockstepBridgeConfirmedTick<THud = unknown>: { branchId: number; hashes: StateDigest; hud?: THud; tick: number }
 interface LockstepBridgeFrame<THud = unknown>: { meta: LockstepBridgeFrameMeta<THud> }
 interface LockstepBridgeFrameMeta<THud = unknown>: { branchId: number; hashes: StateDigest; hud?: THud; tick: number }
@@ -574,6 +578,7 @@ interface TabTokenLeaseOptions: { channelName?: string | undefined; createTabCha
 class TickJitterBuffer<TCmd extends BaseSimCommand>: new <TCmd extends BaseSimCommand>(jitterBufferTicks: number, callbacks: TickJitterBufferCallbacks<TCmd>, options?: TickJitterBufferOptions): TickJitterBuffer<TCmd> -> { clear: () => void; enqueue: (tick: number, commands: readonly TCmd[], appliedTick: number, immediateFlush: boolean) => void; flushAll: () => void; getTickHz: () => number; setTickHz: (tickHz: number) => void }
 interface TickJitterBufferCallbacks<TCmd extends BaseSimCommand>: { isDisposed: () => boolean; onDrainBatch: (entries: readonly CatchupTickEntry<TCmd>[]) => void; onDrainSingle: (entry: CatchupTickEntry<TCmd>) => void }
 interface TickJitterBufferOptions: { now?: () => number; scheduleTimeout?: (cb: () => void, delayMs: number) => () => void; tickHz?: number }
+function createImpairedOpenSocketFn: (options: ImpairedOpenSocketOptions) => OpenRoomSocketFn
 function createLockstepClientAdapter: { <TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TSlotLabel extends string = "slot0" | "slot1" | "slot2" | "slot3" | "slot4", TCustomS2C = never>(spec: CreateDefaultStatusClientAdapterSpec<TConfig, TCmd, TSlotLabel, TCustomS2C>): LockstepClientAdapter<TConfig, TCmd, TSlotLabel, number, TCustomS2C>; <TConfig extends BaseSimConfig, TCmd extends BaseSimCommand, TSlotLabel extends string = "slot0" | "slot1" | "slot2" | "slot3" | "slot4", TMatchStatus extends number = number, TCustomS2C = never>(spec: CreateLockstepClientAdapterSpec<TConfig, TCmd, TSlotLabel, TMatchStatus, TCustomS2C>): LockstepClientAdapter<TConfig, TCmd, TSlotLabel, TMatchStatus, TCustomS2C>; }
 function createLockstepHostBridge: { <TMatchStatus extends number, THud = unknown>(options: LockstepHostBridgeOptions<TMatchStatus, THud>): LockstepHostBridge<TMatchStatus, THud>; <THud = unknown>(options?: { readonly defaultMatchStatus?: number; readonly resolveMatchStatus?: (hud: THud | undefined, tick: number) => number; }): LockstepHostBridge<number, THud>; }
 function defaultCreateRtcPeerConnection: (iceServers: readonly RtcIceServerConfig[]) => RtcPeerConnectionLike | null

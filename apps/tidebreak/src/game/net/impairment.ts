@@ -1,4 +1,4 @@
-import { defaultOpenBrowserSocket } from '@terribleturtles/ironstep/net';
+import { createImpairedOpenSocketFn as createEngineImpairedOpenSocketFn } from '@terribleturtles/ironstep/net';
 import type { OpenRoomSocketFn, RoomFetchFn } from '@terribleturtles/ironstep/net';
 import {
   SNAPSHOT_MODE_INLINE_LZ4,
@@ -73,85 +73,6 @@ export interface CatchupTransferMetrics {
   readonly transferMs: number;
   readonly simulatedDelayMs: number;
   readonly profileId: TidebreakNetworkProfileId;
-}
-
-interface QueueEntry {
-  readonly deliverAt: number;
-  readonly run: () => void;
-}
-
-/**
- * Strict FIFO delay queue preserving TCP/WebSocket frame ordering even under
- * high random jitter (`deliverAt = max(lastDeliverAt, now + delayMs)`).
- */
-export class FifoTransportDelayQueue {
-  private readonly queue: QueueEntry[] = [];
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private lastDeliverAt = 0;
-  private disposed = false;
-
-  public isEmpty(): boolean {
-    return this.queue.length === 0;
-  }
-
-  public enqueue(delayMs: number, run: () => void): void {
-    if (this.disposed) return;
-    if (delayMs <= 0 && this.queue.length === 0) {
-      run();
-      return;
-    }
-    const now = performance.now();
-    const deliverAt = Math.max(this.lastDeliverAt, now + Math.max(0, delayMs));
-    this.lastDeliverAt = deliverAt;
-    this.queue.push({ deliverAt, run });
-    if (this.timer === null) {
-      this.scheduleNext(now);
-    }
-  }
-
-  private scheduleNext(now: number): void {
-    const head = this.queue[0];
-    if (head === undefined || this.disposed) {
-      this.timer = null;
-      return;
-    }
-    const waitMs = Math.max(1, Math.ceil(head.deliverAt - now));
-    this.timer = globalThis.setTimeout(() => {
-      this.timer = null;
-      this.drain();
-    }, waitMs);
-  }
-
-  private drain(): void {
-    if (this.disposed) {
-      this.queue.length = 0;
-      return;
-    }
-    const now = performance.now();
-    while (this.queue.length > 0) {
-      const head = this.queue[0];
-      if (head === undefined) break;
-      if (head.deliverAt - now > 0.5) {
-        this.scheduleNext(now);
-        return;
-      }
-      this.queue.shift();
-      head.run();
-      if (this.disposed) {
-        this.queue.length = 0;
-        return;
-      }
-    }
-  }
-
-  public dispose(): void {
-    this.disposed = true;
-    this.queue.length = 0;
-    if (this.timer !== null) {
-      globalThis.clearTimeout(this.timer);
-      this.timer = null;
-    }
-  }
 }
 
 export function computeTransferDelayMs(
@@ -267,73 +188,25 @@ export function createImpairedOpenSocketFn(options: {
   readonly getProfile: () => TidebreakNetworkProfile;
   readonly baseOpenSocket?: OpenRoomSocketFn;
 }): OpenRoomSocketFn {
-  const baseOpenSocket = options.baseOpenSocket ?? defaultOpenBrowserSocket;
-  return async (url, protocols, handlers) => {
-    let closed = false;
-    const upQueue = new FifoTransportDelayQueue();
-    const downQueue = new FifoTransportDelayQueue();
-
-    const sampleDelay = (bytes: number, direction: 'up' | 'down'): number => {
+  return createEngineImpairedOpenSocketFn({
+    ...(options.baseOpenSocket !== undefined ? { baseOpenSocket: options.baseOpenSocket } : {}),
+    sampleDelayMs: (direction, byteLength) => {
       const profile = options.getProfile();
-      if (profile.rttMs <= 0 && profile.jitterMs <= 0 && profile.upMbps <= 0 && profile.downMbps <= 0) {
+      if (
+        profile.rttMs <= 0 &&
+        profile.jitterMs <= 0 &&
+        profile.upMbps <= 0 &&
+        profile.downMbps <= 0
+      ) {
         return 0;
       }
       const bw = direction === 'up' ? profile.upMbps : profile.downMbps;
-      const base = computeTransferDelayMs(bytes, profile.rttMs, bw);
+      const base = computeTransferDelayMs(byteLength, profile.rttMs, bw);
       const jitter =
         profile.jitterMs > 0
           ? Math.round((Math.random() * 2 - 1) * profile.jitterMs)
           : 0;
       return Math.max(0, base + jitter);
-    };
-
-    const inner = await baseOpenSocket(url, protocols, {
-      onOpen: () => handlers.onOpen(),
-      onClose: (code, reason) => {
-        closed = true;
-        upQueue.dispose();
-        downQueue.dispose();
-        handlers.onClose(code, reason);
-      },
-      onError: (msg) => handlers.onError(msg),
-      onMessage: (data) => {
-        const byteLen =
-          typeof data === 'string'
-            ? data.length
-            : data instanceof ArrayBuffer
-              ? data.byteLength
-              : data.byteLength;
-        const delayMs = sampleDelay(byteLen, 'down');
-        downQueue.enqueue(delayMs, () => {
-          if (!closed) handlers.onMessage(data);
-        });
-      },
-    });
-
-    return {
-      send: (payload) => {
-        if (closed) return;
-        if (typeof payload === 'string') {
-          inner.send(payload);
-          return;
-        }
-        const delayMs = sampleDelay(payload.byteLength, 'up');
-        if (delayMs <= 0 && upQueue.isEmpty()) {
-          inner.send(payload);
-          return;
-        }
-        const copy = new Uint8Array(payload.byteLength);
-        copy.set(payload);
-        upQueue.enqueue(delayMs, () => {
-          if (!closed) inner.send(copy);
-        });
-      },
-      close: (code, reason) => {
-        closed = true;
-        upQueue.dispose();
-        downQueue.dispose();
-        inner.close(code, reason);
-      },
-    };
-  };
+    },
+  });
 }

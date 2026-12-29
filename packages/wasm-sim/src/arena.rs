@@ -1,6 +1,10 @@
-use crate::hash::{FNV1A_OFFSET_BASIS, StateDigest, fnv1a_i32, fnv1a_i32_slice, fnv1a_u32};
-use crate::prng::Prng;
-use crate::spatial::{COST_OPEN, COST_WALL, FlowField, Q10_SCALE, SpatialGrid, clamp_int};
+use ironstep_wasm_core::hash::{
+    FNV1A_OFFSET_BASIS, StateDigest, fnv1a_i32, fnv1a_i32_slice, fnv1a_u32,
+};
+use ironstep_wasm_core::prng::Prng;
+use ironstep_wasm_core::spatial::{
+    COST_OPEN, COST_WALL, FlowField, Q10_SCALE, SpatialGrid, clamp_int,
+};
 
 pub const SNAPSHOT_HEADER_BYTES: usize = 48;
 

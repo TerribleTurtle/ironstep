@@ -2,6 +2,7 @@ use crate::hash::{FNV1A_OFFSET_BASIS, fnv1a_bytes, fnv1a_u32, fnv1a_u32_slice};
 
 pub const Q10_SHIFT: u32 = 10;
 pub const Q10_SCALE: i32 = 1024;
+pub const Q10_HALF: i32 = 512;
 
 pub const COST_OPEN: u8 = 1;
 pub const COST_OBSTACLE: u8 = 24;
@@ -23,6 +24,32 @@ pub const DIR8_STEP_COST: [u32; 8] = [10, 10, 10, 10, 14, 14, 14, 14];
 pub const DIR8_VX_Q10: [i32; 8] = [0, 1024, 0, -1024, 724, 724, -724, -724];
 pub const DIR8_VY_Q10: [i32; 8] = [-1024, 0, 1024, 0, -724, 724, 724, -724];
 
+const QSIN: [i16; 65] = [
+    0, 25, 50, 75, 100, 125, 150, 175, 200, 224, 249, 273, 297, 321, 345, 369, 392, 415, 438, 460,
+    483, 505, 526, 548, 569, 590, 610, 630, 650, 669, 688, 706, 724, 742, 759, 775, 792, 807, 822,
+    837, 851, 865, 878, 891, 903, 915, 926, 936, 946, 955, 964, 972, 980, 987, 993, 999, 1004,
+    1009, 1013, 1016, 1019, 1021, 1023, 1024, 1024,
+];
+
+#[inline]
+pub fn sin_q10(angle: usize) -> i32 {
+    let a = angle & 255;
+    if a < 64 {
+        i32::from(QSIN[a])
+    } else if a < 128 {
+        i32::from(QSIN[128 - a])
+    } else if a < 192 {
+        -i32::from(QSIN[a - 128])
+    } else {
+        -i32::from(QSIN[256 - a])
+    }
+}
+
+#[inline]
+pub fn cos_q10(angle: usize) -> i32 {
+    sin_q10((angle + 64) & 255)
+}
+
 #[inline]
 pub fn clamp_int(value: i32, min: i32, max: i32) -> i32 {
     if value < min {
@@ -32,6 +59,11 @@ pub fn clamp_int(value: i32, min: i32, max: i32) -> i32 {
     } else {
         value
     }
+}
+
+#[inline]
+pub fn mul_q10(a: i32, b: i32) -> i32 {
+    ((i64::from(a) * i64::from(b)) / i64::from(Q10_SCALE)) as i32
 }
 
 /// Multi-goal octile Dijkstra flow field matching `@terribleturtles/ironstep/spatial` `FlowField`.
@@ -121,6 +153,11 @@ impl FlowField {
         }
         let idx = usize::from(dir);
         Some((DIR8_VX_Q10[idx], DIR8_VY_Q10[idx]))
+    }
+
+    #[inline]
+    pub fn sample_q10(&self, x: i32, y: i32) -> (i32, i32) {
+        self.sample_vector_q10(x, y).unwrap_or((0, 0))
     }
 
     pub fn compute(&mut self, goal_cells: &[usize]) {
@@ -661,9 +698,9 @@ pub struct SpatialGrid {
 
     unit_cell: Vec<i32>,
     cell_counts: Vec<i32>,
-    cell_start: Vec<i32>,
-    cell_cursor: Vec<i32>,
-    sorted_unit_ids: Vec<i32>,
+    pub cell_start: Vec<i32>,
+    pub cell_cursor: Vec<i32>,
+    pub sorted_unit_ids: Vec<i32>,
     touched_cells: Vec<i32>,
     sparse_threshold: usize,
     touched_count: usize,
@@ -825,5 +862,144 @@ impl SpatialGrid {
         }
 
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q10_trig_clamp_and_mul() {
+        assert_eq!(sin_q10(0), 0);
+        assert_eq!(sin_q10(64), Q10_SCALE);
+        assert_eq!(sin_q10(128), 0);
+        assert_eq!(sin_q10(192), -Q10_SCALE);
+        assert_eq!(sin_q10(256), 0);
+
+        assert_eq!(cos_q10(0), Q10_SCALE);
+        assert_eq!(cos_q10(64), 0);
+        assert_eq!(cos_q10(128), -Q10_SCALE);
+        assert_eq!(cos_q10(192), 0);
+
+        assert_eq!(clamp_int(-10, 0, 5), 0);
+        assert_eq!(clamp_int(3, 0, 5), 3);
+        assert_eq!(clamp_int(99, 0, 5), 5);
+
+        assert_eq!(mul_q10(Q10_SCALE, 250), 250);
+        assert_eq!(mul_q10(-Q10_HALF, 200), -100);
+        assert_eq!(mul_q10(1024 * 100, 1024 * 100), 10_240_000);
+    }
+
+    #[test]
+    fn flow_field_incremental_update_dirty_matches_full_compute_bit_for_bit() {
+        let (w, h) = (16usize, 16usize);
+        let goal = 8 * w + 8;
+        let mut inc = FlowField::new(w, h);
+        let mut full = FlowField::new(w, h);
+
+        inc.compute(&[goal]);
+        full.compute(&[goal]);
+        assert_eq!(inc.hash(), full.hash());
+        assert_eq!(inc.sample_vector_q10(8, 8), None);
+        assert_eq!(inc.sample_q10(8, 8), (0, 0));
+        assert_eq!(inc.sample_vector_q10(-1, 0), None);
+        assert_eq!(inc.sample_q10(-1, 0), (0, 0));
+        assert_eq!(inc.sample_q10(7, 8), (Q10_SCALE, 0));
+
+        // Add walls incrementally and compare against full recompute
+        for y in 4..12 {
+            let cell = y * w + 6;
+            inc.set_cost_cell(cell, COST_IMPASSABLE);
+            full.cost_field[cell] = COST_IMPASSABLE;
+        }
+        inc.set_cost_cell(5 * w + 10, COST_WALL);
+        full.cost_field[5 * w + 10] = COST_WALL;
+
+        assert!(inc.update_dirty(&[goal]) > 0);
+        full.compute(&[goal]);
+        assert_eq!(inc.integration_field, full.integration_field);
+        assert_eq!(inc.flow_dir, full.flow_dir);
+        assert_eq!(inc.hash(), full.hash());
+
+        // Breach part of the wall incrementally and compare again
+        for y in 7..10 {
+            let cell = y * w + 6;
+            inc.set_cost_cell(cell, COST_OPEN);
+            full.cost_field[cell] = COST_OPEN;
+        }
+        assert!(inc.update_dirty(&[goal]) > 0);
+        full.compute(&[goal]);
+        assert_eq!(inc.integration_field, full.integration_field);
+        assert_eq!(inc.flow_dir, full.flow_dir);
+        assert_eq!(inc.hash(), full.hash());
+    }
+
+    #[test]
+    fn spatial_grid_sparse_and_dense_rebuilds_and_radius_query() {
+        let mut grid = SpatialGrid::new(16, 16, 64);
+        // 16*16 = 256 cells -> sparse_threshold = 32
+        let mut px = Vec::with_capacity(64);
+        let mut py = Vec::with_capacity(64);
+        for i in 0..64i32 {
+            px.push(((i % 16) * Q10_SCALE) + Q10_HALF);
+            py.push(((i / 16) * Q10_SCALE) + Q10_HALF);
+        }
+
+        // Sparse rebuild (10 <= 32)
+        grid.rebuild(&px, &py, 10);
+        let mut out = [0i32; 16];
+        let n_sparse = grid.query_radius(
+            2 * Q10_SCALE + Q10_HALF,
+            Q10_HALF,
+            Q10_SCALE,
+            &px,
+            &py,
+            &mut out,
+        );
+        let mut sparse_hits = out[..n_sparse].to_vec();
+        sparse_hits.sort_unstable();
+        assert_eq!(sparse_hits, vec![1, 2, 3]);
+
+        // Dense rebuild (64 > 32)
+        grid.rebuild(&px, &py, 64);
+        let n_dense = grid.query_radius(
+            2 * Q10_SCALE + Q10_HALF,
+            Q10_SCALE + Q10_HALF,
+            Q10_SCALE,
+            &px,
+            &py,
+            &mut out,
+        );
+        let mut dense_hits = out[..n_dense].to_vec();
+        dense_hits.sort_unstable();
+        assert_eq!(dense_hits, vec![2, 17, 18, 19, 34]);
+
+        // Transition back from dense to sparse (4 <= 32)
+        grid.rebuild(&px, &py, 4);
+        let n_back = grid.query_radius(
+            2 * Q10_SCALE + Q10_HALF,
+            Q10_SCALE + Q10_HALF,
+            Q10_SCALE,
+            &px,
+            &py,
+            &mut out,
+        );
+        assert_eq!(&out[..n_back], &[2]);
+
+        // Output cap and negative radius guards
+        let mut small = [0i32; 2];
+        assert_eq!(
+            grid.query_radius(
+                Q10_SCALE + Q10_HALF,
+                Q10_HALF,
+                Q10_SCALE,
+                &px,
+                &py,
+                &mut small
+            ),
+            2
+        );
+        assert_eq!(grid.query_radius(0, 0, -1, &px, &py, &mut small), 0);
     }
 }

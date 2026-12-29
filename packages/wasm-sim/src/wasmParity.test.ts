@@ -334,11 +334,19 @@ describe('Cross-sim JS-vs-WASM parity harness & isolated Rust/WASM simulation', 
     expect(toolchain).toContain('"wasm32-unknown-unknown"');
 
     const cargoToml = readFileSync(join(PKG_ROOT, 'Cargo.toml'), 'utf8');
-    expect(cargoToml).toMatch(/\[dependencies\]\s*\r?\n\r?\n\[profile\.release\]/);
+    expect(cargoToml).toMatch(
+      /\[dependencies\]\s*\r?\nironstep-wasm-core\s*=\s*\{\s*path\s*=\s*"\.\.\/ironstep-wasm-core"\s*\}\s*\r?\n\r?\n\[profile\.release\]/,
+    );
     expect(cargoToml).toContain('lto = true');
     expect(cargoToml).toContain('codegen-units = 1');
     expect(cargoToml).toContain('panic = "abort"');
     expect(cargoToml).toContain('strip = true');
+
+    const coreCargoToml = readFileSync(
+      join(PKG_ROOT, '..', 'ironstep-wasm-core', 'Cargo.toml'),
+      'utf8',
+    );
+    expect(coreCargoToml).toMatch(/\[dependencies\]\s*$/);
 
     const wasmBytes = loadBuiltWasmBytes();
     const latin1 = Buffer.from(wasmBytes).toString('latin1');
