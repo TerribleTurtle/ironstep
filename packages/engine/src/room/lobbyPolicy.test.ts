@@ -3,8 +3,8 @@ import type { BaseSimConfig } from '../sim/types.ts';
 import {
   DEFAULT_LOBBY_POLICY,
   evaluateLobbyLaunchPolicy,
-} from './index.ts';
-import type { LobbyLaunchPolicy, LobbyPolicyContext } from './index.ts';
+} from './lobbyPolicy.ts';
+import type { LobbyLaunchPolicy, LobbyPolicyContext } from './lobbyPolicy.ts';
 
 function makeCtx(
   overrides: Partial<LobbyPolicyContext<BaseSimConfig>> = {},
@@ -25,7 +25,7 @@ function makeCtx(
   };
 }
 
-describe('@terribleturtles/ironstep/cloudflare lobby launch policies', () => {
+describe('@terribleturtles/ironstep/room lobby launch policies', () => {
   it('supports manual host launch with optional requireAllConnectedReady', () => {
     expect(
       evaluateLobbyLaunchPolicy(

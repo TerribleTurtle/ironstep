@@ -5,8 +5,8 @@ import {
   createLockstepProtocolCodec,
 } from '../protocol/index.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
-import type { LobbyLaunchPolicy } from '../room/lobbyPolicy.ts';
-import { RoomLobbyController } from '../room/roomLobbyController.ts';
+import type { LobbyLaunchPolicy } from './lobbyPolicy.ts';
+import { RoomLobbyController } from './roomLobbyController.ts';
 
 const LOBBY_TEST_PROTOCOL = createLockstepProtocolCodec<TestLobbyConfig, BaseSimCommand>({
   isValidMatchStatus: (raw): raw is number => raw === 0,
@@ -28,6 +28,10 @@ interface TestLobbyConfig extends BaseSimConfig {
   readonly playerCount: number;
 }
 
+interface FakePeer {
+  readonly id: string;
+}
+
 function makeLobbyHarness(policy?: LobbyLaunchPolicy<TestLobbyConfig>) {
   let now = 10_000;
   let config: TestLobbyConfig = { tickHz: 20, playerCount: 2 };
@@ -42,7 +46,7 @@ function makeLobbyHarness(policy?: LobbyLaunchPolicy<TestLobbyConfig>) {
   const returnsToLobby: number[] = [];
   const committedConfigs: Array<{ seed: number; playerCount: number }> = [];
 
-  const controller = new RoomLobbyController<TestLobbyConfig, WebSocket>({
+  const controller = new RoomLobbyController<TestLobbyConfig, FakePeer, number>({
     state: {
       get initialized() {
         return true;
@@ -110,7 +114,7 @@ function makeLobbyHarness(policy?: LobbyLaunchPolicy<TestLobbyConfig>) {
       return id;
     },
     clearTimer: (handle) => {
-      timers.delete(Number(handle));
+      timers.delete(handle);
     },
   });
 
@@ -152,8 +156,7 @@ describe('RoomLobbyController', () => {
       allReadyCountdownMs: 5_000,
       minPlayersForFastCountdown: 2,
     });
-    const pair = new WebSocketPair();
-    const ws = pair[1];
+    const ws: FakePeer = { id: 'peer-1' };
     h.controller.resetState(true);
 
     // Slot 1 readies -> starts 60s countdown
@@ -195,8 +198,7 @@ describe('RoomLobbyController', () => {
 
   it('rejects non-host config edits, prevents shrinking below claimed seats, and resets readiness on valid config', () => {
     const h = makeLobbyHarness({ kind: 'manual', requireAllConnectedReady: true });
-    const pair = new WebSocketPair();
-    const ws = pair[1];
+    const ws: FakePeer = { id: 'peer-1' };
     h.controller.resetState(true);
     h.setMaxClaimedSlot(2);
 
@@ -241,8 +243,7 @@ describe('RoomLobbyController', () => {
 
   it('reconciles hibernated lobby countdowns on wake and handles returnToLobby', () => {
     const h = makeLobbyHarness();
-    const pair = new WebSocketPair();
-    const ws = pair[1];
+    const ws: FakePeer = { id: 'peer-1' };
 
     // Expired deadline on wake with connected players launches immediately
     h.controller.hydrateFromMeta(true, 0b11, 9_500);

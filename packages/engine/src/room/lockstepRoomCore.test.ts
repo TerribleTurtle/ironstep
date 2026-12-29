@@ -680,7 +680,14 @@ describe('host-agnostic LockstepRoomCore', () => {
         .filter(
           (f) => f.type === 'error' && f.errorCode === WS_ERR_INVALID_SNAPSHOT,
         );
-      expect(errFrames.length).toBeGreaterThan(0);
+      expect(errFrames).toHaveLength(6);
+      for (const frame of errFrames) {
+        expect(frame).toEqual({
+          type: 'error',
+          errorCode: WS_ERR_INVALID_SNAPSHOT,
+          message: 'Snapshot upload rate limit exceeded',
+        });
+      }
     } finally {
       h.dispose();
     }
@@ -910,7 +917,7 @@ describe('host-agnostic LockstepRoomCore', () => {
         { tick: 3, seq: 1, playerId: 2, kind: 1, value: 230 },
       ]);
 
-      // P2-17: exportBugBundle records direct request activity on RoomQuotaTracker
+      // P2-17: exportBugBundle records direct request activity on RoomQuotaTracker (join2 + exportBugBundle = 2 buffered direct requests flushed on dispose)
       quotaBatches.length = 0;
       await core.exportBugBundle();
       core.dispose();
@@ -918,7 +925,7 @@ describe('host-agnostic LockstepRoomCore', () => {
         (acc, b) => acc + b.roomRequests,
         0,
       );
-      expect(totalDirectRequests).toBeGreaterThanOrEqual(1);
+      expect(totalDirectRequests).toBe(2);
     } finally {
       core.dispose();
       close();

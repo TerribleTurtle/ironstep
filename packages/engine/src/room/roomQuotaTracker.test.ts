@@ -1,14 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { NewRoomGateResult } from './quotaDO.ts';
 import {
   ROOM_ERR_TAG_CAPACITY_LIMITED,
   ROOM_ERR_TAG_RATE_LIMITED,
-} from './index.ts';
-import { RoomQuotaTracker } from '../room/roomQuotaTracker.ts';
+} from './roomHelpers.ts';
+import { RoomQuotaTracker } from './roomQuotaTracker.ts';
 import type {
   QuotaNamespaceBinding,
   QuotaStubLike,
-} from '../room/roomQuotaTracker.ts';
+} from './roomQuotaTracker.ts';
+import type { NewRoomGateResult } from './roomTime.ts';
 
 function makeGateResult(
   overrides: Partial<NewRoomGateResult> = {},

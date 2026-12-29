@@ -4,7 +4,7 @@ import {
   DEFAULT_PEER_LINK_THRESHOLDS,
   ServerPeerLinkTracker,
   normalizePeerLinkThresholds,
-} from '../room/peerLinkTracker.ts';
+} from './peerLinkTracker.ts';
 
 describe('PeerLinkTracker pure state machine', () => {
   it('normalizes thresholds safely and enforces monotonic bounds', () => {
@@ -179,7 +179,7 @@ describe('PeerLinkTracker pure state machine', () => {
       prevStatus: 'nominal',
       nextStatus: 'disconnected',
     });
-    expect(tracker.onDisconnect(2, 56_100, true)).toBeNull();
+    expect(tracker.onDisconnect(2, 56_000, true)).toBeNull();
 
     // Rewind clears stale heartbeat lag without inventing transitions
     tracker.recordActivity(1, 56_200, true, 30);

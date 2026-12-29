@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { LockstepClient } from '../net/index.ts';
 import type { LockstepClientAdapter } from '../net/index.ts';
 import {
+  HEX_TOKEN_RE,
   LOCKSTEP_MATCH_ACTIVE,
   MAX_RTC_SIGNAL_BYTES,
   WS_C2S_RTC_SIGNAL,
@@ -666,7 +667,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       expect(p2.getState().hud).toBe(7);
 
       const savedToken = p1.client.getSessionToken();
-      expect(savedToken).toBeTruthy();
+      expect(savedToken).toMatch(HEX_TOKEN_RE);
       if (savedToken === null) {
         throw new Error('Expected sessionToken after connect');
       }
@@ -1342,7 +1343,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
         await new Promise((r) => globalThis.setTimeout(r, 10));
       }
       expect(client.getState().connectedMask).toBe(1);
-      expect(capturedJoinToken.length).toBeGreaterThan(16);
+      expect(capturedJoinToken).toMatch(HEX_TOKEN_RE);
       expect(client.sendCommands([{ tick: 0, seq: 0, playerId: 1, kind: 1, delta: 7 }])).toBe(
         true,
       );
@@ -1396,7 +1397,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
           parseJoinRequest: parseBaseJoinRoomRequest,
           maxRooms: Number.NaN,
         }),
-    ).toThrow(RangeError);
+    ).toThrow(/NodeRoomServer maxRooms must be an integer >= 1/);
     expect(
       () =>
         new NodeRoomServer({
@@ -1405,7 +1406,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
           parseJoinRequest: parseBaseJoinRoomRequest,
           maxJoinJsonBytes: Number.NaN,
         }),
-    ).toThrow(RangeError);
+    ).toThrow(/NodeRoomServer maxJoinJsonBytes must be an integer in 1\.\./);
     expect(
       () =>
         new NodeRoomServer({
@@ -1414,7 +1415,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
           parseJoinRequest: parseBaseJoinRoomRequest,
           maxRooms: 0,
         }),
-    ).toThrow(RangeError);
+    ).toThrow(/NodeRoomServer maxRooms must be an integer >= 1/);
     expect(
       () =>
         new NodeRoomServer({
@@ -1423,7 +1424,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
           parseJoinRequest: parseBaseJoinRoomRequest,
           trustedProxyHops: 0,
         }),
-    ).toThrow(RangeError);
+    ).toThrow(/NodeRoomServer trustedProxyHops must be an integer >= 1/);
 
     // 2. P1-10: Unauthenticated spectator & bad-config /join probes leave 0 .sqlite files on disk
     const tempDir = mkdtempSync(join(tmpdir(), 'ironstep-node-hardening-'));
@@ -2474,6 +2475,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
       const replay = await p3.client.exportFullReplay();
       expect(replay.usedCatchupHistory).toBe(true);
       expect(replay.tick).toBeGreaterThanOrEqual(6);
+      expect(replay.tick).toBe(p3.host.getTelemetry()?.tick);
 
       // Non-local rewind to tick 1 (< minReplayableTick 100) fetches /catchup WITH Bearer auth on p3
       p3.client.requestRewind(1, false, 'manual');
@@ -2506,7 +2508,9 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
         typeof capJson.error === 'string'
           ? capJson.error
           : '';
-      expect(capError.length).toBeGreaterThan(0);
+      expect(capError).toBe(
+        'Server reached maximum active room capacity; please try again shortly.',
+      );
       expect(capError).not.toContain('(1)');
 
       // 4. Malformed JSON returns 400; unexpected storage error returns sanitized 500 Internal Server Error

@@ -15,14 +15,35 @@ describe('VisualErrorSmoother', () => {
     expect(smoother.getOffsetX(0)).toBe(0);
     expect(smoother.getOffsetY(0)).toBe(0);
 
-    expect(DEFAULT_VISUAL_SMOOTH_HALF_LIFE_MS).toBeGreaterThan(0);
-    expect(DEFAULT_VISUAL_SMOOTH_MAX_SNAP).toBeGreaterThan(0);
-    expect(DEFAULT_VISUAL_SMOOTH_EPSILON).toBeGreaterThanOrEqual(0);
+    expect(DEFAULT_VISUAL_SMOOTH_CAPACITY).toBe(256);
+    expect(DEFAULT_VISUAL_SMOOTH_HALF_LIFE_MS).toBe(50);
+    expect(DEFAULT_VISUAL_SMOOTH_MAX_SNAP).toBe(128);
+    expect(DEFAULT_VISUAL_SMOOTH_EPSILON).toBe(0.25);
 
-    expect(() => new VisualErrorSmoother({ capacity: 0 })).toThrow(RangeError);
-    expect(() => new VisualErrorSmoother({ halfLifeMs: 0 })).toThrow(RangeError);
-    expect(() => new VisualErrorSmoother({ maxSnapDistance: -1 })).toThrow(RangeError);
-    expect(() => new VisualErrorSmoother({ epsilon: -0.1 })).toThrow(RangeError);
+    expect(() => new VisualErrorSmoother({ capacity: 0 })).toThrow(
+      /VisualErrorSmoother capacity must be an integer >= 1/,
+    );
+    expect(() => new VisualErrorSmoother({ capacity: 1.5 })).toThrow(
+      /VisualErrorSmoother capacity must be an integer >= 1/,
+    );
+    expect(() => new VisualErrorSmoother({ halfLifeMs: 0 })).toThrow(
+      /VisualErrorSmoother halfLifeMs must be a finite number > 0/,
+    );
+    expect(() => new VisualErrorSmoother({ halfLifeMs: Number.NaN })).toThrow(
+      /VisualErrorSmoother halfLifeMs must be a finite number > 0/,
+    );
+    expect(() => new VisualErrorSmoother({ maxSnapDistance: -1 })).toThrow(
+      /VisualErrorSmoother maxSnapDistance must be a finite number > 0/,
+    );
+    expect(() => new VisualErrorSmoother({ maxSnapDistance: Number.POSITIVE_INFINITY })).toThrow(
+      /VisualErrorSmoother maxSnapDistance must be a finite number > 0/,
+    );
+    expect(() => new VisualErrorSmoother({ epsilon: -0.1 })).toThrow(
+      /VisualErrorSmoother epsilon must be a finite number >= 0/,
+    );
+    expect(() => new VisualErrorSmoother({ epsilon: Number.NaN })).toThrow(
+      /VisualErrorSmoother epsilon must be a finite number >= 0/,
+    );
   });
 
   it('accumulates rollback corrections and decays them exponentially by halfLifeMs', () => {
@@ -73,13 +94,26 @@ describe('VisualErrorSmoother', () => {
     expect(smoother.getOffsetY(1)).toBe(0);
     expect(smoother.getActiveCount()).toBe(0);
 
-    // Out-of-bounds slots are safe no-ops
+    // Out-of-bounds slots and non-finite deltas are safe no-ops
     smoother.recordCorrection(-1, 10, 10);
     smoother.recordCorrection(99, 10, 10);
+    smoother.recordCorrection(1.5, 10, 10);
+    smoother.recordCorrection(2, Number.NaN, 5);
+    smoother.recordCorrection(2, 5, Number.POSITIVE_INFINITY);
     expect(smoother.getOffsetX(-1)).toBe(0);
     expect(smoother.getOffsetY(99)).toBe(0);
+    expect(smoother.getActiveCount()).toBe(0);
+
+    // Sub-epsilon correction clears immediately and non-positive/NaN dtMs decay is a no-op
+    smoother.recordCorrection(2, 0.05, 0.05);
+    expect(smoother.getActiveCount()).toBe(0);
 
     smoother.recordCorrection(2, 10, 5);
+    expect(smoother.decay(0)).toBe(1);
+    expect(smoother.decay(-10)).toBe(1);
+    expect(smoother.decay(Number.NaN)).toBe(1);
+    expect(smoother.getOffsetX(2)).toBeCloseTo(10, 4);
+    expect(smoother.getOffsetY(2)).toBeCloseTo(5, 4);
     smoother.clearSlot(2);
     expect(smoother.getActiveCount()).toBe(0);
 

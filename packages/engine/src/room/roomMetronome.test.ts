@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { RoomMetronome } from '../room/roomMetronome.ts';
+import { RoomMetronome } from './roomMetronome.ts';
 
 interface ScheduledTimer {
   readonly id: number;
@@ -12,17 +12,14 @@ function createManualTimerHarness() {
   let nextId = 1;
   const timers = new Map<number, ScheduledTimer>();
 
-  const setTimer = (
-    fn: () => void,
-    delayMs: number,
-  ): ReturnType<typeof setTimeout> => {
+  const setTimer = (fn: () => void, delayMs: number): number => {
     const id = nextId++;
     timers.set(id, { id, fn, delayMs, cancelled: false });
     return id;
   };
 
-  const clearTimer = (handle: ReturnType<typeof setTimeout>): void => {
-    const entry = timers.get(Number(handle));
+  const clearTimer = (handle: number): void => {
+    const entry = timers.get(handle);
     if (entry !== undefined) {
       entry.cancelled = true;
       timers.delete(entry.id);
