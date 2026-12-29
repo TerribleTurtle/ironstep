@@ -1,0 +1,31 @@
+{
+  "name": "ironstep-cloudflare-room",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal Cloudflare Workers + SQLite LockstepRoomDO + QuotaDO starter consuming @terribleturtles/ironstep/* with a real workerd Vitest smoke test.",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run --config vitest.workers.config.ts",
+    "smoke": "vitest run --config vitest.workers.config.ts",
+    "build:cf": "cf build",
+    "deploy:dry-run": "cf deploy --dry-run"
+  },
+  "dependencies": {
+    "@terribleturtles/ironstep": "^0.1.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": ">=1.0.0",
+    "@cloudflare/workers-types": ">=4.0.0",
+    "@terribleturtles/eslint-config-determinism": "^0.1.0",
+    "cf": ">=1.0.0",
+    "eslint": ">=9.0.0",
+    "typescript": ">=5.7.0",
+    "typescript-eslint": ">=8.0.0",
+    "vitest": ">=4.0.0"
+  }
+}

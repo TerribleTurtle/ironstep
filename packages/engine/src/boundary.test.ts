@@ -637,7 +637,7 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         peerMeta['@cloudflare/workers-types']['optional'] === true,
     ).toBe(true);
     expect(
-      isPlainRecord(peerDeps) && peerDeps['@types/node'] === '>=20.0.0',
+      isPlainRecord(peerDeps) && peerDeps['@types/node'] === '>=22.13.0',
     ).toBe(true);
     expect(
       isPlainRecord(peerMeta) &&
@@ -820,7 +820,7 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
         }
         expect(
           isPlainRecord(strippedPkg['peerDependencies']) &&
-            strippedPkg['peerDependencies']['@types/node'] === '>=20.0.0',
+            strippedPkg['peerDependencies']['@types/node'] === '>=22.13.0',
         ).toBe(true);
       }
 
@@ -1213,16 +1213,21 @@ describe('workspace monorepo 7-subpath engine boundaries, packaging & sim purity
       }
 
       const demoEntryJs = join(exampleDest, 'dist', 'demo.js');
-      for (const modeFlag of ['--rollback', '--lockstep'] as const) {
+      for (const modeFlag of ['--rollback', '--lockstep', '--desync-demo'] as const) {
         const output = execFileSync(process.execPath, [demoEntryJs, modeFlag], {
           cwd: exampleDest,
           encoding: 'utf8',
           timeout: 15_000,
         });
         expect(output).toContain('[determinism] ok=true');
-        expect(output).toContain(
-          modeFlag === '--rollback' ? '[live:rollback]' : '[live:lockstep]',
-        );
+        if (modeFlag === '--desync-demo') {
+          expect(output).toContain('[desync-demo]');
+          expect(output).toContain('driftedSlots=[2]');
+        } else {
+          expect(output).toContain(
+            modeFlag === '--rollback' ? '[live:rollback]' : '[live:lockstep]',
+          );
+        }
       }
     } finally {
       rmSync(scratchDir, { recursive: true, force: true });

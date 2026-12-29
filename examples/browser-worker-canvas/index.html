@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ironstep — Browser Worker + 2D Canvas Starter</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      body {
+        margin: 0;
+        background: #0d1117;
+        color: #e6edf3;
+        display: grid;
+        place-items: center;
+        min-height: 100vh;
+        padding: 16px;
+        box-sizing: border-box;
+      }
+      main {
+        display: grid;
+        gap: 12px;
+        width: min(760px, 100%);
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        background: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-size: 13px;
+      }
+      input, select, button {
+        background: #0d1117;
+        color: #e6edf3;
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        padding: 5px 9px;
+        font-size: 13px;
+      }
+      button {
+        cursor: pointer;
+        background: #21262d;
+      }
+      button:hover {
+        background: #30363d;
+      }
+      label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      canvas {
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        max-height: 600px;
+        background: #0b0f14;
+        border: 1px solid #30363d;
+        border-radius: 8px;
+        display: block;
+      }
+      .badge {
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #1f2937;
+        border: 1px solid #374151;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        font-size: 12px;
+      }
+      .status {
+        font-family: ui-monospace, SFMono-Regular, monospace;
+        font-size: 12px;
+        color: #9da7b3;
+      }
+      .error {
+        color: #ff7b72;
+        font-size: 12px;
+        min-height: 16px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="bar">
+        <label>
+          Room
+          <input id="room-id" type="text" value="canvas-demo" maxlength="24" size="12" />
+        </label>
+        <label>
+          Mode
+          <select id="sync-mode">
+            <option value="rollback" selected>Rollback</option>
+            <option value="lockstep">Lockstep</option>
+          </select>
+        </label>
+        <label title="Opt-in unordered WebRTC P2P DataChannels (exposes peer IP during ICE; falls back automatically to WS relay)">
+          <input id="p2p-toggle" type="checkbox" />
+          Direct P2P (Low Ping)
+        </label>
+        <button id="join-btn" type="button">Join Co-op Room</button>
+        <button id="solo-btn" type="button">Solo Local</button>
+        <span id="transport-badge" class="badge">LOCAL</span>
+      </div>
+      <canvas id="arena-canvas" width="576" height="576"></canvas>
+      <div id="telemetry" class="status">Booting Web Worker...</div>
+      <div class="status">Controls: WASD / Arrow keys to move beacon · Space to toggle obstacle tile ahead (dirty-region FlowField update)</div>
+      <div id="error-banner" class="error"></div>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

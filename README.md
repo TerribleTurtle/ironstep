@@ -17,25 +17,29 @@ packages/
 │       │                     # InputPredictor, SyncTestReproBundle, DevBudgetWarning types, Timeline & ReplayCodec
 │       ├── spatial/          # Optional deterministic octile FlowField (with dirty-region updateDirty()) & hybrid sparse/dense 0-GC SpatialGrid (/sim only)
 │       ├── protocol/         # Headless binary WS, Catchup v3 (opt-in LZ4), LZ4/chunked >4 MiB snapshot uploads, protocolCodec & WebRTC codecs (0 DOM RTC*)
-│       ├── runtime/          # Shared SimHost/SimHostCore base, WorkerHost/WorkerRuntime (query() RPC, RuntimeBudgetAdvisor, startSimWorker/startAsyncSimWorker),
+│       ├── runtime/          # Shared SimHost/SimHostCore base, WorkerHost/WorkerRuntime (TickClockPolicy, query() RPC, RuntimeBudgetAdvisor, startSimWorker/startAsyncSimWorker),
 │       │                     # DirectSimHost, PresentationDriver, RollbackDriver (early peer hints) + VisualErrorSmoother,
-│       │                     # ProceduralSoundEngine, desync repro/determinism kit (replayBugBundle, runDeterminismCheck),
+│       │                     # ProceduralSoundEngine (rollback cue staging), desync repro/determinism kit (replayBugBundle, runDeterminismCheck),
 │       │                     # 3-buffer Transferable bridge & mobile input (/sim only)
-│       ├── net/              # Browser LockstepClient (ClientSessionState, ClientP2pController, ClientCheckpointCoordinator, lobby, live config sync,
+│       ├── net/              # Browser LockstepClient (ClientLifecycleMachine, ClientSessionState, ClientP2pController, ClientCheckpointCoordinator, lobby, live config sync,
 │       │                     # opt-in 2–4P P2P + WS fallback, auto-frozen desync bundles, opt-in P2P budget warning), RtcPeerMesh (browserRtcAdapter),
-│       │                     # PeerLink* types, RollbackClockController, createLockstepHostBridge, createLockstepClientAdapter, resolveP2pPreference,
-│       │                     # summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
+│       │                     # PeerLink* types, RollbackClockController, FifoDelayQueue/createImpairedOpenSocketFn, createLockstepHostBridge,
+│       │                     # createLockstepClientAdapter, resolveP2pPreference, summarizeNetTransport, browserSocket, TabTokenLease & TickJitterBuffer
 │       ├── room/             # Internal runtime-free LockstepRoomCore (RoomPeerRegistry, RoomConsensusController, RoomSnapshotUploadManager,
 │       │                     # RoomFrameDispatcher, RoomCommandQueue, RoomLobbyController, RoomSqlPort, RoomHostPort, roomHttpCore structural HTTP/WS
 │       │                     # ingress checks, FrameDeliveryMode, LobbyLaunchPolicy, PeerLinkTracker, RTC signaling; 0 cloudflare:* / 0 node:*)
 │       ├── cloudflare/       # Hibernating SQLite LockstepRoomDO (over LockstepRoomCore, RoomLockstepAdapter),
 │       │                     # QuotaDO (0 setAlarm()) & /api/rooms/* edge router (roomEdgeRouter, 0 ambient Env)
-│       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, NodeRoomRegistry, nodeHttpUtil strict Host whitelist, attachNodeHttpUpgrade,
-│                             # createRfc6455WebSocketAdapter, createDirectorySqliteRoomStorage, createSqliteRoomPort, openNodeSqliteRoomPort, NodeWebSocketLike; 0 runtime deps)
+│       └── node/             # Self-hosted Node.js / Bun adapter (NodeRoomServer, NodeRoomRegistry, startNodeRoomHttpServer, nodeHttpUtil strict Host whitelist,
+│                             # attachNodeHttpUpgrade, createRfc6455WebSocketAdapter, createDirectorySqliteRoomStorage, createSqliteRoomPort,
+│                             # openNodeSqliteRoomPort, NodeWebSocketLike; 0 runtime deps)
 ├── eslint-config-determinism/ # @terribleturtles/eslint-config-determinism (0-dep flat-config ESLint determinism preset, dogfooded by root eslint.config.js)
+├── ironstep-wasm-core/       # Shared zero-dependency local Rust core crate (hash, PRNG, spatial FlowField/SpatialGrid, registry) used by wasm-sim & Tidebreak
 └── wasm-sim/                 # @terribleturtles/ironstep-wasm-sim (private opt-in zero-crate Rust/WASM sim + JS-vs-WASM parity & speedup harness; 0 CI coupling)
 examples/
-└── minimal-2p/               # Standalone ~440-line 2P starter consuming compiled @terribleturtles/ironstep/* over /node (rollback/lockstep + replay + runDeterminismCheck)
+├── minimal-2p/               # Standalone ~500-line 2P starter consuming compiled @terribleturtles/ironstep/* over /node (rollback/lockstep, --desync-demo + replay & runDeterminismCheck)
+├── browser-worker-canvas/    # Vite + 2D Canvas + /node starter (startSimWorker/WorkerHost, 3-buffer PresentationDriver, VisualErrorSmoother, FlowField/SpatialGrid & P2P toggle)
+└── cloudflare-room/          # Minimal Cloudflare Worker + SQLite LockstepRoomDO + QuotaDO + cloudflare.config.ts starter with real workerd smoke test
 scripts/
 ├── browser/              # Shared zero-dep Chrome CDP, ~150 ms jitter emulation & PNG pixel-sampling harness
 └── verify-live-smoke.mjs # Post-deploy HTTPS security, CSP, CSRF & 0-.js.map smoke verifier for Null Swarm
@@ -131,6 +135,8 @@ Pick your `@terribleturtles/ironstep` preset from your simulation's rules and sn
 - **Standalone Determinism ESLint Preset:** [`packages/eslint-config-determinism/README.md`](packages/eslint-config-determinism/README.md)
 - **Opt-In Rust/WASM Sim & Parity Harness:** [`packages/wasm-sim/README.md`](packages/wasm-sim/README.md)
 - **Minimal 2P Compiled-`dist/` Starter:** [`examples/minimal-2p/README.md`](examples/minimal-2p/README.md)
+- **Browser Worker + 2D Canvas + `/node` Starter:** [`examples/browser-worker-canvas/README.md`](examples/browser-worker-canvas/README.md)
+- **Cloudflare Workers + Durable Objects Starter:** [`examples/cloudflare-room/README.md`](examples/cloudflare-room/README.md)
 - **Tidebreak Massive-Scale Showcase & Breaking-Point Benchmarks:** [`apps/tidebreak/README.md`](apps/tidebreak/README.md) · [`apps/tidebreak/BENCHMARKS.md`](apps/tidebreak/BENCHMARKS.md)
 - **Network, Rollback & Desync Lab:** [`apps/lab/README.md`](apps/lab/README.md)
 - **Null Swarm Gameplay, Controls & Architecture:** [`apps/nullswarm/README.md`](apps/nullswarm/README.md)
