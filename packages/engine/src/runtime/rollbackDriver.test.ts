@@ -359,7 +359,7 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     const directHost = new DirectSimHost(simDirect, {
       scheduler: schedDirect,
       tickHz: 20,
-      inputPredictor: new RepeatLastCommandPredictor<RbCmd>(),
+      rollback: { inputPredictor: new RepeatLastCommandPredictor<RbCmd>() },
       onConfirmedTick: (ev) => directEvents.push(ev),
     });
 
@@ -713,9 +713,11 @@ describe('RollbackDriver & WorkerRuntime rollback mode (DirectSimHost & WorkerHo
     const host = new DirectSimHost(badHostSim, {
       scheduler: sched,
       tickHz: 20,
-      encodeConfig: encodeCfg,
-      encodeReplayCommandStream: encodeStream,
-      onSyncTestMismatch: (b) => hostBundles.push(b),
+      rollback: {
+        encodeConfig: encodeCfg,
+        encodeReplayCommandStream: encodeStream,
+        onSyncTestMismatch: (b) => hostBundles.push(b),
+      },
       onError: (m) => hostErrors.push(m),
     });
     host.init(0x7777, { maxUnits: 12, tickHz: 20 }, {

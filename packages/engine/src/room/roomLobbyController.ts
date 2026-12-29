@@ -288,15 +288,13 @@ export class RoomLobbyController<
     rawSeed: number,
     incomingConfig: TConfig,
   ): void {
-    if (attachment.slot !== 1 || attachment.role !== 'host') {
-      this.deps.peers.sendBinary(
+    if (
+      !this.requireHostRole(
         peer,
-        this.deps.protocol.encodeServerErrorFrame(
-          WS_ERR_UNAUTHORIZED,
-          'Only the room host can update waiting-room settings',
-        ),
-        'reliable',
-      );
+        attachment,
+        'Only the room host can update waiting-room settings',
+      )
+    ) {
       return;
     }
     if (!this._inLobby) {
@@ -321,15 +319,13 @@ export class RoomLobbyController<
     attachment: SocketAttachment,
     branchId: number,
   ): void {
-    if (attachment.slot !== 1 || attachment.role !== 'host') {
-      this.deps.peers.sendBinary(
+    if (
+      !this.requireHostRole(
         peer,
-        this.deps.protocol.encodeServerErrorFrame(
-          WS_ERR_UNAUTHORIZED,
-          'Only the room host can launch the match',
-        ),
-        'reliable',
-      );
+        attachment,
+        'Only the room host can launch the match',
+      )
+    ) {
       return;
     }
     if (!this._inLobby) {
@@ -364,15 +360,13 @@ export class RoomLobbyController<
     attachment: SocketAttachment,
     branchId: number,
   ): void {
-    if (attachment.slot !== 1 || attachment.role !== 'host') {
-      this.deps.peers.sendBinary(
+    if (
+      !this.requireHostRole(
         peer,
-        this.deps.protocol.encodeServerErrorFrame(
-          WS_ERR_UNAUTHORIZED,
-          'Only the room host can return to the waiting room',
-        ),
-        'reliable',
-      );
+        attachment,
+        'Only the room host can return to the waiting room',
+      )
+    ) {
       return;
     }
     if (this._inLobby) {
@@ -382,6 +376,25 @@ export class RoomLobbyController<
       return;
     }
     this.deps.onReturnToLobby(attachment.slot);
+  }
+
+  private requireHostRole(
+    peer: TPeer,
+    attachment: SocketAttachment,
+    unauthorizedMessage: string,
+  ): boolean {
+    if (attachment.slot !== 1 || attachment.role !== 'host') {
+      this.deps.peers.sendBinary(
+        peer,
+        this.deps.protocol.encodeServerErrorFrame(
+          WS_ERR_UNAUTHORIZED,
+          unauthorizedMessage,
+        ),
+        'reliable',
+      );
+      return false;
+    }
+    return true;
   }
 
   /**

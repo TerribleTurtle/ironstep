@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { fnv1aBytes } from '../sim/hash.ts';
+import { Prng } from '../sim/prng.ts';
 import { createCommandStreamCodec } from '../sim/replayCodec.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import {
@@ -483,5 +484,294 @@ describe('RTC DataChannel codecs (0xd1..0xd5) & RtcSlidingTickWindow', () => {
     expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(badPongReserved, cfg)).toThrow(
       /Non-zero rtcPong reserved bytes/,
     );
+  });
+
+  it('roundtrips seeded RTC frames across all 5 opcodes (0xd1..0xd5) and rejects every truncated prefix', () => {
+    const rng = new Prng(0x5254_4301);
+    const cfg: PeerTestConfig = { tickHz: 20, playerCount: 4 };
+
+    const makeEntries = (count: number) => {
+      const entries: { tick: number; commands: PeerTestCmd[] }[] = [];
+      let tick = rng.nextRange(1, 5000);
+      for (let i = 0; i < count; i++) {
+        tick += rng.nextRange(1, 5);
+        const cmdCount = rng.nextRange(0, 4);
+        const cmds: PeerTestCmd[] = [];
+        let seq = rng.nextInt(3);
+        for (let j = 0; j < cmdCount; j++) {
+          seq = (seq + rng.nextRange(1, 4)) >>> 0;
+          cmds.push({
+            tick,
+            seq,
+            playerId: rng.nextRange(1, cfg.playerCount),
+            kind: rng.nextInt(256),
+            dx: rng.nextRange(-2048, 2048),
+            dy: rng.nextRange(-2048, 2048),
+          });
+        }
+        entries.push({ tick, commands: cmds });
+      }
+      return entries;
+    };
+
+    const assertEveryPrefixRejects = (bytes: Uint8Array, label: string): void => {
+      for (let len = 0; len < bytes.byteLength; len++) {
+        let thrown: unknown = null;
+        try {
+          PEER_PROTOCOL.decodeRtcPeerFrame(bytes.subarray(0, len), cfg);
+        } catch (err: unknown) {
+          thrown = err;
+        }
+        expect(
+          thrown instanceof RangeError &&
+            !/Offset is outside the bounds/i.test(thrown.message),
+          `${label} prefix len=${len}/${bytes.byteLength} threw unexpected: ${String(thrown)}`,
+        ).toBe(true);
+      }
+    };
+
+    for (let trial = 0; trial < 20; trial++) {
+      const branchId = rng.nextU32();
+      const senderSlot = rng.nextRange(1, cfg.playerCount);
+      const k = rng.nextRange(MIN_RTC_REDUNDANCY_K, MAX_RTC_REDUNDANCY_K);
+      const entries = makeEntries(k);
+
+      // 0xd1 inputBundle
+      const inputBytes = PEER_PROTOCOL.encodeRtcInputBundleFrame(
+        { branchId, senderSlot, entries },
+        cfg,
+      );
+      expect(inputBytes[0]).toBe(RTC_P2P_INPUT_BUNDLE);
+      expect(PEER_PROTOCOL.decodeRtcPeerFrame(inputBytes, cfg)).toEqual({
+        type: 'inputBundle',
+        branchId,
+        senderSlot,
+        entries,
+      });
+
+      // 0xd2 tickBundle
+      const tickBytes = PEER_PROTOCOL.encodeRtcTickBundleFrame(
+        { branchId, senderSlot, entries },
+        cfg,
+      );
+      expect(tickBytes[0]).toBe(RTC_P2P_TICK_BUNDLE);
+      const decodedTick = PEER_PROTOCOL.decodeRtcPeerFrame(tickBytes, cfg);
+      expect(decodedTick.type).toBe('tickBundle');
+      if (decodedTick.type === 'tickBundle') {
+        expect(decodedTick.branchId).toBe(branchId);
+        expect(decodedTick.senderSlot).toBe(senderSlot);
+        expect(decodedTick.entries.map((e) => ({ tick: e.tick, commands: e.commands }))).toEqual(
+          entries,
+        );
+      }
+
+      // 0xd3 ping & 0xd4 pong
+      const seq = rng.nextU32();
+      const clientSendMs = rng.nextU32();
+      const pingBytes = PEER_PROTOCOL.encodeRtcPingFrame({
+        branchId,
+        senderSlot,
+        seq,
+        clientSendMs,
+      });
+      expect(PEER_PROTOCOL.decodeRtcPeerFrame(pingBytes, cfg)).toEqual({
+        type: 'ping',
+        branchId,
+        senderSlot,
+        seq,
+        clientSendMs,
+      });
+      const pongBytes = PEER_PROTOCOL.encodeRtcPongFrame({
+        branchId,
+        senderSlot,
+        seq,
+        clientSendMs,
+      });
+      expect(PEER_PROTOCOL.decodeRtcPeerFrame(pongBytes, cfg)).toEqual({
+        type: 'pong',
+        branchId,
+        senderSlot,
+        seq,
+        clientSendMs,
+      });
+
+      // 0xd5 custom
+      const payloadLen = trial === 0 ? 0 : rng.nextRange(1, 128);
+      const payload = new Uint8Array(payloadLen);
+      for (let i = 0; i < payloadLen; i++) payload[i] = rng.nextInt(256);
+      const customOpcode = rng.nextInt(256);
+      const customBytes = PEER_PROTOCOL.encodeRtcCustomFrame({
+        branchId,
+        senderSlot,
+        customOpcode,
+        payload,
+      });
+      expect(PEER_PROTOCOL.decodeRtcPeerFrame(customBytes, cfg)).toEqual({
+        type: 'custom',
+        branchId,
+        senderSlot,
+        customOpcode,
+        payload,
+      });
+
+      // Every-prefix truncation sweep on representative trials
+      if (trial < 3) {
+        assertEveryPrefixRejects(inputBytes, `inputBundle#${trial}`);
+        assertEveryPrefixRejects(tickBytes, `tickBundle#${trial}`);
+        assertEveryPrefixRejects(pingBytes, `ping#${trial}`);
+        assertEveryPrefixRejects(pongBytes, `pong#${trial}`);
+        assertEveryPrefixRejects(customBytes, `custom#${trial}`);
+      }
+    }
+  });
+
+  it('survives single-bit flips and enforces boundary caps across all RTC frame opcodes (0xd1..0xd5)', () => {
+    const rng = new Prng(0x5254_4302);
+    const cfg: PeerTestConfig = { tickHz: 20, playerCount: 4 };
+
+    const sampleEntries = [
+      {
+        tick: 200,
+        commands: [{ tick: 200, seq: 0, playerId: 1, kind: 1, dx: -12, dy: 34 }],
+      },
+      { tick: 201, commands: [] },
+      {
+        tick: 205,
+        commands: [
+          { tick: 205, seq: 0, playerId: 2, kind: 2, dx: 9, dy: -7 },
+          { tick: 205, seq: 1, playerId: 4, kind: 3, dx: 100, dy: -200 },
+        ],
+      },
+    ];
+    const customPayload = new Uint8Array(24);
+    for (let i = 0; i < customPayload.byteLength; i++) customPayload[i] = rng.nextInt(256);
+
+    const frames: readonly {
+      readonly label: string;
+      readonly bytes: Uint8Array;
+      readonly mustRejectEveryBitFlip: boolean;
+    }[] = [
+      {
+        label: '0xd1.inputBundle',
+        bytes: PEER_PROTOCOL.encodeRtcInputBundleFrame(
+          { branchId: 9, senderSlot: 2, entries: sampleEntries },
+          cfg,
+        ),
+        mustRejectEveryBitFlip: false,
+      },
+      {
+        label: '0xd2.tickBundle',
+        bytes: PEER_PROTOCOL.encodeRtcTickBundleFrame(
+          { branchId: 9, senderSlot: 2, entries: sampleEntries },
+          cfg,
+        ),
+        mustRejectEveryBitFlip: true,
+      },
+      {
+        label: '0xd3.ping',
+        bytes: PEER_PROTOCOL.encodeRtcPingFrame({
+          branchId: 9,
+          senderSlot: 1,
+          seq: 42,
+          clientSendMs: 12345,
+        }),
+        mustRejectEveryBitFlip: false,
+      },
+      {
+        label: '0xd4.pong',
+        bytes: PEER_PROTOCOL.encodeRtcPongFrame({
+          branchId: 9,
+          senderSlot: 3,
+          seq: 42,
+          clientSendMs: 12345,
+        }),
+        mustRejectEveryBitFlip: false,
+      },
+      {
+        label: '0xd5.custom',
+        bytes: PEER_PROTOCOL.encodeRtcCustomFrame({
+          branchId: 9,
+          senderSlot: 4,
+          customOpcode: 0x33,
+          payload: customPayload,
+        }),
+        mustRejectEveryBitFlip: false,
+      },
+    ];
+
+    for (const sample of frames) {
+      for (let byteIdx = 0; byteIdx < sample.bytes.byteLength; byteIdx++) {
+        const bit = 1 << rng.nextInt(8);
+        const mutated = sample.bytes.slice();
+        mutated[byteIdx] = (mutated[byteIdx] ?? 0) ^ bit;
+        if (sample.mustRejectEveryBitFlip) {
+          expect(
+            () => PEER_PROTOCOL.decodeRtcPeerFrame(mutated, cfg),
+            `${sample.label}@${byteIdx} must reject every single-bit flip`,
+          ).toThrow(RangeError);
+        } else {
+          try {
+            const decoded = PEER_PROTOCOL.decodeRtcPeerFrame(mutated, cfg);
+            expect(decoded.senderSlot).toBeGreaterThanOrEqual(1);
+            expect(decoded.senderSlot).toBeLessThanOrEqual(cfg.playerCount);
+          } catch (err: unknown) {
+            expect(
+              err instanceof RangeError &&
+                !/Offset is outside the bounds/i.test(err.message),
+              `${sample.label}@${byteIdx} threw unexpected: ${String(err)}`,
+            ).toBe(true);
+          }
+        }
+      }
+    }
+
+    // Boundary caps: MAX_RTC_DATACHANNEL_BYTES exceeded on encode for 0xd1 and 0xd2
+    const hugeCmds: PeerTestCmd[] = Array.from({ length: 3000 }, (_, i) => ({
+      tick: 1,
+      seq: i,
+      playerId: 1,
+      kind: 1,
+      dx: 100000 + i,
+      dy: -100000 - i,
+    }));
+    expect(() =>
+      PEER_PROTOCOL.encodeRtcInputBundleFrame(
+        { branchId: 1, senderSlot: 1, entries: [{ tick: 1, commands: hugeCmds }] },
+        cfg,
+      ),
+    ).toThrow(/exceeds MAX_RTC_DATACHANNEL_BYTES/);
+    expect(() =>
+      PEER_PROTOCOL.encodeRtcTickBundleFrame(
+        { branchId: 1, senderSlot: 1, entries: [{ tick: 1, commands: hugeCmds }] },
+        cfg,
+      ),
+    ).toThrow(/exceeds MAX_RTC_DATACHANNEL_BYTES/);
+
+    // Boundary: forged 0xd5 with payloadLen = MAX_RTC_CUSTOM_PAYLOAD_BYTES + 1
+    const forgedCustom = new Uint8Array(10 + MAX_RTC_CUSTOM_PAYLOAD_BYTES + 1);
+    forgedCustom[0] = RTC_P2P_CUSTOM;
+    forgedCustom[1] = 1;
+    new DataView(forgedCustom.buffer).setUint16(8, MAX_RTC_CUSTOM_PAYLOAD_BYTES + 1, true);
+    expect(() => PEER_PROTOCOL.decodeRtcPeerFrame(forgedCustom, cfg)).toThrow(
+      /Invalid rtcCustom frame length/,
+    );
+
+    // Boundary: invalid senderSlot 0 and maxPlayers + 1 on 0xd3/0xd4/0xd5
+    expect(() =>
+      PEER_PROTOCOL.encodeRtcPingFrame({
+        branchId: 0,
+        senderSlot: 0,
+        seq: 1,
+        clientSendMs: 1,
+      }),
+    ).toThrow(/Invalid rtcPing\.senderSlot/);
+    expect(() =>
+      PEER_PROTOCOL.encodeRtcPongFrame({
+        branchId: 0,
+        senderSlot: 5,
+        seq: 1,
+        clientSendMs: 1,
+      }),
+    ).toThrow(/Invalid rtcPong\.senderSlot/);
   });
 });

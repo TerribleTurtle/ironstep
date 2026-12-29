@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 import {
+  ALLOWED_ROOM_HTTP_METHODS,
   applyRoomSecurityHeaders,
   concatUint8Arrays,
   isNullBodyHttpStatus,
@@ -9,14 +10,8 @@ import {
 
 const VALID_HOST_HEADER_RE = /^[A-Za-z0-9.\-:[\]]+$/;
 
-export const FETCH_ALLOWED_METHODS: ReadonlySet<string> = new Set([
-  'GET',
-  'POST',
-  'PUT',
-  'DELETE',
-  'PATCH',
-  'OPTIONS',
-]);
+export const FETCH_ALLOWED_METHODS: ReadonlySet<string> =
+  ALLOWED_ROOM_HTTP_METHODS;
 
 export function readSingleHeader(
   value: string | readonly string[] | undefined,
@@ -104,6 +99,9 @@ export function extractValidatedIpLiteral(raw: string): string | null {
 }
 
 export function withNodeSecurityHeaders(response: Response): Response {
+  if (response.status === 101) {
+    return response;
+  }
   const headers = new Headers(response.headers);
   applyRoomSecurityHeaders(headers);
   const body = isNullBodyHttpStatus(response.status) ? null : response.body;

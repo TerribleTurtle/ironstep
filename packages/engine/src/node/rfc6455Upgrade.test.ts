@@ -38,7 +38,7 @@ import {
 } from './index.ts';
 import type {
   NodeWebSocketLike,
-  NodeWsUpgradeAuthResult,
+  NodeWsAttachResult,
   RoomLockstepAdapter,
 } from './index.ts';
 
@@ -306,21 +306,16 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
     const capturedExpectedOrigins: (string | null | undefined)[] = [];
     const fakeRoomServer: Pick<
       NodeRoomServer<BaseSimConfig, BaseSimCommand>,
-      'authenticateWsUpgrade' | 'attachAuthenticatedWebSocket'
+      'withWsUpgrade'
     > = {
-      authenticateWsUpgrade: async (_roomId, headers) => {
+      withWsUpgrade: async (_roomId, headers) => {
         capturedExpectedOrigins.push(headers.expectedOrigin);
         return {
-          ok: false as const,
+          accepted: false as const,
           status: 401 as const,
           error: 'unauth',
         };
       },
-      attachAuthenticatedWebSocket: () => ({
-        accepted: false as const,
-        status: 401 as const,
-        error: 'unauth',
-      }),
     };
     const detach = attachNodeHttpUpgrade(httpServer, fakeRoomServer);
     try {
@@ -371,26 +366,26 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
     let resolveAuth: (() => void) | null = null;
     const fakeRoomServer: Pick<
       NodeRoomServer<BaseSimConfig, BaseSimCommand>,
-      'authenticateWsUpgrade' | 'attachAuthenticatedWebSocket'
+      'withWsUpgrade'
     > = {
-      authenticateWsUpgrade: async () => {
+      withWsUpgrade: async (_roomId, _headers, upgrade) => {
         if (resolveAuth !== null) {
           await new Promise<void>((resolve) => {
             resolveAuth = resolve;
           });
         }
-        return {
-          ok: false as const,
-          status: 403 as const,
-          error: 'rejected',
-        };
-      },
-      attachAuthenticatedWebSocket: () => {
-        attachedCount += 1;
+        const sock = await upgrade({
+          roomId: 'room-1',
+          identity: { slot: 1, playerUid: 'u1', role: 'host' },
+          selectedProtocol: 'lockstep.v1',
+        });
+        if (sock !== null) {
+          attachedCount += 1;
+        }
         return {
           accepted: false as const,
-          status: 403 as const,
-          error: 'rejected',
+          status: 400 as const,
+          error: 'aborted',
         };
       },
     };
@@ -691,60 +686,48 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
     }
   });
 
-  it('flushes rejectHttp before socket.destroy(), emits Retry-After on 429/503 upgrades, and destroys post-101 throws without writing HTTP 500 bytes', async () => {
+  it('flushes rejectHttp before socket.destroy(), emits Retry-After on 429/503 upgrades, and destroys post-101 throws or rejections without writing HTTP 500 bytes', async () => {
     const httpServer = createServer();
     const upgradeErrors: unknown[] = [];
-    const baseProtocol = createLockstepProtocolCodec<BaseSimConfig, BaseSimCommand>({
-      maxPlayers: 2,
-      isValidMatchStatus: (raw): raw is number => raw === 0,
-      encodeConfig: () => new Uint8Array([20]),
-      decodeConfig: () => ({ tickHz: 20 }),
-      encodeCommandPacket: () => new Uint8Array(0),
-      decodeCommandPacket: () => ({ branchId: 0, tick: 0, commands: [] }),
-      encodeTickCommands: () => new Uint8Array([0]),
-      decodeTickCommands: () => [],
-    });
-    const baseAdapter: RoomLockstepAdapter<
-      BaseSimConfig,
-      BaseSimCommand,
-      BaseJoinRoomRequest,
-      'slot0' | 'slot1' | 'slot2' | 'slot3' | 'slot4',
-      number,
-      never,
-      NodeWebSocketLike
-    > = {
-      simVersion: '0.1.0',
-      activeMatchStatus: LOCKSTEP_MATCH_ACTIVE,
-      protocol: baseProtocol,
-      createDefaultConfig: () => ({ tickHz: 20 }),
-      createRoomConfig: () => ({ tickHz: 20 }),
-      configsEqual: () => true,
-      getPlayerCount: () => 2,
-      stampIngressCommand: (cmd) => cmd,
-      inspectSnapshotHeader: () => ({ seed: 1, tick: 0, config: { tickHz: 20 } }),
-      encodeReplayCommandStream: () => new Uint8Array(0),
-    };
-    const backingServer = new NodeRoomServer({
-      adapter: baseAdapter,
-      openRoomSql: () => openNodeSqliteRoomPort(':memory:'),
-      parseJoinRequest: parseBaseJoinRoomRequest,
-    });
-    const realCore = await backingServer.getOrOpenRoom('room-1');
 
-    let nextAuthResult: NodeWsUpgradeAuthResult<BaseSimConfig, BaseSimCommand> = {
-      ok: false,
-      status: 429,
-      error: 'rate limited',
-      retryAfterSeconds: 45,
-    };
+    let mode: 'reject_429' | 'reject_503' | 'post_101_throw' | 'post_101_reject' =
+      'reject_429';
 
     const fakeRoomServer: Pick<
       NodeRoomServer<BaseSimConfig, BaseSimCommand>,
-      'authenticateWsUpgrade' | 'attachAuthenticatedWebSocket'
+      'withWsUpgrade'
     > = {
-      authenticateWsUpgrade: async () => nextAuthResult,
-      attachAuthenticatedWebSocket: () => {
-        throw new Error('post_101_attach_crash');
+      withWsUpgrade: async (_roomId, _headers, upgrade): Promise<NodeWsAttachResult> => {
+        if (mode === 'reject_429') {
+          return {
+            accepted: false,
+            status: 429,
+            error: 'rate limited',
+            retryAfterSeconds: 45,
+          };
+        }
+        if (mode === 'reject_503') {
+          return {
+            accepted: false,
+            status: 503,
+            error: 'spectators full',
+          };
+        }
+        const ws = await upgrade({
+          roomId: 'room-1',
+          identity: { slot: 1, playerUid: 'u1', role: 'host' },
+          selectedProtocol: 'lockstep.v1',
+        });
+        if (mode === 'post_101_throw') {
+          throw new Error('post_101_attach_crash');
+        }
+        ws?.close(1011, 'Room unavailable');
+        return {
+          accepted: false,
+          status: 503,
+          error: 'Room unavailable',
+          retryAfterSeconds: 60,
+        };
       },
     };
 
@@ -820,7 +803,7 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       expect(text429).toContain('Retry-After: 45\r\n');
 
       // 2. 503 without explicit retryAfterSeconds still emits Retry-After: 60
-      nextAuthResult = { ok: false, status: 503, error: 'spectators full' };
+      mode = 'reject_503';
       const d503 = createAsyncFlushDuplex();
       emitUpgrade(d503.sock);
       await new Promise((r) => globalThis.setTimeout(r, 40));
@@ -828,14 +811,8 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       expect(text503).toContain('HTTP/1.1 503 Rejected\r\n');
       expect(text503).toContain('Retry-After: 60\r\n');
 
-      // 3. Post-101 throw inside attachAuthenticatedWebSocket destroys socket WITHOUT appending HTTP/1.1 500 bytes!
-      nextAuthResult = {
-        ok: true,
-        roomId: 'room-1',
-        core: realCore,
-        identity: { slot: 1, playerUid: 'u1', role: 'host' },
-        selectedProtocol: 'lockstep.v1',
-      };
+      // 3. Post-101 throw inside withWsUpgrade destroys socket WITHOUT appending HTTP/1.1 500 bytes!
+      mode = 'post_101_throw';
       const { sock: post101Sock, written: post101Written } = createMockDuplex();
       emitUpgrade(post101Sock);
       await new Promise((r) => globalThis.setTimeout(r, 20));
@@ -844,13 +821,23 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       expect(wireAfter101).not.toContain('500 Internal Server Error');
       expect(post101Sock.destroyed).toBe(true);
       expect(upgradeErrors).toHaveLength(1);
+
+      // 4. Post-101 non-throwing attach rejection (e.g., concurrent shutdown closing WS 1011) never appends HTTP/1.1 503 bytes!
+      mode = 'post_101_reject';
+      const { sock: post101RejectSock, written: post101RejectWritten } =
+        createMockDuplex();
+      emitUpgrade(post101RejectSock);
+      await new Promise((r) => globalThis.setTimeout(r, 20));
+      const wireAfter101Reject = Buffer.concat(post101RejectWritten).toString('utf8');
+      expect(wireAfter101Reject).toContain('HTTP/1.1 101 Switching Protocols\r\n');
+      expect(wireAfter101Reject).not.toContain('HTTP/1.1 503');
+      expect(upgradeErrors).toHaveLength(1);
     } finally {
       detach();
-      await backingServer.close();
     }
   });
 
-  it('keeps activeJoins pinned across the authenticateWsUpgrade -> 101 -> attachAuthenticatedWebSocket microtask gap and releases pin if socket closes mid-upgrade', async () => {
+  it('keeps activeJoins pinned across the withWsUpgrade -> 101 -> attach transaction and releases pin if socket closes mid-upgrade', async () => {
     let nowMs = 10_000;
     const httpServer = createServer();
     const baseProtocol = createLockstepProtocolCodec<BaseSimConfig, BaseSimCommand>({
@@ -906,13 +893,14 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       // Advance past idleEvictMs so room is idle-evictable whenever activeJoins === 0 && connectedPlayers === 0
       nowMs += 5_000;
 
-      // Wrap attachAuthenticatedWebSocket to prove evictIdleRooms() CANNOT evict the room immediately prior to attach!
-      const origAttach = roomServer.attachAuthenticatedWebSocket.bind(roomServer);
-      let evictedRightBeforeAttach = -1;
-      roomServer.attachAuthenticatedWebSocket = (sock, auth) => {
-        evictedRightBeforeAttach = roomServer.evictIdleRooms(nowMs);
-        return origAttach(sock, auth);
-      };
+      // Wrap withWsUpgrade's upgrade callback to prove evictIdleRooms() CANNOT evict the room immediately prior to 101 + attach!
+      const origWithUpgrade = roomServer.withWsUpgrade.bind(roomServer);
+      let evictedDuringUpgrade = -1;
+      roomServer.withWsUpgrade = (rid, hdrs, upgradeFn) =>
+        origWithUpgrade(rid, hdrs, async (ctx) => {
+          evictedDuringUpgrade = roomServer.evictIdleRooms(nowMs);
+          return await upgradeFn(ctx);
+        });
 
       const { sock, written } = createMockDuplex();
       httpServer.emit(
@@ -940,7 +928,7 @@ describe('RFC 6455 WebSocket adapter & attachNodeHttpUpgrade', () => {
       await new Promise((r) => globalThis.setTimeout(r, 30));
       const wire = Buffer.concat(written).toString('utf8');
       expect(wire).toContain('HTTP/1.1 101 Switching Protocols\r\n');
-      expect(evictedRightBeforeAttach).toBe(0);
+      expect(evictedDuringUpgrade).toBe(0);
       expect(roomServer.getRoomCore('toctou-room')?.getConnectedPlayerCount()).toBe(1);
       sock.destroy();
       await new Promise((r) => globalThis.setTimeout(r, 10));

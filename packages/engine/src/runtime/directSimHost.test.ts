@@ -33,6 +33,7 @@ import type {
 } from '../sim/types.ts';
 import { DirectSimHost } from './directSimHost.ts';
 import { PresentationDriver } from './presentationDriver.ts';
+import { ManualTickClockPolicy } from './tickClockPolicy.ts';
 import { WorkerHost } from './workerHost.ts';
 import type { SimHost, ViteHotLike, WorkerLike } from './workerHost.ts';
 import type {
@@ -637,8 +638,8 @@ describe('DirectSimHost & shared SimHost contract', () => {
       GridQueryRes
     > = new DirectSimHost(sim, {
       scheduler,
-      bufferPoolSize: 3,
-      snapshotIntervalTicks: 10,
+      tuning: { bufferPoolSize: 3 },
+      timeline: { snapshotIntervalTicks: 10 },
       onLiveTick(frame) {
         liveTicks.push(frame.meta.tick);
       },
@@ -1094,7 +1095,7 @@ describe('DirectSimHost & shared SimHost contract', () => {
     let throwOnTick2 = true;
     const resilientHost = new DirectSimHost(new QueryableGridSim(), {
       scheduler,
-      bufferPoolSize: 2,
+      tuning: { bufferPoolSize: 2 },
       onFrame(frame, _tel, frameKind) {
         if (throwOnTick2 && frameKind === 'live' && frame.meta.tick === 2) {
           throwOnTick2 = false;
@@ -1137,12 +1138,12 @@ describe('DirectSimHost & shared SimHost contract', () => {
     const scheduler = new FakeScheduler();
     const budgetHost = new DirectSimHost(slowSim, {
       scheduler,
-      snapshotIntervalTicks: 1,
+      timeline: { snapshotIntervalTicks: 1 },
       budgetAdvisor: {
         maxSnapshotBytes: 1024,
         stepWarningCooldownTicks: 100,
+        onWarning: (warning) => warnings.push(warning),
       },
-      onBudgetWarning: (warning) => warnings.push(warning),
     });
     budgetHost.init(
       11,
@@ -1175,5 +1176,27 @@ describe('DirectSimHost & shared SimHost contract', () => {
       expect(buf).toBe(seenBuffers[0]);
     }
     zeroHost.dispose();
+  });
+
+  it('supports ManualTickClockPolicy via tuning.clockPolicy with zero scheduled timers', () => {
+    const scheduler = new FakeScheduler();
+    const sim = new QueryableGridSim();
+    const host = new DirectSimHost(sim, {
+      scheduler,
+      tuning: { clockPolicy: new ManualTickClockPolicy() },
+    });
+
+    host.init(5, { width: 4, height: 4, maxUnits: 2 }, { clockMode: 'local', paused: false });
+    expect(scheduler.activeTimerCount()).toBe(0);
+
+    // Advancing wall-clock time never auto-steps when ManualTickClockPolicy is active
+    scheduler.advanceBy(10 * DEFAULT_TICK_MS);
+    expect(host.getTelemetry()?.tick).toBe(0);
+    expect(scheduler.activeTimerCount()).toBe(0);
+
+    // Explicit stepOnce() still advances deterministically
+    host.stepOnce();
+    expect(host.getTelemetry()?.tick).toBe(1);
+    host.dispose();
   });
 });

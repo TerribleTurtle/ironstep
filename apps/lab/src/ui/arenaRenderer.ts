@@ -1,243 +1,28 @@
-import type { LockstepSyncMode } from '@terribleturtles/ironstep/net';
-import { VisualErrorSmoother } from '@terribleturtles/ironstep/runtime';
 import { Q10_SCALE } from '@terribleturtles/ironstep/sim';
 import type { VirtualPacketEvent } from '../game/net/virtualRelay.ts';
-import { LAB_ARENA_H, LAB_ARENA_W, LAB_MAX_PLAYERS, LAB_TICK_HZ } from '../game/sim/labSim.ts';
-import type { LabHud, LabTickHz } from '../game/sim/labSim.ts';
+import { LAB_ARENA_H, LAB_ARENA_W } from '../game/sim/labSim.ts';
+import type { LabHud } from '../game/sim/labSim.ts';
+import {
+  ArenaTrackState,
+  PANE_HEADER_H,
+  SPLIT_GAP_PX,
+  computePaneLayout,
+} from './arenaTrackState.ts';
+import type {
+  ArenaRenderInput,
+  PaneVisualTrack,
+  PointerTargetView,
+  TrailSample,
+} from './arenaTrackState.ts';
 
-interface TrailSample {
-  readonly x: number;
-  readonly y: number;
-}
-
-interface VisualBurst {
-  readonly kind: 'score' | 'rewind' | 'desync';
-  readonly pane: 'p1' | 'p2';
-  readonly x: number;
-  readonly y: number;
-  readonly color: string;
-  readonly pillBg: string;
-  readonly pillFg: string;
-  readonly label: string;
-  readonly maxRadius: number;
-  readonly startMs: number;
-  readonly durationMs: number;
-}
-
-interface FlyingPacket {
-  readonly fromSlot: 1 | 2;
-  readonly transport: 'ws' | 'p2p';
-  readonly kind: 'input' | 'tick' | 'heartbeat' | 'p2p';
-  readonly dropped: boolean;
-  readonly laneOffset: number;
-  readonly startMs: number;
-  readonly durationMs: number;
-}
-
-interface ByteSample {
-  readonly atMs: number;
-  readonly bytes: number;
-}
-
-interface PaneLayout {
-  readonly playX: number;
-  readonly playY: number;
-  readonly playW: number;
-  readonly playH: number;
-  readonly cellSize: number;
-}
-
-/** Per-pane smooth render interpolation + VisualErrorSmoother state (pure presentation, zero sim mutation). */
-class PaneVisualTrack {
-  public readonly smoother = new VisualErrorSmoother({
-    capacity: LAB_MAX_PLAYERS,
-    halfLifeMs: 65,
-    maxSnapDistance: 10,
-    epsilon: 0.01,
-  });
-  public readonly prevX = new Float32Array(LAB_MAX_PLAYERS);
-  public readonly prevY = new Float32Array(LAB_MAX_PLAYERS);
-  public readonly currX = new Float32Array(LAB_MAX_PLAYERS);
-  public readonly currY = new Float32Array(LAB_MAX_PLAYERS);
-  public readonly lastRenderX = new Float32Array(LAB_MAX_PLAYERS);
-  public readonly lastRenderY = new Float32Array(LAB_MAX_PLAYERS);
-  public readonly initialized = new Uint8Array(LAB_MAX_PLAYERS);
-  public lastTick = -1;
-  public lastRollbackCount = 0;
-  public tickStartedAtMs = 0;
-  private tickHz: LabTickHz = LAB_TICK_HZ;
-
-  public reset(): void {
-    this.smoother.clear();
-    this.prevX.fill(0);
-    this.prevY.fill(0);
-    this.currX.fill(0);
-    this.currY.fill(0);
-    this.lastRenderX.fill(0);
-    this.lastRenderY.fill(0);
-    this.initialized.fill(0);
-    this.lastTick = -1;
-    this.lastRollbackCount = 0;
-    this.tickStartedAtMs = 0;
-  }
-
-  public sync(
-    hud: LabHud | undefined,
-    simTick: number,
-    rollbackCount: number,
-    localSlot: number,
-    nowMs: number,
-    dtMs: number,
-    tickHz: LabTickHz = LAB_TICK_HZ,
-  ): void {
-    this.tickHz = tickHz;
-    this.smoother.decay(dtMs);
-    if (hud === undefined) return;
-
-    const didRollback = rollbackCount > this.lastRollbackCount;
-    const tickChanged = simTick !== this.lastTick;
-    this.lastRollbackCount = rollbackCount;
-
-    if (tickChanged || didRollback) {
-      this.lastTick = simTick;
-      this.tickStartedAtMs = nowMs;
-      for (let i = 0; i < hud.players.length; i += 1) {
-        const p = hud.players[i];
-        if (p === undefined || i >= LAB_MAX_PLAYERS) continue;
-        const nx = p.xQ10 / Q10_SCALE;
-        const ny = p.yQ10 / Q10_SCALE;
-
-        if (this.initialized[i] === 0) {
-          this.prevX[i] = nx;
-          this.prevY[i] = ny;
-          this.currX[i] = nx;
-          this.currY[i] = ny;
-          this.lastRenderX[i] = nx;
-          this.lastRenderY[i] = ny;
-          this.initialized[i] = 1;
-          continue;
-        }
-
-        if (didRollback) {
-          // Smooth rollback corrections on non-local players with exact C0 continuity
-          if (p.slot !== localSlot) {
-            const oldVisX = this.lastRenderX[i] ?? nx;
-            const oldVisY = this.lastRenderY[i] ?? ny;
-            this.smoother.clearSlot(i);
-            this.smoother.recordCorrection(i, oldVisX - nx, oldVisY - ny);
-          }
-          this.prevX[i] = nx;
-          this.prevY[i] = ny;
-          this.currX[i] = nx;
-          this.currY[i] = ny;
-        } else {
-          // Normal tick advance: check for large non-rollback jump on remote peer (e.g. catchup burst)
-          const oldCurrX = this.currX[i] ?? nx;
-          const oldCurrY = this.currY[i] ?? ny;
-          const jumpDist = Math.hypot(nx - oldCurrX, ny - oldCurrY);
-          if (p.slot !== localSlot && jumpDist > 0.75) {
-            const oldVisX = this.lastRenderX[i] ?? nx;
-            const oldVisY = this.lastRenderY[i] ?? ny;
-            this.smoother.clearSlot(i);
-            this.smoother.recordCorrection(i, oldVisX - nx, oldVisY - ny);
-            this.prevX[i] = nx;
-            this.prevY[i] = ny;
-          } else {
-            this.prevX[i] = oldCurrX;
-            this.prevY[i] = oldCurrY;
-          }
-          this.currX[i] = nx;
-          this.currY[i] = ny;
-        }
-      }
-    }
-  }
-
-  public getRenderPos(idx: number, nowMs: number): { readonly x: number; readonly y: number } {
-    const tickPeriodMs = 1000 / this.tickHz;
-    const alpha = Math.max(0, Math.min(1, (nowMs - this.tickStartedAtMs) / tickPeriodMs));
-    const px = this.prevX[idx] ?? 0;
-    const py = this.prevY[idx] ?? 0;
-    const cx = this.currX[idx] ?? 0;
-    const cy = this.currY[idx] ?? 0;
-    const baseX = px + (cx - px) * alpha;
-    const baseY = py + (cy - py) * alpha;
-    const x = baseX + this.smoother.getOffsetX(idx);
-    const y = baseY + this.smoother.getOffsetY(idx);
-    this.lastRenderX[idx] = x;
-    this.lastRenderY[idx] = y;
-    return { x, y };
-  }
-}
-
-export interface PointerTargetView {
-  readonly xTile: number;
-  readonly yTile: number;
-  readonly active: boolean;
-  readonly clickedAtMs: number;
-}
-
-export interface ArenaRenderInput {
-  readonly nowMs: number;
-  readonly syncMode: LockstepSyncMode;
-  readonly tickHz?: LabTickHz;
-  readonly splitView: boolean;
-  readonly xrayEnabled: boolean;
-  readonly p1Hud: LabHud | undefined;
-  readonly p1Tick: number;
-  readonly p1RollbackCount: number;
-  readonly p1LocalSlot: number;
-  readonly p1ConfirmedHud: LabHud | null;
-  readonly p2Hud: LabHud | undefined;
-  readonly p2Tick: number;
-  readonly p2RollbackCount: number;
-  readonly pointerTarget: PointerTargetView | null;
-  readonly predictionLead: number;
-  readonly rttMs: number;
-  readonly hasDrift: boolean;
-  readonly driftedSlots?: readonly number[];
-  readonly driftArmed: boolean;
-  readonly budgetFlashUntilMs: number;
-}
+export type { ArenaRenderInput, PointerTargetView } from './arenaTrackState.ts';
 
 const PLAYER_COLORS = ['#38bdf8', '#f59e0b', '#c084fc', '#fb7185'] as const;
-const MAX_TRAIL_LEN = 18;
-const SPLIT_GAP_PX = 28;
-const PANE_HEADER_H = 48;
-const PANE_PAD_PX = 12;
-const REWIND_BADGE_COOLDOWN_MS = 680;
-const MIN_VISIBLE_REWIND_FRAMES = 3;
-
-function computePaneLayout(x0: number, y0: number, w: number, h: number): PaneLayout {
-  const availW = Math.max(64, w - PANE_PAD_PX * 2);
-  const availH = Math.max(64, h - PANE_HEADER_H - PANE_PAD_PX * 2);
-  const cellSize = Math.min(availW / LAB_ARENA_W, availH / LAB_ARENA_H);
-  const playW = cellSize * LAB_ARENA_W;
-  const playH = cellSize * LAB_ARENA_H;
-  const playX = x0 + (w - playW) / 2;
-  const playY = y0 + PANE_HEADER_H + (h - PANE_HEADER_H - playH) / 2;
-  return { playX, playY, playW, playH, cellSize };
-}
 
 export class ArenaRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
-  private readonly trackP1 = new PaneVisualTrack();
-  private readonly trackP2 = new PaneVisualTrack();
-  private readonly trailsP1: TrailSample[][] = [[], [], [], []];
-  private readonly trailsP2: TrailSample[][] = [[], [], [], []];
-  private readonly prevOrbsP1: Array<{ x: number; y: number }> = [];
-  private readonly prevOrbsP2: Array<{ x: number; y: number }> = [];
-  private readonly bursts: VisualBurst[] = [];
-  private readonly packets: FlyingPacket[] = [];
-  private readonly byteSamples: ByteSample[] = [];
-  private packetLaneCounter = 0;
-  private tickVisualCounter = 0;
-  private lastScoreP1 = 0;
-  private lastScoreP2 = 0;
-  private lastDrawMs = 0;
-  private lastRewindBadgeMs = -1000;
-  private lastRenderedSplit = false;
+  private readonly state = new ArenaTrackState();
 
   public constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -245,19 +30,7 @@ export class ArenaRenderer {
   }
 
   public clear(): void {
-    this.trackP1.reset();
-    this.trackP2.reset();
-    for (const t of this.trailsP1) t.length = 0;
-    for (const t of this.trailsP2) t.length = 0;
-    this.prevOrbsP1.length = 0;
-    this.prevOrbsP2.length = 0;
-    this.bursts.length = 0;
-    this.packets.length = 0;
-    this.byteSamples.length = 0;
-    this.lastScoreP1 = 0;
-    this.lastScoreP2 = 0;
-    this.lastDrawMs = 0;
-    this.lastRewindBadgeMs = -1000;
+    this.state.clear();
   }
 
   /** Convert a canvas-local CSS pixel point into a Peer 1 arena tile coordinate using exact square-tile layout. */
@@ -267,80 +40,17 @@ export class ArenaRenderer {
     requireInsidePlayfield = false,
   ): { readonly xTile: number; readonly yTile: number } | null {
     const rect = this.canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= PANE_HEADER_H) return null;
-    const localX = clientX - rect.left;
-    const localY = clientY - rect.top;
-    const paneW = this.lastRenderedSplit ? (rect.width - SPLIT_GAP_PX) / 2 : rect.width;
-    if (localX < 0 || localX > paneW || localY < PANE_HEADER_H || localY > rect.height) {
-      return null;
-    }
-    const layout = computePaneLayout(0, 0, paneW, rect.height);
-    if (
-      requireInsidePlayfield &&
-      (localX < layout.playX ||
-        localX > layout.playX + layout.playW ||
-        localY < layout.playY ||
-        localY > layout.playY + layout.playH)
-    ) {
-      return null;
-    }
-    const xTile = Math.max(
-      1,
-      Math.min(LAB_ARENA_W - 1, (localX - layout.playX) / layout.cellSize),
+    return this.state.mapLocalPointToP1Tile(
+      clientX - rect.left,
+      clientY - rect.top,
+      rect.width,
+      rect.height,
+      requireInsidePlayfield,
     );
-    const yTile = Math.max(
-      1,
-      Math.min(LAB_ARENA_H - 1, (localY - layout.playY) / layout.cellSize),
-    );
-    return { xTile, yTile };
   }
 
   public pushPacket(ev: VirtualPacketEvent, nowMs: number): void {
-    this.byteSamples.push({ atMs: nowMs, bytes: ev.bytes });
-    if (this.byteSamples.length > 240) {
-      this.byteSamples.shift();
-    }
-
-    if (ev.kind === 'tick') {
-      this.tickVisualCounter += 1;
-      if (this.tickVisualCounter % 5 !== 0) {
-        return;
-      }
-      this.packets.push({
-        fromSlot: ev.fromSlot,
-        transport: ev.transport,
-        kind: 'tick',
-        dropped: false,
-        laneOffset: 24,
-        startMs: nowMs,
-        durationMs: Math.max(220, Math.min(750, ev.durationMs * 1.4)),
-      });
-    } else if (ev.kind === 'heartbeat') {
-      this.packets.push({
-        fromSlot: ev.fromSlot,
-        transport: ev.transport,
-        kind: 'heartbeat',
-        dropped: false,
-        laneOffset: 24,
-        startMs: nowMs,
-        durationMs: Math.max(220, Math.min(800, ev.durationMs * 1.4)),
-      });
-    } else {
-      const laneStep = (this.packetLaneCounter++ % 2) === 0 ? -18 : 0;
-      this.packets.push({
-        fromSlot: ev.fromSlot,
-        transport: ev.transport,
-        kind: ev.kind,
-        dropped: ev.dropped,
-        laneOffset: laneStep,
-        startMs: nowMs,
-        durationMs: Math.max(180, Math.min(950, ev.durationMs * 1.55)),
-      });
-    }
-
-    if (this.packets.length > 36) {
-      this.packets.shift();
-    }
+    this.state.pushPacket(ev, nowMs);
   }
 
   public triggerRollbackPulse(
@@ -349,53 +59,16 @@ export class ArenaRenderer {
     depthFrames: number,
     nowMs: number,
   ): void {
-    if (depthFrames < MIN_VISIBLE_REWIND_FRAMES) {
-      return;
-    }
-    const showLabel = nowMs - this.lastRewindBadgeMs >= REWIND_BADGE_COOLDOWN_MS;
-    if (showLabel) {
-      this.lastRewindBadgeMs = nowMs;
-    }
-    this.bursts.push({
-      kind: 'rewind',
-      pane: 'p1',
-      x: xQ10 / Q10_SCALE,
-      y: yQ10 / Q10_SCALE,
-      color: '#fb7185',
-      pillBg: 'rgba(136, 19, 55, 0.94)',
-      pillFg: '#ffe4e6',
-      label: showLabel ? `REWIND ${depthFrames}f` : '',
-      maxRadius: 34,
-      startMs: nowMs,
-      durationMs: showLabel ? 920 : 480,
-    });
-    if (this.bursts.length > 18) this.bursts.shift();
+    this.state.triggerRollbackPulse(xQ10, yQ10, depthFrames, nowMs);
   }
 
   public triggerDesyncBurst(xQ10: number, yQ10: number, nowMs: number): void {
-    this.bursts.push({
-      kind: 'desync',
-      pane: 'p1',
-      x: xQ10 / Q10_SCALE,
-      y: yQ10 / Q10_SCALE,
-      color: '#ef4444',
-      pillBg: 'rgba(127, 29, 29, 0.96)',
-      pillFg: '#fee2e2',
-      label: 'SYNC DRIFT!',
-      maxRadius: 48,
-      startMs: nowMs,
-      durationMs: 1300,
-    });
-    if (this.bursts.length > 18) this.bursts.shift();
+    this.state.triggerDesyncBurst(xQ10, yQ10, nowMs);
   }
 
   public draw(input: ArenaRenderInput): void {
     const ctx = this.ctx;
     if (ctx === null) return;
-
-    const dtMs =
-      this.lastDrawMs > 0 ? Math.max(0, Math.min(100, input.nowMs - this.lastDrawMs)) : 16.67;
-    this.lastDrawMs = input.nowMs;
 
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const w = this.canvas.clientWidth || 720;
@@ -407,45 +80,13 @@ export class ArenaRenderer {
       this.canvas.height = ph;
     }
 
-    this.pruneBursts(input.nowMs);
-    this.prunePackets(input.nowMs);
-    this.pruneByteSamples(input.nowMs);
-
-    const renderTickHz = input.tickHz ?? LAB_TICK_HZ;
-    this.trackP1.sync(
-      input.p1Hud,
-      input.p1Tick,
-      input.p1RollbackCount,
-      input.p1LocalSlot,
-      input.nowMs,
-      dtMs,
-      renderTickHz,
-    );
-    if (input.p2Hud !== undefined) {
-      this.trackP2.sync(
-        input.p2Hud,
-        input.p2Tick,
-        input.p2RollbackCount,
-        2,
-        input.nowMs,
-        dtMs,
-        renderTickHz,
-      );
-    }
-
-    this.trackStateChanges('p1', input.p1Hud, this.trackP1, this.trailsP1, this.prevOrbsP1, input.nowMs);
-    if (input.p2Hud !== undefined) {
-      this.trackStateChanges('p2', input.p2Hud, this.trackP2, this.trailsP2, this.prevOrbsP2, input.nowMs);
-    }
+    const { useSplit } = this.state.stepFrame(input, w);
 
     ctx.save();
     ctx.scale(dpr, dpr);
 
     ctx.fillStyle = '#080d14';
     ctx.fillRect(0, 0, w, h);
-
-    const useSplit = input.splitView && input.p2Hud !== undefined && w >= 560;
-    this.lastRenderedSplit = useSplit;
 
     if (useSplit) {
       const paneW = (w - SPLIT_GAP_PX) / 2;
@@ -463,11 +104,11 @@ export class ArenaRenderer {
           : 'Player View (what a real player sees)',
         accent: '#38bdf8',
         hud: input.p1Hud,
-        track: this.trackP1,
+        track: this.state.trackP1,
         confirmedHud:
           input.xrayEnabled && input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
         pointerTarget: input.pointerTarget,
-        trails: this.trailsP1,
+        trails: this.state.trailsP1,
         nowMs: input.nowMs,
         localSlot: input.p1LocalSlot,
         hasDrift: input.hasDrift,
@@ -487,10 +128,10 @@ export class ArenaRenderer {
           : 'Player View (friend screen)',
         accent: '#f59e0b',
         hud: input.p2Hud,
-        track: this.trackP2,
+        track: this.state.trackP2,
         confirmedHud: null,
         pointerTarget: null,
-        trails: this.trailsP2,
+        trails: this.state.trailsP2,
         nowMs: input.nowMs,
         localSlot: 2,
         hasDrift: false,
@@ -538,11 +179,11 @@ export class ArenaRenderer {
           : 'Player View (exact clean screen a real player sees)',
         accent: '#38bdf8',
         hud: input.p1Hud,
-        track: this.trackP1,
+        track: this.state.trackP1,
         confirmedHud:
           input.xrayEnabled && input.syncMode === 'rollback' ? input.p1ConfirmedHud : null,
         pointerTarget: input.pointerTarget,
-        trails: this.trailsP1,
+        trails: this.state.trailsP1,
         nowMs: input.nowMs,
         localSlot: input.p1LocalSlot,
         hasDrift: input.hasDrift,
@@ -562,14 +203,6 @@ export class ArenaRenderer {
     ctx.restore();
   }
 
-  private computeRecentKbPerSec(): number {
-    let totalBytes = 0;
-    for (let i = 0; i < this.byteSamples.length; i += 1) {
-      totalBytes += this.byteSamples[i]?.bytes ?? 0;
-    }
-    return totalBytes / 1024;
-  }
-
   private drawFlyingPackets(
     ctx: CanvasRenderingContext2D,
     midX: number,
@@ -578,7 +211,7 @@ export class ArenaRenderer {
   ): void {
     const bridgeHalf = 46;
     const centerY = h * 0.56;
-    const kbSec = this.computeRecentKbPerSec();
+    const kbSec = this.state.computeRecentKbPerSec();
 
     ctx.save();
     ctx.fillStyle = 'rgba(8, 13, 20, 0.9)';
@@ -610,8 +243,8 @@ export class ArenaRenderer {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    for (let i = 0; i < this.packets.length; i += 1) {
-      const pkt = this.packets[i];
+    for (let i = 0; i < this.state.packets.length; i += 1) {
+      const pkt = this.state.packets[i];
       if (pkt === undefined) continue;
       const progress = (nowMs - pkt.startMs) / pkt.durationMs;
       if (progress < 0 || progress >= 1) continue;
@@ -939,8 +572,8 @@ export class ArenaRenderer {
     }
 
     // Readable shockwave bursts & crisp pill popups (+1 always; REWIND only in X-Ray mode)
-    for (let i = 0; i < this.bursts.length; i += 1) {
-      const b = this.bursts[i];
+    for (let i = 0; i < this.state.bursts.length; i += 1) {
+      const b = this.state.bursts[i];
       if (b === undefined || b.pane !== cfg.pane) continue;
       if (!cfg.xrayEnabled && b.kind === 'rewind') continue;
       const t = (nowMs - b.startMs) / b.durationMs;
@@ -999,94 +632,6 @@ export class ArenaRenderer {
     ctx.fillText(cfg.subtitle, x0 + 27, y0 + 35);
 
     ctx.restore();
-  }
-
-  private trackStateChanges(
-    pane: 'p1' | 'p2',
-    hud: LabHud | undefined,
-    track: PaneVisualTrack,
-    trails: TrailSample[][],
-    prevOrbs: Array<{ x: number; y: number }>,
-    nowMs: number,
-  ): void {
-    if (hud === undefined) return;
-    for (let i = 0; i < hud.players.length; i += 1) {
-      const p = hud.players[i];
-      const trail = trails[i];
-      if (p === undefined || trail === undefined) continue;
-      const vis = track.getRenderPos(i, nowMs);
-      const last = trail[trail.length - 1];
-      if (last === undefined || Math.hypot(vis.x - last.x, vis.y - last.y) > 0.12) {
-        trail.push({ x: vis.x, y: vis.y });
-        if (trail.length > MAX_TRAIL_LEN) trail.shift();
-      }
-    }
-
-    const lastScore = pane === 'p1' ? this.lastScoreP1 : this.lastScoreP2;
-    const scored = hud.score > lastScore;
-    if (pane === 'p1') this.lastScoreP1 = hud.score;
-    else this.lastScoreP2 = hud.score;
-
-    for (let o = 0; o < hud.orbs.length; o += 1) {
-      const orb = hud.orbs[o];
-      if (orb === undefined) continue;
-      const nx = orb.xQ10 / Q10_SCALE;
-      const ny = orb.yQ10 / Q10_SCALE;
-      const prev = prevOrbs[o];
-      if (prev !== undefined && scored && (prev.x !== nx || prev.y !== ny)) {
-        this.bursts.push({
-          kind: 'score',
-          pane,
-          x: prev.x,
-          y: prev.y,
-          color: '#34d399',
-          pillBg: 'rgba(6, 78, 59, 0.94)',
-          pillFg: '#d1fae5',
-          label: '+1',
-          maxRadius: 24,
-          startMs: nowMs,
-          durationMs: 800,
-        });
-        if (this.bursts.length > 18) this.bursts.shift();
-      }
-      prevOrbs[o] = { x: nx, y: ny };
-    }
-  }
-
-  private pruneBursts(nowMs: number): void {
-    let write = 0;
-    for (let i = 0; i < this.bursts.length; i += 1) {
-      const b = this.bursts[i];
-      if (b !== undefined && nowMs - b.startMs < b.durationMs) {
-        this.bursts[write] = b;
-        write += 1;
-      }
-    }
-    this.bursts.length = write;
-  }
-
-  private prunePackets(nowMs: number): void {
-    let write = 0;
-    for (let i = 0; i < this.packets.length; i += 1) {
-      const p = this.packets[i];
-      if (p !== undefined && nowMs - p.startMs < p.durationMs) {
-        this.packets[write] = p;
-        write += 1;
-      }
-    }
-    this.packets.length = write;
-  }
-
-  private pruneByteSamples(nowMs: number): void {
-    let write = 0;
-    for (let i = 0; i < this.byteSamples.length; i += 1) {
-      const s = this.byteSamples[i];
-      if (s !== undefined && nowMs - s.atMs <= 1000) {
-        this.byteSamples[write] = s;
-        write += 1;
-      }
-    }
-    this.byteSamples.length = write;
   }
 
   private drawPill(

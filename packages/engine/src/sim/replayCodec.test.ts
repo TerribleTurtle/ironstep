@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Prng } from './prng.ts';
 import type { BaseSimCommand, BaseSimConfig, StateDigest } from './types.ts';
 import {
   BinaryReader,
@@ -290,5 +291,395 @@ describe('pure engine ReplayCodec & CommandStreamCodec (/sim)', () => {
     expect(() => new BinaryReader(new Uint8Array(1)).readU16LE()).toThrow(RangeError);
     expect(() => new BinaryReader(new Uint8Array(3)).readU32LE()).toThrow(RangeError);
     expect(() => new BinaryReader(new Uint8Array(3)).readI32LE()).toThrow(RangeError);
+  });
+
+  it('round-trips seeded BinaryWriter/BinaryReader sequences, varint/ZigZag boundaries, and rejects every truncated prefix', () => {
+    const rng = new Prng(0x4249_4e01);
+
+    // Exhaustive varint & ZigZag boundary roundtrips
+    const boundaryU32 = [
+      0, 1, 0x7f, 0x80, 0x3fff, 0x4000, 0x1fffff, 0x200000, 0x0fffffff, 0x10000000,
+      0x7fffffff, 0x80000000, 0xffffffff,
+    ];
+    for (const v of boundaryU32) {
+      const enc = encodeVarintU32(v);
+      expect(enc.byteLength).toBeGreaterThanOrEqual(1);
+      expect(enc.byteLength).toBeLessThanOrEqual(5);
+      expect(decodeVarintU32(enc)).toEqual({ value: v, nextOffset: enc.byteLength });
+      // Every proper prefix of a multi-byte varint throws truncated varint
+      for (let len = 1; len < enc.byteLength; len++) {
+        expect(() => decodeVarintU32(enc.subarray(0, len))).toThrow(/truncated varint/);
+      }
+    }
+
+    // 5th-byte u32 overflow (> 0x0f) & 6-byte continuation rejection
+    for (const fifthByte of [0x10, 0x1f, 0x7f, 0x80, 0xff]) {
+      const overflow = new Uint8Array([0x80, 0x80, 0x80, 0x80, fifthByte, 0x00]);
+      expect(() => decodeVarintU32(overflow)).toThrow(/5-byte u32 overflow/);
+    }
+    expect(() => decodeVarintU32(new Uint8Array(0), 0)).toThrow(/out-of-bounds offset/);
+    expect(() => decodeVarintU32(new Uint8Array([0]), -1)).toThrow(/out-of-bounds offset/);
+    expect(() => decodeVarintU32(new Uint8Array([0]), 1)).toThrow(/out-of-bounds offset/);
+
+    // Seeded BinaryWriter / BinaryReader roundtrip + every-prefix truncation
+    for (let trial = 0; trial < 15; trial++) {
+      type Op =
+        | { readonly kind: 'u8'; readonly val: number }
+        | { readonly kind: 'u16'; readonly val: number }
+        | { readonly kind: 'u32'; readonly val: number }
+        | { readonly kind: 'i32'; readonly val: number }
+        | { readonly kind: 'varint'; readonly val: number }
+        | { readonly kind: 'zigzag'; readonly val: number }
+        | { readonly kind: 'bytes'; readonly val: Uint8Array };
+
+      const ops: Op[] = [];
+      const w = new BinaryWriter(16);
+      const count = rng.nextRange(4, 16);
+      for (let i = 0; i < count; i++) {
+        const pick = rng.nextInt(7);
+        if (pick === 0) {
+          const val = rng.nextInt(256);
+          ops.push({ kind: 'u8', val });
+          w.writeByte(val);
+        } else if (pick === 1) {
+          const val = rng.nextInt(0x10000);
+          ops.push({ kind: 'u16', val });
+          w.writeU16LE(val);
+        } else if (pick === 2) {
+          const val = rng.nextU32();
+          ops.push({ kind: 'u32', val });
+          w.writeU32LE(val);
+        } else if (pick === 3) {
+          const val = rng.nextU32() | 0;
+          ops.push({ kind: 'i32', val });
+          w.writeI32LE(val);
+        } else if (pick === 4) {
+          const val = rng.nextU32();
+          ops.push({ kind: 'varint', val });
+          w.writeVarintU32(val);
+        } else if (pick === 5) {
+          const val = rng.nextU32() | 0;
+          ops.push({ kind: 'zigzag', val });
+          w.writeZigZagI32(val);
+        } else {
+          const len = rng.nextRange(0, 12);
+          const buf = new Uint8Array(len);
+          for (let b = 0; b < len; b++) buf[b] = rng.nextInt(256);
+          ops.push({ kind: 'bytes', val: buf });
+          w.writeBytes(buf);
+        }
+      }
+
+      const encoded = w.toUint8Array();
+      const replayOps = (bytes: Uint8Array): void => {
+        const r = new BinaryReader(bytes);
+        for (const op of ops) {
+          switch (op.kind) {
+            case 'u8':
+              expect(r.readByte()).toBe(op.val);
+              break;
+            case 'u16':
+              expect(r.readU16LE()).toBe(op.val);
+              break;
+            case 'u32':
+              expect(r.readU32LE()).toBe(op.val);
+              break;
+            case 'i32':
+              expect(r.readI32LE()).toBe(op.val);
+              break;
+            case 'varint':
+              expect(r.readVarintU32()).toBe(op.val);
+              break;
+            case 'zigzag':
+              expect(r.readZigZagI32()).toBe(op.val);
+              break;
+            case 'bytes':
+              expect(r.readBytes(op.val.byteLength)).toEqual(op.val);
+              break;
+          }
+        }
+        expect(r.remaining()).toBe(0);
+      };
+
+      replayOps(encoded);
+
+      if (trial < 4) {
+        for (let len = 0; len < encoded.byteLength; len++) {
+          expect(() => replayOps(encoded.subarray(0, len))).toThrow(RangeError);
+        }
+      }
+    }
+  });
+
+  it('fuzzes CommandStreamCodec & ReplayCodec (variable + fixed config) across seeded roundtrips, prefix truncations, bit-flips, and malformed caps', () => {
+    const rng = new Prng(0x5250_4c59);
+    const FIXED_CFG_CODEC = createReplayCodec<
+      { readonly tickHz: number; readonly arenaRadius: number },
+      ArenaTestCommand
+    >({
+      magic: 0x5453_5452,
+      formatVersion: 2,
+      defaultSimVersion: '1.2.3-rc.1',
+      fixedConfigByteLength: 6,
+      maxFinalTick: 1000,
+      maxReplayBytes: 4096,
+      label: 'FixedTest',
+      encodeConfig(cfg) {
+        const w = new BinaryWriter(6);
+        w.writeU16LE(cfg.tickHz);
+        w.writeI32LE(cfg.arenaRadius);
+        return w.toUint8Array();
+      },
+      decodeConfig(bytes, byteOffset = 0) {
+        const r = new BinaryReader(bytes, byteOffset);
+        return { tickHz: r.readU16LE(), arenaRadius: r.readI32LE() };
+      },
+      configsEqual: (a, b) =>
+        a.tickHz === b.tickHz && a.arenaRadius === b.arenaRadius,
+      encodeCommandStream: ARENA_CMD_STREAM_CODEC.encodeReplayCommandStream,
+      decodeCommandStream: ARENA_CMD_STREAM_CODEC.decodeReplayCommandStream,
+    });
+
+    const isCodecRangeError = (err: unknown): boolean =>
+      err instanceof RangeError && !/Offset is outside the bounds/i.test(err.message);
+
+    // 1. Seeded roundtrip for variable-length & fixed-length ReplayCodec + CommandStreamCodec
+    for (let trial = 0; trial < 20; trial++) {
+      const finalTick = rng.nextRange(1, 500);
+      const cmdCount = trial === 0 ? 0 : rng.nextRange(1, 25);
+      const cmds: ArenaTestCommand[] = [];
+      for (let i = 0; i < cmdCount; i++) {
+        cmds.push({
+          tick: rng.nextRange(1, finalTick),
+          seq: rng.nextRange(0, 1000),
+          playerId: rng.nextRange(1, 8),
+          kind: rng.nextRange(1, 2),
+          dx: rng.nextRange(-5000, 5000),
+          dy: rng.nextRange(-5000, 5000),
+        });
+      }
+      const sorted = sortCommandsIfNeeded(cmds);
+      const cfg: ArenaTestConfig = {
+        tickHz: 60,
+        arenaRadius: rng.nextRange(64, 4096),
+        modeTag: `mode-${trial}-${rng.nextInt(1000)}`,
+      };
+
+      // Replay command stream roundtrip & canonical idempotence
+      const streamBytes = ARENA_CMD_STREAM_CODEC.encodeReplayCommandStream(cmds, cfg);
+      expect(ARENA_CMD_STREAM_CODEC.decodeReplayCommandStream(streamBytes, cfg)).toEqual(
+        sorted,
+      );
+
+      // Variable-length config ReplayCodec roundtrip
+      const replayBytes = ARENA_REPLAY_CODEC.encode({
+        seed: rng.nextU32(),
+        config: cfg,
+        branchId: rng.nextU32(),
+        finalTick,
+        claimedRootHash: rng.nextU32(),
+        commands: cmds,
+      });
+      const decoded = ARENA_REPLAY_CODEC.decode(replayBytes, cfg);
+      expect(decoded.commands).toEqual(sorted);
+      expect(decoded.config).toEqual(cfg);
+      expect(decoded.finalTick).toBe(finalTick);
+
+      // Fixed-length config ReplayCodec roundtrip
+      const fixedCfg = { tickHz: 30, arenaRadius: rng.nextRange(128, 2048) };
+      const fixedBytes = FIXED_CFG_CODEC.encode({
+        seed: rng.nextU32(),
+        config: fixedCfg,
+        branchId: rng.nextU32(),
+        finalTick,
+        claimedRootHash: rng.nextU32(),
+        commands: cmds,
+      });
+      const decodedFixed = FIXED_CFG_CODEC.decode(fixedBytes, fixedCfg);
+      expect(decodedFixed.commands).toEqual(sorted);
+      expect(decodedFixed.config).toEqual(fixedCfg);
+
+      // Prefix truncation sweep on representative trials
+      if (trial > 0 && trial <= 3) {
+        for (let len = 0; len < streamBytes.byteLength; len++) {
+          let thrown: unknown = null;
+          try {
+            ARENA_CMD_STREAM_CODEC.decodeReplayCommandStream(
+              streamBytes.subarray(0, len),
+              cfg,
+            );
+          } catch (err: unknown) {
+            thrown = err;
+          }
+          expect(
+            isCodecRangeError(thrown),
+            `stream#${trial} prefix len=${len} threw: ${String(thrown)}`,
+          ).toBe(true);
+        }
+
+        for (let len = 0; len < replayBytes.byteLength; len++) {
+          let thrown: unknown = null;
+          try {
+            ARENA_REPLAY_CODEC.decode(replayBytes.subarray(0, len));
+          } catch (err: unknown) {
+            thrown = err;
+          }
+          expect(
+            isCodecRangeError(thrown),
+            `varReplay#${trial} prefix len=${len} threw: ${String(thrown)}`,
+          ).toBe(true);
+        }
+
+        for (let len = 0; len < fixedBytes.byteLength; len++) {
+          let thrown: unknown = null;
+          try {
+            FIXED_CFG_CODEC.decode(fixedBytes.subarray(0, len));
+          } catch (err: unknown) {
+            thrown = err;
+          }
+          expect(
+            isCodecRangeError(thrown),
+            `fixedReplay#${trial} prefix len=${len} threw: ${String(thrown)}`,
+          ).toBe(true);
+        }
+      }
+    }
+
+    // 2. Single-bit flip fuzzing across ReplayCodec magic, version, header, and command body
+    const cfg: ArenaTestConfig = { tickHz: 60, arenaRadius: 512, modeTag: 'bitflip' };
+    const sampleReplay = ARENA_REPLAY_CODEC.encode({
+      simVersion: '1.4.2',
+      seed: 0x11223344,
+      config: cfg,
+      branchId: 3,
+      finalTick: 40,
+      claimedRootHash: 0x55667788,
+      commands: [
+        { tick: 5, seq: 0, playerId: 1, kind: 1, dx: 10, dy: -20 },
+        { tick: 15, seq: 0, playerId: 2, kind: 2, dx: -5, dy: 8 },
+        { tick: 15, seq: 1, playerId: 3, kind: 1, dx: 0, dy: 12 },
+      ],
+    });
+
+    for (let bit = 0; bit < 32; bit++) {
+      const badMagic = sampleReplay.slice();
+      const idx = bit >>> 3;
+      badMagic[idx] = (badMagic[idx] ?? 0) ^ (1 << (bit & 7));
+      expect(() => ARENA_REPLAY_CODEC.decode(badMagic)).toThrow(/Invalid Replay magic/);
+    }
+    for (let bit = 0; bit < 16; bit++) {
+      const badVersion = sampleReplay.slice();
+      const idx = 4 + (bit >>> 3);
+      badVersion[idx] = (badVersion[idx] ?? 0) ^ (1 << (bit & 7));
+      expect(() => ARENA_REPLAY_CODEC.decode(badVersion)).toThrow(
+        /Unsupported Replay formatVersion/,
+      );
+    }
+    for (let byteIdx = 6; byteIdx < sampleReplay.byteLength; byteIdx++) {
+      const bit = 1 << rng.nextInt(8);
+      const mutated = sampleReplay.slice();
+      mutated[byteIdx] = (mutated[byteIdx] ?? 0) ^ bit;
+      try {
+        const decoded = ARENA_REPLAY_CODEC.decode(mutated);
+        expect(decoded.finalTick).toBeLessThanOrEqual(ARENA_REPLAY_CODEC.maxFinalTick);
+      } catch (err: unknown) {
+        expect(
+          isCodecRangeError(err) ||
+            (err instanceof TypeError && /utf-8|encoded data/i.test(err.message)),
+          `replay bitflip@${byteIdx} threw unexpected: ${String(err)}`,
+        ).toBe(true);
+      }
+    }
+
+    // 3. Cap, OOM pre-check, and malformed-header fuzzing
+    // finalTick > maxFinalTick
+    expect(() =>
+      FIXED_CFG_CODEC.encode({
+        seed: 1,
+        config: { tickHz: 30, arenaRadius: 100 },
+        finalTick: 1001,
+        claimedRootHash: 0,
+        commands: [],
+      }),
+    ).toThrow(/exceeds maxFinalTick/);
+
+    // Replay exceeding maxReplayBytes on decode
+    expect(() => FIXED_CFG_CODEC.decode(new Uint8Array(4097))).toThrow(
+      /exceeds maxReplayBytes/,
+    );
+
+    // Tick-0 command or command > finalTick rejected on encode
+    expect(() =>
+      FIXED_CFG_CODEC.encode({
+        seed: 1,
+        config: { tickHz: 30, arenaRadius: 100 },
+        finalTick: 10,
+        claimedRootHash: 0,
+        commands: [{ tick: 0, seq: 0, playerId: 1, kind: 1, dx: 0, dy: 0 }],
+      }),
+    ).toThrow(/outside valid step range/);
+    expect(() =>
+      FIXED_CFG_CODEC.encode({
+        seed: 1,
+        config: { tickHz: 30, arenaRadius: 100 },
+        finalTick: 10,
+        claimedRootHash: 0,
+        commands: [{ tick: 11, seq: 0, playerId: 1, kind: 1, dx: 0, dy: 0 }],
+      }),
+    ).toThrow(/outside valid step range/);
+
+    // Forged huge groupCount / command count rejected by OOM pre-check without allocating
+    const forgedHugeGroups = encodeVarintU32(200_000);
+    expect(() =>
+      ARENA_CMD_STREAM_CODEC.decodeReplayCommandStream(forgedHugeGroups, cfg),
+    ).toThrow(/Truncated replay command stream/);
+    const forgedHugeTickCmds = encodeVarintU32(MAX_COMMANDS_PER_TICK + 1);
+    expect(() =>
+      ARENA_CMD_STREAM_CODEC.decodeTickCommands(forgedHugeTickCmds, 1, cfg),
+    ).toThrow(/exceeds MAX_COMMANDS_PER_TICK/);
+
+    // Non-ascending tickDelta = 0 on second group
+    const dupTickWriter = new BinaryWriter(32);
+    dupTickWriter.writeVarintU32(2); // 2 groups
+    dupTickWriter.writeVarintU32(5); // tick 5
+    dupTickWriter.writeVarintU32(1); // 1 cmd
+    dupTickWriter.writeByte(1);
+    dupTickWriter.writeVarintU32(1);
+    dupTickWriter.writeVarintU32(0);
+    dupTickWriter.writeZigZagI32(0);
+    dupTickWriter.writeZigZagI32(0);
+    dupTickWriter.writeVarintU32(0); // tickDelta=0 -> non-ascending!
+    dupTickWriter.writeVarintU32(1);
+    dupTickWriter.writeByte(1);
+    dupTickWriter.writeVarintU32(1);
+    dupTickWriter.writeVarintU32(0);
+    dupTickWriter.writeZigZagI32(0);
+    dupTickWriter.writeZigZagI32(0);
+    expect(() =>
+      ARENA_CMD_STREAM_CODEC.decodeReplayCommandStream(dupTickWriter.toUint8Array(), cfg),
+    ).toThrow(/Non-ascending tickDelta=0/);
+
+    // Non-canonical playerId order on equal seq within same tick
+    const badOrderWriter = new BinaryWriter(32);
+    badOrderWriter.writeVarintU32(2); // 2 commands
+    badOrderWriter.writeByte(1);
+    badOrderWriter.writeVarintU32(3); // playerId 3
+    badOrderWriter.writeVarintU32(5); // seq 5
+    badOrderWriter.writeZigZagI32(0);
+    badOrderWriter.writeZigZagI32(0);
+    badOrderWriter.writeByte(1);
+    badOrderWriter.writeVarintU32(1); // playerId 1 < 3 on same seq 5!
+    badOrderWriter.writeVarintU32(0); // seqDelta 0 -> seq 5
+    badOrderWriter.writeZigZagI32(0);
+    badOrderWriter.writeZigZagI32(0);
+    expect(() =>
+      ARENA_CMD_STREAM_CODEC.decodeTickCommands(badOrderWriter.toUint8Array(), 1, cfg),
+    ).toThrow(/Non-canonical playerId order/);
+
+    // Trailing byte on command stream
+    const withTrailing = new Uint8Array([0, 0]);
+    expect(() =>
+      ARENA_CMD_STREAM_CODEC.decodeReplayCommandStream(withTrailing, cfg),
+    ).toThrow(/trailing byte\(s\)/);
   });
 });

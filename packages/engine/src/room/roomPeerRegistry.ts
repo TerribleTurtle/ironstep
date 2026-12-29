@@ -10,7 +10,7 @@ import type { SocketAttachment } from './roomHelpers.ts';
 /**
  * Minimal peer-query & send facade implemented by `RoomPeerRegistry<TPeer>`
  * and consumed by internal room controllers (`RoomConsensusController`,
- * `RoomLobbyController`) to eliminate duplicated peer lambdas in DI bags.
+ * `RoomLobbyController`, `RoomFrameDispatcher`) to eliminate duplicated peer lambdas in DI bags.
  */
 export interface RoomPeerView<TPeer = unknown> {
   getConnectedPlayerMask(excludePeer?: TPeer): number;

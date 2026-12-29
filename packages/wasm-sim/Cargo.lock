@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "ironstep-wasm-core"
+version = "0.1.0"
+
+[[package]]
 name = "ironstep-wasm-sim"
 version = "0.1.0"
+dependencies = [
+ "ironstep-wasm-core",
+]

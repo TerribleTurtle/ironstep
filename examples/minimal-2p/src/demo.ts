@@ -8,18 +8,53 @@ import {
   NodeRoomServer, attachNodeHttpUpgrade, openNodeSqliteRoomPort,
 } from '@terribleturtles/ironstep/node';
 import { LOCKSTEP_MATCH_ACTIVE, parseBaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
-import { DirectSimHost, runDeterminismCheck } from '@terribleturtles/ironstep/runtime';
-import { stepReplayTicks } from '@terribleturtles/ironstep/sim';
+import {
+  DirectSimHost, replayBugBundle, runDeterminismCheck,
+} from '@terribleturtles/ironstep/runtime';
+import { createStateDigest, stepReplayTicks } from '@terribleturtles/ironstep/sim';
+import type { SimModule, StateDigest } from '@terribleturtles/ironstep/sim';
 import { ARENA_PROTOCOL } from './protocol.js';
 import {
   ARENA_CMD_CODEC, ARENA_REPLAY_CODEC, ARENA_SIM_VERSION, ARENA_TICK_HZ,
   ArenaSim, DEFAULT_ARENA_CONFIG, INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP,
-  createMoveCmd, inspectArenaSnapshotHeader,
+  createMoveCmd, decodeArenaConfig, inspectArenaSnapshotHeader,
 } from './sim/arenaSim.js';
 import type { ArenaCmd, ArenaConfig, ArenaHud } from './sim/arenaSim.js';
 
 function parseSyncMode(argv: readonly string[]): LockstepSyncMode {
   return argv.includes('--lockstep') || argv.includes('--mode=lockstep') ? 'lockstep' : 'rollback';
+}
+
+function createDriftingArenaSim(driftAtTick: number): SimModule<ArenaConfig, ArenaCmd, null, ArenaHud> {
+  const inner = new ArenaSim();
+  const corruptHash = (digest: StateDigest): StateDigest => {
+    if (inner.getTick() < driftAtTick) return digest;
+    return createStateDigest(
+      (digest.slots[0] ^ 0xdeadbeef) >>> 0,
+      digest.slots[1],
+      digest.slots[2],
+      digest.slots[3],
+      digest.slots[4],
+    );
+  };
+  return {
+    simVersion: inner.simVersion,
+    init: (seed, config) => inner.init(seed, config),
+    setBranchId: (branchId) => inner.setBranchId(branchId),
+    getTick: () => inner.getTick(),
+    getRenderBufferByteLength: () => inner.getRenderBufferByteLength(),
+    getMaxSnapshotByteLength: () => inner.getMaxSnapshotByteLength(),
+    step: (tick, commands) => inner.step(tick, commands),
+    hash: () => corruptHash(inner.hash()),
+    serializeInto: (target) => inner.serializeInto(target),
+    serialize: () => inner.serialize(),
+    deserializeInPlace: (bytes) => inner.deserializeInPlace(bytes),
+    deserialize: (bytes) => inner.deserialize(bytes),
+    packRenderFrame: () => {
+      const frame = inner.packRenderFrame();
+      return { ...frame, hashes: corruptHash(frame.hashes) };
+    },
+  };
 }
 
 async function waitUntil(pred: () => boolean, timeoutMs: number, label: string): Promise<void> {
@@ -31,7 +66,9 @@ async function waitUntil(pred: () => boolean, timeoutMs: number, label: string):
 }
 
 async function main(): Promise<void> {
-  const syncMode = parseSyncMode(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const desyncDemo = argv.includes('--desync-demo');
+  const syncMode = parseSyncMode(argv);
   const seed = 0x1337c0de;
 
   // 1. One-call determinism + snapshot round-trip + rollback Sync-Test gate
@@ -87,8 +124,7 @@ async function main(): Promise<void> {
     createDefaultConfig: () => DEFAULT_ARENA_CONFIG,
   });
 
-  const makePeer = () => {
-    const sim = new ArenaSim();
+  const makePeer = (sim: SimModule<ArenaConfig, ArenaCmd, null, ArenaHud>) => {
     const bridge = createLockstepHostBridge<ArenaHud>();
     const host = new DirectSimHost(sim, {
       tickHz: ARENA_TICK_HZ,
@@ -106,12 +142,13 @@ async function main(): Promise<void> {
     return { sim, host, bridge, client };
   };
 
-  const p1 = makePeer();
-  const p2 = makePeer();
+  const p1 = makePeer(new ArenaSim());
+  const p2 = makePeer(desyncDemo ? createDriftingArenaSim(25) : new ArenaSim());
 
   try {
-    await p1.client.connect('arena-demo', { seed, playerCount: 2, displayName: 'Alice' });
-    await p2.client.connect('arena-demo', { displayName: 'Bob' });
+    const roomId = desyncDemo ? 'arena-desync-demo' : 'arena-demo';
+    await p1.client.connect(roomId, { seed, playerCount: 2, displayName: 'Alice' });
+    await p2.client.connect(roomId, { displayName: 'Bob' });
     await waitUntil(
       () => p1.client.getState().connectedMask === 0b11 && p2.client.getState().connectedMask === 0b11,
       4000,
@@ -120,6 +157,33 @@ async function main(): Promise<void> {
 
     p1.client.sendCommands([createMoveCmd(1, INPUT_RIGHT | INPUT_DOWN)]);
     p2.client.sendCommands([createMoveCmd(2, INPUT_LEFT | INPUT_UP)]);
+
+    if (desyncDemo) {
+      // Wait for the periodic heartbeat check (60 ticks at 30 Hz) to detect Bob's intentional drift
+      await waitUntil(
+        () => p1.client.getState().desyncAlert !== null,
+        6000,
+        'server desync alert on drifted peer',
+      );
+      const bundle = await p1.client.exportDesyncBugBundle();
+      const triage = replayBugBundle({
+        bundle,
+        createSim: () => new ArenaSim(),
+        decodeConfig: (bytes) => decodeArenaConfig(bytes, 0),
+        decodeReplayCommandStream: ARENA_CMD_CODEC.decodeReplayCommandStream,
+      });
+      if (!triage.hasDrift || !triage.driftedSlots.includes(2)) {
+        throw new Error(
+          `Expected replayBugBundle() to pinpoint drifted slot #2, got verdict=${triage.verdict}`,
+        );
+      }
+      console.log(
+        `[desync-demo] verdict=${triage.verdict} driftedSlots=[${triage.driftedSlots.join(',')}] ` +
+          `tick=${triage.desyncComparison?.tick ?? triage.replayedTick} summary="${triage.summary}"`,
+      );
+      return;
+    }
+
     await waitUntil(() => p1.client.getState().appliedTick >= 25 && p2.client.getState().appliedTick >= 25, 4000, 'mid-match');
     p1.client.sendCommands([createMoveCmd(1, INPUT_UP)]);
     p2.client.sendCommands([createMoveCmd(2, INPUT_DOWN)]);

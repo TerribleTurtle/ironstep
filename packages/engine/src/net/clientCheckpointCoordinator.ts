@@ -1,4 +1,8 @@
-import { NET_TUNING, sha256Bytes } from '../protocol/index.ts';
+import {
+  NET_TUNING,
+  WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES,
+  sha256Bytes,
+} from '../protocol/index.ts';
 import type {
   CatchupSnapshotCompression,
   DefaultDigestSlotLabel,
@@ -507,7 +511,8 @@ export class ClientCheckpointCoordinator<
         );
         if (
           serverChunkBytes === 0 ||
-          singleFrame.byteLength <= serverChunkBytes + 17
+          singleFrame.byteLength <=
+            serverChunkBytes + WS_SNAPSHOT_UPLOAD_LZ4_HEADER_BYTES
         ) {
           socket.send(singleFrame);
         } else {

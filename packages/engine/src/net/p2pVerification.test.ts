@@ -531,19 +531,24 @@ describe('targeted WebRTC P2P verification (resolveIceServers, 8 s NAT fallback,
           };
           const conn = pair.connectClient(wrappedHandlers);
           void server
-            .authenticateWsUpgrade(roomId, {
-              protocolHeader: protocols.join(', '),
-              originHeader: 'http://lab.local',
-              expectedOrigin: 'http://lab.local',
-              remoteIp: '127.0.0.1',
-            })
-            .then((auth) => {
-              if (!auth.ok) {
-                handlers.onError(auth.error);
-                handlers.onClose(1008, auth.error);
+            .withWsUpgrade(
+              roomId,
+              {
+                protocolHeader: protocols.join(', '),
+                originHeader: 'http://lab.local',
+                expectedOrigin: 'http://lab.local',
+                remoteIp: '127.0.0.1',
+              },
+              () => (closed ? null : pair.serverSocket),
+            )
+            .then((res) => {
+              if (!res.accepted) {
+                if (!closed) {
+                  handlers.onError(res.error);
+                  handlers.onClose(1008, res.error);
+                }
                 return;
               }
-              server.attachAuthenticatedWebSocket(pair.serverSocket, auth);
             });
           return {
             send: (payload) => conn.send(payload),
@@ -757,7 +762,7 @@ describe('targeted WebRTC P2P verification (resolveIceServers, 8 s NAT fallback,
       let nextSchedId = 1;
       const host = new DirectSimHost(sim, {
         tickHz: 20,
-        inputPredictor: new RepeatLastCommandPredictor<VerifyCmd>(),
+        rollback: { inputPredictor: new RepeatLastCommandPredictor<VerifyCmd>() },
         scheduler: {
           now: clock.now,
           setTimeout: (cb, ms) => {
@@ -823,19 +828,24 @@ describe('targeted WebRTC P2P verification (resolveIceServers, 8 s NAT fallback,
             },
           });
           void server
-            .authenticateWsUpgrade(roomId, {
-              protocolHeader: protocols.join(', '),
-              originHeader: 'http://lab.local',
-              expectedOrigin: 'http://lab.local',
-              remoteIp: '127.0.0.1',
-            })
-            .then((auth) => {
-              if (!auth.ok) {
-                handlers.onError(auth.error);
-                handlers.onClose(1008, auth.error);
+            .withWsUpgrade(
+              roomId,
+              {
+                protocolHeader: protocols.join(', '),
+                originHeader: 'http://lab.local',
+                expectedOrigin: 'http://lab.local',
+                remoteIp: '127.0.0.1',
+              },
+              () => (closed ? null : pair.serverSocket),
+            )
+            .then((res) => {
+              if (!res.accepted) {
+                if (!closed) {
+                  handlers.onError(res.error);
+                  handlers.onClose(1008, res.error);
+                }
                 return;
               }
-              server.attachAuthenticatedWebSocket(pair.serverSocket, auth);
             });
           return {
             send: (payload) => conn.send(payload),

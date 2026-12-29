@@ -1,17 +1,114 @@
 import { extractWsSessionToken, isValidRoomId } from '../protocol/index.ts';
+import { concatUint8Arrays } from '../sim/bytes.ts';
 import type { CatchupQueryOptions } from './hostPort.ts';
 import {
+  DEFAULT_IP_HASH_SALT_PREFIX,
   extractBearerToken,
+  hashClientIp,
   hasWsSubprotocol,
   parseRoomRpcError,
 } from './roomHelpers.ts';
 import type { RoomRpcErrorCode } from './roomHelpers.ts';
 import { secondsUntilNextUtcDay } from './roomTime.ts';
 
+export { concatUint8Arrays };
+
 export const NO_INDEX_ROBOTS_TAG = 'noindex, nofollow, noarchive' as const;
 export const MAX_JOIN_JSON_BYTES = 16 * 1024;
 export const MAX_BOUNDED_REQUEST_BYTES_LIMIT = 16 * 1024 * 1024;
 export const EDGE_RATE_LIMIT_RETRY_AFTER_SEC = '60' as const;
+
+export const ALLOWED_ROOM_HTTP_METHODS: ReadonlySet<string> = new Set([
+  'GET',
+  'POST',
+  'PUT',
+  'DELETE',
+  'PATCH',
+  'OPTIONS',
+]);
+
+export interface RoomHttpUrlLike {
+  readonly origin: string;
+  readonly pathname: string;
+  readonly searchParams: HeaderGetterLike;
+}
+
+export type RoomHttpReadAction = 'catchup' | 'status' | 'bug-bundle';
+export type RoomHttpAction = 'join' | RoomHttpReadAction | 'ws';
+
+export interface RoomHttpRateLimitResult {
+  readonly allowed: boolean;
+  readonly status?: 429 | 503;
+  readonly error?: string;
+  readonly retryAfterSec?: string;
+}
+
+export type RoomHttpJoinParseResult<TJoinReq> =
+  | { readonly ok: true; readonly value: TJoinReq }
+  | { readonly ok: false; readonly status: 400 | 413; readonly error: string };
+
+export type RoomWsUpgradeValidationResult =
+  | { readonly ok: true; readonly sessionToken: string }
+  | {
+      readonly ok: false;
+      readonly status: 401 | 403 | 405 | 426;
+      readonly error: string;
+    };
+
+export interface RoomHttpRpcErrorInfo {
+  readonly roomId: string;
+  readonly action: string;
+  readonly code: FormattedRoomRpcHttpError['code'];
+  readonly status: number;
+  readonly message: string;
+  readonly error: unknown;
+}
+
+export interface DispatchRoomHttpRouteOptions<TJoinReq, TResponse> {
+  readonly method: string;
+  readonly url: RoomHttpUrlLike;
+  readonly headers: HeaderGetterLike;
+  readonly allowedOrigins?: readonly string[] | undefined;
+  readonly ipHashSaltPrefix?: string | undefined;
+  readonly requireAuthOnRead?: boolean | undefined;
+  readonly sealUnmatchedApi?: boolean | undefined;
+  readonly resolveClientIpKey: () => string;
+  readonly readJoinBodyBytes: () => Promise<Uint8Array | 'too_large'>;
+  readonly parseJoinRequest: (rawBody: unknown) => TJoinReq;
+  readonly checkRateLimit?:
+    | ((input: {
+        readonly action: RoomHttpAction;
+        readonly roomId: string;
+        readonly clientIpKey: string;
+        readonly method: string;
+      }) => Promise<RoomHttpRateLimitResult>)
+    | undefined;
+  readonly handleWs?:
+    | ((input: {
+        readonly roomId: string;
+        readonly clientIpKey: string;
+        readonly sessionToken: string;
+      }) => Promise<TResponse>)
+    | undefined;
+  readonly handleJoin: (input: {
+    readonly roomId: string;
+    readonly joinReq: TJoinReq;
+    readonly clientIpKey: string;
+    readonly getCreatorIpHash: () => Promise<string>;
+  }) => Promise<TResponse>;
+  readonly handleRead: (input: {
+    readonly action: RoomHttpReadAction;
+    readonly roomId: string;
+    readonly readToken: string | null;
+    readonly catchupOptions: CatchupQueryOptions | undefined;
+  }) => Promise<TResponse>;
+  readonly jsonResponse: (
+    payload: unknown,
+    status?: number,
+    extraHeaders?: Record<string, string>,
+  ) => TResponse;
+  readonly onRpcError?: ((info: RoomHttpRpcErrorInfo) => void) | undefined;
+}
 
 export interface ParsedRoomApiRoute {
   readonly roomId: string;
@@ -54,36 +151,6 @@ export interface FormattedRoomRpcHttpError {
   readonly status: number;
   readonly message: string;
   readonly extraHeaders: Record<string, string> | undefined;
-}
-
-/** Concatenate byte chunks into a single `Uint8Array` (avoiding copies on 0–1 chunks). */
-export function concatUint8Arrays(
-  chunks: readonly Uint8Array[],
-  totalLength?: number,
-): Uint8Array {
-  if (chunks.length === 0) {
-    return new Uint8Array(0);
-  }
-  if (chunks.length === 1 && chunks[0] !== undefined) {
-    return chunks[0];
-  }
-  let total = totalLength;
-  if (total === undefined) {
-    total = 0;
-    for (let i = 0; i < chunks.length; i++) {
-      total += chunks[i]?.byteLength ?? 0;
-    }
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
-    if (chunk !== undefined) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-  }
-  return merged;
 }
 
 /**
@@ -404,4 +471,284 @@ export function isAllowedSecFetchSite(secFetchSiteHeader: string | null): boolea
     normalized === 'same-origin' ||
     normalized === 'none'
   );
+}
+
+/** Decode and validate a bounded `POST /join` request body with uniform 413/400 status mapping. */
+export function parseJoinRequestBytes<TJoinReq>(
+  joinBytes: Uint8Array | 'too_large',
+  parseJoinRequest: (rawBody: unknown) => TJoinReq,
+): RoomHttpJoinParseResult<TJoinReq> {
+  if (joinBytes === 'too_large') {
+    return { ok: false, status: 413, error: 'Join request payload too large' };
+  }
+  let body: unknown = {};
+  if (joinBytes.byteLength > 0) {
+    const text = new TextDecoder().decode(joinBytes);
+    if (text.trim().length > 0) {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Invalid JSON in join request body',
+        };
+      }
+    }
+  }
+  try {
+    return { ok: true, value: parseJoinRequest(body) };
+  } catch (err: unknown) {
+    const msg =
+      err instanceof RangeError ||
+      err instanceof TypeError ||
+      err instanceof SyntaxError
+        ? err.message
+        : 'Invalid join request payload';
+    return { ok: false, status: 400, error: msg };
+  }
+}
+
+/** Validate `GET`, `Upgrade: websocket`, `Origin`, and session token headers for `/ws` upgrades. */
+export function validateWsUpgradeRequestHeaders(
+  method: string,
+  headers: HeaderGetterLike,
+  expectedOrigin: string | null,
+  allowedOrigins?: readonly string[],
+): RoomWsUpgradeValidationResult {
+  if (method.toUpperCase() !== 'GET') {
+    return { ok: false, status: 405, error: 'Method Not Allowed' };
+  }
+  if (headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+    return { ok: false, status: 426, error: 'Expected Upgrade: websocket header' };
+  }
+  if (
+    !isOriginAllowed(
+      headers.get('Origin'),
+      expectedOrigin,
+      true,
+      allowedOrigins,
+    )
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Cross-origin WebSocket upgrade rejected',
+    };
+  }
+  const sessionToken = extractWsAuthToken(
+    headers.get('Sec-WebSocket-Protocol'),
+    headers.get('Authorization'),
+  );
+  if (sessionToken === null) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Missing or malformed session token',
+    };
+  }
+  return { ok: true, sessionToken };
+}
+
+/**
+ * Host-agnostic Fetch room HTTP router shared by `@terribleturtles/ironstep/cloudflare`
+ * and `@terribleturtles/ironstep/node` for `/api/rooms/:roomId/{ws,join,catchup,status,bug-bundle}`.
+ */
+export async function dispatchRoomHttpRoute<TJoinReq, TResponse>(
+  options: DispatchRoomHttpRouteOptions<TJoinReq, TResponse>,
+): Promise<TResponse | null> {
+  const { url, headers, jsonResponse } = options;
+
+  if (!url.pathname.startsWith('/api/rooms/')) {
+    if (
+      options.sealUnmatchedApi === true &&
+      (url.pathname === '/api' || url.pathname.startsWith('/api/'))
+    ) {
+      return jsonResponse({ error: 'Not Found' }, 404);
+    }
+    return null;
+  }
+
+  const parsed = parseRoomApiRoute(url.pathname);
+  if (parsed === null) {
+    return jsonResponse(
+      {
+        error:
+          'Invalid room route or roomId (expected 3..32 [A-Za-z0-9_-] chars)',
+      },
+      400,
+    );
+  }
+
+  const method = options.method.toUpperCase();
+  if (!ALLOWED_ROOM_HTTP_METHODS.has(method)) {
+    return jsonResponse({ error: 'Method Not Allowed' }, 405);
+  }
+
+  const formatCaughtError = (err: unknown): TResponse => {
+    const rpcErr = formatRoomRpcHttpError(err);
+    options.onRpcError?.({
+      roomId: parsed.roomId,
+      action: parsed.action,
+      code: rpcErr.code,
+      status: rpcErr.status,
+      message: rpcErr.message,
+      error: err,
+    });
+    return jsonResponse(
+      { error: rpcErr.message },
+      rpcErr.status,
+      rpcErr.extraHeaders,
+    );
+  };
+
+  if (parsed.action === 'ws') {
+    if (method !== 'GET') {
+      return jsonResponse({ error: 'Method Not Allowed' }, 405);
+    }
+    if (options.handleWs === undefined) {
+      return jsonResponse(
+        { error: 'Expected WebSocket Upgrade via attachWebSocket()' },
+        426,
+      );
+    }
+    const wsCheck = validateWsUpgradeRequestHeaders(
+      method,
+      headers,
+      url.origin,
+      options.allowedOrigins,
+    );
+    if (!wsCheck.ok) {
+      return jsonResponse({ error: wsCheck.error }, wsCheck.status);
+    }
+    const clientIpKey = options.resolveClientIpKey();
+    if (options.checkRateLimit !== undefined) {
+      const decision = await options.checkRateLimit({
+        action: 'ws',
+        roomId: parsed.roomId,
+        clientIpKey,
+        method,
+      });
+      if (!decision.allowed) {
+        return jsonResponse(
+          { error: decision.error ?? 'Rate limit exceeded' },
+          decision.status ?? 429,
+          {
+            'Retry-After':
+              decision.retryAfterSec ?? EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+          },
+        );
+      }
+    }
+    try {
+      return await options.handleWs({
+        roomId: parsed.roomId,
+        clientIpKey,
+        sessionToken: wsCheck.sessionToken,
+      });
+    } catch (err: unknown) {
+      return formatCaughtError(err);
+    }
+  }
+
+  const isMatchedJoin = parsed.action === 'join' && method === 'POST';
+  const isMatchedRead =
+    (parsed.action === 'catchup' ||
+      parsed.action === 'status' ||
+      parsed.action === 'bug-bundle') &&
+    method === 'GET';
+  if (!isMatchedJoin && !isMatchedRead) {
+    return jsonResponse({ error: 'Not Found' }, 404);
+  }
+
+  if (isMatchedJoin) {
+    const headerErr = validateJoinRequestHeaders(
+      headers,
+      url.origin,
+      options.allowedOrigins,
+    );
+    if (headerErr !== null) {
+      return jsonResponse({ error: headerErr.error }, headerErr.status);
+    }
+  }
+
+  const clientIpKey = options.resolveClientIpKey();
+  if (options.checkRateLimit !== undefined) {
+    const action: RoomHttpAction = isMatchedJoin
+      ? 'join'
+      : parsed.action === 'catchup'
+        ? 'catchup'
+        : parsed.action === 'status'
+          ? 'status'
+          : 'bug-bundle';
+    const decision = await options.checkRateLimit({
+      action,
+      roomId: parsed.roomId,
+      clientIpKey,
+      method,
+    });
+    if (!decision.allowed) {
+      return jsonResponse(
+        { error: decision.error ?? 'Rate limit exceeded' },
+        decision.status ?? 429,
+        {
+          'Retry-After':
+            decision.retryAfterSec ?? EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
+        },
+      );
+    }
+  }
+
+  try {
+    if (isMatchedJoin) {
+      const parsedJoin = parseJoinRequestBytes(
+        await options.readJoinBodyBytes(),
+        options.parseJoinRequest,
+      );
+      if (!parsedJoin.ok) {
+        return jsonResponse({ error: parsedJoin.error }, parsedJoin.status);
+      }
+      const saltPrefix = options.ipHashSaltPrefix ?? DEFAULT_IP_HASH_SALT_PREFIX;
+      return await options.handleJoin({
+        roomId: parsed.roomId,
+        joinReq: parsedJoin.value,
+        clientIpKey,
+        getCreatorIpHash: () => hashClientIp(clientIpKey, saltPrefix),
+      });
+    }
+
+    let readToken: string | null = null;
+    if (options.requireAuthOnRead === true) {
+      readToken = extractBearerToken(headers.get('Authorization'));
+      if (readToken === null) {
+        return jsonResponse(
+          { error: 'Missing or malformed session token' },
+          401,
+        );
+      }
+    }
+
+    const readAction: RoomHttpReadAction =
+      parsed.action === 'catchup'
+        ? 'catchup'
+        : parsed.action === 'status'
+          ? 'status'
+          : 'bug-bundle';
+    const catchupOptions =
+      readAction === 'catchup'
+        ? parseCatchupQueryParams(
+            url.searchParams.get('ignoreSnapshots'),
+            url.searchParams.get('fromTick'),
+            url.searchParams.get('snapshotCompression'),
+          )
+        : undefined;
+    return await options.handleRead({
+      action: readAction,
+      roomId: parsed.roomId,
+      readToken,
+      catchupOptions,
+    });
+  } catch (err: unknown) {
+    return formatCaughtError(err);
+  }
 }

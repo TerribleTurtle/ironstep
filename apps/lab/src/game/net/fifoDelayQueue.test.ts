@@ -1,5 +1,6 @@
 import type { BaseJoinRoomRequest } from '@terribleturtles/ironstep/protocol';
 import {
+  FifoDelayQueue,
   LockstepClient,
   createLockstepClientAdapter,
   createLockstepHostBridge,
@@ -19,7 +20,6 @@ import {
   createLabInputCmd,
 } from '../sim/labSim.ts';
 import type { LabCommand, LabConfig, LabHud } from '../sim/labSim.ts';
-import { FifoDelayQueue } from './fifoDelayQueue.ts';
 import { LAB_PROTOCOL } from './protocol.ts';
 import type { LabDigestSlot } from './protocol.ts';
 import { VirtualLabRelay } from './virtualRelay.ts';

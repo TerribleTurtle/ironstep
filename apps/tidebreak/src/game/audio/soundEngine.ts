@@ -72,50 +72,25 @@ function captureSnapshot(hud: TidebreakHudState): PreviousHudSnapshot {
  * cues (wall paint, beacon, turret pulse, swarm clash, hive destroyed, core breach)
  * stay lockstep-safe.
  */
-export class TidebreakSoundEngine {
-  private readonly engine: ProceduralSoundEngine<TidebreakSfxCueId>;
+export class TidebreakSoundEngine extends ProceduralSoundEngine<TidebreakSfxCueId> {
   private prev: PreviousHudSnapshot | null = null;
 
   public constructor(options: TidebreakSoundEngineOptions = {}) {
-    this.engine = new ProceduralSoundEngine<TidebreakSfxCueId>({
+    super({
       ...options,
       recipes: TIDEBREAK_SFX_CONFIG,
       config: TIDEBREAK_AUDIO_CONFIG,
     });
   }
 
-  public isMuted(): boolean {
-    return this.engine.isMuted();
-  }
-
-  public getBackendState(): AudioBackendState {
-    return this.engine.getBackendState();
-  }
-
-  public getActiveVoiceCount(): number {
-    return this.engine.getActiveVoiceCount();
-  }
-
-  public unlock(): boolean {
-    return this.engine.unlock();
-  }
-
-  public setMuted(muted: boolean): void {
-    this.engine.setMuted(muted);
-  }
-
-  public toggleMute(): boolean {
-    return this.engine.toggleMute();
-  }
-
   public resetSession(): void {
-    this.engine.resetTickWatermark();
+    this.resetTickWatermark();
     this.prev = null;
   }
 
   public syncWatermark(hud: TidebreakHudState): void {
-    if (this.engine.isDisposed()) return;
-    this.engine.syncTickWatermark(hud.tick);
+    if (this.isDisposed()) return;
+    this.syncTickWatermark(hud.tick);
     this.prev = captureSnapshot(hud);
   }
 
@@ -123,11 +98,11 @@ export class TidebreakSoundEngine {
     hud: TidebreakHudState,
     fxEvents: Int32Array | null | undefined,
   ): TidebreakFrameAudioResult {
-    if (this.engine.isDisposed()) {
+    if (this.isDisposed()) {
       return { triggered: 0, traumaPulse: 0, coreBreached: false };
     }
     const prev = this.prev;
-    const advanced = this.engine.advanceLiveTick(hud.tick);
+    const advanced = this.advanceLiveTick(hud.tick);
     this.prev = captureSnapshot(hud);
     if (!advanced || prev === null) {
       return { triggered: 0, traumaPulse: 0, coreBreached: false };
@@ -176,13 +151,13 @@ export class TidebreakSoundEngine {
       if (this.play('swarm_clash')) triggered += 1;
     }
 
-    triggered += this.engine.dispatchFxEvents(
+    triggered += this.dispatchFxEvents(
       fxEvents,
       getTidebreakSfxCueForFxKind,
     );
 
     if (fxEvents !== null && fxEvents !== undefined) {
-      for (let i = 0; i + 5 < fxEvents.length; i += FX_STRIDE_I32) {
+      for (let i = 0; i + FX_STRIDE_I32 <= fxEvents.length; i += FX_STRIDE_I32) {
         if ((fxEvents[i] ?? 0) === FX_BOMB_BLAST) {
           traumaPulse = Math.max(traumaPulse, 0.42);
           break;
@@ -193,16 +168,8 @@ export class TidebreakSoundEngine {
     return { triggered, traumaPulse, coreBreached };
   }
 
-  public play(cueId: TidebreakSfxCueId): boolean {
-    return this.engine.play(cueId);
-  }
-
-  public sampleOutputPeak(): number {
-    return this.engine.sampleOutputPeak();
-  }
-
-  public dispose(): void {
+  public override dispose(): void {
     this.prev = null;
-    this.engine.dispose();
+    super.dispose();
   }
 }

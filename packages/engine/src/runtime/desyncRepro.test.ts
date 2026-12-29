@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { bytesToHex } from '../sim/bytes.ts';
 import {
   BinaryReader,
   BinaryWriter,
@@ -80,14 +81,6 @@ const KIT_CMD_CODEC = createCommandStreamCodec<KitConfig, KitCmd>({
     return { tick, seq, playerId, kind, dx, dy };
   },
 });
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
-}
 
 interface KitFaultMode {
   readonly nonDeterministicReplay?: boolean;

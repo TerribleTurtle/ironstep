@@ -303,7 +303,7 @@ describe('VirtualLabRelay timing, clamping, PRNG determinism, desync pause, clos
       const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(sim, {
         scheduler: clock,
         tickHz: LAB_TICK_HZ,
-        inputPredictor: new RepeatLastCommandPredictor<LabCommand>(),
+        rollback: { inputPredictor: new RepeatLastCommandPredictor<LabCommand>() },
         onFrame: (f, tel) => bridge.onFrame(f, tel),
         onConfirmedTick: (ev, tel) => {
           bridge.onConfirmedTick(ev, tel);

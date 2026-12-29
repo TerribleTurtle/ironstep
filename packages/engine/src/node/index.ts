@@ -130,6 +130,16 @@ export type {
   NodeRoomServerOptions,
   NodeRoomSqlOpenContext,
   NodeWsAttachResult,
-  NodeWsUpgradeAuthResult,
+  NodeWsUpgradeContext,
   NodeWsUpgradeHeaders,
 } from './nodeRoomServer.ts';
+
+export {
+  DEFAULT_STATIC_MIME_BY_EXT,
+  startNodeRoomHttpServer,
+} from './nodeRoomHttpServer.ts';
+export type {
+  NodeRoomHttpServerOptions,
+  NodeRoomProbeEndpoint,
+  StartedNodeRoomHttpServer,
+} from './nodeRoomHttpServer.ts';

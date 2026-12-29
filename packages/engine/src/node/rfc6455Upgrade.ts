@@ -1,10 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type {
-  BaseJoinRoomRequest,
-  DefaultDigestSlotLabel,
-} from '../protocol/index.ts';
 import { isSendableCloseCode } from '../room/roomHelpers.ts';
 import {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
@@ -18,10 +14,6 @@ import {
   resolveNodeRequestScheme,
   sanitizeHostHeader,
 } from './nodeHttpUtil.ts';
-import {
-  armNextNodeWsUpgradePin,
-  releaseNodeWsUpgradePin,
-} from './nodeRoomServer.ts';
 import type { NodeRoomServer } from './nodeRoomServer.ts';
 import {
   NODE_WS_READY_STATE_CLOSED,
@@ -649,28 +641,14 @@ export function createRfc6455WebSocketAdapter(
 
 /**
  * Attaches a zero-dependency RFC 6455 HTTP `upgrade` handler to a `node:http`
- * server, routing `/api/rooms/:roomId/ws` through `roomServer.authenticateWsUpgrade()`
- * and `roomServer.attachAuthenticatedWebSocket()`. Returns a `detach()` cleanup fn.
+ * server, routing `/api/rooms/:roomId/ws` through `roomServer.withWsUpgrade()`.
+ * Returns a `detach()` cleanup fn.
  */
-export function attachNodeHttpUpgrade<
-  TConfig extends BaseSimConfig,
-  TCmd extends BaseSimCommand,
-  TJoinReq extends BaseJoinRoomRequest = BaseJoinRoomRequest,
-  TSlotLabel extends string = DefaultDigestSlotLabel,
-  TMatchStatus extends number = number,
-  TCustomC2S = never,
->(
+export function attachNodeHttpUpgrade(
   httpServer: Pick<HttpServer, 'on' | 'off'>,
   roomServer: Pick<
-    NodeRoomServer<
-      TConfig,
-      TCmd,
-      TJoinReq,
-      TSlotLabel,
-      TMatchStatus,
-      TCustomC2S
-    >,
-    'authenticateWsUpgrade' | 'attachAuthenticatedWebSocket'
+    NodeRoomServer<BaseSimConfig, BaseSimCommand>,
+    'withWsUpgrade'
   >,
   options: NodeHttpUpgradeOptions = {},
 ): () => void {
@@ -804,69 +782,75 @@ export function attachNodeHttpUpgrade<
 
     void (async () => {
       let upgraded = false;
-      let pinnedAuth: object | null = null;
       try {
-        armNextNodeWsUpgradePin(roomServer);
-        const auth = await roomServer.authenticateWsUpgrade(parsed.roomId, {
-          protocolHeader,
-          authorizationHeader,
-          originHeader,
-          expectedOrigin: options.expectedOrigin ?? baseOrigin,
-          remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
-          forwardedForHeader,
-        });
-        pinnedAuth = auth;
-        if (socketClosed || socket.destroyed || socket.writableEnded) {
+        const result = await roomServer.withWsUpgrade(
+          parsed.roomId,
+          {
+            protocolHeader,
+            authorizationHeader,
+            originHeader,
+            expectedOrigin: options.expectedOrigin ?? baseOrigin,
+            remoteIp: req.socket.remoteAddress ?? '127.0.0.1',
+            forwardedForHeader,
+          },
+          (ctx) => {
+            if (socketClosed || socket.destroyed || socket.writableEnded) {
+              return null;
+            }
+            const acceptKey = createHash('sha1')
+              .update(`${wsKey.trim()}${RFC6455_GUID}`)
+              .digest('base64');
+            const responseHeaders = [
+              'HTTP/1.1 101 Switching Protocols',
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Accept: ${acceptKey}`,
+            ];
+            if (ctx.selectedProtocol !== null) {
+              responseHeaders.push(
+                `Sec-WebSocket-Protocol: ${ctx.selectedProtocol}`,
+              );
+            }
+            upgraded = true;
+            socket.write(`${responseHeaders.join('\r\n')}\r\n\r\n`);
+
+            const wsAdapter = createRfc6455WebSocketAdapter(socket, head, {
+              ...(options.maxPayloadBytes !== undefined
+                ? { maxPayloadBytes: options.maxPayloadBytes }
+                : {}),
+              ...(options.maxSendBufferBytes !== undefined
+                ? { maxSendBufferBytes: options.maxSendBufferBytes }
+                : {}),
+              ...(options.maxPingsPerWindow !== undefined
+                ? { maxPingsPerWindow: options.maxPingsPerWindow }
+                : {}),
+              ...(options.pingWindowMs !== undefined
+                ? { pingWindowMs: options.pingWindowMs }
+                : {}),
+            });
+            socket.off('error', onEarlyError);
+            socket.off('close', onEarlyClose);
+            return wsAdapter;
+          },
+        );
+        if (upgraded || socketClosed || socket.destroyed || socket.writableEnded) {
           return;
         }
-        if (!auth.ok) {
+        if (!result.accepted) {
           const retryHeader =
-            auth.status === 429 || auth.status === 503
+            result.status === 429 || result.status === 503
               ? `Retry-After: ${
-                  auth.retryAfterSeconds !== undefined &&
-                  Number.isFinite(auth.retryAfterSeconds)
-                    ? Math.max(1, Math.trunc(auth.retryAfterSeconds))
+                  result.retryAfterSeconds !== undefined &&
+                  Number.isFinite(result.retryAfterSeconds)
+                    ? Math.max(1, Math.trunc(result.retryAfterSeconds))
                     : EDGE_RATE_LIMIT_RETRY_AFTER_SEC
                 }\r\n`
-              : auth.retryAfterSeconds !== undefined &&
-                  Number.isFinite(auth.retryAfterSeconds)
-                ? `Retry-After: ${Math.max(1, Math.trunc(auth.retryAfterSeconds))}\r\n`
+              : result.retryAfterSeconds !== undefined &&
+                  Number.isFinite(result.retryAfterSeconds)
+                ? `Retry-After: ${Math.max(1, Math.trunc(result.retryAfterSeconds))}\r\n`
                 : '';
-          rejectHttp(`${auth.status} Rejected`, retryHeader);
-          return;
+          rejectHttp(`${result.status} Rejected`, retryHeader);
         }
-        const acceptKey = createHash('sha1')
-          .update(`${wsKey.trim()}${RFC6455_GUID}`)
-          .digest('base64');
-        const responseHeaders = [
-          'HTTP/1.1 101 Switching Protocols',
-          'Upgrade: websocket',
-          'Connection: Upgrade',
-          `Sec-WebSocket-Accept: ${acceptKey}`,
-        ];
-        if (auth.selectedProtocol !== null) {
-          responseHeaders.push(`Sec-WebSocket-Protocol: ${auth.selectedProtocol}`);
-        }
-        upgraded = true;
-        socket.write(`${responseHeaders.join('\r\n')}\r\n\r\n`);
-
-        const wsAdapter = createRfc6455WebSocketAdapter(socket, head, {
-          ...(options.maxPayloadBytes !== undefined
-            ? { maxPayloadBytes: options.maxPayloadBytes }
-            : {}),
-          ...(options.maxSendBufferBytes !== undefined
-            ? { maxSendBufferBytes: options.maxSendBufferBytes }
-            : {}),
-          ...(options.maxPingsPerWindow !== undefined
-            ? { maxPingsPerWindow: options.maxPingsPerWindow }
-            : {}),
-          ...(options.pingWindowMs !== undefined
-            ? { pingWindowMs: options.pingWindowMs }
-            : {}),
-        });
-        socket.off('error', onEarlyError);
-        socket.off('close', onEarlyClose);
-        roomServer.attachAuthenticatedWebSocket(wsAdapter, auth);
       } catch (err) {
         options.onUpgradeError?.(err);
         if (upgraded) {
@@ -882,8 +866,6 @@ export function attachNodeHttpUpgrade<
         } else {
           rejectHttp('500 Internal Server Error');
         }
-      } finally {
-        releaseNodeWsUpgradePin(pinnedAuth);
       }
     })();
   };

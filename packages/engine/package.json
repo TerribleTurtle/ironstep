@@ -86,7 +86,7 @@
   },
   "peerDependencies": {
     "@cloudflare/workers-types": ">=4.0.0",
-    "@types/node": ">=20.0.0"
+    "@types/node": ">=22.13.0"
   },
   "peerDependenciesMeta": {
     "@cloudflare/workers-types": {

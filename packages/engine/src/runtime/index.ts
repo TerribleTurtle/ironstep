@@ -28,7 +28,19 @@ export type {
 } from './workerHost.ts';
 
 export { DirectSimHost } from './directSimHost.ts';
-export type { DirectSimHostOptions } from './directSimHost.ts';
+export type {
+  DirectSimHostBudgetAdvisorOptions,
+  DirectSimHostOptions,
+  DirectSimHostRollbackOptions,
+  DirectSimHostTimelineOptions,
+  DirectSimHostTuningOptions,
+} from './directSimHost.ts';
+
+export {
+  FixedRateTickClockPolicy,
+  ManualTickClockPolicy,
+} from './tickClockPolicy.ts';
+export type { TickClockPolicy } from './tickClockPolicy.ts';
 
 export {
   DEFAULT_BUFFER_POOL_SIZE,
@@ -203,6 +215,7 @@ export type {
 } from './presentationDriver.ts';
 
 export {
+  DEFAULT_MAX_PENDING_CONFIRMED_TICKS,
   DEFAULT_PROCEDURAL_AUDIO_CONFIG,
   ProceduralSoundEngine,
   createBrowserAudioBackend,
@@ -217,6 +230,7 @@ export type {
   ProceduralAudioConfig,
   ProceduralSoundEngineOptions,
   ProceduralSoundEngineRuntimeOptions,
+  RollbackFxDispatchOptions,
   SfxBodyLayer,
   SfxChordStep,
   SfxFilterType,

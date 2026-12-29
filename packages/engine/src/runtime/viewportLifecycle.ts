@@ -1,3 +1,5 @@
+import { defaultNowMs } from './monotonicClock.ts';
+
 export type ViewportOrientation = 'portrait' | 'landscape';
 export type ViewportSizeClass = 'compact' | 'regular' | 'wide';
 
@@ -309,13 +311,6 @@ export interface HapticControllerOptions {
   readonly now?: () => number;
   readonly isMuted?: () => boolean;
   readonly prefersReducedMotion?: () => boolean;
-}
-
-function defaultNowMs(): number {
-  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-    return performance.now();
-  }
-  return Date.now();
 }
 
 function defaultPrefersReducedMotion(): boolean {

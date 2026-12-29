@@ -12,7 +12,7 @@ Isolated, private, opt-in Rust/WASM simulation workspace proving bit-exact cross
 ## Toolchain & Deterministic Privacy-Safe Build
 
 - **Pinned toolchain (`rust-toolchain.toml`):** Rust `1.101.0`, `profile = "minimal"`, `components = ["rustfmt", "clippy"]`, `targets = ["wasm32-unknown-unknown"]`.
-- **Zero Cargo crates:** `[dependencies]` in `Cargo.toml` is intentionally empty (no `wasm-bindgen`, no third-party crates).
+- **Zero external Cargo crates:** `[dependencies]` in `Cargo.toml` uses only the local zero-dependency path crate `packages/ironstep-wasm-core` (shared with `apps/tidebreak/rust`; no `wasm-bindgen`, no third-party crates).
 - **Release profile (`Cargo.toml` + `scripts/build-wasm.mjs`):** `opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `debug = false`, plus dynamic `--remap-path-prefix` flags stripping local repo, Cargo, Rustup, and user home directories.
 - **Fail-closed privacy & reproducibility:** `scripts/build-wasm.mjs` emits a `42.1 KB` (`43,132` bytes) `.wasm` binary, scans raw bytes to reject any leaked personal paths, and produces identical SHA-256 hashes across back-to-back `cargo clean` rebuilds.
 
@@ -23,6 +23,23 @@ The entire simulation step (`Q10` fixed-point integration, `xoshiro128**` PRNG, 
 `WasmArenaSim` (`src/wasmArenaSim.ts`) implements `@terribleturtles/ironstep/sim`'s `SimModule` contract while enforcing two linear-memory safety rules:
 1. Re-acquire `memory.buffer` views after every WASM call that can allocate or trigger `WebAssembly.Memory.grow()`.
 2. Always copy serialized snapshot bytes and `StateDigest` words **out** of WASM linear memory (`copyBytesFromWasmMemory` / `copyBytesFromWasmMemoryInto`) so callers never hold views that can be detached or silently overwritten by later ticks.
+
+## Browser Web Worker Bootstrap (`startAsyncSimWorker`)
+
+Because `WebAssembly.instantiateStreaming()` is asynchronous while `WorkerHost` sends `init` / `loadSnapshot` immediately after constructing the Worker, bootstrap WASM sims with `startAsyncSimWorker()` from `@terribleturtles/ironstep/runtime`. It attaches the `message` listener synchronously, queues early host frames in strict FIFO order until the WASM instance is ready, and degrades cleanly to a pure-TS fallback if `.wasm` is unavailable:
+
+```ts
+// src/game/worker.ts
+import { startAsyncSimWorker } from '@terribleturtles/ironstep/runtime';
+import { createPureTsSim } from './sim/mySim.js';
+import { tryLoadWasmSim } from './wasm/wasmSim.js';
+
+startAsyncSimWorker(async () => {
+  const wasmUrl = new URL('/my_sim.wasm', self.location.href).href;
+  const wasmSim = await tryLoadWasmSim(wasmUrl);
+  return wasmSim ?? createPureTsSim();
+});
+```
 
 ## Commands
 

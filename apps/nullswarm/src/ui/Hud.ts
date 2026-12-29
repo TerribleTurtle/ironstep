@@ -9,30 +9,27 @@ import {
   MATCH_STATUS_VICTORY,
   PASSIVE_COUNT,
   PASSIVE_METADATA,
-  SIM_TICK_HZ,
   STAGE_LAYOUT_LABELS,
   WEAPON_COUNT,
   WEAPON_METADATA,
 } from '../game/sim/config.ts';
 import type {
   NullSwarmCrateRevealHud,
-  NullSwarmDraftOfferHud,
   NullSwarmHudTelemetry,
   StageLayoutId,
 } from '../game/sim/config.ts';
+import { CrateRevealView } from './CrateRevealView.ts';
+import { DraftOverlayView } from './DraftOverlayView.ts';
 import {
-  bindDialogLightDismissFallback,
   createGearIconSvg,
   createPassiveIconSvg,
   createWeaponIconSvg,
   formatArsenalSummary,
-  getDraftEvolutionHint,
+  formatClock,
+  setBtnLabelWithKbd,
 } from './hudHelpers.ts';
 import { MatchScorecardDialog } from './MatchScorecardDialog.ts';
-import {
-  PauseSettingsDialog,
-  setBtnLabelWithKbd,
-} from './PauseSettingsDialog.ts';
+import { PauseSettingsDialog } from './PauseSettingsDialog.ts';
 import { StageLobbyDialog } from './StageLobbyDialog.ts';
 import { TouchControls } from './TouchControls.ts';
 
@@ -82,86 +79,6 @@ export interface NullSwarmHudCallbacks {
   readonly onPickDraft: (choice: 1 | 2 | 3) => void;
 }
 
-function formatClock(ticks: number): string {
-  const totalSec = Math.max(0, Math.floor(ticks / SIM_TICK_HZ));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-function createDraftCardButtons(
-  onPickDraft: (choice: 1 | 2 | 3) => void,
-): readonly HTMLButtonElement[] {
-  const buttons: HTMLButtonElement[] = [];
-  const choices: readonly (1 | 2 | 3)[] = [1, 2, 3];
-  for (const choice of choices) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ns-draft-card';
-    btn.addEventListener('click', () => onPickDraft(choice));
-    buttons.push(btn);
-  }
-  return buttons;
-}
-
-function renderDraftCards(
-  buttons: readonly HTMLButtonElement[],
-  offers: readonly NullSwarmDraftOfferHud[],
-  weaponLevels: readonly number[],
-  passiveLevels: readonly number[],
-): void {
-  for (let i = 0; i < buttons.length; i++) {
-    const btn = buttons[i];
-    const offer = offers[i];
-    if (btn === undefined) continue;
-    if (offer === undefined) {
-      btn.hidden = true;
-      continue;
-    }
-    btn.hidden = false;
-    const badge = offer.isWeapon ? 'WEAPON' : 'MOD';
-    const lvlText = offer.overclock
-      ? `Lv${offer.currentLevel} -> OC`
-      : offer.currentLevel === 0
-        ? 'NEW Lv1'
-        : `Lv${offer.currentLevel} -> Lv${offer.nextLevel}`;
-    btn.replaceChildren();
-
-    const row = document.createElement('span');
-    row.className = 'ns-draft-card-top';
-
-    const iconWrap = document.createElement('span');
-    iconWrap.className = offer.isWeapon
-      ? 'ns-draft-card-icon ns-draft-card-icon-weapon'
-      : 'ns-draft-card-icon ns-draft-card-icon-passive';
-    iconWrap.appendChild(
-      offer.isWeapon
-        ? createWeaponIconSvg(offer.cardId)
-        : createPassiveIconSvg(offer.cardId - WEAPON_COUNT),
-    );
-
-    const header = document.createElement('span');
-    header.className = 'ns-draft-card-head';
-    header.textContent = `[${offer.choiceIndex}] ${offer.name} · ${badge} (${lvlText})`;
-
-    row.append(iconWrap, header);
-
-    const desc = document.createElement('span');
-    desc.className = 'ns-draft-card-desc';
-    desc.textContent = offer.summary;
-
-    btn.append(row, desc);
-
-    const evoHint = getDraftEvolutionHint(offer, weaponLevels, passiveLevels);
-    if (evoHint !== null) {
-      const hint = document.createElement('span');
-      hint.className = 'ns-draft-card-synergy';
-      hint.textContent = evoHint;
-      btn.appendChild(hint);
-    }
-  }
-}
-
 interface ArsenalSlotEls {
   readonly slot: HTMLDivElement;
   readonly badge: HTMLSpanElement;
@@ -173,7 +90,6 @@ export class NullSwarmHud {
   public readonly scorecardDialog: MatchScorecardDialog;
   public readonly touchControls: TouchControls;
 
-  private readonly callbacks: NullSwarmHudCallbacks;
   private readonly topbarEl: HTMLElement;
   private readonly xpProgressEl: HTMLProgressElement;
   private readonly clockEl: HTMLSpanElement;
@@ -189,43 +105,24 @@ export class NullSwarmHud {
   private readonly bossBarEl: HTMLDivElement;
   private readonly bossLabelEl: HTMLSpanElement;
   private readonly bossProgressEl: HTMLProgressElement;
-  private readonly crateBannerEl: HTMLDivElement;
   private readonly toastEl: HTMLDivElement;
   private readonly statusLiveEl: HTMLSpanElement;
-
-  private readonly coopDraftStripEl: HTMLElement;
-  private readonly coopDraftHeaderEl: HTMLSpanElement;
-  private readonly coopDraftButtons: readonly HTMLButtonElement[];
 
   // Native <dialog> overlays (Modern Web Guidance top-layer modals)
   private readonly stageLobbyDialog: StageLobbyDialog;
   private readonly pauseSettingsDialog: PauseSettingsDialog;
+  private readonly crateRevealView: CrateRevealView;
+  private readonly draftOverlayView: DraftOverlayView;
 
-  private readonly crateDialogEl: HTMLDialogElement;
-  private readonly crateBadgeEl: HTMLSpanElement;
-  private readonly crateIconWrapEl: HTMLDivElement;
-  private readonly crateTitleEl: HTMLHeadingElement;
-  private readonly crateRecipeEl: HTMLParagraphElement;
-  private readonly crateDetailEl: HTMLParagraphElement;
-  private readonly crateContinueBtn: HTMLButtonElement;
-
-  private readonly soloDraftDialogEl: HTMLDialogElement;
-  private readonly soloDraftTitleEl: HTMLHeadingElement;
-  private readonly soloDraftButtons: readonly HTMLButtonElement[];
-
-  private lastDraftSignature = '';
-  private suppressedDraftTick = -1;
   private lastRebootCount = -1;
   private lastRebootVictory = false;
   private p2pEnabled = false;
   private toastTimerId: number | null = null;
-  private crateBannerTimerId: number | null = null;
 
   public constructor(
     mountEl: HTMLElement,
     callbacks: NullSwarmHudCallbacks,
   ) {
-    this.callbacks = callbacks;
 
     const shell = document.createElement('div');
     shell.className = 'ns-shell';
@@ -410,12 +307,12 @@ export class NullSwarmHud {
     this.bossLabelEl = bossLabel;
     this.bossProgressEl = bossProgress;
 
-    const crateBanner = document.createElement('div');
-    crateBanner.className = 'ns-crate-banner';
-    crateBanner.setAttribute('role', 'status');
-    crateBanner.hidden = true;
-    mid.appendChild(crateBanner);
-    this.crateBannerEl = crateBanner;
+    const crateRevealView = new CrateRevealView({
+      onWillOpen: () => this.touchControls.reset(),
+      onClose: () => callbacks.onCrateDialogClose(),
+    });
+    mid.appendChild(crateRevealView.bannerEl);
+    this.crateRevealView = crateRevealView;
 
     const toast = document.createElement('div');
     toast.className = 'ns-toast';
@@ -430,23 +327,12 @@ export class NullSwarmHud {
     hud.appendChild(statusLive);
     this.statusLiveEl = statusLive;
 
-    // Non-blocking 2-4P Co-op Cyber-Mod Draft Strip (0 combat freezes)
-    const coopStrip = document.createElement('section');
-    coopStrip.className = 'ns-draft-strip';
-    coopStrip.setAttribute('aria-label', 'Co-op Cyber-Mod Draft');
-    coopStrip.hidden = true;
-    const coopHeader = document.createElement('span');
-    coopHeader.className = 'ns-draft-header';
-    coopHeader.textContent = 'CYBER-MOD DRAFT · Press 1 / 2 / 3';
-    const coopRow = document.createElement('div');
-    coopRow.className = 'ns-draft-cards';
-    const coopButtons = createDraftCardButtons(callbacks.onPickDraft);
-    coopRow.append(...coopButtons);
-    coopStrip.append(coopHeader, coopRow);
-    mid.appendChild(coopStrip);
-    this.coopDraftStripEl = coopStrip;
-    this.coopDraftHeaderEl = coopHeader;
-    this.coopDraftButtons = coopButtons;
+    const draftOverlayView = new DraftOverlayView({
+      onPickDraft: callbacks.onPickDraft,
+      onWillOpenSoloModal: () => this.touchControls.reset(),
+    });
+    mid.appendChild(draftOverlayView.coopStripEl);
+    this.draftOverlayView = draftOverlayView;
 
     hud.appendChild(mid);
 
@@ -522,93 +408,7 @@ export class NullSwarmHud {
     this.stageLobbyDialog = stageLobbyDialog;
 
     // =========================================================================
-    // 3. Native <dialog> — Supply Crate Evolution / Jackpot Reveal
-    // =========================================================================
-    const crateDialog = document.createElement('dialog');
-    crateDialog.className = 'ns-crate-dialog';
-    crateDialog.setAttribute('aria-labelledby', 'ns-crate-title');
-    crateDialog.setAttribute('closedby', 'any');
-    bindDialogLightDismissFallback(crateDialog);
-
-    const crateBadge = document.createElement('span');
-    crateBadge.className = 'ns-crate-badge';
-    crateBadge.textContent = 'SUPPLY CRATE';
-
-    const crateIconWrap = document.createElement('div');
-    crateIconWrap.className = 'ns-crate-emblem';
-
-    const crateTitle = document.createElement('h2');
-    crateTitle.id = 'ns-crate-title';
-    crateTitle.className = 'ns-crate-title';
-    crateTitle.textContent = 'SUPPLY JACKPOT';
-
-    const crateRecipe = document.createElement('p');
-    crateRecipe.className = 'ns-crate-recipe';
-
-    const crateDetail = document.createElement('p');
-    crateDetail.className = 'ns-crate-detail';
-
-    const crateForm = document.createElement('form');
-    crateForm.method = 'dialog';
-    crateForm.className = 'ns-crate-actions';
-    const crateContinueBtn = document.createElement('button');
-    crateContinueBtn.type = 'submit';
-    crateContinueBtn.value = 'continue';
-    crateContinueBtn.className = 'ns-btn ns-btn-accent ns-crate-btn';
-    crateContinueBtn.textContent = 'Claim & Continue';
-    crateContinueBtn.autofocus = true;
-    crateForm.appendChild(crateContinueBtn);
-
-    crateDialog.append(
-      crateBadge,
-      crateIconWrap,
-      crateTitle,
-      crateRecipe,
-      crateDetail,
-      crateForm,
-    );
-    crateDialog.addEventListener('close', () => {
-      crateDialog.returnValue = '';
-      this.callbacks.onCrateDialogClose();
-    });
-    this.crateDialogEl = crateDialog;
-    this.crateBadgeEl = crateBadge;
-    this.crateIconWrapEl = crateIconWrap;
-    this.crateTitleEl = crateTitle;
-    this.crateRecipeEl = crateRecipe;
-    this.crateDetailEl = crateDetail;
-    this.crateContinueBtn = crateContinueBtn;
-
-    // =========================================================================
-    // 4. Native <dialog> — 1P Solo Instant Level-Up Draft Pause
-    // =========================================================================
-    const soloDialog = document.createElement('dialog');
-    soloDialog.className = 'ns-draft-dialog';
-    soloDialog.setAttribute('aria-labelledby', 'ns-solo-draft-title');
-    soloDialog.setAttribute('closedby', 'none');
-    soloDialog.addEventListener('cancel', (evt) => {
-      evt.preventDefault();
-    });
-
-    const soloTitle = document.createElement('h2');
-    soloTitle.id = 'ns-solo-draft-title';
-    soloTitle.className = 'ns-draft-dialog-title';
-    soloTitle.textContent = 'LEVEL UP · Choose Cyber-Mod [1 / 2 / 3]';
-
-    const soloCards = document.createElement('div');
-    soloCards.className = 'ns-draft-cards ns-draft-cards-modal';
-    const soloButtons = createDraftCardButtons(callbacks.onPickDraft);
-    if (soloButtons[0] !== undefined) {
-      soloButtons[0].autofocus = true;
-    }
-    soloCards.append(...soloButtons);
-    soloDialog.append(soloTitle, soloCards);
-    this.soloDraftDialogEl = soloDialog;
-    this.soloDraftTitleEl = soloTitle;
-    this.soloDraftButtons = soloButtons;
-
-    // =========================================================================
-    // 5. Native <dialog> — "One More Run" Cyber Scorecard + .nswm Export/Import
+    // 3. Native <dialog> — "One More Run" Cyber Scorecard + .nswm Export/Import
     // =========================================================================
     const scorecardDialog = new MatchScorecardDialog({
       onReboot: callbacks.onReboot,
@@ -625,8 +425,8 @@ export class NullSwarmHud {
       hud,
       stageLobbyDialog.rootEl,
       pauseSettingsDialog.rootEl,
-      crateDialog,
-      soloDialog,
+      crateRevealView.dialogEl,
+      draftOverlayView.soloDialogEl,
       scorecardDialog.rootEl,
     );
     mountEl.replaceChildren(shell);
@@ -676,72 +476,15 @@ export class NullSwarmHud {
   }
 
   public openCrateReveal(reveal: NullSwarmCrateRevealHud, isCoop: boolean): void {
-    const isEvo = reveal.evolvedWeaponId >= 0 && reveal.evolvedWeaponId < WEAPON_METADATA.length;
-    if (isCoop) {
-      this.crateBannerEl.hidden = false;
-      this.crateBannerEl.setAttribute('data-kind', isEvo ? 'evolution' : 'jackpot');
-      this.crateBannerEl.textContent = `${reveal.headline} — ${reveal.detail}`;
-      if (this.crateBannerTimerId !== null) {
-        window.clearTimeout(this.crateBannerTimerId);
-      }
-      this.crateBannerTimerId = window.setTimeout(() => {
-        this.crateBannerEl.hidden = true;
-        this.crateBannerTimerId = null;
-      }, 4000);
-      return;
-    }
-
-    this.crateDialogEl.setAttribute('data-kind', isEvo ? 'evolution' : 'jackpot');
-    this.crateBadgeEl.textContent = isEvo
-      ? '★ WEAPON EVOLUTION ★'
-      : 'SUPPLY CRATE JACKPOT';
-    const crateSvg = isEvo
-      ? createWeaponIconSvg(reveal.evolvedWeaponId, 'ns-crate-svg')
-      : reveal.upgradedCardId >= WEAPON_COUNT
-        ? createPassiveIconSvg(reveal.upgradedCardId - WEAPON_COUNT, 'ns-crate-svg')
-        : createWeaponIconSvg(
-            reveal.upgradedCardId >= 0 ? reveal.upgradedCardId : 0,
-            'ns-crate-svg',
-          );
-    this.crateIconWrapEl.replaceChildren(crateSvg);
-    this.crateTitleEl.textContent = reveal.headline;
-
-    if (isEvo) {
-      const meta = WEAPON_METADATA[reveal.evolvedWeaponId] ?? WEAPON_METADATA[0];
-      const passiveMeta = PASSIVE_METADATA[meta.evolutionPassiveId];
-      this.crateRecipeEl.hidden = false;
-      this.crateRecipeEl.textContent =
-        passiveMeta !== undefined
-          ? `${meta.name} Lv6 + ${passiveMeta.name} -> ${meta.evolutionName}`
-          : `${meta.name} Lv6 -> ${meta.evolutionName}`;
-    } else {
-      this.crateRecipeEl.hidden = true;
-      this.crateRecipeEl.textContent = '';
-    }
-    this.crateDetailEl.textContent = reveal.detail;
-
-    if (!this.crateDialogEl.open) {
-      this.touchControls.reset();
-      this.crateDialogEl.returnValue = '';
-      this.crateDialogEl.showModal();
-      this.crateContinueBtn.focus();
-    }
+    this.crateRevealView.open(reveal, isCoop);
   }
 
   public isCrateRevealOpen(): boolean {
-    return this.crateDialogEl.open;
+    return this.crateRevealView.isOpen();
   }
 
   public resetCrateBanner(): void {
-    if (this.crateBannerTimerId !== null) {
-      window.clearTimeout(this.crateBannerTimerId);
-      this.crateBannerTimerId = null;
-    }
-    this.crateBannerEl.hidden = true;
-    if (this.crateDialogEl.open) {
-      this.crateDialogEl.returnValue = 'reset';
-      this.crateDialogEl.close();
-    }
+    this.crateRevealView.reset();
   }
 
   public setDefaultRoomId(roomId: string): void {
@@ -774,31 +517,23 @@ export class NullSwarmHud {
     return (
       this.stageLobbyDialog.isOpen() ||
       this.pauseSettingsDialog.isOpen() ||
-      this.crateDialogEl.open ||
-      this.soloDraftDialogEl.open ||
+      this.crateRevealView.isOpen() ||
+      this.draftOverlayView.isSoloOpen() ||
       this.scorecardDialog.isOpen()
     );
   }
 
   public isSoloDraftOpen(): boolean {
-    return this.soloDraftDialogEl.open;
+    return this.draftOverlayView.isSoloOpen();
   }
 
   /** Immediately close the 1P solo draft modal after a pick so the worker can resume cleanly. */
   public closeSoloDraftForPick(currentTick: number): void {
-    this.suppressedDraftTick = currentTick;
-    this.lastDraftSignature = '';
-    if (this.soloDraftDialogEl.open) {
-      this.soloDraftDialogEl.close();
-    }
+    this.draftOverlayView.closeSoloForPick(currentTick);
   }
 
   public resetDraftSuppression(): void {
-    this.suppressedDraftTick = -1;
-    this.lastDraftSignature = '';
-    if (this.soloDraftDialogEl.open) {
-      this.soloDraftDialogEl.close();
-    }
+    this.draftOverlayView.resetSuppression();
   }
 
   public closeCoopPanelIfOpen(): boolean {
@@ -827,10 +562,7 @@ export class NullSwarmHud {
       window.clearTimeout(this.toastTimerId);
       this.toastTimerId = null;
     }
-    if (this.crateBannerTimerId !== null) {
-      window.clearTimeout(this.crateBannerTimerId);
-      this.crateBannerTimerId = null;
-    }
+    this.crateRevealView.dispose();
     this.stageLobbyDialog.dispose();
     this.pauseSettingsDialog.dispose();
     this.scorecardDialog.dispose();
@@ -917,13 +649,7 @@ export class NullSwarmHud {
 
         const isMatchActive = hud.matchStatus === MATCH_STATUS_ACTIVE;
         if (!isMatchActive) {
-          if (this.crateDialogEl.open) {
-            this.crateDialogEl.returnValue = 'reset';
-            this.crateDialogEl.close();
-          }
-          if (this.soloDraftDialogEl.open) {
-            this.soloDraftDialogEl.close();
-          }
+          this.crateRevealView.closeForMatchEnd();
         }
 
         const isSoloRun = !isCoop && hud.runners.length === 1;
@@ -931,70 +657,19 @@ export class NullSwarmHud {
           !isMatchActive ||
           this.scorecardDialog.isOpen() ||
           this.stageLobbyDialog.isOpen() ||
-          this.crateDialogEl.open ||
+          this.crateRevealView.isOpen() ||
           this.pauseSettingsDialog.isOpen();
-        const hasPending =
-          isMatchActive &&
-          localRunner.pendingDrafts > 0 &&
-          localRunner.draftOffers.length === 3;
-        if (hud.tick !== this.suppressedDraftTick) {
-          this.suppressedDraftTick = -1;
-        }
-        const soloModalMode =
-          hasPending &&
-          isSoloRun &&
-          !blockingOtherModal &&
-          hud.tick !== this.suppressedDraftTick;
-        const coopStripMode =
-          hasPending && !isSoloRun && !this.scorecardDialog.isOpen();
-
-        const sig = hasPending
-          ? `${soloModalMode ? 'S' : 'C'}:${localRunner.pendingDrafts}:${localRunner.draftOffers.map((o) => `${o.cardId}-${o.currentLevel}`).join(',')}`
-          : '';
-
-        if (soloModalMode) {
-          this.coopDraftStripEl.hidden = true;
-          if (sig !== this.lastDraftSignature) {
-            this.lastDraftSignature = sig;
-            this.soloDraftTitleEl.textContent =
-              localRunner.pendingDrafts > 1
-                ? `LEVEL UP (+${localRunner.pendingDrafts} queued) · Choose Cyber-Mod [1 / 2 / 3]`
-                : 'LEVEL UP · Choose Cyber-Mod [1 / 2 / 3]';
-            renderDraftCards(
-              this.soloDraftButtons,
-              localRunner.draftOffers,
-              localRunner.weaponLevels,
-              localRunner.passiveLevels,
-            );
-          }
-          if (!this.soloDraftDialogEl.open) {
-            this.touchControls.reset();
-            this.soloDraftDialogEl.showModal();
-          }
-        } else {
-          if (this.soloDraftDialogEl.open) {
-            this.soloDraftDialogEl.close();
-          }
-          if (coopStripMode) {
-            this.coopDraftStripEl.hidden = false;
-            if (sig !== this.lastDraftSignature) {
-              this.lastDraftSignature = sig;
-              this.coopDraftHeaderEl.textContent =
-                localRunner.pendingDrafts > 1
-                  ? `CO-OP DRAFT (+${localRunner.pendingDrafts} banked) · Press 1 / 2 / 3 while moving`
-                  : 'CO-OP DRAFT · Press 1 / 2 / 3 while moving (0 combat freeze)';
-              renderDraftCards(
-                this.coopDraftButtons,
-                localRunner.draftOffers,
-                localRunner.weaponLevels,
-                localRunner.passiveLevels,
-              );
-            }
-          } else {
-            this.coopDraftStripEl.hidden = true;
-            this.lastDraftSignature = '';
-          }
-        }
+        this.draftOverlayView.sync({
+          tick: hud.tick,
+          isMatchActive,
+          isSoloRun,
+          blockingOtherModal,
+          isScorecardOpen: this.scorecardDialog.isOpen(),
+          pendingDrafts: localRunner.pendingDrafts,
+          draftOffers: localRunner.draftOffers,
+          weaponLevels: localRunner.weaponLevels,
+          passiveLevels: localRunner.passiveLevels,
+        });
 
         const isVictory = hud.matchStatus === MATCH_STATUS_VICTORY;
         this.touchControls.updateState(

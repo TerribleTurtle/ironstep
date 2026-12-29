@@ -1,7 +1,7 @@
 import {
   DEFAULT_RTC_STUN_SERVERS,
+  createImpairedOpenSocketFn,
   defaultCreateRtcPeerConnection,
-  defaultOpenBrowserSocket,
 } from '@terribleturtles/ironstep/net';
 import type {
   CreateRtcPeerConnectionFn,
@@ -10,7 +10,6 @@ import type {
   RtcIceServerConfig,
   RtcPeerConnectionLike,
 } from '@terribleturtles/ironstep/net';
-import { FifoDelayQueue } from './game/net/fifoDelayQueue.ts';
 import { LAB_PROTOCOL } from './game/net/protocol.ts';
 import type { VirtualNetProfile } from './game/net/virtualRelay.ts';
 import type {
@@ -83,56 +82,16 @@ export function tamperTickBundleFrame(
 export function createThrottledBrowserSocket(
   profile: VirtualNetProfile,
 ): OpenRoomSocketFn {
-  return async (url, protocols, handlers) => {
-    let closed = false;
-    const upQueue = new FifoDelayQueue();
-    const downQueue = new FifoDelayQueue();
-
-    const sampleOneWay = (): number => {
+  return createImpairedOpenSocketFn({
+    sampleDelayMs: () => {
       const baseOneWay = Math.max(0, profile.rttMs / 2);
       const jitter = Math.max(0, profile.jitterMs);
       return Math.max(
         0,
         Math.round(baseOneWay + (jitter > 0 ? (Math.random() * 2 - 1) * jitter : 0)),
       );
-    };
-
-    const inner = await defaultOpenBrowserSocket(url, protocols, {
-      onOpen: () => handlers.onOpen(),
-      onClose: (code, reason) => {
-        closed = true;
-        upQueue.dispose();
-        downQueue.dispose();
-        handlers.onClose(code, reason);
-      },
-      onError: (msg) => handlers.onError(msg),
-      onMessage: (data) => {
-        downQueue.enqueue(sampleOneWay(), () => {
-          if (!closed) handlers.onMessage(data);
-        });
-      },
-    });
-    return {
-      send: (payload) => {
-        if (closed) return;
-        if (typeof payload === 'string') {
-          inner.send(payload);
-          return;
-        }
-        const copy = new Uint8Array(payload.byteLength);
-        copy.set(payload);
-        upQueue.enqueue(sampleOneWay(), () => {
-          if (!closed) inner.send(copy);
-        });
-      },
-      close: (code, reason) => {
-        closed = true;
-        upQueue.dispose();
-        downQueue.dispose();
-        inner.close(code, reason);
-      },
-    };
-  };
+    },
+  });
 }
 
 /**

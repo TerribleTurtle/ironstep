@@ -5,6 +5,7 @@ import {
   INPUT_RIGHT,
   INPUT_UP,
   PASSIVE_METADATA,
+  SIM_TICK_HZ,
   STAGE_LAYOUT_CORRIDOR_H,
   STAGE_LAYOUT_CORRIDOR_V,
   STAGE_LAYOUT_OPEN_FIELD,
@@ -111,6 +112,30 @@ export function normalizeLastSeenCrateTick(
   if (reveal === null) return -1;
   if (currentTick < lastSeenTick) return currentTick;
   return lastSeenTick;
+}
+
+/** Format a simulation tick count as `MM:SS` using `SIM_TICK_HZ`. */
+export function formatClock(ticks: number): string {
+  const totalSec = Math.max(0, Math.floor(ticks / SIM_TICK_HZ));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/** Populate a button with a plain text label and optional `<kbd class="ns-kbd">` shortcut badge. */
+export function setBtnLabelWithKbd(
+  btn: HTMLButtonElement,
+  label: string,
+  kbdHint?: string,
+): void {
+  btn.replaceChildren();
+  btn.append(document.createTextNode(label));
+  if (kbdHint !== undefined && kbdHint.length > 0) {
+    const kbd = document.createElement('kbd');
+    kbd.className = 'ns-kbd';
+    kbd.textContent = kbdHint;
+    btn.append(document.createTextNode(' '), kbd);
+  }
 }
 
 /** Format a compact readable arsenal summary, elevating evolved super-weapons with a star prefix. */

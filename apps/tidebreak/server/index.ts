@@ -1,13 +1,10 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { extname, join, normalize, resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import process from 'node:process';
 import {
-  NO_INDEX_ROBOTS_TAG,
   NodeRoomServer,
-  attachNodeHttpUpgrade,
   createDirectorySqliteRoomStorage,
   openNodeSqliteRoomPort,
+  startNodeRoomHttpServer,
 } from '@terribleturtles/ironstep/node';
 import {
   TIDEBREAK_PROTOCOL_CODEC,
@@ -38,21 +35,6 @@ import type {
   TidebreakMatchStatus,
 } from '../src/game/sim/config.ts';
 
-const MIME_BY_EXT: Readonly<Record<string, string>> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
-};
-
-const SECURITY_HEADERS: Readonly<Record<string, string>> = {
-  'X-Content-Type-Options': 'nosniff',
-  'X-Robots-Tag': NO_INDEX_ROBOTS_TAG,
-};
-
 const DEFAULT_TIDEBREAK_PORT = 8790 as const;
 const WS_MAX_PAYLOAD_BYTES = 6 * 1024 * 1024;
 const WS_MAX_SEND_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -80,18 +62,6 @@ export async function startTidebreakNodeServer(options?: {
   readonly setTimer?: (callback: () => void, delayMs: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
 }): Promise<StartedTidebreakNodeServer> {
-  const host = options?.host ?? '127.0.0.1';
-  const requestedPort = options?.port ?? DEFAULT_TIDEBREAK_PORT;
-  const distRoot =
-    options?.distDir !== undefined && options.distDir !== null
-      ? resolve(options.distDir)
-      : null;
-  const distPrefix =
-    distRoot !== null
-      ? distRoot.endsWith(sep)
-        ? distRoot
-        : `${distRoot}${sep}`
-      : null;
   const storage =
     options?.dataDir !== undefined && options.dataDir !== null
       ? createDirectorySqliteRoomStorage(resolve(options.dataDir))
@@ -160,129 +130,31 @@ export async function startTidebreakNodeServer(options?: {
       : {}),
   });
 
-  const httpServer = createServer((req, res) => {
-    const method = (req.method ?? 'GET').toUpperCase();
-    const rawUrl = req.url ?? '/';
-    const reqPath = rawUrl.split('?')[0] ?? '/';
-
-    if (reqPath === '/api/health') {
-      res.writeHead(200, {
-        ...SECURITY_HEADERS,
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      res.end(
-        method === 'HEAD'
-          ? undefined
-          : JSON.stringify({
-              ok: true,
-              service: 'tidebreak-node',
-              storage: storage !== null ? 'sqlite-dir' : 'sqlite-memory',
-              maxSnapshotBytes: TIDEBREAK_ROOM_MAX_SNAPSHOT_BYTES,
-            }),
-      );
-      return;
-    }
-
-    if (reqPath.startsWith('/api/')) {
-      void roomServer.handleNodeRequest(req, res);
-      return;
-    }
-
-    if (distRoot !== null && distPrefix !== null) {
-      if (method !== 'GET' && method !== 'HEAD') {
-        res.writeHead(405, {
-          ...SECURITY_HEADERS,
-          'Content-Type': 'text/plain; charset=utf-8',
-        });
-        res.end('Method Not Allowed');
-        return;
-      }
-
-      let decodedPath: string;
-      try {
-        decodedPath = decodeURIComponent(reqPath);
-      } catch {
-        res.writeHead(400, {
-          ...SECURITY_HEADERS,
-          'Content-Type': 'text/plain; charset=utf-8',
-        });
-        res.end('Bad Request');
-        return;
-      }
-
-      const rel =
-        decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
-      const candidate = resolve(distRoot, normalize(rel));
-      const withinDist = candidate.startsWith(distPrefix);
-      if (withinDist && existsSync(candidate) && statSync(candidate).isFile()) {
-        const mime =
-          MIME_BY_EXT[extname(candidate)] ?? 'application/octet-stream';
-        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': mime });
-        res.end(method === 'HEAD' ? undefined : readFileSync(candidate));
-        return;
-      }
-
-      if (withinDist && extname(decodedPath) === '') {
-        const fallback = join(distRoot, 'index.html');
-        if (existsSync(fallback)) {
-          res.writeHead(200, {
-            ...SECURITY_HEADERS,
-            'Content-Type': 'text/html; charset=utf-8',
-          });
-          res.end(method === 'HEAD' ? undefined : readFileSync(fallback));
-          return;
-        }
-      }
-    }
-
-    res.writeHead(404, {
-      ...SECURITY_HEADERS,
-      'Content-Type': 'text/plain; charset=utf-8',
-    });
-    res.end(method === 'HEAD' ? undefined : 'Not Found');
+  const started = await startNodeRoomHttpServer({
+    roomServer,
+    host: options?.host ?? '127.0.0.1',
+    port: options?.port ?? DEFAULT_TIDEBREAK_PORT,
+    distDir: options?.distDir ?? null,
+    probeEndpoint: {
+      path: '/api/health',
+      payload: {
+        ok: true,
+        service: 'tidebreak-node',
+        storage: storage !== null ? 'sqlite-dir' : 'sqlite-memory',
+        maxSnapshotBytes: TIDEBREAK_ROOM_MAX_SNAPSHOT_BYTES,
+      },
+    },
+    upgradeOptions: {
+      maxPayloadBytes: WS_MAX_PAYLOAD_BYTES,
+      maxSendBufferBytes: WS_MAX_SEND_BUFFER_BYTES,
+    },
   });
-
-  const detachUpgrade = attachNodeHttpUpgrade(httpServer, roomServer, {
-    maxPayloadBytes: WS_MAX_PAYLOAD_BYTES,
-    maxSendBufferBytes: WS_MAX_SEND_BUFFER_BYTES,
-  });
-
-  try {
-    await new Promise<void>((resolveListen, rejectListen) => {
-      const onError = (err: Error): void => {
-        httpServer.off('listening', onListening);
-        rejectListen(err);
-      };
-      const onListening = (): void => {
-        httpServer.off('error', onError);
-        resolveListen();
-      };
-      httpServer.once('error', onError);
-      httpServer.once('listening', onListening);
-      httpServer.listen(requestedPort, host);
-    });
-  } catch (err: unknown) {
-    detachUpgrade();
-    await roomServer.close();
-    throw err;
-  }
-
-  const addr = httpServer.address();
-  const actualPort =
-    typeof addr === 'object' && addr !== null ? addr.port : requestedPort;
 
   return {
-    port: actualPort,
-    origin: `http://${host}:${actualPort}`,
-    roomServer,
-    close: async () => {
-      detachUpgrade();
-      await roomServer.close();
-      await new Promise<void>((resolveClose) =>
-        httpServer.close(() => resolveClose()),
-      );
-    },
+    port: started.port,
+    origin: started.origin,
+    roomServer: started.roomServer,
+    close: started.close,
   };
 }
 

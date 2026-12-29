@@ -270,6 +270,67 @@ export class CdpSession {
   }
 }
 
+export async function stopChildProcess(child, timeoutMs = 3000) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  const exited = new Promise((resolve) => {
+    let exitTimer = null;
+    const onClose = () => {
+      if (exitTimer !== null) {
+        clearTimeout(exitTimer);
+        exitTimer = null;
+      }
+      resolve();
+    };
+    child.once('close', onClose);
+    exitTimer = setTimeout(() => {
+      exitTimer = null;
+      child.off('close', onClose);
+      resolve();
+    }, timeoutMs);
+    exitTimer.unref();
+  });
+  child.kill();
+  await exited;
+}
+
+export async function startNodeSmokeServer({
+  entryPath,
+  args = [],
+  cwd,
+  env = process.env,
+  healthPath = '/api/health',
+  timeoutMs = 12_000,
+} = {}) {
+  if (!entryPath || typeof entryPath !== 'string') {
+    throw new Error('startNodeSmokeServer requires a non-empty entryPath');
+  }
+  const port = await getFreePort();
+  const origin = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, [entryPath, ...args], {
+    cwd,
+    env: { ...env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const getStderr = attachPipeDrain(child, 4096);
+
+  try {
+    await waitForHttp(`${origin}${healthPath}`, timeoutMs, { child, getStderr });
+  } catch (err) {
+    await stopChildProcess(child).catch(() => {});
+    throw err;
+  }
+
+  return {
+    origin,
+    port,
+    async stop() {
+      await stopChildProcess(child);
+    },
+  };
+}
+
 export async function startViteServer({
   appRoot,
   host = '127.0.0.1',
@@ -367,27 +428,7 @@ export async function startHeadlessChrome({
 
     // Preserve exact Windows teardown order: kill Chrome -> await exit (cleared/unref'd 3s timeout) -> remove temp dir
     const cleanupChrome = async () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        const exited = new Promise((resolve) => {
-          let exitTimer = null;
-          const onExit = () => {
-            if (exitTimer !== null) {
-              clearTimeout(exitTimer);
-              exitTimer = null;
-            }
-            resolve();
-          };
-          child.once('close', onExit);
-          exitTimer = setTimeout(() => {
-            exitTimer = null;
-            child.off('close', onExit);
-            resolve();
-          }, 3000);
-          exitTimer.unref();
-        });
-        child.kill();
-        await exited;
-      }
+      await stopChildProcess(child, 3000);
       try {
         await rm(userDataDir, {
           recursive: true,

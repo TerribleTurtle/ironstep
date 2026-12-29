@@ -1,10 +1,13 @@
 import { FX_STRIDE_I32 } from '../sim/types.ts';
+import { defaultNowMs } from './monotonicClock.ts';
 
 export type SfxPriority = 'critical' | 'combat' | 'ambient';
 export type SfxNoiseKind = 'white' | 'pink' | 'brown';
 export type SfxOscType = 'sine' | 'triangle' | 'sawtooth' | 'square';
 export type SfxFilterType = 'lowpass' | 'highpass' | 'bandpass';
 export type AudioBackendState = 'uninitialized' | 'suspended' | 'running' | 'closed';
+
+export const DEFAULT_MAX_PENDING_CONFIRMED_TICKS = 32 as const;
 
 export interface SfxTransientLayer {
   readonly noise: SfxNoiseKind;
@@ -50,6 +53,8 @@ export interface SfxRecipe<TCueId extends string = string> {
   readonly gain: number;
   /** Presentation-only pitch/rate jitter ratio (e.g. 0.04 = +/-4%). */
   readonly detuneJitterRatio: number;
+  /** When true, rollback cue staging holds this cue until `confirmedTick >= tick`. */
+  readonly confirmedOnly?: boolean;
   readonly transient?: SfxTransientLayer;
   readonly body?: SfxBodyLayer;
   readonly tail?: SfxTailLayer;
@@ -163,10 +168,18 @@ export interface ProceduralSoundEngineRuntimeOptions {
   readonly attachVisibilityListener?: boolean;
 }
 
+export interface RollbackFxDispatchOptions<TCueId extends string> {
+  /** Override predicate identifying irreversible cues held until `confirmedTick >= tick`. */
+  readonly isConfirmedOnly?: (cueId: TCueId) => boolean;
+  readonly fxStride?: number;
+}
+
 export interface ProceduralSoundEngineOptions<TCueId extends string>
   extends ProceduralSoundEngineRuntimeOptions {
   readonly recipes: Readonly<Record<TCueId, SfxRecipe<TCueId>>>;
   readonly config?: ProceduralAudioConfig;
+  /** Maximum speculative tick lookback retained for staged confirmed-only cues (default `32`). */
+  readonly maxPendingConfirmedTicks?: number;
 }
 
 interface ActiveVoiceEntry {
@@ -447,16 +460,24 @@ export class ProceduralSoundEngine<TCueId extends string> {
 
   private readonly lastPlayedMs = new Map<TCueId, number>();
   private readonly activeVoices: ActiveVoiceEntry[] = [];
+  private readonly maxPendingConfirmedTicks: number;
+  private readonly pendingConfirmedCues = new Map<number, TCueId[]>();
   private lastProcessedTick = -1;
+  private highestSpeculativeTick = -1;
+  private lastConfirmedAudioTick = -1;
 
   public constructor(options: ProceduralSoundEngineOptions<TCueId>) {
     this.recipes = options.recipes;
     this.config = options.config ?? DEFAULT_PROCEDURAL_AUDIO_CONFIG;
+    const rawMaxPending =
+      options.maxPendingConfirmedTicks ?? DEFAULT_MAX_PENDING_CONFIRMED_TICKS;
+    this.maxPendingConfirmedTicks =
+      Number.isInteger(rawMaxPending) && rawMaxPending >= 1
+        ? rawMaxPending
+        : DEFAULT_MAX_PENDING_CONFIRMED_TICKS;
     this.storage =
       options.storage !== undefined ? options.storage : getDefaultStorage();
-    this.nowMs =
-      options.nowMs ??
-      (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()));
+    this.nowMs = options.nowMs ?? defaultNowMs;
     this.random = options.random ?? (() => Math.random());
     this.isDocumentHidden = options.isDocumentHidden ?? getDefaultDocumentHidden;
     this.backendFactory =
@@ -489,6 +510,14 @@ export class ProceduralSoundEngine<TCueId extends string> {
 
   public getLastProcessedTick(): number {
     return this.lastProcessedTick;
+  }
+
+  public getHighestSpeculativeTick(): number {
+    return this.highestSpeculativeTick;
+  }
+
+  public getLastConfirmedAudioTick(): number {
+    return this.lastConfirmedAudioTick;
   }
 
   /** Lazily initialize and resume AudioContext on the first user pointer/key gesture. */
@@ -531,13 +560,17 @@ export class ProceduralSoundEngine<TCueId extends string> {
     return this.muted;
   }
 
-  /** Reset simulation tick watermark on New Seed / Retry / Preset change. */
+  /** Reset simulation tick watermarks and staged rollback cues on New Seed / Retry / Preset change. */
   public resetTickWatermark(): void {
     this.lastProcessedTick = -1;
+    this.highestSpeculativeTick = -1;
+    this.lastConfirmedAudioTick = -1;
+    this.pendingConfirmedCues.clear();
   }
 
   /**
-   * Synchronize tick watermark silently on non-live frames (`seek` / `catchup` / `init`).
+   * Synchronize tick watermarks silently on non-live frames (`seek` / `catchup` / `init`),
+   * clearing any staged speculative cues.
    * Returns `true` when `tick < previousTick` (rewind detected).
    */
   public syncTickWatermark(tick: number): boolean {
@@ -546,6 +579,9 @@ export class ProceduralSoundEngine<TCueId extends string> {
     }
     const rewound = tick < this.lastProcessedTick;
     this.lastProcessedTick = tick;
+    this.highestSpeculativeTick = tick;
+    this.lastConfirmedAudioTick = tick;
+    this.pendingConfirmedCues.clear();
     return rewound;
   }
 
@@ -559,14 +595,141 @@ export class ProceduralSoundEngine<TCueId extends string> {
     }
     if (this.lastProcessedTick < 0) {
       this.lastProcessedTick = tick;
+      this.highestSpeculativeTick = tick;
+      this.lastConfirmedAudioTick = tick;
       return false;
     }
-    if (tick !== this.lastProcessedTick + 1) {
-      this.lastProcessedTick = tick;
-      return false;
-    }
+    const isForwardStep = tick === this.lastProcessedTick + 1;
     this.lastProcessedTick = tick;
-    return true;
+    this.highestSpeculativeTick = tick;
+    this.lastConfirmedAudioTick = tick;
+    return isForwardStep;
+  }
+
+  /** Stage an irreversible cue to fire when `flushConfirmedCues(confirmedTick)` reaches `tick`. */
+  public stageConfirmedCue(tick: number, cueId: TCueId): void {
+    if (this.disposed || tick <= this.lastConfirmedAudioTick) {
+      return;
+    }
+    const existing = this.pendingConfirmedCues.get(tick);
+    if (existing !== undefined) {
+      existing.push(cueId);
+    } else {
+      this.pendingConfirmedCues.set(tick, [cueId]);
+    }
+    this.prunePendingConfirmedCues(tick);
+  }
+
+  /**
+   * Drop any staged speculative confirmed-only cues beyond `confirmedTick` on rollback
+   * so mispredicted high-impact cues never fire after rewind.
+   */
+  public invalidateSpeculativeAfter(confirmedTick: number): void {
+    for (const tickKey of this.pendingConfirmedCues.keys()) {
+      if (tickKey > confirmedTick) {
+        this.pendingConfirmedCues.delete(tickKey);
+      }
+    }
+  }
+
+  /**
+   * Process one rollback-mode FX frame:
+   * - Speculative-safe cues fire at most once per monotonic tick (`tick > highestSpeculativeTick`),
+   *   preventing duplicate combat SFX during rollback resimulations.
+   * - Confirmed-only cues (`options.isConfirmedOnly` or `recipe.confirmedOnly`) are staged per
+   *   `tick` and flushed only once `confirmedTick >= tick`.
+   */
+  public processRollbackFxEvents(
+    tick: number,
+    confirmedTick: number,
+    fxEvents: Int32Array | null | undefined,
+    mapFxKind: (fxKind: number) => TCueId | null,
+    options?: RollbackFxDispatchOptions<TCueId>,
+  ): number {
+    if (this.disposed) {
+      return 0;
+    }
+    if (this.highestSpeculativeTick < 0) {
+      this.lastProcessedTick = tick;
+      this.highestSpeculativeTick = tick;
+      this.lastConfirmedAudioTick = Math.max(
+        this.lastConfirmedAudioTick,
+        confirmedTick,
+      );
+      return 0;
+    }
+
+    const isFreshSpeculativeTick = tick > this.highestSpeculativeTick;
+    const fxStride = options?.fxStride ?? FX_STRIDE_I32;
+    const isConfirmedOnly =
+      options?.isConfirmedOnly ??
+      ((cueId: TCueId) => this.recipes[cueId].confirmedOnly === true);
+
+    let triggered = 0;
+    const confirmedForTick: TCueId[] = [];
+
+    if (
+      fxEvents !== undefined &&
+      fxEvents !== null &&
+      fxStride > 0 &&
+      fxEvents.length >= fxStride
+    ) {
+      for (let off = 0; off + fxStride <= fxEvents.length; off += fxStride) {
+        const fxKind = fxEvents[off];
+        if (fxKind === undefined) continue;
+        const cueId = mapFxKind(fxKind);
+        if (cueId === null) continue;
+        if (isConfirmedOnly(cueId)) {
+          confirmedForTick.push(cueId);
+        } else if (isFreshSpeculativeTick) {
+          if (this.play(cueId)) {
+            triggered += 1;
+          }
+        }
+      }
+    }
+
+    this.lastProcessedTick = tick;
+    if (isFreshSpeculativeTick) {
+      this.highestSpeculativeTick = tick;
+    }
+
+    if (tick > this.lastConfirmedAudioTick) {
+      if (confirmedForTick.length > 0) {
+        this.pendingConfirmedCues.set(tick, confirmedForTick);
+      } else {
+        this.pendingConfirmedCues.delete(tick);
+      }
+      this.prunePendingConfirmedCues(tick);
+    }
+
+    triggered += this.flushConfirmedCues(confirmedTick);
+    return triggered;
+  }
+
+  /** Flush all staged confirmed-only cues with `tick <= confirmedTick` and advance watermark. */
+  public flushConfirmedCues(confirmedTick: number): number {
+    if (this.disposed || confirmedTick <= this.lastConfirmedAudioTick) {
+      return 0;
+    }
+    let triggered = 0;
+    const startTick = Math.max(
+      this.lastConfirmedAudioTick + 1,
+      confirmedTick - this.maxPendingConfirmedTicks,
+    );
+    for (let t = startTick; t <= confirmedTick; t += 1) {
+      const queued = this.pendingConfirmedCues.get(t);
+      if (queued === undefined) continue;
+      this.pendingConfirmedCues.delete(t);
+      for (let i = 0; i < queued.length; i += 1) {
+        const cueId = queued[i];
+        if (cueId !== undefined && this.play(cueId)) {
+          triggered += 1;
+        }
+      }
+    }
+    this.lastConfirmedAudioTick = confirmedTick;
+    return triggered;
   }
 
   /**
@@ -665,6 +828,7 @@ export class ProceduralSoundEngine<TCueId extends string> {
     }
     this.activeVoices.length = 0;
     this.lastPlayedMs.clear();
+    this.pendingConfirmedCues.clear();
     if (this.backend !== null) {
       const backend = this.backend;
       this.backend = null;
@@ -732,6 +896,15 @@ export class ProceduralSoundEngine<TCueId extends string> {
     fillBrownNoise(brown.getChannelData(0), this.random);
 
     this.noiseBuffers = { white, pink, brown };
+  }
+
+  private prunePendingConfirmedCues(currentTick: number): void {
+    const minKeepTick = currentTick - this.maxPendingConfirmedTicks;
+    for (const tickKey of this.pendingConfirmedCues.keys()) {
+      if (tickKey < minKeepTick || tickKey <= this.lastConfirmedAudioTick) {
+        this.pendingConfirmedCues.delete(tickKey);
+      }
+    }
   }
 
   private pruneExpiredVoices(): void {

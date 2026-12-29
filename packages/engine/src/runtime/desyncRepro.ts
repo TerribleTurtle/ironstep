@@ -1,3 +1,4 @@
+import { byteArraysEqual, bytesToHex, hexToBytes } from '../sim/bytes.ts';
 import {
   cloneStateDigest,
   digestsEqual,
@@ -17,7 +18,6 @@ import type {
 } from '../sim/types.ts';
 import { DirectSimHost } from './directSimHost.ts';
 import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
-import { bytesToLowerHex } from './runtimeHex.ts';
 import type { RemoteTickEntry } from './workerProtocol.ts';
 
 const DEFAULT_SLOT_LABELS: readonly [string, string, string, string, string] = [
@@ -27,20 +27,7 @@ const DEFAULT_SLOT_LABELS: readonly [string, string, string, string, string] = [
   'slot3',
   'slot4',
 ];
-const EVEN_HEX_RE = /^(?:[0-9a-f]{2})*$/;
 const EMPTY_COMMANDS: readonly never[] = Object.freeze([]);
-
-function hexToBytes(hex: string, label: string): Uint8Array {
-  const normalized = hex.trim().toLowerCase();
-  if (!EVEN_HEX_RE.test(normalized)) {
-    throw new RangeError(`Invalid hex string for ${label}`);
-  }
-  const out = new Uint8Array(normalized.length >>> 1);
-  for (let i = 0; i < out.byteLength; i += 1) {
-    out[i] = Number.parseInt(normalized.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
 
 function formatHexU32(value: number): string {
   return `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
@@ -67,14 +54,6 @@ function formatSlotName(
   if (slot === 'root') return 'root';
   const labels = slotLabels ?? DEFAULT_SLOT_LABELS;
   return labels[slot];
-}
-
-function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 }
 
 /**
@@ -177,10 +156,10 @@ export function createLocalReproBundle<
     roomId: options.roomId ?? 'local-repro',
     simVersion: options.simVersion,
     seed: options.seed >>> 0,
-    configHex: bytesToLowerHex(configBytes),
+    configHex: bytesToHex(configBytes),
     branchId: (options.branchId ?? 0) >>> 0,
     currentTick: options.currentTick >>> 0,
-    replayStreamHex: bytesToLowerHex(streamBytes),
+    replayStreamHex: bytesToHex(streamBytes),
     desync: null,
     safeSpots: [],
     hashes: cloneStateDigest(options.hashes),
@@ -350,10 +329,13 @@ export function replayBugBundle<
 
   const seed = serverBundle.seed >>> 0;
   const branchId = serverBundle.branchId >>> 0;
-  const configBytes = hexToBytes(serverBundle.configHex, 'bundle.configHex');
+  const configBytes = hexToBytes(
+    serverBundle.configHex.trim(),
+    'bundle.configHex',
+  );
   const config = options.decodeConfig(configBytes);
   const streamBytes = hexToBytes(
-    serverBundle.replayStreamHex,
+    serverBundle.replayStreamHex.trim(),
     'bundle.replayStreamHex',
   );
   const decodedCommands =
@@ -1038,7 +1020,7 @@ export function runDeterminismCheck<
     );
     const configHex =
       options.encodeConfig !== undefined
-        ? bytesToLowerHex(options.encodeConfig(options.config))
+        ? bytesToHex(options.encodeConfig(options.config))
         : '';
     const streamEncoder = options.encodeReplayCommandStream;
     const driver = new RollbackDriver<

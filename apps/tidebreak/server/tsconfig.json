@@ -5,6 +5,7 @@
     "moduleResolution": "NodeNext",
     "customConditions": ["@terribleturtles/source"],
     "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
     "lib": ["ES2022"],
     "strict": true,
     "noUncheckedIndexedAccess": true,

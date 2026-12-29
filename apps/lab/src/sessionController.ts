@@ -718,11 +718,11 @@ export class LabSessionController {
       // naturally predicts "peer keeps holding current direction" with zero false rollbacks.
       ...(isPrimary
         ? {
-            onBudgetWarning: (w) => this.handleBudgetWarning(w),
             budgetAdvisor: {
               stepBudgetRatio: 0.6,
               maxSnapshotBytes: 16_384,
               stepWarningCooldownTicks: 15,
+              onWarning: (w) => this.handleBudgetWarning(w),
             },
           }
         : {}),

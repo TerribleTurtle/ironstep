@@ -7,6 +7,7 @@ import type {
   RenderFrame,
   SyncTestReproBundle,
 } from '../sim/types.ts';
+import { defaultNowMs } from './monotonicClock.ts';
 import type {
   ExportStateOptions,
   InitFromSnapshotOptions,
@@ -115,7 +116,7 @@ export class SimHostCore<
     this.hostLabel = hostLabel;
     this.defaultTickHz = validateTickHz(options.tickHz ?? DEFAULT_TICK_HZ);
     this.tickMs = tickHzToMs(this.defaultTickHz);
-    this.now = options.now ?? (() => performance.now());
+    this.now = options.now ?? defaultNowMs;
     this.onFrame = options.onFrame;
     this.onLiveTick = options.onLiveTick;
     this.onConfirmedTick = options.onConfirmedTick;

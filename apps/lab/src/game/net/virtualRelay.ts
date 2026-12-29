@@ -7,8 +7,10 @@ import type {
   RoomDesyncRecord,
   RoomTickCommandRow,
 } from '@terribleturtles/ironstep/protocol';
+import { FifoDelayQueue } from '@terribleturtles/ironstep/net';
 import type {
   CreateRtcPeerConnectionFn,
+  FifoDelayScheduler,
   OpenRoomSocketFn,
   RoomFetchFn,
   RoomSocketHandlers,
@@ -25,8 +27,6 @@ import {
   encodeLabConfig,
 } from '../sim/labSim.ts';
 import type { LabCommand, LabConfig } from '../sim/labSim.ts';
-import { FifoDelayQueue } from './fifoDelayQueue.ts';
-import type { FifoDelayScheduler } from './fifoDelayQueue.ts';
 import { LAB_PROTOCOL } from './protocol.ts';
 import type { LabDigestSlot } from './protocol.ts';
 

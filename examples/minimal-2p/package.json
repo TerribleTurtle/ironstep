@@ -12,14 +12,15 @@
     "lint": "eslint .",
     "start": "node dist/demo.js --rollback",
     "start:rollback": "node dist/demo.js --rollback",
-    "start:lockstep": "node dist/demo.js --lockstep"
+    "start:lockstep": "node dist/demo.js --lockstep",
+    "start:desync-demo": "node dist/demo.js --desync-demo"
   },
   "dependencies": {
     "@terribleturtles/ironstep": "^0.1.0"
   },
   "devDependencies": {
     "@terribleturtles/eslint-config-determinism": "^0.1.0",
-    "@types/node": ">=22.0.0",
+    "@types/node": ">=22.13.0",
     "eslint": ">=9.0.0",
     "typescript": ">=5.7.0",
     "typescript-eslint": ">=8.0.0"

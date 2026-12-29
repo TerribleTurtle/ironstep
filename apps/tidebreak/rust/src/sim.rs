@@ -1,10 +1,15 @@
-use crate::spatial::{
+use ironstep_wasm_core::hash::{
+    FNV1A_OFFSET_BASIS, StateDigest, fnv1a_bytes, fnv1a_i32, fnv1a_i32_slice, fnv1a_u32,
+};
+use ironstep_wasm_core::prng::Prng;
+use ironstep_wasm_core::spatial::{
     COST_IMPASSABLE, COST_OPEN, COST_WALL, FlowField, Q10_HALF, Q10_SCALE, Q10_SHIFT, SpatialGrid,
     clamp_int, cos_q10, mul_q10, sin_q10,
 };
-use crate::util::{
-    FNV1A_OFFSET_BASIS, Prng, StateDigest, fnv1a_bytes, fnv1a_i32, fnv1a_i32_slice, fnv1a_u32,
-};
+
+mod tuning {
+    include!(concat!(env!("OUT_DIR"), "/tidebreak_tuning.rs"));
+}
 
 pub const MIN_GRID_SIZE: usize = 32;
 pub const MAX_GRID_SIZE: usize = 512;
@@ -131,7 +136,7 @@ pub struct TidebreakSim {
     unit_extra: Vec<i32>,
     pub structs: [i32; MAX_STRUCTURES * STRUCT_STRIDE],
 
-    turret_query_out: [i32; 32],
+    turret_query_out: [i32; tuning::TURRET_MAX_TARGETS as usize],
     pub fx_buf: Vec<i32>,
     pub fx_count: usize,
 }
@@ -157,9 +162,9 @@ impl TidebreakSim {
             friendly_units: 0,
             enemy_units: 0,
             structure_count: 0,
-            core_hp: 60_000,
-            core_max_hp: 60_000,
-            resources: 2_000,
+            core_hp: tuning::CORE_MAX_HP,
+            core_max_hp: tuning::CORE_MAX_HP,
+            resources: tuning::STARTING_RESOURCES,
             wave: 1,
             kills: 0,
             wall_count: 0,
@@ -179,7 +184,7 @@ impl TidebreakSim {
             pos_y: Vec::new(),
             unit_extra: Vec::new(),
             structs: [0; MAX_STRUCTURES * STRUCT_STRIDE],
-            turret_query_out: [0; 32],
+            turret_query_out: [0; tuning::TURRET_MAX_TARGETS as usize],
             fx_buf: vec![0; MAX_FX_EVENTS * FX_STRIDE_I32],
             fx_count: 0,
         }
@@ -242,9 +247,9 @@ impl TidebreakSim {
         self.friendly_units = 0;
         self.enemy_units = 0;
         self.structure_count = 0;
-        self.core_hp = 60_000;
-        self.core_max_hp = 60_000;
-        self.resources = 2_000;
+        self.core_hp = tuning::CORE_MAX_HP;
+        self.core_max_hp = tuning::CORE_MAX_HP;
+        self.resources = tuning::STARTING_RESOURCES;
         self.wave = 1;
         self.kills = 0;
         self.wall_count = 0;
@@ -256,8 +261,8 @@ impl TidebreakSim {
 
         let g = grid_size as i32;
         let (cx, cy) = (g >> 1, g >> 1);
-        for dy in -2..2 {
-            for dx in -2..2 {
+        for dy in -tuning::CORE_HALF_TILES..tuning::CORE_HALF_TILES {
+            for dx in -tuning::CORE_HALF_TILES..tuning::CORE_HALF_TILES {
                 let cell = clamp_int(cy + dy, 1, g - 2) as usize * grid_size
                     + clamp_int(cx + dx, 1, g - 2) as usize;
                 self.grid[cell] = TILE_CORE;
@@ -272,10 +277,10 @@ impl TidebreakSim {
             (cx - sp, cy + sp),
             (cx + sp, cy + sp),
         ] {
-            self.add_struct(STRUCT_SPAWNER, TEAM_FRIENDLY, x, y, 1_200);
+            self.add_struct(STRUCT_SPAWNER, TEAM_FRIENDLY, x, y, tuning::SPAWNER_MAX_HP);
         }
         for (x, y) in [(cx - tu, cy), (cx + tu, cy), (cx, cy - tu), (cx, cy + tu)] {
-            self.add_struct(STRUCT_TURRET, TEAM_FRIENDLY, x, y, 1_000);
+            self.add_struct(STRUCT_TURRET, TEAM_FRIENDLY, x, y, tuning::TURRET_MAX_HP);
         }
 
         let br = clamp_int(g / 14, 8, 34);
@@ -298,11 +303,11 @@ impl TidebreakSim {
         }
 
         let hr = clamp_int((g * 38) / 100, 10, (g >> 1) - 6);
-        for i in 0..6usize {
+        for i in 0..(tuning::HIVE_COUNT as usize) {
             let ang = (i * 42 + 12) & 255;
             let hx = clamp_int(cx + (cos_q10(ang) * hr) / Q10_SCALE, 4, g - 5);
             let hy = clamp_int(cy + (sin_q10(ang) * hr) / Q10_SCALE, 4, g - 5);
-            self.add_struct(STRUCT_HIVE, TEAM_ENEMY, hx, hy, 5_000);
+            self.add_struct(STRUCT_HIVE, TEAM_ENEMY, hx, hy, tuning::HIVE_MAX_HP);
             for dy in -1..=1 {
                 for dx in -1..=1 {
                     self.grid[(hy + dy) as usize * grid_size + (hx + dx) as usize] = TILE_HIVE;
@@ -313,7 +318,7 @@ impl TidebreakSim {
         self.beacon_x = clamp_int(cx + g / 8, 3, g - 4);
         self.beacon_y = clamp_int(cy - g / 10, 3, g - 4);
 
-        let init_f = (initial_units * 40) / 100;
+        let init_f = (initial_units * (tuning::INITIAL_FRIENDLY_PCT as usize)) / 100;
         let init_e = initial_units - init_f;
         let sf = clamp_int(g / 7, 4, 48);
         let se = clamp_int(g / 9, 4, 40);
@@ -339,7 +344,7 @@ impl TidebreakSim {
             self.spawn_unit(TEAM_FRIENDLY, UNIT_SWARMER, ux, uy, i & 3);
         }
         for i in 0..init_e {
-            let h_idx = 8 + (i % 6);
+            let h_idx = 8 + (i % (tuning::HIVE_COUNT as usize));
             let sb = h_idx * STRUCT_STRIDE;
             let (hx, hy) = (self.structs[sb + ST_X], self.structs[sb + ST_Y]);
             let ang = self.prng.next_int(256) as usize;
@@ -401,11 +406,11 @@ impl TidebreakSim {
             self.enemy_units += 1;
         }
         let hp = if team == TEAM_FRIENDLY {
-            48
+            tuning::FRIENDLY_HP
         } else if kind == UNIT_BREACHER {
-            88
+            tuning::ENEMY_BREACHER_HP
         } else {
-            36
+            tuning::ENEMY_SWARMER_HP
         };
         self.pos_x[idx] = x;
         self.pos_y[idx] = y;
@@ -486,18 +491,21 @@ impl TidebreakSim {
                         }
                         let cell = py as usize * gu + px as usize;
                         let cur = self.grid[cell];
-                        if paint && cur == TILE_EMPTY && self.resources >= 1 {
+                        if paint
+                            && cur == TILE_EMPTY
+                            && self.resources >= tuning::WALL_COST_PER_TILE
+                        {
                             self.grid[cell] = TILE_WALL_MAX_HP;
                             self.enemy_flow.set_cost_cell(cell, COST_WALL);
                             self.friendly_flow.set_cost_cell(cell, COST_IMPASSABLE);
-                            self.resources -= 1;
+                            self.resources -= tuning::WALL_COST_PER_TILE;
                             self.wall_count += 1;
                             terrain_ch = true;
                         } else if !paint && is_wall(cur) {
                             self.grid[cell] = TILE_EMPTY;
                             self.enemy_flow.set_cost_cell(cell, COST_OPEN);
                             self.friendly_flow.set_cost_cell(cell, COST_OPEN);
-                            self.resources += 1;
+                            self.resources += tuning::WALL_REFUND_PER_TILE;
                             self.wall_count -= 1;
                             terrain_ch = true;
                         }
@@ -510,7 +518,11 @@ impl TidebreakSim {
                 world_ch = true;
             } else if cmd.kind == CMD_PLACE_SPAWNER || cmd.kind == CMD_PLACE_TURRET {
                 let sp = cmd.kind == CMD_PLACE_SPAWNER;
-                let cost = if sp { 150 } else { 220 };
+                let cost = if sp {
+                    tuning::SPAWNER_COST
+                } else {
+                    tuning::TURRET_COST
+                };
                 let cell = ty as usize * gu + tx as usize;
                 if self.structure_count < MAX_STRUCTURES
                     && self.resources >= cost
@@ -522,18 +534,24 @@ impl TidebreakSim {
                         TEAM_FRIENDLY,
                         tx,
                         ty,
-                        if sp { 1_200 } else { 1_000 },
+                        if sp {
+                            tuning::SPAWNER_MAX_HP
+                        } else {
+                            tuning::TURRET_MAX_HP
+                        },
                     );
                     world_ch = true;
                 }
             } else if cmd.kind == CMD_DROP_BOMB {
-                if self.resources >= 60 {
-                    self.resources -= 60;
+                if self.resources >= tuning::BOMB_COST {
+                    self.resources -= tuning::BOMB_COST;
                     let bxq = (tx << Q10_SHIFT) + Q10_HALF;
                     let byq = (ty << Q10_SHIFT) + Q10_HALF;
-                    let push_q = 30 * Q10_SCALE;
-                    let push_r2: i32 = (30 * 64) * (30 * 64);
-                    let kill_r2: i32 = (16 * 64) * (16 * 64);
+                    let push_q = tuning::BOMB_PUSH_RADIUS_TILES * Q10_SCALE;
+                    let push_r2: i32 = (tuning::BOMB_PUSH_RADIUS_TILES * 64)
+                        * (tuning::BOMB_PUSH_RADIUS_TILES * 64);
+                    let kill_r2: i32 = (tuning::BOMB_KILL_RADIUS_TILES * 64)
+                        * (tuning::BOMB_KILL_RADIUS_TILES * 64);
                     let mut blasted: i32 = 0;
                     for u in 0..self.active_units {
                         let ue = u * UNIT_EXTRA_STRIDE;
@@ -555,7 +573,7 @@ impl TidebreakSim {
                             continue;
                         }
                         if (self.unit_extra[ue + UE_META] & 0x3) == TEAM_ENEMY && d2 <= kill_r2 {
-                            self.unit_extra[ue + UE_HP] = uhp - 160;
+                            self.unit_extra[ue + UE_HP] = uhp - tuning::BOMB_DAMAGE;
                             self.unit_extra[ue + UE_FLASH] =
                                 (self.unit_extra[ue + UE_FLASH] & !0xff) | 8;
                             blasted += 1;
@@ -600,7 +618,7 @@ impl TidebreakSim {
                 }
             } else if cmd.kind == CMD_DROP_LURE {
                 let cell = ty as usize * gu + tx as usize;
-                if self.resources >= 40 && self.grid[cell] == TILE_EMPTY {
+                if self.resources >= tuning::LURE_COST && self.grid[cell] == TILE_EMPTY {
                     let mut reused: Option<usize> = None;
                     for s in 0..self.structure_count {
                         let sb = s * STRUCT_STRIDE;
@@ -612,18 +630,24 @@ impl TidebreakSim {
                         }
                     }
                     if reused.is_some() || self.structure_count < MAX_STRUCTURES {
-                        self.resources -= 40;
+                        self.resources -= tuning::LURE_COST;
                         if let Some(s) = reused {
                             let sb = s * STRUCT_STRIDE;
                             self.structs[sb + ST_KT] =
                                 (STRUCT_LURE & 0xff) | ((TEAM_FRIENDLY & 0xff) << 8);
                             self.structs[sb + ST_X] = tx;
                             self.structs[sb + ST_Y] = ty;
-                            self.structs[sb + ST_HP] = 650;
-                            self.structs[sb + ST_MAX_HP] = 650;
+                            self.structs[sb + ST_HP] = tuning::LURE_MAX_HP;
+                            self.structs[sb + ST_MAX_HP] = tuning::LURE_MAX_HP;
                             self.structs[sb + ST_CD] = 0;
                         } else {
-                            self.add_struct(STRUCT_LURE, TEAM_FRIENDLY, tx, ty, 650);
+                            self.add_struct(
+                                STRUCT_LURE,
+                                TEAM_FRIENDLY,
+                                tx,
+                                ty,
+                                tuning::LURE_MAX_HP,
+                            );
                         }
                         if self.fx_count < MAX_FX_EVENTS {
                             let fb = self.fx_count * FX_STRIDE_I32;
@@ -631,7 +655,7 @@ impl TidebreakSim {
                                 FX_LURE_DROP,
                                 (tx << Q10_SHIFT) + Q10_HALF,
                                 (ty << Q10_SHIFT) + Q10_HALF,
-                                56 * Q10_SCALE,
+                                tuning::LURE_RANGE_TILES * Q10_SCALE,
                                 0,
                                 0,
                             ]);
@@ -665,9 +689,12 @@ impl TidebreakSim {
             self.rebuild_flows(self.enemy_flow_dirty, self.friendly_flow_dirty, false);
             self.rebuilt_flow_this_tick = true;
         }
-        self.wave = 1 + (self.tick / 200);
-        if self.tick.is_multiple_of(10) {
-            self.resources += 8;
+        self.wave = 1 + (self.tick / (tuning::WAVE_PERIOD_TICKS as u32));
+        if self
+            .tick
+            .is_multiple_of(tuning::PASSIVE_FLUX_INTERVAL_TICKS as u32)
+        {
+            self.resources += tuning::PASSIVE_FLUX_AMOUNT;
         }
         self.spatial_grid
             .rebuild(&self.pos_x, &self.pos_y, self.active_units);
@@ -695,10 +722,12 @@ impl TidebreakSim {
 
     fn step_structures(&mut self) {
         let max_c = (self.grid_size as i32 - 1) * Q10_SCALE - 1;
-        let f_cap = (self.max_units * 45) / 100;
+        let f_cap = (self.max_units * (tuning::FRIENDLY_CAP_PCT as usize)) / 100;
         let e_cap = self.max_units - f_cap;
         let batch = clamp_int((self.max_units / 800) as i32, 2, 96) as usize;
-        let spawn_now = self.tick.is_multiple_of(5);
+        let spawn_now = self
+            .tick
+            .is_multiple_of(tuning::SPAWN_INTERVAL_TICKS as u32);
 
         for s in 0..self.structure_count {
             let b = s * STRUCT_STRIDE;
@@ -718,7 +747,7 @@ impl TidebreakSim {
                 let found = self.spatial_grid.query_radius(
                     cxq,
                     cyq,
-                    24 * Q10_SCALE,
+                    tuning::TURRET_RANGE_Q10,
                     &self.pos_x,
                     &self.pos_y,
                     &mut self.turret_query_out,
@@ -732,14 +761,14 @@ impl TidebreakSim {
                     {
                         continue;
                     }
-                    self.unit_extra[e + UE_HP] -= 40;
+                    self.unit_extra[e + UE_HP] -= tuning::TURRET_DAMAGE;
                     self.unit_extra[e + UE_FLASH] = (self.unit_extra[e + UE_FLASH] & !0xff) | 4;
                     lx = self.pos_x[uid];
                     ly = self.pos_y[uid];
                     hits += 1;
                 }
                 if hits > 0 {
-                    self.structs[b + ST_CD] = 8;
+                    self.structs[b + ST_CD] = tuning::TURRET_COOLDOWN_TICKS;
                     if self.fx_count < MAX_FX_EVENTS {
                         let fb = self.fx_count * FX_STRIDE_I32;
                         self.fx_buf[fb..fb + 6].copy_from_slice(&[
@@ -837,6 +866,11 @@ impl TidebreakSim {
             }
         }
 
+        let beacon_orbit_r2 = tuning::BEACON_ORBIT_RADIUS_TILES * tuning::BEACON_ORBIT_RADIUS_TILES;
+        let beacon_inner_r2 = tuning::BEACON_INNER_RADIUS_TILES * tuning::BEACON_INNER_RADIUS_TILES;
+        let lure_range_r2 = tuning::LURE_RANGE_TILES * tuning::LURE_RANGE_TILES;
+        let lure_feed_r2 = tuning::LURE_FEED_RADIUS_TILES * tuning::LURE_FEED_RADIUS_TILES;
+
         for i in 0..self.active_units {
             let (px, py, e) = (self.pos_x[i], self.pos_y[i], i * UNIT_EXTRA_STRIDE);
             self.unit_extra[e + UE_PREV_X] = px;
@@ -910,10 +944,10 @@ impl TidebreakSim {
                 let bdx = tx - self.beacon_x;
                 let bdy = ty - self.beacon_y;
                 let bd2 = bdx * bdx + bdy * bdy;
-                if bd2 <= 196 {
+                if bd2 <= beacon_orbit_r2 {
                     sx = (-bdy).wrapping_mul(64);
                     sy = bdx.wrapping_mul(64);
-                    if bd2 < 25 {
+                    if bd2 < beacon_inner_r2 {
                         if bdx == 0 && bdy == 0 {
                             let oa = (i * 19) & 255;
                             sx = sx.wrapping_add(cos_q10(oa) >> 1);
@@ -926,7 +960,7 @@ impl TidebreakSim {
                 }
             } else if lure_count > 0 {
                 let mut best_idx: isize = -1;
-                let mut best_d2: i32 = 3_137;
+                let mut best_d2: i32 = lure_range_r2 + 1;
                 for l in 0..lure_count {
                     let slot = lure_slots[l];
                     if self.structs[slot * STRUCT_STRIDE + ST_HP] <= 0 {
@@ -944,7 +978,7 @@ impl TidebreakSim {
                     let bi = best_idx as usize;
                     let ldx = lure_x[bi] - tx;
                     let ldy = lure_y[bi] - ty;
-                    if best_d2 <= 36 {
+                    if best_d2 <= lure_feed_r2 {
                         sx = (-ldy).wrapping_mul(96).wrapping_add(ldx.wrapping_mul(32));
                         sy = ldx.wrapping_mul(96).wrapping_add(ldy.wrapping_mul(32));
                         if ((self.tick.wrapping_add(i as u32)) & 3) == 0 {
@@ -990,11 +1024,11 @@ impl TidebreakSim {
                 checked += 1;
                 if (self.unit_extra[oe + UE_META] & 0x3) != team {
                     let dmg = if team == TEAM_FRIENDLY {
-                        12
+                        tuning::FRIENDLY_DAMAGE
                     } else if kind == UNIT_BREACHER {
-                        16
+                        tuning::ENEMY_BREACHER_DAMAGE
                     } else {
-                        9
+                        tuning::ENEMY_SWARMER_DAMAGE
                     };
                     self.unit_extra[oe + UE_HP] -= dmg;
                     self.unit_extra[oe + UE_FLASH] = (self.unit_extra[oe + UE_FLASH] & !0xff) | 4;
@@ -1023,11 +1057,11 @@ impl TidebreakSim {
             }
 
             let base_speed: i32 = if team == TEAM_FRIENDLY {
-                196
+                tuning::FRIENDLY_SPEED_Q10
             } else if kind == UNIT_BREACHER {
-                140
+                tuning::ENEMY_BREACHER_SPEED_Q10
             } else {
-                176
+                tuning::ENEMY_SWARMER_SPEED_Q10
             };
             let jitter = ((((i as u32).wrapping_mul(2_654_435_761) >> 24) & 63) as i32) - 32;
             let speed = base_speed.wrapping_add((base_speed * jitter) >> 8);
@@ -1039,8 +1073,8 @@ impl TidebreakSim {
                 vx >>= 1;
                 vy >>= 1;
             }
-            vx = clamp_int(vx, -360, 360);
-            vy = clamp_int(vy, -360, 360);
+            vx = clamp_int(vx, -tuning::MAX_STEP_DELTA_Q10, tuning::MAX_STEP_DELTA_Q10);
+            vy = clamp_int(vy, -tuning::MAX_STEP_DELTA_Q10, tuning::MAX_STEP_DELTA_Q10);
 
             let (nx, ny) = (
                 clamp_int(px.wrapping_add(vx), min_c, max_c),
@@ -1052,7 +1086,12 @@ impl TidebreakSim {
 
             if is_wall(dest) {
                 if team == TEAM_ENEMY {
-                    let rem = i32::from(dest) - if kind == UNIT_BREACHER { 18 } else { 6 };
+                    let rem = i32::from(dest)
+                        - if kind == UNIT_BREACHER {
+                            tuning::BREACHER_WALL_DAMAGE
+                        } else {
+                            tuning::ENEMY_WALL_DAMAGE
+                        };
                     if rem <= 0 {
                         self.grid[n_cell] = TILE_EMPTY;
                         self.enemy_flow.set_cost_cell(n_cell, COST_OPEN);
@@ -1099,10 +1138,10 @@ impl TidebreakSim {
                     }
                     let (hx, hy) = (self.structs[b + ST_X], self.structs[b + ST_Y]);
                     if (ntx - hx).abs() <= 2 && (nty - hy).abs() <= 2 {
-                        let next_hp = self.structs[b + ST_HP] - 12;
+                        let next_hp = self.structs[b + ST_HP] - tuning::FRIENDLY_DAMAGE;
                         if next_hp <= 0 {
                             self.structs[b + ST_HP] = 0;
-                            self.resources += 250;
+                            self.resources += tuning::HIVE_KILL_REWARD;
                             for dy in -1..=1 {
                                 for dx in -1..=1 {
                                     let hc = (hy + dy) as usize * g + (hx + dx) as usize;
@@ -1145,7 +1184,7 @@ impl TidebreakSim {
             } else {
                 self.enemy_units -= 1;
                 self.kills = self.kills.wrapping_add(1);
-                self.resources += 1;
+                self.resources += tuning::ENEMY_KILL_REWARD;
             }
             let last = self.active_units - 1;
             self.active_units = last;

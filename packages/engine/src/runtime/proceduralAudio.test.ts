@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FX_STRIDE_I32 } from '../sim/types.ts';
 import {
+  DEFAULT_MAX_PENDING_CONFIRMED_TICKS,
   DEFAULT_PROCEDURAL_AUDIO_CONFIG,
   ProceduralSoundEngine,
   createBrowserAudioBackend,
@@ -1020,5 +1021,67 @@ describe('ProceduralSoundEngine (@terribleturtles/ironstep/runtime)', () => {
         Reflect.deleteProperty(globalThis, 'document');
       }
     }
+  });
+
+  it('stages confirmed-only cues in rollback mode, prevents duplicate speculative SFX, supports invalidation and bounded flushing', () => {
+    expect(DEFAULT_MAX_PENDING_CONFIRMED_TICKS).toBe(32);
+
+    let nowMs = 5000;
+    const backend = new FakeBackend();
+    const engine = new ProceduralSoundEngine<TestCueId>({
+      recipes: {
+        ...TEST_RECIPES,
+        alert: { ...TEST_RECIPES.alert, confirmedOnly: true },
+        alarm: { ...TEST_RECIPES.alarm, confirmedOnly: true },
+      },
+      storage: null,
+      nowMs: () => nowMs,
+      random: () => 0.5,
+      isDocumentHidden: () => false,
+      backendFactory: () => backend,
+      attachVisibilityListener: false,
+    });
+    engine.unlock();
+
+    const mapFx = (kind: number): TestCueId | null => {
+      if (kind === 1) return 'shot';
+      if (kind === 2) return 'alert';
+      if (kind === 3) return 'alarm';
+      return null;
+    };
+
+    // Initial tick seeds watermarks silently
+    expect(engine.processRollbackFxEvents(10, 10, packFx([1, 2]), mapFx)).toBe(0);
+    expect(engine.getHighestSpeculativeTick()).toBe(10);
+    expect(engine.getLastConfirmedAudioTick()).toBe(10);
+
+    // Speculative tick 11 fires speculative 'shot' once and holds 'alert' + 'alarm'
+    nowMs += 100;
+    expect(engine.processRollbackFxEvents(11, 10, packFx([1, 2, 3]), mapFx)).toBe(1);
+
+    // Rollback resimulation of tick 11 must NOT double-fire speculative 'shot'
+    nowMs += 100;
+    expect(engine.processRollbackFxEvents(11, 10, packFx([1, 2]), mapFx)).toBe(0);
+
+    // Confirming tick 11 flushes only the latest resimulated confirmed cue ('alert'), NOT stale 'alarm'
+    nowMs += 100;
+    expect(engine.flushConfirmedCues(11)).toBe(1);
+    expect(engine.flushConfirmedCues(11)).toBe(0);
+
+    // Direct stageConfirmedCue + invalidateSpeculativeAfter drops mispredicted cues
+    engine.stageConfirmedCue(12, 'alarm');
+    engine.invalidateSpeculativeAfter(11);
+    nowMs += 100;
+    expect(engine.flushConfirmedCues(12)).toBe(0);
+
+    // syncTickWatermark clears staged cues and advances watermarks
+    engine.stageConfirmedCue(13, 'alert');
+    engine.syncTickWatermark(20);
+    expect(engine.getHighestSpeculativeTick()).toBe(20);
+    expect(engine.getLastConfirmedAudioTick()).toBe(20);
+    nowMs += 100;
+    expect(engine.flushConfirmedCues(25)).toBe(0);
+
+    engine.dispose();
   });
 });

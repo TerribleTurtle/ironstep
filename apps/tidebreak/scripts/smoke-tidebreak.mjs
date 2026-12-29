@@ -1,16 +1,18 @@
-import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
-  CdpSession,
-  getFreePort,
   pollUntil,
   startHeadlessChrome,
-  waitForHttp,
+  startNodeSmokeServer,
 } from '../../../scripts/browser/cdpHarness.mjs';
+import {
+  closeCdpTab,
+  evalJs,
+  openCdpTab,
+} from '../../../scripts/browser/pageHelpers.mjs';
 import { decodePng } from '../../../scripts/browser/pngPixels.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,106 +21,28 @@ const DIST_INDEX = path.join(APP_ROOT, 'dist', 'index.html');
 const DIST_WASM = path.join(APP_ROOT, 'dist', 'tidebreak_sim.wasm');
 const SERVER_ENTRY = path.join(APP_ROOT, 'server', 'index.ts');
 
-async function evalJson(cdp, expression) {
-  const res = await cdp.send('Runtime.evaluate', {
-    expression,
-    awaitPromise: true,
-    returnByValue: true,
+function openTidebreakTab(debugPort, url) {
+  return openCdpTab(debugPort, url, {
+    readyExpression: 'Boolean(window.__TIDEBREAK__)',
+    readyTimeoutMs: 12_000,
+    monitorNetwork: true,
+    ignoreFailedResponse: (respUrl) => respUrl.endsWith('/tidebreak_sim.wasm'),
   });
-  if (res.exceptionDetails) {
-    throw new Error(
-      `Browser eval error: ${res.exceptionDetails.text ?? 'unknown'} (${res.exceptionDetails.exception?.description ?? ''})`,
-    );
-  }
-  return res.result?.value;
-}
-
-async function openTab(debugPort, url) {
-  const res = await fetch(
-    `http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(url)}`,
-    { method: 'PUT' },
-  );
-  if (!res.ok) {
-    throw new Error(`Failed to open CDP tab for ${url}: HTTP ${res.status}`);
-  }
-  const created = await res.json();
-  const cdp = new CdpSession(created.webSocketDebuggerUrl);
-  try {
-    await cdp.connect();
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('Network.enable');
-    const pageErrors = [];
-    const failedResponses = [];
-    cdp.on('Runtime.exceptionThrown', (evt) => {
-      pageErrors.push(
-        evt.exceptionDetails?.exception?.description ??
-          evt.exceptionDetails?.text ??
-          'exception',
-      );
-    });
-    cdp.on('Runtime.consoleAPICalled', (evt) => {
-      if (evt.type === 'error') {
-        pageErrors.push(
-          (evt.args ?? []).map((a) => a.value ?? a.description ?? '').join(' '),
-        );
-      }
-    });
-    cdp.on('Network.responseReceived', (evt) => {
-      const status = evt.response?.status ?? 0;
-      const respUrl = evt.response?.url ?? '';
-      if (status >= 400 && !respUrl.endsWith('/tidebreak_sim.wasm')) {
-        failedResponses.push(`${status} ${respUrl}`);
-      }
-    });
-    await pollUntil(
-      () => evalJson(cdp, 'Boolean(window.__TIDEBREAK__)'),
-      { timeoutMs: 12_000, description: `window.__TIDEBREAK__ on ${url}` },
-    );
-    return { cdp, targetId: created.id, pageErrors, failedResponses };
-  } catch (err) {
-    cdp.close();
-    await fetch(`http://127.0.0.1:${debugPort}/json/close/${created.id}`).catch(() => {});
-    throw err;
-  }
-}
-
-async function closeTab(debugPort, tab) {
-  tab.cdp.close();
-  await fetch(`http://127.0.0.1:${debugPort}/json/close/${tab.targetId}`).catch(() => {});
-}
-
-async function stopChildProcess(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise((resolveExit) => {
-    const timer = setTimeout(() => {
-      child.off('close', onClose);
-      resolveExit();
-    }, 3000);
-    timer.unref();
-    const onClose = () => {
-      clearTimeout(timer);
-      resolveExit();
-    };
-    child.once('close', onClose);
-  });
-  child.kill();
-  await exited;
 }
 
 async function runSoloAndAudioSmoke(debugPort, origin, expectWasm) {
-  const tab = await openTab(debugPort, `${origin}/?engine=wasm&units=50000&seed=1337`);
+  const tab = await openTidebreakTab(debugPort, `${origin}/?engine=wasm&units=50000&seed=1337`);
   try {
     const s0 = await pollUntil(
       async () => {
-        const s = await evalJson(tab.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s = await evalJs(tab.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s.tick >= 8 && s.totalUnits >= 40_000 && s.renderedFrame ? s : null;
       },
       {
         timeoutMs: 15_000,
         description: 'solo 50k ticks & PixiJS frame',
         describeFailure: async () => {
-          const snap = await evalJson(tab.cdp, 'window.__TIDEBREAK__.getSnapshot()').catch(() => null);
+          const snap = await evalJs(tab.cdp, 'window.__TIDEBREAK__.getSnapshot()').catch(() => null);
           return `snap=${JSON.stringify(snap)} pageErrors=${JSON.stringify(tab.pageErrors)} net=${JSON.stringify(tab.failedResponses)}`;
         },
       },
@@ -143,17 +67,17 @@ async function runSoloAndAudioSmoke(debugPort, origin, expectWasm) {
       clickCount: 1,
     });
 
-    await evalJson(tab.cdp, 'window.__TIDEBREAK__.setMuted(false); window.__TIDEBREAK__.unlockAudio();');
+    await evalJs(tab.cdp, 'window.__TIDEBREAK__.setMuted(false); window.__TIDEBREAK__.unlockAudio();');
     const unmutedPeak = await pollUntil(
       async () => {
-        await evalJson(tab.cdp, 'window.__TIDEBREAK__.playCue("hive_destroyed")');
-        const p = await evalJson(tab.cdp, 'window.__TIDEBREAK__.getAudioPeak()');
+        await evalJs(tab.cdp, 'window.__TIDEBREAK__.playCue("hive_destroyed")');
+        const p = await evalJs(tab.cdp, 'window.__TIDEBREAK__.getAudioPeak()');
         return p > 0.001 ? p : null;
       },
       { timeoutMs: 4000, intervalMs: 80, description: 'unmuted audio digital peak > 0.001' },
     );
-    await evalJson(tab.cdp, 'window.__TIDEBREAK__.setMuted(true)');
-    const blockedWhileMuted = await evalJson(
+    await evalJs(tab.cdp, 'window.__TIDEBREAK__.setMuted(true)');
+    const blockedWhileMuted = await evalJs(
       tab.cdp,
       'window.__TIDEBREAK__.playCue("hive_destroyed")',
     );
@@ -162,16 +86,16 @@ async function runSoloAndAudioSmoke(debugPort, origin, expectWasm) {
     }
     const mutedPeak = await pollUntil(
       async () => {
-        const p = await evalJson(tab.cdp, 'window.__TIDEBREAK__.getAudioPeak()');
+        const p = await evalJs(tab.cdp, 'window.__TIDEBREAK__.getAudioPeak()');
         return p < 0.0005 ? p : null;
       },
       { timeoutMs: 3000, intervalMs: 80, description: 'muted audio digital silence (< 0.0005)' },
     );
-    await evalJson(tab.cdp, 'window.__TIDEBREAK__.setMuted(false)');
+    await evalJs(tab.cdp, 'window.__TIDEBREAK__.setMuted(false)');
     const restoredPeak = await pollUntil(
       async () => {
-        await evalJson(tab.cdp, 'window.__TIDEBREAK__.playCue("core_breach")');
-        const p = await evalJson(tab.cdp, 'window.__TIDEBREAK__.getAudioPeak()');
+        await evalJs(tab.cdp, 'window.__TIDEBREAK__.playCue("core_breach")');
+        const p = await evalJs(tab.cdp, 'window.__TIDEBREAK__.getAudioPeak()');
         return p > 0.001 ? p : null;
       },
       { timeoutMs: 3000, intervalMs: 80, description: 'unmuted audio digital peak restored (> 0.001)' },
@@ -179,17 +103,17 @@ async function runSoloAndAudioSmoke(debugPort, origin, expectWasm) {
 
     // Paint walls & move beacon via handle and confirm sim + HUD reflect changes
     const prevWalls = s0.wallCount;
-    await evalJson(tab.cdp, 'window.__TIDEBREAK__.sendAction("wall", 230, 230, 3)');
-    await evalJson(tab.cdp, 'window.__TIDEBREAK__.sendAction("beacon", 295, 225)');
+    await evalJs(tab.cdp, 'window.__TIDEBREAK__.sendAction("wall", 230, 230, 3)');
+    await evalJs(tab.cdp, 'window.__TIDEBREAK__.sendAction("beacon", 295, 225)');
     const afterCmd = await pollUntil(
       async () => {
-        const s = await evalJson(tab.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s = await evalJs(tab.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s.wallCount > prevWalls && s.beaconX === 295 && s.beaconY === 225 ? s : null;
       },
       { timeoutMs: 6000, description: 'solo wall paint and beacon command applied' },
     );
 
-    const hudText = await evalJson(tab.cdp, 'document.querySelector(".tb-drawer")?.textContent ?? ""');
+    const hudText = await evalJs(tab.cdp, 'document.querySelector(".tb-drawer")?.textContent ?? ""');
     if (!hudText.includes('Step ms') || !hudText.includes('Digest Root')) {
       throw new Error(`Breaking-Point HUD missing expected metrics: ${hudText.slice(0, 120)}`);
     }
@@ -229,13 +153,13 @@ async function runSoloAndAudioSmoke(debugPort, origin, expectWasm) {
       `[tidebreak-smoke] PASS solo engine=${afterCmd.runtimeEngine} units=${afterCmd.totalUnits} walls=${prevWalls}->${afterCmd.wallCount} audioPeak=${unmutedPeak.toFixed(3)}/muted=${mutedPeak.toFixed(5)}/restored=${restoredPeak.toFixed(3)}`,
     );
   } finally {
-    await closeTab(debugPort, tab);
+    await closeCdpTab(debugPort, tab);
   }
 }
 
 async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
   const roomId = `smoke-mixed-${Date.now().toString(36).slice(-6)}`;
-  const t1 = await openTab(
+  const t1 = await openTidebreakTab(
     debugPort,
     `${origin}/?mode=coop&room=${roomId}&engine=wasm&units=50000&lz4=1&net=lan&seed=4242&name=WasmHost`,
   );
@@ -245,7 +169,7 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
     //    issue wall paints + beacons, and corroborate a 2-peer raw snapshotSha256 consensus snapshot!
     const s1Ready = await pollUntil(
       async () => {
-        const s = await evalJson(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s = await evalJs(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s.room?.phase === 'connected' && s.room?.slot === 1 && s.tick >= 6 ? s : null;
       },
       { timeoutMs: 18_000, intervalMs: 120, description: 'Tab 1 connected at 50k units' },
@@ -254,13 +178,13 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
       throw new Error(`Expected Tab 1 runtimeEngine="wasm", got ${String(s1Ready.runtimeEngine)}`);
     }
 
-    t2 = await openTab(
+    t2 = await openTidebreakTab(
       debugPort,
       `${origin}/?mode=coop&room=${roomId}&engine=js&units=50000&lz4=1&net=lan&seed=4242&name=JsGuest`,
     );
     const s2Ready = await pollUntil(
       async () => {
-        const s = await evalJson(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s = await evalJs(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s.room?.phase === 'connected' && s.room?.slot === 2 && s.tick >= 10 ? s : null;
       },
       { timeoutMs: 20_000, intervalMs: 150, description: 'Tab 2 Pure-TS joined room' },
@@ -269,12 +193,12 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
       throw new Error(`Expected Tab 2 runtimeEngine="js", got ${String(s2Ready.runtimeEngine)}`);
     }
 
-    await evalJson(t1.cdp, 'window.__TIDEBREAK__.sendAction("wall", 236, 236, 3)');
-    await evalJson(t1.cdp, 'window.__TIDEBREAK__.sendAction("beacon", 288, 232)');
+    await evalJs(t1.cdp, 'window.__TIDEBREAK__.sendAction("wall", 236, 236, 3)');
+    await evalJs(t1.cdp, 'window.__TIDEBREAK__.sendAction("beacon", 288, 232)');
     await pollUntil(
       async () => {
-        const s1 = await evalJson(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
-        const s2 = await evalJson(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s1 = await evalJs(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s2 = await evalJs(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s1.beaconX === 288 && s2.beaconX === 288 && s1.tick >= 16 && s2.tick >= 16
           ? { s1, s2 }
           : null;
@@ -282,7 +206,7 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
       { timeoutMs: 12_000, intervalMs: 120, description: 'Tab 1 + Tab 2 applied initial commands' },
     );
 
-    const uploaded = await evalJson(t1.cdp, 'window.__TIDEBREAK__.uploadSnapshotNow()');
+    const uploaded = await evalJs(t1.cdp, 'window.__TIDEBREAK__.uploadSnapshotNow()');
     if (!uploaded) {
       throw new Error('Tab 1 uploadSnapshotNow() returned false');
     }
@@ -299,14 +223,14 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
     );
 
     // 2. Close Tab 2 and late-join a fresh Pure-TS tab over 4G impairment (10 Mbps · 60 ms RTT)
-    await closeTab(debugPort, t2);
-    t2 = await openTab(
+    await closeCdpTab(debugPort, t2);
+    t2 = await openTidebreakTab(
       debugPort,
       `${origin}/?mode=coop&room=${roomId}&engine=js&units=50000&lz4=1&net=4g&seed=4242&name=JsLate4G`,
     );
     const s2Joined = await pollUntil(
       async () => {
-        const s = await evalJson(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s = await evalJs(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s.room?.phase === 'connected' &&
           s.room?.slot >= 2 &&
           s.room?.hydratedSnapshotTick !== null &&
@@ -331,13 +255,13 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
     }
 
     // 3. Late-joiner (Pure TS) sends wall paint + beacon, both tabs advance live ticks, then pause on identical tick
-    await evalJson(t2.cdp, 'window.__TIDEBREAK__.sendAction("wall", 272, 272, 3)');
-    await evalJson(t2.cdp, 'window.__TIDEBREAK__.sendAction("beacon", 224, 280)');
+    await evalJs(t2.cdp, 'window.__TIDEBREAK__.sendAction("wall", 272, 272, 3)');
+    await evalJs(t2.cdp, 'window.__TIDEBREAK__.sendAction("beacon", 224, 280)');
     const targetTick = s2Joined.tick + 18;
     await pollUntil(
       async () => {
-        const s1 = await evalJson(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
-        const s2 = await evalJson(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s1 = await evalJs(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s2 = await evalJs(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s1.tick >= targetTick &&
           s2.tick >= targetTick &&
           s1.beaconX === 224 &&
@@ -348,11 +272,11 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
       { timeoutMs: 20_000, intervalMs: 150, description: 'both tabs advance >= 18 ticks with Tab 2 commands' },
     );
 
-    await evalJson(t1.cdp, 'window.__TIDEBREAK__.setPaused(true)');
+    await evalJs(t1.cdp, 'window.__TIDEBREAK__.setPaused(true)');
     const settled = await pollUntil(
       async () => {
-        const s1 = await evalJson(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
-        const s2 = await evalJson(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s1 = await evalJs(t1.cdp, 'window.__TIDEBREAK__.getSnapshot()');
+        const s2 = await evalJs(t2.cdp, 'window.__TIDEBREAK__.getSnapshot()');
         return s1.paused && s2.paused && s1.tick === s2.tick && s1.digest !== null && s2.digest !== null
           ? { s1, s2 }
           : null;
@@ -392,8 +316,8 @@ async function runMixedTwoTabCoopSmoke(debugPort, origin, expectWasm) {
       `[tidebreak-smoke] PASS 2-tab mixed co-op (${s1.runtimeEngine} + ${s2.runtimeEngine}) units=${s1.totalUnits} tick=${s1.tick} digest=0x${(s1.digest.root >>> 0).toString(16).padStart(8, '0')} catchup=LZ4 ${lz4Mb}/${rawMb}MiB in ${joinSec}s (4G)`,
     );
   } finally {
-    await closeTab(debugPort, t1);
-    if (t2 !== null) await closeTab(debugPort, t2);
+    await closeCdpTab(debugPort, t1);
+    if (t2 !== null) await closeCdpTab(debugPort, t2);
   }
 }
 
@@ -411,43 +335,27 @@ async function main() {
 
   const startedAt = Date.now();
   const dataDir = mkdtempSync(path.join(tmpdir(), 'tidebreak-smoke-sqlite-'));
-  const serverPort = await getFreePort();
-  const origin = `http://127.0.0.1:${serverPort}`;
-  const serverProc = spawn(
-    process.execPath,
-    [SERVER_ENTRY, '--serve-dist', '--data-dir', dataDir],
-    {
-      cwd: APP_ROOT,
-      env: { ...process.env, PORT: String(serverPort) },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
-
-  let stderrTail = '';
-  serverProc.stdout?.on('data', () => {});
-  serverProc.stderr?.on('data', (chunk) => {
-    stderrTail = (stderrTail + String(chunk)).slice(-4096);
-  });
-
+  let server = null;
   let chrome = null;
   try {
-    await waitForHttp(`${origin}/api/health`, 12_000, {
-      child: serverProc,
-      getStderr: () => stderrTail.trim(),
+    server = await startNodeSmokeServer({
+      entryPath: SERVER_ENTRY,
+      args: ['--serve-dist', '--data-dir', dataDir],
+      cwd: APP_ROOT,
     });
     chrome = await startHeadlessChrome({
       tempPrefix: 'tidebreak-cdp-',
       windowWidth: 1280,
       windowHeight: 800,
     });
-    await runSoloAndAudioSmoke(chrome.debugPort, origin, hasWasm);
-    await runMixedTwoTabCoopSmoke(chrome.debugPort, origin, hasWasm);
+    await runSoloAndAudioSmoke(chrome.debugPort, server.origin, hasWasm);
+    await runMixedTwoTabCoopSmoke(chrome.debugPort, server.origin, hasWasm);
     console.log(
       `[tidebreak-smoke] ALL CHECKS PASSED in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
     );
   } finally {
     if (chrome !== null) await chrome.stop().catch(() => {});
-    await stopChildProcess(serverProc).catch(() => {});
+    if (server !== null) await server.stop().catch(() => {});
     rmSync(dataDir, { recursive: true, force: true });
   }
 }

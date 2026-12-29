@@ -743,7 +743,7 @@ describe('opt-in server-to-client catch-up snapshot compression & compatibility'
       const host = new DirectSimHost(sim, {
         scheduler: clock,
         tickHz: cfg.tickHz,
-        maxTotalSnapshotBytes: 16 * 1024 * 1024,
+        timeline: { maxTotalSnapshotBytes: 16 * 1024 * 1024 },
         onConfirmedTick: (ev) => {
           const status = host.getFrontFrame()?.meta.hud ?? 0;
           clientRef?.notifyConfirmedTick(

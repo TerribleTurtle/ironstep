@@ -1,8 +1,6 @@
 import type { BaseJoinRoomRequest } from '../protocol/index.ts';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
-  extractBearerToken,
-  hashClientIp,
   normalizeClientIpForRateLimit,
 } from '../room/roomHelpers.ts';
 import type { SocketAttachment } from '../room/roomHelpers.ts';
@@ -12,15 +10,11 @@ import {
   MAX_JOIN_JSON_BYTES,
   NO_INDEX_ROBOTS_TAG,
   applyRoomSecurityHeaders,
-  extractWsAuthToken,
-  formatRoomRpcHttpError,
+  dispatchRoomHttpRoute,
   isJsonContentType,
   isNullBodyHttpStatus,
-  isOriginAllowed,
-  parseCatchupQueryParams,
   parseRoomApiRoute,
   readBoundedStreamBytes,
-  validateJoinRequestHeaders,
 } from '../room/roomHttpCore.ts';
 import type { ParsedRoomApiRoute } from '../room/roomHttpCore.ts';
 import type {
@@ -193,181 +187,50 @@ export async function handleRoomEdgeRoute<
     );
   }
 
-  if (!url.pathname.startsWith('/api/rooms/')) {
-    return null;
-  }
-
-  const parsed = parseRoomApiRoute(url.pathname);
-  if (parsed === null) {
-    return jsonNoStore(
-      {
-        error:
-          'Invalid room route or roomId (expected 3..32 [A-Za-z0-9_-] chars)',
-      },
-      400,
-    );
-  }
-
-  if (request.method.toUpperCase() === 'HEAD') {
-    return jsonNoStore({ error: 'Method Not Allowed' }, 405);
-  }
-
-  const clientIpKey = resolveClientIpKey(request);
   const retryAfterSec =
     options.rateLimitRetryAfterSec ?? EDGE_RATE_LIMIT_RETRY_AFTER_SEC;
 
-  // Validate WebSocket upgrades at the Worker edge before waking a Durable Object
-  if (parsed.action === 'ws') {
-    if (request.method !== 'GET') {
-      return jsonNoStore({ error: 'Method Not Allowed' }, 405);
-    }
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return jsonNoStore(
-        { error: 'Expected Upgrade: websocket header' },
-        426,
+  return dispatchRoomHttpRoute<TJoinReq, Response>({
+    method: request.method,
+    url,
+    headers: request.headers,
+    ipHashSaltPrefix: options.ipHashSaltPrefix ?? DEFAULT_IP_HASH_SALT_PREFIX,
+    requireAuthOnRead: options.requireAuthOnRead,
+    resolveClientIpKey: () => resolveClientIpKey(request),
+    readJoinBodyBytes: () => readBoundedBytes(request, maxJoinBytes),
+    parseJoinRequest: options.parseJoinRequest,
+    checkRateLimit: async ({ action, clientIpKey }) => {
+      const isJoin = action === 'join';
+      const allowed = await checkEdgeRateLimit(
+        isJoin ? options.joinRateLimiter : options.roomApiRateLimiter,
+        isJoin ? `join:${clientIpKey}` : `room-api:${clientIpKey}`,
       );
-    }
-    if (!isOriginAllowed(request.headers.get('Origin'), url.origin, true)) {
-      return jsonNoStore(
-        { error: 'Cross-origin WebSocket upgrade rejected' },
-        403,
-      );
-    }
-    const sessionToken = extractWsAuthToken(
-      request.headers.get('Sec-WebSocket-Protocol'),
-      request.headers.get('Authorization'),
-    );
-    if (sessionToken === null) {
-      return jsonNoStore(
-        { error: 'Missing or malformed session token' },
-        401,
-      );
-    }
-    const wsAllowed = await checkEdgeRateLimit(
-      options.roomApiRateLimiter,
-      `room-api:${clientIpKey}`,
-    );
-    if (!wsAllowed) {
-      return jsonNoStore(
-        { error: 'Too many room requests; please try again shortly.' },
-        429,
-        { 'Retry-After': retryAfterSec },
-      );
-    }
-    try {
-      const stub = options.getRoomStub(parsed.roomId);
-      return await stub.fetch(request);
-    } catch (err: unknown) {
-      const rpcErr = formatRoomRpcHttpError(err);
-      console.error({
-        event: 'room_do_rpc_error',
-        roomId: parsed.roomId,
-        action: parsed.action,
-        code: rpcErr.code,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return jsonNoStore(
-        { error: rpcErr.message },
-        rpcErr.status,
-        rpcErr.extraHeaders,
-      );
-    }
-  }
-
-  try {
-    if (parsed.action === 'join' && request.method === 'POST') {
-      const headerErr = validateJoinRequestHeaders(request.headers, url.origin);
-      if (headerErr !== null) {
-        return jsonNoStore({ error: headerErr.error }, headerErr.status);
+      if (allowed) {
+        return { allowed: true };
       }
-
-      const joinAllowed = await checkEdgeRateLimit(
-        options.joinRateLimiter,
-        `join:${clientIpKey}`,
-      );
-      if (!joinAllowed) {
-        return jsonNoStore(
-          { error: 'Too many room join requests; please try again shortly.' },
-          429,
-          { 'Retry-After': retryAfterSec },
-        );
-      }
-
-      let body: unknown = {};
-      const joinBytes = await readBoundedBytes(request, maxJoinBytes);
-      if (joinBytes === 'too_large') {
-        return jsonNoStore(
-          { error: 'Join request payload too large' },
-          413,
-        );
-      }
-      if (joinBytes.byteLength > 0) {
-        const text = new TextDecoder().decode(joinBytes);
-        if (text.trim().length > 0) {
-          try {
-            body = JSON.parse(text);
-          } catch {
-            return jsonNoStore(
-              { error: 'Invalid JSON in join request body' },
-              400,
-            );
-          }
-        }
-      }
-      let joinReq: TJoinReq;
-      try {
-        joinReq = options.parseJoinRequest(body);
-      } catch (err: unknown) {
-        const msg =
-          err instanceof RangeError ||
-          err instanceof TypeError ||
-          err instanceof SyntaxError
-            ? err.message
-            : 'Invalid join request payload';
-        return jsonNoStore({ error: msg }, 400);
-      }
-      const ipHash = await hashClientIp(
-        clientIpKey,
-        options.ipHashSaltPrefix ?? DEFAULT_IP_HASH_SALT_PREFIX,
-      );
-
-      const stub = options.getRoomStub(parsed.roomId);
-      const joined = await stub.createOrJoinRoom(parsed.roomId, joinReq, {
+      return {
+        allowed: false,
+        status: 429,
+        error: isJoin
+          ? 'Too many room join requests; please try again shortly.'
+          : 'Too many room requests; please try again shortly.',
+        retryAfterSec,
+      };
+    },
+    handleWs: async ({ roomId }) => {
+      const stub = options.getRoomStub(roomId);
+      return stub.fetch(request);
+    },
+    handleJoin: async ({ roomId, joinReq, getCreatorIpHash }) => {
+      const ipHash = await getCreatorIpHash();
+      const stub = options.getRoomStub(roomId);
+      const joined = await stub.createOrJoinRoom(roomId, joinReq, {
         creatorIpHash: ipHash,
       });
       return jsonNoStore(joined);
-    }
-
-    if (
-      (parsed.action === 'catchup' ||
-        parsed.action === 'status' ||
-        parsed.action === 'bug-bundle') &&
-      request.method === 'GET'
-    ) {
-      const apiAllowed = await checkEdgeRateLimit(
-        options.roomApiRateLimiter,
-        `room-api:${clientIpKey}`,
-      );
-      if (!apiAllowed) {
-        return jsonNoStore(
-          { error: 'Too many room requests; please try again shortly.' },
-          429,
-          { 'Retry-After': retryAfterSec },
-        );
-      }
-
-      let readToken: string | null = null;
-      if (options.requireAuthOnRead === true) {
-        readToken = extractBearerToken(request.headers.get('Authorization'));
-        if (readToken === null) {
-          return jsonNoStore(
-            { error: 'Missing or malformed session token' },
-            401,
-          );
-        }
-      }
-
-      const stub = options.getRoomStub(parsed.roomId);
+    },
+    handleRead: async ({ action, roomId, readToken, catchupOptions }) => {
+      const stub = options.getRoomStub(roomId);
       if (readToken !== null) {
         if (stub.authenticateSessionToken === undefined) {
           return jsonNoStore(
@@ -381,12 +244,7 @@ export async function handleRoomEdgeRoute<
         }
       }
 
-      if (parsed.action === 'catchup') {
-        const catchupOptions: CatchupQueryOptions = parseCatchupQueryParams(
-          url.searchParams.get('ignoreSnapshots'),
-          url.searchParams.get('fromTick'),
-          url.searchParams.get('snapshotCompression'),
-        );
+      if (action === 'catchup') {
         const bytes = await stub.getCatchupBundleBytes(catchupOptions);
         return new Response(bytes, {
           status: 200,
@@ -397,29 +255,23 @@ export async function handleRoomEdgeRoute<
         });
       }
 
-      if (parsed.action === 'status') {
+      if (action === 'status') {
         const summary = await stub.getRoomInspection();
         return jsonNoStore(summary);
       }
 
-      const bugBundle = await stub.exportBugBundle(parsed.roomId);
+      const bugBundle = await stub.exportBugBundle(roomId);
       return jsonNoStore(bugBundle);
-    }
-
-    return jsonNoStore({ error: 'Not Found' }, 404);
-  } catch (err: unknown) {
-    const rpcErr = formatRoomRpcHttpError(err);
-    console.error({
-      event: 'room_do_rpc_error',
-      roomId: parsed.roomId,
-      action: parsed.action,
-      code: rpcErr.code,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return jsonNoStore(
-      { error: rpcErr.message },
-      rpcErr.status,
-      rpcErr.extraHeaders,
-    );
-  }
+    },
+    jsonResponse: jsonNoStore,
+    onRpcError: ({ roomId, action, code, error }) => {
+      console.error({
+        event: 'room_do_rpc_error',
+        roomId,
+        action,
+        code,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
 }

@@ -680,7 +680,14 @@ describe('host-agnostic LockstepRoomCore', () => {
         .filter(
           (f) => f.type === 'error' && f.errorCode === WS_ERR_INVALID_SNAPSHOT,
         );
-      expect(errFrames.length).toBeGreaterThan(0);
+      expect(errFrames).toHaveLength(6);
+      for (const frame of errFrames) {
+        expect(frame).toEqual({
+          type: 'error',
+          errorCode: WS_ERR_INVALID_SNAPSHOT,
+          message: 'Snapshot upload rate limit exceeded',
+        });
+      }
     } finally {
       h.dispose();
     }
@@ -910,7 +917,7 @@ describe('host-agnostic LockstepRoomCore', () => {
         { tick: 3, seq: 1, playerId: 2, kind: 1, value: 230 },
       ]);
 
-      // P2-17: exportBugBundle records direct request activity on RoomQuotaTracker
+      // P2-17: exportBugBundle records direct request activity on RoomQuotaTracker (join2 + exportBugBundle = 2 buffered direct requests flushed on dispose)
       quotaBatches.length = 0;
       await core.exportBugBundle();
       core.dispose();
@@ -918,7 +925,7 @@ describe('host-agnostic LockstepRoomCore', () => {
         (acc, b) => acc + b.roomRequests,
         0,
       );
-      expect(totalDirectRequests).toBeGreaterThanOrEqual(1);
+      expect(totalDirectRequests).toBe(2);
     } finally {
       core.dispose();
       close();
@@ -1946,6 +1953,117 @@ describe('host-agnostic LockstepRoomCore', () => {
     } finally {
       core.dispose();
       sqlH.close();
+    }
+  });
+
+  it('unifies branch resets across rewind and room reset via resetBranchSubsystems (clearing pending chunked uploads and quota state)', async () => {
+    const h = createRoomHarness();
+    try {
+      const j1 = await h.core.createOrJoinRoom('branch-reset-room', {
+        playerCount: 1,
+        seed: 1234,
+      });
+      const p1 = await h.connect(j1.sessionToken);
+      await h.core.stepAuthoritativeTicks(10);
+
+      const makeValidBlob = (tick: number, byteLength = 2500): Uint8Array => {
+        const w = new BinaryWriter(byteLength);
+        w.writeU32LE(1234);
+        w.writeU32LE(tick);
+        w.writeByte(20);
+        w.writeByte(1);
+        for (let i = 10; i < byteLength; i += 1) {
+          w.writeByte((i * 31) & 0xff);
+        }
+        return w.toUint8Array();
+      };
+
+      // Exhaust all 4 snapshot upload burst tokens on branch 0 (3 single uploads + chunk #0 of a 3-chunk upload)
+      for (const tick of [2, 4, 6]) {
+        h.core.handlePeerMessage(
+          p1,
+          encodeClientSnapshotUploadFrame({
+            branchId: 0,
+            tick,
+            rootHash: 0x1111,
+            stateBlob: makeValidBlob(tick, 64),
+          }),
+        );
+      }
+      const chunksBranch0 = TEST_PROTOCOL.encodeClientSnapshotUploadChunkFrames(
+        {
+          branchId: 0,
+          tick: 8,
+          rootHash: 0x2222,
+          stateBlob: makeValidBlob(8, 2500),
+        },
+        { chunkBytes: 1024, compression: 'none' },
+      );
+      expect(chunksBranch0).toHaveLength(3);
+      h.core.handlePeerMessage(p1, chunksBranch0[0]!);
+
+      // Rewind to tick 4 -> advances to branch 1 and calls resetBranchSubsystems()
+      h.core.handlePeerMessage(p1, encodeClientRewindVoteFrame(0, 4, false, 'manual'));
+      expect((await h.core.getRoomInspection()).branchId).toBe(1);
+
+      // Trying to send chunk #1 forged onto branch 1 must reject because pendingChunkUpload was cleared!
+      p1.sentBinary.length = 0;
+      const forgedChunk1 = chunksBranch0[1]!.slice();
+      new DataView(forgedChunk1.buffer).setUint32(2, 1, true);
+      new DataView(forgedChunk1.buffer).setUint32(6, 4, true);
+      h.core.handlePeerMessage(p1, forgedChunk1);
+      const errAfterRewind = p1.sentBinary
+        .map((f) => TEST_PROTOCOL.decodeServerWsFrame(f.bytes))
+        .filter((f) => f.type === 'error');
+      expect(errAfterRewind).toEqual([
+        {
+          type: 'error',
+          errorCode: WS_ERR_INVALID_SNAPSHOT,
+          message: 'Unexpected snapshot upload chunk #1 for tick 4',
+        },
+      ]);
+
+      // And snapshot upload quota was reset on branch 1 (all 4 burst uploads accepted immediately with 0 time elapsed)
+      await h.core.stepAuthoritativeTicks(4);
+      for (const tick of [5, 6, 7, 8]) {
+        p1.sentBinary.length = 0;
+        h.core.handlePeerMessage(
+          p1,
+          encodeClientSnapshotUploadFrame({
+            branchId: 1,
+            tick,
+            rootHash: 0x3333 + tick,
+            stateBlob: makeValidBlob(tick, 64),
+          }),
+        );
+        expect(p1.sentBinary).toEqual([]);
+      }
+      expect((await h.core.getRoomInspection()).snapshotTicks).toEqual([
+        2, 4, 5, 6, 7, 8,
+      ]);
+
+      // Resetting room match advances to branch 2 and resets branch subsystems again
+      h.core.resetRoomMatchSync({
+        actorSlot: 1,
+        seed: 1234,
+        config: { tickHz: 20, playerCount: 1 },
+        paused: false,
+      });
+      await h.core.stepAuthoritativeTicks(2);
+      p1.sentBinary.length = 0;
+      h.core.handlePeerMessage(
+        p1,
+        encodeClientSnapshotUploadFrame({
+          branchId: 2,
+          tick: 2,
+          rootHash: 0x9999,
+          stateBlob: makeValidBlob(2, 64),
+        }),
+      );
+      expect(p1.sentBinary).toEqual([]);
+      expect((await h.core.getRoomInspection()).snapshotTicks).toEqual([2]);
+    } finally {
+      h.dispose();
     }
   });
 });

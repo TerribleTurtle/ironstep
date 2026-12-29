@@ -1,5 +1,6 @@
 import type { BaseSimCommand, BaseSimConfig } from '@terribleturtles/ironstep/sim';
 import { Q10_SCALE, validateTickHz } from '@terribleturtles/ironstep/sim';
+import tidebreakTuningJson from './tidebreakTuning.json' with { type: 'json' };
 
 export const TIDEBREAK_SIM_VERSION = '0.1.0' as const;
 export const TIDEBREAK_TICK_HZ = 20 as const;
@@ -65,52 +66,11 @@ export const UNIT_SNAPSHOT_BYTES = 40 as const;
 
 export const TIDEBREAK_DIGEST_LABELS = ['meta', 'terrain', 'structures', 'units', 'flow'] as const;
 
+const { turretRangeTiles, ...baseTidebreakTuning } = tidebreakTuningJson;
+
 export const TIDEBREAK_TUNING = {
-  coreMaxHp: 60_000,
-  coreHalfTiles: 2,
-  wallCostPerTile: 1,
-  wallRefundPerTile: 1,
-  spawnerCost: 150,
-  spawnerMaxHp: 1_200,
-  turretCost: 220,
-  turretMaxHp: 1_000,
-  turretRangeQ10: 24 * Q10_SCALE,
-  turretDamage: 40,
-  turretCooldownTicks: 8,
-  turretMaxTargets: 32,
-  bombCost: 60,
-  bombKillRadiusTiles: 16,
-  bombPushRadiusTiles: 30,
-  bombDamage: 160,
-  lureCost: 40,
-  lureMaxHp: 650,
-  lureRangeTiles: 56,
-  lureFeedRadiusTiles: 6,
-  beaconOrbitRadiusTiles: 14,
-  beaconInnerRadiusTiles: 5,
-  passiveFluxIntervalTicks: 10,
-  passiveFluxAmount: 8,
-  hiveCount: 6,
-  hiveMaxHp: 5_000,
-  hiveKillReward: 250,
-  enemyKillReward: 1,
-  startingResources: 2_000,
-  friendlyHp: 48,
-  friendlySpeedQ10: 196,
-  friendlyDamage: 12,
-  enemySwarmerHp: 36,
-  enemySwarmerSpeedQ10: 176,
-  enemySwarmerDamage: 9,
-  enemyBreacherHp: 88,
-  enemyBreacherSpeedQ10: 140,
-  enemyBreacherDamage: 16,
-  enemyWallDamage: 6,
-  breacherWallDamage: 18,
-  maxStepDeltaQ10: 360,
-  spawnIntervalTicks: 5,
-  wavePeriodTicks: 200,
-  friendlyCapPct: 45,
-  initialFriendlyPct: 40,
+  ...baseTidebreakTuning,
+  turretRangeQ10: turretRangeTiles * Q10_SCALE,
 } as const satisfies Record<string, number>;
 
 export interface TidebreakConfig extends BaseSimConfig {

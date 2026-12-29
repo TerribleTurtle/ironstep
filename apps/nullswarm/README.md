@@ -16,7 +16,7 @@ Open the local Vite URL in your browser to pick a deployment sector and seed in 
 ### Verification & Build Gates
 
 ```bash
-npm run verify                                                     # full monorepo verify (engine + Null Swarm + Lab)
+npm run verify                                                     # full monorepo verify (engine + Null Swarm + Lab + Tidebreak)
 npm run test:browser -w apps/nullswarm                             # real-Chrome WebGPU CDP gate (DPR 1.0/2.0, audio, 2P co-op stage sync, ~150 ms jitter & WebRTC P2P + WS fallback, landscape + portrait touch)
 npx vitest run --config vitest.unit.config.ts apps/nullswarm       # Null Swarm 30 Hz sim, neon atlas/FX, 14-voice audio, touch HUD & 40-min soak
 npx vitest run --config apps/nullswarm/vitest.workers.config.ts    # isolated Cloudflare workerd RoomDO (30 Hz) & QuotaDO (80k) tests
@@ -60,11 +60,13 @@ src/
 │   ├── net/             # Headless NULLSWARM_PROTOCOL_CODEC (nullswarm.v1, NSCB catch-up) & NullSwarmRoomClient facade (rollback, opt-in P2P + WS fallback, exportDesyncBugBundle)
 │   ├── sim/             # Pure 30 Hz Q10 NullSwarmSim (sim v0.2.0; entities/progression/weapons/enemies.ts), 6 weapons & 4 enemies + Kernel Warden boss,
 │   │                    # isolated deriveSeed draft (draft.ts), 1 B codec + CMD_LAG_SHIELD, .nswm ReplayCodec, Snapshot v4 (NSS4, serializeInto/deserializeInPlace) & cold-chunk cached SystemRestoreRing
-│   ├── render/          # PixiJS v8 WebGPU/WebGL2 renderer (12-slot neon atlas, VisualErrorSmoother, minimal dynamicProperties ParticleContainer pools,
-│   │                    # priority-budgeted FX ring, trauma^2 shake, danger vignette & System Rollback scanline wave)
+│   ├── render/          # PixiJS v8 WebGPU/WebGL2 renderer (pixiRenderer.ts, stageGeometryPass.ts, entityRenderPass.ts, 12-slot neon atlas, VisualErrorSmoother,
+│   │                    # minimal dynamicProperties ParticleContainer pools, priority-budgeted FX ring, trauma^2 shake, danger vignette & System Rollback scanline wave)
 │   └── worker.ts        # Thin Web Worker bootstrap calling startSimWorker(createNullSwarmSim())
-├── ui/                  # Semantic HTML/CSS HUD (hud.css, Hud.ts, StageLobbyDialog.ts, PauseSettingsDialog.ts, TouchControls.ts, MatchScorecardDialog.ts, hudHelpers.ts)
-└── main.ts              # Composition root (mountApp(), PresentationDriver, InputDeltaTracker, audio unlock, visibilitychange auto-pause & HMR teardown)
+├── ui/                  # Semantic HTML/CSS HUD (hud.css, Hud.ts, CrateRevealView.ts, DraftOverlayView.ts, StageLobbyDialog.ts, PauseSettingsDialog.ts, p2pControl.ts, TouchControls.ts, MatchScorecardDialog.ts, hudHelpers.ts)
+├── inputController.ts   # Keyboard, pointer, and touch input controller over InputDeltaTracker
+├── sessionController.ts # Solo/co-op lifecycle, room sync, and scorecard coordinator
+└── main.ts              # Thin composition root (mountApp(), PresentationDriver, audio unlock, visibilitychange auto-pause & HMR teardown)
 ```
 
 ## Core Guarantees
