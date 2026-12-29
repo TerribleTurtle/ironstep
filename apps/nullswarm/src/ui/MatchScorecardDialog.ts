@@ -2,7 +2,6 @@ import {
   MATCH_STATUS_ACTIVE,
   MATCH_STATUS_DEFEAT,
   MATCH_STATUS_VICTORY,
-  SIM_TICK_HZ,
   SIM_VERSION,
   STAGE_LAYOUT_LABELS,
 } from '../game/sim/config.ts';
@@ -10,7 +9,7 @@ import type {
   MatchStatus,
   NullSwarmHudTelemetry,
 } from '../game/sim/config.ts';
-import { formatArsenalSummary } from './hudHelpers.ts';
+import { formatArsenalSummary, formatClock } from './hudHelpers.ts';
 
 export interface ScorecardSyncInput {
   readonly hud: NullSwarmHudTelemetry;
@@ -31,13 +30,6 @@ export interface MatchScorecardCallbacks {
 }
 
 const COPY_FEEDBACK_MS = 2500;
-
-function formatClock(ticks: number): string {
-  const totalSec = Math.max(0, Math.floor(ticks / SIM_TICK_HZ));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
 
 function formatInt(n: number): string {
   return new Intl.NumberFormat().format(n);

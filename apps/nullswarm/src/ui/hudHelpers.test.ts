@@ -36,6 +36,7 @@ import {
   createWeaponIconSvg,
   flushNullSwarmInputDelta,
   formatArsenalSummary,
+  formatClock,
   getDraftEvolutionHint,
   mapKeyToMoveBit,
   normalizeLastSeenCrateTick,
@@ -353,6 +354,14 @@ describe('Null Swarm input delta flush & pause hotkey gating', () => {
     expect(parseStageQueryParam('')).toBeNull();
     expect(parseStageQueryParam('?stage=4')).toBeNull();
     expect(parseStageQueryParam('?stage=-1')).toBeNull();
+  });
+
+  it('formats simulation ticks as MM:SS clocks cleanly', () => {
+    expect(formatClock(0)).toBe('00:00');
+    expect(formatClock(-90)).toBe('00:00');
+    expect(formatClock(30 * 5)).toBe('00:05');
+    expect(formatClock(30 * 65)).toBe('01:05');
+    expect(formatClock(30 * 300)).toBe('05:00');
   });
 
   it('formats arsenal summaries across empty, mixed, and fully evolved loadouts and builds exact synergy hints', () => {

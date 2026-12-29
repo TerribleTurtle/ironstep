@@ -1,5 +1,3 @@
-import { summarizeNetTransport } from '@terribleturtles/ironstep/net';
-import { NULLSWARM_P2P_PRIVACY_NOTICE } from '../game/net/roomClient.ts';
 import type {
   NullSwarmRoomState,
   PeerLinkState,
@@ -7,6 +5,8 @@ import type {
 import { STAGE_LAYOUT_CORRIDOR_H } from '../game/sim/config.ts';
 import type { StageLayoutId } from '../game/sim/config.ts';
 import { STAGE_PICKER_OPTIONS, createStagePreviewSvg } from './hudHelpers.ts';
+import { createP2pTransportControl } from './p2pControl.ts';
+import type { P2pTransportControl } from './p2pControl.ts';
 
 export interface StageLobbyDialogCallbacks {
   readonly onDeployStage: (stageLayout: StageLayoutId, seed: number) => void;
@@ -134,9 +134,7 @@ export class StageLobbyDialog {
   private readonly lobbyCopyBtn: HTMLButtonElement;
   private readonly lobbyCopyStatusEl: HTMLSpanElement;
   private readonly lobbyPlayerCountSelectEl: HTMLSelectElement;
-  private readonly lobbyP2pToggleEl: HTMLInputElement;
-  private readonly lobbyP2pPillEl: HTMLSpanElement;
-  private readonly lobbyP2pNoteEl: HTMLSpanElement;
+  private readonly lobbyP2pControl: P2pTransportControl;
   private readonly lobbyRosterEl: HTMLDivElement;
   private readonly lobbyCountdownEl: HTMLDivElement;
   private readonly stageRadioButtons: readonly {
@@ -255,37 +253,15 @@ export class StageLobbyDialog {
 
     lobbyTop.append(lobbyRoomTag, lobbyCopyBtn, lobbyCopyStatus, lobbyCountWrap);
 
-    const lobbyP2pRow = document.createElement('div');
-    lobbyP2pRow.className = 'ns-p2p-row ns-lobby-p2p-row';
-    const lobbyP2pHead = document.createElement('div');
-    lobbyP2pHead.className = 'ns-p2p-head';
-    const lobbyP2pLabel = document.createElement('label');
-    lobbyP2pLabel.className = 'ns-p2p-toggle-label';
-    const lobbyP2pToggle = document.createElement('input');
-    lobbyP2pToggle.id = 'ns-lobby-p2p-toggle';
-    lobbyP2pToggle.className = 'ns-p2p-checkbox';
-    lobbyP2pToggle.type = 'checkbox';
-    lobbyP2pToggle.checked = false;
-    lobbyP2pToggle.setAttribute('aria-describedby', 'ns-lobby-p2p-note');
-    lobbyP2pToggle.addEventListener('change', () => {
-      this.p2pEnabled = lobbyP2pToggle.checked;
-      this.callbacks.onToggleP2p?.(this.p2pEnabled);
+    const lobbyP2pControl = createP2pTransportControl({
+      idPrefix: 'ns-lobby-p2p',
+      rowClassName: 'ns-lobby-p2p-row',
+      hidePillWhenDisconnected: false,
+      onToggle: (enabled) => {
+        this.p2pEnabled = enabled;
+        this.callbacks.onToggleP2p?.(this.p2pEnabled);
+      },
     });
-    const lobbyP2pText = document.createElement('span');
-    lobbyP2pText.textContent = 'Direct P2P (Low Ping)';
-    lobbyP2pLabel.append(lobbyP2pToggle, lobbyP2pText);
-
-    const lobbyP2pPill = document.createElement('span');
-    lobbyP2pPill.className = 'ns-p2p-pill';
-    lobbyP2pPill.setAttribute('data-transport', 'relay');
-    lobbyP2pPill.textContent = 'RELAY';
-    lobbyP2pHead.append(lobbyP2pLabel, lobbyP2pPill);
-
-    const lobbyP2pNote = document.createElement('span');
-    lobbyP2pNote.id = 'ns-lobby-p2p-note';
-    lobbyP2pNote.className = 'ns-p2p-note';
-    lobbyP2pNote.textContent = NULLSWARM_P2P_PRIVACY_NOTICE;
-    lobbyP2pRow.append(lobbyP2pHead, lobbyP2pNote);
 
     const lobbyRoster = document.createElement('div');
     lobbyRoster.className = 'ns-lobby-roster';
@@ -299,15 +275,13 @@ export class StageLobbyDialog {
     lobbyCountdown.setAttribute('data-remaining-sec', '0');
     lobbyCountdown.textContent = 'Waiting for squad · Ready up or press Deploy Now';
 
-    lobbyStrip.append(lobbyTop, lobbyP2pRow, lobbyRoster, lobbyCountdown);
+    lobbyStrip.append(lobbyTop, lobbyP2pControl.rootEl, lobbyRoster, lobbyCountdown);
     this.lobbyStripEl = lobbyStrip;
     this.lobbyRoomTagEl = lobbyRoomTag;
     this.lobbyCopyBtn = lobbyCopyBtn;
     this.lobbyCopyStatusEl = lobbyCopyStatus;
     this.lobbyPlayerCountSelectEl = lobbyPlayerCountSelect;
-    this.lobbyP2pToggleEl = lobbyP2pToggle;
-    this.lobbyP2pPillEl = lobbyP2pPill;
-    this.lobbyP2pNoteEl = lobbyP2pNote;
+    this.lobbyP2pControl = lobbyP2pControl;
     this.lobbyRosterEl = lobbyRoster;
     this.lobbyCountdownEl = lobbyCountdown;
 
@@ -581,7 +555,7 @@ export class StageLobbyDialog {
 
   public setP2pEnabled(enabled: boolean): void {
     this.p2pEnabled = enabled;
-    this.lobbyP2pToggleEl.checked = enabled;
+    this.lobbyP2pControl.setEnabled(enabled);
   }
 
   public open(
@@ -701,17 +675,7 @@ export class StageLobbyDialog {
     this.stageDeployBtn.hidden = true;
 
     const isSpectator = roomState.role === 'spectator';
-    this.lobbyP2pToggleEl.disabled = isSpectator;
-    this.lobbyP2pToggleEl.checked = !isSpectator && p2pEnabled;
-    this.lobbyP2pNoteEl.textContent = isSpectator
-      ? 'Spectators always use WS Relay.'
-      : NULLSWARM_P2P_PRIVACY_NOTICE;
-    const transport = summarizeNetTransport(roomState, peerLinks, {
-      p2pEnabled,
-    });
-    this.lobbyP2pPillEl.setAttribute('data-transport', transport.mode);
-    this.lobbyP2pPillEl.textContent = transport.label;
-    this.lobbyP2pPillEl.title = transport.title;
+    this.lobbyP2pControl.sync(roomState, p2pEnabled, peerLinks);
 
     const localReady =
       !isSpectator &&

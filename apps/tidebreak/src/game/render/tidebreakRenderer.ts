@@ -9,6 +9,8 @@ import {
   Sprite,
   Texture,
 } from 'pixi.js';
+import { createViewportLifecycle } from '@terribleturtles/ironstep/runtime';
+import type { ViewportLifecycleHandle } from '@terribleturtles/ironstep/runtime';
 import { FX_STRIDE_I32, Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import type { RenderFrame, RendererModule } from '@terribleturtles/ironstep/sim';
 import {
@@ -34,6 +36,12 @@ import {
 import type { TidebreakHudState, TidebreakViewportRect, TidebreakWorldDelta } from '../sim/config.ts';
 
 export const TILE_PX = 4 as const;
+/** Camera trauma decay per second (matches legacy 0.04/frame at 60 FPS, now frame-rate independent). */
+export const TRAUMA_DECAY_PER_SEC = 2.4 as const;
+/** Camera shake phase advance per second (matches legacy 1.0/frame at 60 FPS). */
+export const SHAKE_PHASE_RATE_PER_SEC = 60 as const;
+export const MAX_TRAUMA_DT_SEC = 0.1 as const;
+
 const OFF_SCREEN = -1_000_000 as const;
 const ATLAS_SLOT_PX = 16 as const;
 const PX_EMPTY = 0xff120804;
@@ -41,6 +49,36 @@ const PX_WALL = 0xff52dcff;
 const PX_WALL_DMG = 0xff2c82b8;
 const PX_CORE = 0xfff6d322;
 const PX_HIVE = 0xff5e3ff4;
+
+export interface CameraTraumaStep {
+  readonly trauma: number;
+  readonly shakePhase: number;
+}
+
+/**
+ * Pure frame-rate-independent camera trauma decay & shake phase step.
+ * Clamps `dtSec` to `[0, MAX_TRAUMA_DT_SEC]` so tab-switch stalls or invalid deltas
+ * never produce NaN or sudden phase leaps.
+ */
+export function stepCameraTrauma(
+  trauma: number,
+  shakePhase: number,
+  dtSec: number,
+): CameraTraumaStep {
+  if (!Number.isFinite(trauma) || trauma <= 0) {
+    return { trauma: 0, shakePhase: Number.isFinite(shakePhase) ? shakePhase : 0 };
+  }
+  const safePhase = Number.isFinite(shakePhase) ? shakePhase : 0;
+  if (!Number.isFinite(dtSec) || dtSec <= 0) {
+    return { trauma: Math.min(1, trauma), shakePhase: safePhase };
+  }
+  const clampedDt = Math.min(MAX_TRAUMA_DT_SEC, dtSec);
+  const nextTrauma = Math.max(0, Math.min(1, trauma) - clampedDt * TRAUMA_DECAY_PER_SEC);
+  return {
+    trauma: nextTrauma,
+    shakePhase: safePhase + clampedDt * SHAKE_PHASE_RATE_PER_SEC,
+  };
+}
 
 interface PulseFx {
   kind: 'turret' | 'bomb' | 'spawn' | 'lure';
@@ -83,9 +121,10 @@ export class PixiTidebreakRenderer
   private readonly hostEl: HTMLElement;
   private readonly app = new Application();
   private readonly initPromise: Promise<void>;
-  private resizeObserver: ResizeObserver | null = null;
+  private viewportLifecycle: ViewportLifecycleHandle | null = null;
   private ready = false;
   private disposed = false;
+  private appDestroyed = false;
 
   private readonly world = new Container();
   private terrainCanvas = document.createElement('canvas');
@@ -116,6 +155,7 @@ export class PixiTidebreakRenderer
   private gridSize: number = DEFAULT_GRID_SIZE;
   private trauma = 0;
   private shakePhase = 0;
+  private lastRenderMs = 0;
   private renderedFrameCount = 0;
   private readonly reducedMotion =
     typeof window !== 'undefined' &&
@@ -137,7 +177,7 @@ export class PixiTidebreakRenderer
       eventFeatures: { move: false, globalMove: false, click: false, wheel: false },
     });
     if (this.disposed) {
-      this.app.destroy({ removeView: true, releaseGlobalResources: true }, { children: true });
+      this.destroyApp();
       return;
     }
 
@@ -147,7 +187,11 @@ export class PixiTidebreakRenderer
 
     const atlasSrc = new CanvasSource({ resource: createNeonAtlas(), scaleMode: 'linear' });
     this.unitTextures = [0, 1, 2, 3].map(
-      (i) => new Texture({ source: atlasSrc, frame: new Rectangle(i * ATLAS_SLOT_PX, 0, ATLAS_SLOT_PX, ATLAS_SLOT_PX) }),
+      (i) =>
+        new Texture({
+          source: atlasSrc,
+          frame: new Rectangle(i * ATLAS_SLOT_PX, 0, ATLAS_SLOT_PX, ATLAS_SLOT_PX),
+        }),
     );
     const baseTex = this.unitTextures[0]!;
     const pc = new ParticleContainer<Particle>({
@@ -158,7 +202,15 @@ export class PixiTidebreakRenderer
     this.unitPool = new Array<Particle>(MAX_PACKED_RENDER_UNITS);
     const chunk: Particle[] = [];
     for (let i = 0; i < MAX_PACKED_RENDER_UNITS; i += 1) {
-      const p = new Particle({ texture: baseTex, x: OFF_SCREEN, y: OFF_SCREEN, anchorX: 0.5, anchorY: 0.5, scaleX: 0.55, scaleY: 0.55 });
+      const p = new Particle({
+        texture: baseTex,
+        x: OFF_SCREEN,
+        y: OFF_SCREEN,
+        anchorX: 0.5,
+        anchorY: 0.5,
+        scaleX: 0.55,
+        scaleY: 0.55,
+      });
       this.unitPool[i] = p;
       chunk.push(p);
       if (chunk.length === 4_096) {
@@ -171,11 +223,15 @@ export class PixiTidebreakRenderer
     this.unitContainer = pc;
     this.world.addChild(pc, this.structsGfx, this.fxGfx, this.cursorGfx);
 
-    this.app.renderer.on('resize', () => this.applyCamera());
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.app.queueResize());
-      this.resizeObserver.observe(this.hostEl);
-    }
+    this.viewportLifecycle = createViewportLifecycle({
+      element: this.hostEl,
+      onResize: () => {
+        this.handleViewportResize();
+      },
+      onOrientationSettle: () => {
+        this.handleViewportResize();
+      },
+    });
     this.fitWholeArena();
     this.ready = true;
     if (this.pendingWorldDelta !== null) {
@@ -183,6 +239,12 @@ export class PixiTidebreakRenderer
       this.pendingWorldDelta = null;
       this.applyWorldDelta(pending);
     }
+  }
+
+  private handleViewportResize(): void {
+    if (this.disposed || !this.ready) return;
+    this.app.resize();
+    this.applyCamera();
   }
 
   private ensureTerrain(size: number): void {
@@ -201,7 +263,9 @@ export class PixiTidebreakRenderer
       this.terrainPx.fill(PX_EMPTY);
       this.terrainCtx.putImageData(this.terrainImg, 0, 0);
     }
-    this.terrainTex = new Texture({ source: new CanvasSource({ resource: this.terrainCanvas, scaleMode: 'nearest' }) });
+    this.terrainTex = new Texture({
+      source: new CanvasSource({ resource: this.terrainCanvas, scaleMode: 'nearest' }),
+    });
     this.terrainSprite = new Sprite(this.terrainTex);
     this.terrainSprite.scale.set(TILE_PX, TILE_PX);
     this.world.addChildAt(this.terrainSprite, 0);
@@ -344,7 +408,11 @@ export class PixiTidebreakRenderer
 
     const g = this.structsGfx;
     g.clear();
-    g.rect(0, 0, delta.gridSize * TILE_PX, delta.gridSize * TILE_PX).stroke({ width: 2, color: 0x1e3a5f, alpha: 0.7 });
+    g.rect(0, 0, delta.gridSize * TILE_PX, delta.gridSize * TILE_PX).stroke({
+      width: 2,
+      color: 0x1e3a5f,
+      alpha: 0.7,
+    });
     const cpx = (delta.gridSize >> 1) * TILE_PX;
     g.circle(cpx, cpx, TILE_PX * 3.2).fill({ color: 0x22d3ee, alpha: 0.22 });
     g.circle(cpx, cpx, TILE_PX * 2.1).stroke({ width: 2, color: 0x67e8f9 });
@@ -355,7 +423,11 @@ export class PixiTidebreakRenderer
       .fill({ color: 0x22d3ee, alpha: 0.04 })
       .stroke({ width: 1.5, color: 0x22d3ee, alpha: 0.38 });
     g.circle(bx, by, TILE_PX * 2.4).stroke({ width: 1.8, color: 0x67e8f9, alpha: 0.9 });
-    g.moveTo(bx - 10, by).lineTo(bx + 10, by).moveTo(bx, by - 10).lineTo(bx, by + 10).stroke({ width: 1.5, color: 0x67e8f9 });
+    g.moveTo(bx - 10, by)
+      .lineTo(bx + 10, by)
+      .moveTo(bx, by - 10)
+      .lineTo(bx, by + 10)
+      .stroke({ width: 1.5, color: 0x67e8f9 });
 
     const turretRangePx = (TIDEBREAK_TUNING.turretRangeQ10 / Q10_SCALE) * TILE_PX;
     const lureRangePx = TIDEBREAK_TUNING.lureRangeTiles * TILE_PX;
@@ -374,7 +446,9 @@ export class PixiTidebreakRenderer
         g.rect(sx - 14, sy - 18, 28 * Math.min(1, hp / maxHp), 3).fill(0xf43f5e);
       } else if (kind === STRUCT_SPAWNER) {
         g.circle(sx, sy, TILE_PX * 3.0).fill({ color: 0x10b981, alpha: 0.14 });
-        g.rect(sx - 7, sy - 7, 14, 14).fill({ color: 0x10b981, alpha: 0.9 }).stroke({ width: 1.5, color: 0xa7f3d0 });
+        g.rect(sx - 7, sy - 7, 14, 14)
+          .fill({ color: 0x10b981, alpha: 0.9 })
+          .stroke({ width: 1.5, color: 0xa7f3d0 });
       } else if (kind === STRUCT_TURRET) {
         g.circle(sx, sy, turretRangePx).stroke({ width: 1.2, color: 0xf59e0b, alpha: 0.22 });
         g.circle(sx, sy, 6.5).fill(0xf59e0b).stroke({ width: 1.8, color: 0xfef08a });
@@ -389,7 +463,11 @@ export class PixiTidebreakRenderer
     }
   }
 
-  public render(frame: RenderFrame<TidebreakWorldDelta, TidebreakHudState>, alpha: number): void {
+  public render(
+    frame: RenderFrame<TidebreakWorldDelta, TidebreakHudState>,
+    alpha: number,
+    dtSec?: number,
+  ): void {
     if (this.disposed) return;
     const { meta, unitBuf } = frame;
     if (!this.ready) {
@@ -402,10 +480,19 @@ export class PixiTidebreakRenderer
       }
       return;
     }
+    const nowMs = performance.now();
+    const resolvedDtSec =
+      dtSec !== undefined
+        ? dtSec
+        : this.lastRenderMs > 0
+          ? (nowMs - this.lastRenderMs) * 0.001
+          : 1 / 60;
+    this.lastRenderMs = nowMs;
+
     if (meta.worldDelta !== null) this.applyWorldDelta(meta.worldDelta);
     if (
       this.pendingTerrainGrid !== null &&
-      performance.now() - this.lastTerrainUploadMs >= 150
+      nowMs - this.lastTerrainUploadMs >= 150
     ) {
       const pending = this.pendingTerrainGrid;
       this.pendingTerrainGrid = null;
@@ -413,15 +500,20 @@ export class PixiTidebreakRenderer
     }
     this.renderedFrameCount += 1;
     if (this.trauma > 0) {
-      this.shakePhase += 1;
-      this.trauma = Math.max(0, this.trauma - 0.04);
+      const stepped = stepCameraTrauma(this.trauma, this.shakePhase, resolvedDtSec);
+      this.trauma = stepped.trauma;
+      this.shakePhase = stepped.shakePhase;
       this.applyCamera();
     }
 
     const pc = this.unitContainer;
     if (pc !== null && this.unitTextures.length >= 4) {
       const words = new Int32Array(unitBuf);
-      const count = Math.min(meta.activeUnits, Math.floor(words.length / UNIT_STRIDE_I32), this.unitPool.length);
+      const count = Math.min(
+        meta.activeUnits,
+        Math.floor(words.length / UNIT_STRIDE_I32),
+        this.unitPool.length,
+      );
       const texF = this.unitTextures[0]!;
       const texE = this.unitTextures[1]!;
       const texB = this.unitTextures[2]!;
@@ -436,13 +528,14 @@ export class PixiTidebreakRenderer
         p.x = (px + (words[b + 2]! - px) * alpha) * invQ;
         p.y = (py + (words[b + 3]! - py) * alpha) * invQ;
         const flags = words[b + 4]!;
-        const nextTex = ((flags >>> 6) & 1) !== 0
-          ? texFl
-          : (flags & 0x3) === TEAM_FRIENDLY
-            ? texF
-            : ((flags >>> 2) & 0xf) === UNIT_BREACHER
-              ? texB
-              : texE;
+        const nextTex =
+          ((flags >>> 6) & 1) !== 0
+            ? texFl
+            : (flags & 0x3) === TEAM_FRIENDLY
+              ? texF
+              : ((flags >>> 2) & 0xf) === UNIT_BREACHER
+                ? texB
+                : texE;
         if (p.texture !== nextTex) p.texture = nextTex;
       }
       for (let i = count; i < this.prevVisible; i += 1) {
@@ -516,8 +609,13 @@ export class PixiTidebreakRenderer
         continue;
       }
       if (fx.kind === 'turret') {
-        this.fxGfx.moveTo(fx.sx, fx.sy).lineTo(fx.dx, fx.dy).stroke({ width: 2.2, color: 0xfef08a, alpha: fx.ttl });
-        this.fxGfx.circle(fx.sx, fx.sy, (1 - fx.ttl) * fx.radius).stroke({ width: 1.5, color: 0xf59e0b, alpha: fx.ttl * 0.45 });
+        this.fxGfx
+          .moveTo(fx.sx, fx.sy)
+          .lineTo(fx.dx, fx.dy)
+          .stroke({ width: 2.2, color: 0xfef08a, alpha: fx.ttl });
+        this.fxGfx
+          .circle(fx.sx, fx.sy, (1 - fx.ttl) * fx.radius)
+          .stroke({ width: 1.5, color: 0xf59e0b, alpha: fx.ttl * 0.45 });
       } else if (fx.kind === 'bomb') {
         const prog = 1 - fx.ttl;
         this.fxGfx
@@ -539,20 +637,36 @@ export class PixiTidebreakRenderer
     }
   }
 
+  private destroyApp(): void {
+    if (this.appDestroyed) return;
+    this.appDestroyed = true;
+    this.ready = false;
+    this.viewportLifecycle?.dispose();
+    this.viewportLifecycle = null;
+    this.terrainTex?.destroy(true);
+    this.terrainTex = null;
+    for (const tex of this.unitTextures) {
+      tex.destroy(false);
+    }
+    this.unitTextures = [];
+    this.app.destroy(
+      { removeView: true, releaseGlobalResources: true },
+      { children: true, texture: true, textureSource: true },
+    );
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.pendingWorldDelta = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    void this.initPromise.then(() => {
-      if (this.ready) {
-        this.ready = false;
-        this.app.destroy(
-          { removeView: true, releaseGlobalResources: true },
-          { children: true, texture: true, textureSource: true },
-        );
-      }
-    });
+    this.viewportLifecycle?.dispose();
+    this.viewportLifecycle = null;
+    void this.initPromise
+      .then(() => {
+        if (!this.appDestroyed && this.ready) {
+          this.destroyApp();
+        }
+      })
+      .catch(() => {});
   }
 }
