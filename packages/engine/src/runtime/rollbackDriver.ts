@@ -1,9 +1,3 @@
-import { bytesToHex } from '../sim/bytes.ts';
-import {
-  cloneStateDigest,
-  digestsEqual,
-  firstDivergingDigestSlot,
-} from '../sim/hash.ts';
 import {
   EmptyInputPredictor,
   commandListsEqual,
@@ -13,8 +7,6 @@ import type {
   CommandPayloadComparator,
   InputPredictor,
 } from '../sim/inputPredictor.ts';
-import { Prng } from '../sim/prng.ts';
-import { sortCommandsIfNeeded } from '../sim/replayCodec.ts';
 import { RollbackSnapshotRing } from '../sim/rollbackRing.ts';
 import type { Timeline } from '../sim/timeline.ts';
 import type {
@@ -27,7 +19,13 @@ import type {
   StateDigest,
   SyncTestReproBundle,
 } from '../sim/types.ts';
+import { PeerInputHintRing } from './rollbackHintRing.ts';
+import { RollbackSyncTester, SyncTestMismatchError } from './rollbackSyncTester.ts';
+import type { RollbackReproContext } from './rollbackSyncTester.ts';
 import type { PeerInputHintEntry, RemoteTickEntry } from './workerProtocol.ts';
+
+export { SyncTestMismatchError };
+export type { RollbackReproContext };
 
 export const DEFAULT_MAX_ROLLBACK_FRAMES = 16 as const;
 export const MIN_ROLLBACK_FRAMES = 1 as const;
@@ -44,24 +42,6 @@ interface PendingLocalEntry<TCmd extends BaseSimCommand> {
   readonly command: TCmd;
   readonly originalTick: number;
   scheduledTick: number;
-}
-
-export interface RollbackReproContext<TCmd extends BaseSimCommand = BaseSimCommand> {
-  readonly seed?: number;
-  readonly configHex?: string;
-  readonly encodeReplayCommandStream?: (commands: readonly TCmd[]) => Uint8Array;
-}
-
-export class SyncTestMismatchError<
-  TCmd extends BaseSimCommand = BaseSimCommand,
-> extends Error {
-  public readonly bundle: SyncTestReproBundle<TCmd>;
-
-  public constructor(message: string, bundle: SyncTestReproBundle<TCmd>) {
-    super(message);
-    this.name = 'SyncTestMismatchError';
-    this.bundle = bundle;
-  }
 }
 
 export interface RollbackDriverOptions<TCmd extends BaseSimCommand> {
@@ -147,21 +127,8 @@ export class RollbackDriver<
   private readonly predictor: InputPredictor<TCmd>;
   private readonly comparator: CommandPayloadComparator<TCmd> | undefined;
   private readonly localPlayerSlot: number;
-  private readonly syncTestFixedFrames: number;
-  private readonly syncTestChaos: boolean;
-  private readonly syncTestMaxChaosFrames: number;
-  private readonly chaosSeed: number;
-  private readonly chaosPrng: Prng;
-  private readonly onSyncTestMismatch:
-    | ((bundle: SyncTestReproBundle<TCmd>) => void)
-    | undefined;
-
-  private reproSeed: number;
-  private reproConfigHex: string;
-  private encodeReplayCommandStream:
-    | ((commands: readonly TCmd[]) => Uint8Array)
-    | undefined;
-  private lastSyncTestReproBundle: SyncTestReproBundle<TCmd> | null = null;
+  private readonly syncTester: RollbackSyncTester<TCmd>;
+  private readonly peerHints: PeerInputHintRing<TCmd>;
 
   private inputDelayTicks: number;
   private confirmedTick = 0;
@@ -178,15 +145,6 @@ export class RollbackDriver<
   private readonly seenRemoteSlot: Uint8Array;
   private readonly lastConfirmedBySlot: (readonly TCmd[])[];
   private readonly lastConfirmedTickBySlot: Int32Array;
-
-  /**
-   * Flat pre-allocated early remote peer-input hint ring (`slots 0..8 x ringCapacity`),
-   * populated exclusively by speculative P2P hints for `confirmedTick < t <= confirmedTick + maxRollbackFrames`.
-   * Never mutates `Timeline` or advances `confirmedTick`.
-   */
-  private readonly peerHintTicks: Int32Array;
-  private readonly peerHintCmds: (readonly TCmd[])[];
-  private readonly peerHintRevisions: Uint8Array;
 
   // Telemetry counters
   private rollbackCount = 0;
@@ -242,15 +200,20 @@ export class RollbackDriver<
     this.comparator = options.commandComparator;
     this.localPlayerSlot = normalizeLocalSlot(cfg?.localPlayerSlot);
     this.inputDelayTicks = normalizeInputDelay(cfg?.inputDelayTicks);
-    this.syncTestFixedFrames = rawFixed;
-    this.syncTestChaos = chaos;
-    this.syncTestMaxChaosFrames = Math.min(rawMaxChaos, this.maxRollbackFrames);
-    this.chaosSeed = (syncCfg?.seed ?? DEFAULT_CHAOS_SYNC_TEST_SEED) >>> 0;
-    this.chaosPrng = new Prng(this.chaosSeed);
-    this.onSyncTestMismatch = options.onSyncTestMismatch;
-    this.reproSeed = options.seed !== undefined ? options.seed >>> 0 : 0;
-    this.reproConfigHex = options.configHex ?? '';
-    this.encodeReplayCommandStream = options.encodeReplayCommandStream;
+    this.syncTester = new RollbackSyncTester<TCmd>({
+      fixedFrames: rawFixed,
+      chaos,
+      maxChaosFrames: Math.min(rawMaxChaos, this.maxRollbackFrames),
+      chaosSeed: (syncCfg?.seed ?? DEFAULT_CHAOS_SYNC_TEST_SEED) >>> 0,
+      seed: options.seed !== undefined ? options.seed >>> 0 : 0,
+      configHex: options.configHex ?? '',
+      encodeReplayCommandStream: options.encodeReplayCommandStream,
+      onSyncTestMismatch: options.onSyncTestMismatch,
+    });
+    this.peerHints = new PeerInputHintRing<TCmd>(
+      MAX_TRACKED_PLAYER_SLOTS,
+      this.ringCapacity,
+    );
 
     this.executedTicks = new Int32Array(this.ringCapacity).fill(-1);
     this.executedCmds = new Array<readonly TCmd[]>(this.ringCapacity).fill(EMPTY_COMMANDS);
@@ -260,15 +223,10 @@ export class RollbackDriver<
       EMPTY_COMMANDS,
     );
     this.lastConfirmedTickBySlot = new Int32Array(MAX_TRACKED_PLAYER_SLOTS).fill(-1);
-
-    const hintRingSize = MAX_TRACKED_PLAYER_SLOTS * this.ringCapacity;
-    this.peerHintTicks = new Int32Array(hintRingSize).fill(-1);
-    this.peerHintCmds = new Array<readonly TCmd[]>(hintRingSize).fill(EMPTY_COMMANDS);
-    this.peerHintRevisions = new Uint8Array(hintRingSize);
   }
 
   public isSyncTestEnabled(): boolean {
-    return this.syncTestFixedFrames > 0 || this.syncTestChaos;
+    return this.syncTester.isEnabled();
   }
 
   /** Byte length of the most recent snapshot captured into the rollback ring. */
@@ -288,20 +246,12 @@ export class RollbackDriver<
 
   /** Update session metadata recorded into any future `SyncTestReproBundle` on mismatch. */
   public setReproContext(context: RollbackReproContext<TCmd>): void {
-    if (context.seed !== undefined) {
-      this.reproSeed = context.seed >>> 0;
-    }
-    if (context.configHex !== undefined) {
-      this.reproConfigHex = context.configHex;
-    }
-    if (context.encodeReplayCommandStream !== undefined) {
-      this.encodeReplayCommandStream = context.encodeReplayCommandStream;
-    }
+    this.syncTester.setReproContext(context);
   }
 
   /** Return the most recent `SyncTestReproBundle` emitted by a Sync-Test hash mismatch, if any. */
   public getLastSyncTestReproBundle(): SyncTestReproBundle<TCmd> | null {
-    return this.lastSyncTestReproBundle;
+    return this.syncTester.getLastReproBundle();
   }
 
   public getConfirmedTick(): number {
@@ -354,9 +304,9 @@ export class RollbackDriver<
     this.seenRemoteSlot.fill(0);
     this.lastConfirmedBySlot.fill(EMPTY_COMMANDS);
     this.lastConfirmedTickBySlot.fill(-1);
-    this.clearAllPeerHints();
+    this.peerHints.clearAll();
     this.predictor.reset?.();
-    this.chaosPrng.reseed(this.chaosSeed);
+    this.syncTester.reset();
 
     this.rollbackCount = 0;
     this.totalResimulatedTicks = 0;
@@ -366,7 +316,6 @@ export class RollbackDriver<
     this.windowClampCount = 0;
     this.lastRollbackMs = 0;
     this.syncTestCheckCount = 0;
-    this.lastSyncTestReproBundle = null;
   }
 
   /**
@@ -389,7 +338,7 @@ export class RollbackDriver<
     this.seenRemoteSlot.fill(0);
     this.lastConfirmedBySlot.fill(EMPTY_COMMANDS);
     this.lastConfirmedTickBySlot.fill(-1);
-    this.clearAllPeerHints();
+    this.peerHints.clearAll();
     this.predictor.reset?.();
   }
 
@@ -495,7 +444,7 @@ export class RollbackDriver<
     sim: SimModule<TConfig, TCmd, TWorldDelta, THud, TQueryReq, TQueryRes>,
   ): boolean {
     this.pendingLocal.length = 0;
-    this.clearAllPeerHints();
+    this.peerHints.clearAll();
     if (this.predictedTick <= this.confirmedTick) {
       return false;
     }
@@ -586,60 +535,15 @@ export class RollbackDriver<
       return { acceptedCount: 0, didRollback: false, rollbackDepth: 0 };
     }
 
-    const minTick = (this.confirmedTick + 1) >>> 0;
-    const maxTick = (this.confirmedTick + this.maxRollbackFrames) >>> 0;
-    let acceptedCount = 0;
-    let earliestSpeculativeCandidate = -1;
-
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i];
-      if (entry === undefined) continue;
-      if (!Number.isInteger(entry.tick) || entry.tick < 0 || entry.tick > 0xffffffff) {
-        continue;
-      }
-      const uTick = entry.tick >>> 0;
-      if (uTick < minTick || uTick > maxTick) {
-        continue;
-      }
-
-      let normalized: readonly TCmd[];
-      if (entry.commands.length === 0) {
-        normalized = EMPTY_COMMANDS;
-      } else {
-        const filtered: TCmd[] = [];
-        for (let c = 0; c < entry.commands.length; c += 1) {
-          const cmd = entry.commands[c];
-          if (cmd === undefined || (cmd.playerId >>> 0) !== senderSlot) {
-            continue;
-          }
-          filtered.push(cmd.tick === uTick ? cmd : { ...cmd, tick: uTick });
-        }
-        normalized = filtered.length === 0 ? EMPTY_COMMANDS : sortCommandsIfNeeded(filtered);
-      }
-
-      const existing = this.getPeerHintForTick(senderSlot, uTick);
-      if (
-        existing !== null &&
-        commandListsEqual(existing, normalized, this.comparator)
-      ) {
-        continue;
-      }
-
-      const prevRevisions =
-        existing !== null ? this.getPeerHintRevisionsForTick(senderSlot, uTick) : 0;
-      if (prevRevisions >= 2) {
-        continue;
-      }
-
-      this.storePeerHint(senderSlot, uTick, normalized, prevRevisions + 1);
-      acceptedCount += 1;
-      if (
-        uTick <= this.predictedTick &&
-        (earliestSpeculativeCandidate === -1 || uTick < earliestSpeculativeCandidate)
-      ) {
-        earliestSpeculativeCandidate = uTick;
-      }
-    }
+    const { acceptedCount, earliestSpeculativeCandidate } =
+      this.peerHints.applyHints(
+        senderSlot,
+        entries,
+        this.confirmedTick,
+        this.maxRollbackFrames,
+        this.predictedTick,
+        this.comparator,
+      );
 
     if (acceptedCount === 0 || earliestSpeculativeCandidate === -1) {
       return { acceptedCount, didRollback: false, rollbackDepth: 0 };
@@ -672,27 +576,11 @@ export class RollbackDriver<
       return { acceptedCount: 0, didRollback: false, rollbackDepth: 0 };
     }
 
-    const slotBase = senderSlot * this.ringCapacity;
-    let clearedCount = 0;
-    let earliestCandidate = -1;
-    for (let offset = 0; offset < this.ringCapacity; offset += 1) {
-      const idx = slotBase + offset;
-      const storedTick = this.peerHintTicks[idx] ?? -1;
-      if (storedTick !== -1) {
-        const uTick = storedTick >>> 0;
-        this.peerHintTicks[idx] = -1;
-        this.peerHintCmds[idx] = EMPTY_COMMANDS;
-        this.peerHintRevisions[idx] = 0;
-        clearedCount += 1;
-        if (
-          uTick > this.confirmedTick &&
-          uTick <= this.predictedTick &&
-          (earliestCandidate === -1 || uTick < earliestCandidate)
-        ) {
-          earliestCandidate = uTick;
-        }
-      }
-    }
+    const { clearedCount, earliestCandidate } = this.peerHints.clearSlot(
+      senderSlot,
+      this.confirmedTick,
+      this.predictedTick,
+    );
 
     if (clearedCount === 0 || earliestCandidate === -1) {
       return { acceptedCount: clearedCount, didRollback: false, rollbackDepth: 0 };
@@ -873,7 +761,7 @@ export class RollbackDriver<
       targetConfirmedTick,
       oldPredictedTick,
     );
-    this.prunePeerHintsThrough(targetConfirmedTick);
+    this.peerHints.pruneThrough(targetConfirmedTick);
     if (
       firstMispredictedTick === -1 &&
       slidIntoSpeculative &&
@@ -1102,7 +990,7 @@ export class RollbackDriver<
     // 2. Remote player inputs: early P2P peer hints first, falling back to pluggable InputPredictor
     for (let slot = 1; slot < MAX_TRACKED_PLAYER_SLOTS; slot += 1) {
       if (this.localPlayerSlot > 0 && slot === this.localPlayerSlot) continue;
-      const hinted = this.getPeerHintForTick(slot, targetTick);
+      const hinted = this.peerHints.getForTick(slot, targetTick);
       if (hinted !== null) {
         if (hinted.length > 0) {
           if (assembled === null) assembled = [];
@@ -1190,53 +1078,6 @@ export class RollbackDriver<
     }
   }
 
-  private storePeerHint(
-    slot: number,
-    tick: number,
-    cmds: readonly TCmd[],
-    revisions: number,
-  ): void {
-    const idx = slot * this.ringCapacity + ((tick >>> 0) % this.ringCapacity);
-    this.peerHintTicks[idx] = tick | 0;
-    this.peerHintCmds[idx] = cmds;
-    this.peerHintRevisions[idx] = revisions;
-  }
-
-  private getPeerHintRevisionsForTick(slot: number, tick: number): number {
-    const idx = slot * this.ringCapacity + ((tick >>> 0) % this.ringCapacity);
-    if (this.peerHintTicks[idx] === (tick | 0)) {
-      return this.peerHintRevisions[idx] ?? 0;
-    }
-    return 0;
-  }
-
-  private getPeerHintForTick(slot: number, tick: number): readonly TCmd[] | null {
-    const idx = slot * this.ringCapacity + ((tick >>> 0) % this.ringCapacity);
-    if (this.peerHintTicks[idx] === (tick | 0)) {
-      return this.peerHintCmds[idx] ?? EMPTY_COMMANDS;
-    }
-    return null;
-  }
-
-  private prunePeerHintsThrough(tickInclusive: number): void {
-    const uLimit = tickInclusive >>> 0;
-    const total = this.peerHintTicks.length;
-    for (let i = 0; i < total; i += 1) {
-      const stored = this.peerHintTicks[i] ?? -1;
-      if (stored !== -1 && (stored >>> 0) <= uLimit) {
-        this.peerHintTicks[i] = -1;
-        this.peerHintCmds[i] = EMPTY_COMMANDS;
-        this.peerHintRevisions[i] = 0;
-      }
-    }
-  }
-
-  private clearAllPeerHints(): void {
-    this.peerHintTicks.fill(-1);
-    this.peerHintCmds.fill(EMPTY_COMMANDS);
-    this.peerHintRevisions.fill(0);
-  }
-
   private collectReproCommandsUpTo(
     currentTick: number,
     timeline: Timeline<TCmd>,
@@ -1265,113 +1106,28 @@ export class RollbackDriver<
     timeline: Timeline<TCmd>,
     nowMs: () => number,
   ): boolean {
-    const oldest = this.ring.getOldestTick();
-    if (oldest < 0 || currentTick <= oldest) {
+    const result = this.syncTester.verify({
+      sim,
+      ring: this.ring,
+      currentTick,
+      expectedHashes,
+      getCommandsForTick,
+      collectReproCommands: (tick) => this.collectReproCommandsUpTo(tick, timeline),
+      saveRingSnapshot: (tick, hashes) => this.saveRingSnapshot(tick, sim, hashes),
+      nowMs,
+    });
+    if (!result.ran) {
       return false;
     }
-    const availableDepth = currentTick - oldest;
-    if (availableDepth < 1) {
-      return false;
-    }
-
-    const t0 = nowMs();
-    let totalResim = 0;
-    let deepest: number;
-
-    if (this.syncTestChaos) {
-      const maxD = Math.min(this.syncTestMaxChaosFrames, availableDepth);
-      const d1 = 1 + this.chaosPrng.nextInt(maxD);
-      const base1 = (currentTick - d1) >>> 0;
-      if (!this.ring.restoreIntoSim(base1, sim)) {
-        return false;
-      }
-      // Partial forward replay before injecting a nested rollback
-      const partialSteps = d1 > 1 ? 1 + this.chaosPrng.nextInt(d1 - 1) : 1;
-      for (let step = 1; step <= partialSteps; step += 1) {
-        const t = (base1 + step) >>> 0;
-        sim.step(t, getCommandsForTick(t));
-        totalResim += 1;
-      }
-
-      // Nested second rollback at an independently chosen deterministic depth
-      const d2 = 1 + this.chaosPrng.nextInt(maxD);
-      const base2 = (currentTick - d2) >>> 0;
-      if (!this.ring.restoreIntoSim(base2, sim)) {
-        return false;
-      }
-      for (let t = base2 + 1; t <= currentTick; t += 1) {
-        sim.step(t, getCommandsForTick(t));
-        const stepHashes = sim.hash();
-        this.saveRingSnapshot(t, sim, stepHashes);
-        totalResim += 1;
-      }
-      deepest = Math.max(d1, d2);
-    } else {
-      const d = Math.min(this.syncTestFixedFrames, availableDepth);
-      if (d < this.syncTestFixedFrames) {
-        return false;
-      }
-      const baseTick = (currentTick - d) >>> 0;
-      if (!this.ring.restoreIntoSim(baseTick, sim)) {
-        return false;
-      }
-      for (let t = baseTick + 1; t <= currentTick; t += 1) {
-        sim.step(t, getCommandsForTick(t));
-        totalResim += 1;
-      }
-      deepest = d;
-    }
-
-    const actualHashes = sim.hash();
-    if (!digestsEqual(actualHashes, expectedHashes)) {
-      const slot = firstDivergingDigestSlot(actualHashes, expectedHashes);
-      const expectedHex = (expectedHashes.root >>> 0).toString(16).padStart(8, '0');
-      const actualHex = (actualHashes.root >>> 0).toString(16).padStart(8, '0');
-      const confirmedCommands = this.collectReproCommandsUpTo(currentTick, timeline);
-      let replayStreamHex = '';
-      if (this.encodeReplayCommandStream !== undefined) {
-        try {
-          replayStreamHex = bytesToHex(
-            this.encodeReplayCommandStream(confirmedCommands),
-          );
-        } catch {
-          replayStreamHex = '';
-        }
-      }
-      const bundle: SyncTestReproBundle<TCmd> = {
-        kind: 'ironstep.syncTestRepro',
-        version: 1,
-        simVersion: sim.simVersion,
-        seed: this.reproSeed,
-        configHex: this.reproConfigHex,
-        tick: currentTick >>> 0,
-        baseTick: (currentTick - deepest) >>> 0,
-        rollbackDepth: deepest,
-        chaos: this.syncTestChaos,
-        chaosSeed: this.syncTestChaos ? this.chaosSeed : null,
-        expectedHashes: cloneStateDigest(expectedHashes),
-        actualHashes: cloneStateDigest(actualHashes),
-        divergingSlot: slot,
-        confirmedCommands,
-        replayStreamHex,
-      };
-      this.lastSyncTestReproBundle = bundle;
-      this.onSyncTestMismatch?.(bundle);
-      throw new SyncTestMismatchError(
-        `Sync-Test determinism mismatch at tick ${currentTick} (depth=${deepest}, slot=${String(slot)}): expected root 0x${expectedHex}, got 0x${actualHex}`,
-        bundle,
-      );
-    }
-
-    const elapsedMs = Math.max(0, nowMs() - t0);
     this.syncTestCheckCount = (this.syncTestCheckCount + 1) >>> 0;
     this.rollbackCount = (this.rollbackCount + 1) >>> 0;
-    this.totalResimulatedTicks = (this.totalResimulatedTicks + totalResim) >>> 0;
-    this.lastRollbackDepth = deepest;
-    if (deepest > this.maxRollbackDepth) {
-      this.maxRollbackDepth = deepest;
+    this.totalResimulatedTicks =
+      (this.totalResimulatedTicks + result.totalResim) >>> 0;
+    this.lastRollbackDepth = result.deepest;
+    if (result.deepest > this.maxRollbackDepth) {
+      this.maxRollbackDepth = result.deepest;
     }
-    this.lastRollbackMs = elapsedMs;
+    this.lastRollbackMs = result.elapsedMs;
     return true;
   }
 }

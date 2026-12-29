@@ -762,7 +762,7 @@ describe('targeted WebRTC P2P verification (resolveIceServers, 8 s NAT fallback,
       let nextSchedId = 1;
       const host = new DirectSimHost(sim, {
         tickHz: 20,
-        inputPredictor: new RepeatLastCommandPredictor<VerifyCmd>(),
+        rollback: { inputPredictor: new RepeatLastCommandPredictor<VerifyCmd>() },
         scheduler: {
           now: clock.now,
           setTimeout: (cb, ms) => {

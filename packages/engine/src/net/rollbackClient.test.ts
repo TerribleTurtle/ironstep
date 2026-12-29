@@ -443,7 +443,7 @@ describe('LockstepClient rollback sync mode (multi-client simulated latency/jitt
       const host = new DirectSimHost(sim, {
         scheduler,
         tickHz: 20,
-        inputPredictor: new RepeatLastCommandPredictor<DuelCmd>(),
+        rollback: { inputPredictor: new RepeatLastCommandPredictor<DuelCmd>() },
         onConfirmedTick: (ev, tel) => {
           const status = host.getFrontFrame()?.meta.hud ?? MATCH_ACTIVE;
           clientRef?.notifyConfirmedTick(ev.sessionId, ev.tick, ev.branchId, ev.hashes, status);

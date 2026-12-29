@@ -371,7 +371,7 @@ describe('apps/tidebreak /node server, impairment helpers & mixed JS+WASM 50k co
         >(opts.sim, {
           scheduler: clock,
           tickHz: TIDEBREAK_TICK_HZ,
-          maxTotalSnapshotBytes: 16 * 1024 * 1024,
+          timeline: { maxTotalSnapshotBytes: 16 * 1024 * 1024 },
           onConfirmedTick: (ev) => {
             clientRef?.notifyConfirmedTick(
               ev.sessionId,

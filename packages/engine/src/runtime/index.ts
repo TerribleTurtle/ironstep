@@ -28,7 +28,19 @@ export type {
 } from './workerHost.ts';
 
 export { DirectSimHost } from './directSimHost.ts';
-export type { DirectSimHostOptions } from './directSimHost.ts';
+export type {
+  DirectSimHostBudgetAdvisorOptions,
+  DirectSimHostOptions,
+  DirectSimHostRollbackOptions,
+  DirectSimHostTimelineOptions,
+  DirectSimHostTuningOptions,
+} from './directSimHost.ts';
+
+export {
+  FixedRateTickClockPolicy,
+  ManualTickClockPolicy,
+} from './tickClockPolicy.ts';
+export type { TickClockPolicy } from './tickClockPolicy.ts';
 
 export {
   DEFAULT_BUFFER_POOL_SIZE,

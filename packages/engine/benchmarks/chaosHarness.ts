@@ -1580,9 +1580,11 @@ export class ChaosCluster {
       scheduler: this.clock,
       tickHz: this.config.tickHz,
       ...(opts.maxTotalSnapshotBytes !== undefined
-        ? { maxTotalSnapshotBytes: opts.maxTotalSnapshotBytes }
+        ? { timeline: { maxTotalSnapshotBytes: opts.maxTotalSnapshotBytes } }
         : {}),
-      inputPredictor: new RepeatLastCommandPredictor<ArenaCmd>(),
+      rollback: {
+        inputPredictor: new RepeatLastCommandPredictor<ArenaCmd>(),
+      },
       onConfirmedTick: (ev) => {
         const status = host.getFrontFrame()?.meta.hud ?? ARENA_MATCH_ACTIVE;
         clientRef?.notifyConfirmedTick(

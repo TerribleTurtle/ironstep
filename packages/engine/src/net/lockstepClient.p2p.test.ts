@@ -605,7 +605,6 @@ describe('LockstepClient opt-in WebRTC P2P mesh, hints, gossip verification & re
     const host = new DirectSimHost(new ArenaSim(), {
       tickHz: 60,
       scheduler: sched,
-      now: () => sched.now(),
       onConfirmedTick: (ev) => {
         clientRef?.notifyConfirmedTick(
           ev.sessionId,

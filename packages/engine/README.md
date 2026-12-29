@@ -307,7 +307,7 @@ In rollback mode, smooth remote-entity visual corrections with `VisualErrorSmoot
 
 ### Choosing an `InputPredictor` (Rollback Mode)
 
-Pass `inputPredictor` to `DirectSimHost` or `startSimWorker` (`WorkerRuntimeOptions`) to match how your game encodes player input:
+Pass `rollback.inputPredictor` to `DirectSimHost` or `inputPredictor` to `startSimWorker` (`WorkerRuntimeOptions`) to match how your game encodes player input:
 
 - **Default (`EmptyInputPredictor`):** Assumes remote peers emit zero new commands on unconfirmed ticks. Best for discrete commands (RTS build orders, clicks) **and** sticky change-only input streams like `InputDeltaTracker` (where the sim remembers each player's held bitmask until the next delta byte arrives).
 - **`RepeatLastCommandPredictor`:** Best for per-tick continuous-input games that send an input frame every tick. Pass `stripEdges` to clear one-shot button edges (dash/jump/fire) before repeating held axes, and set `maxRepeatTicks` to stop repeating if a remote peer stalls.
@@ -427,7 +427,7 @@ Every peer runs the same `SimModule.step(tick, commands)` on the same seed, conf
    - Wire `@terribleturtles/eslint-config-determinism` into `eslint.config.js` to block every forbidden API above at lint time.
    - Run `runDeterminismCheck({ ..., snapshotTicks, syncTest: { fixedFrames: 4 } })` in CI to catch missing snapshot fields, dirty caches, or rollback state leaks automatically.
    - When a live match reports `desyncAlert`, `LockstepClient` auto-freezes a `ClientDiagnosticBugBundle` before reconnect clears state; pass it to `replayBugBundle()` to identify exactly which peer (`slotA_drifted`, `slotB_drifted`, `both_drifted`, `client_drifted`) and which of the 5 `StateDigest` subsystems diverged.
-   - Pass an optional `onBudgetWarning` callback to `DirectSimHost`, `WorkerHost`, `WorkerRuntime`, or `LockstepClient` during development (zero-cost when omitted) to warn when `step()` exceeds `60%` of tick budget, `serializeInto()` is missing, snapshots exceed budget, or full-mesh P2P exceeds `4` players.
+   - Pass an optional `budgetAdvisor: { onWarning }` to `DirectSimHost` or `onBudgetWarning` to `WorkerHost`, `WorkerRuntime`, or `LockstepClient` during development (zero-cost when omitted) to warn when `step()` exceeds `60%` of tick budget, `serializeInto()` is missing, snapshots exceed budget, or full-mesh P2P exceeds `4` players.
 
 ### Large-Scale Crowd & Presentation Pitfalls
 

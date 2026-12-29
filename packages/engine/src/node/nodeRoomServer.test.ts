@@ -2426,7 +2426,7 @@ describe('NodeRoomServer real node:http REST, wsBridge, and 2P LockstepClient E2
         0 | 1
       > | null = null;
       const host = new DirectSimHost(sim, {
-        snapshotIntervalTicks: 2,
+        timeline: { snapshotIntervalTicks: 2 },
         onFrame(frame, telemetry) {
           latestHud = frame.meta.hud ?? 0;
           clientRef?.notifySimFrame(

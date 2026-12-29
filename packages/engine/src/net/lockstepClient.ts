@@ -48,6 +48,7 @@ import type {
 } from './browserSocket.ts';
 import { ClientCheckpointCoordinator } from './clientCheckpointCoordinator.ts';
 import { buildDesyncBugBundle, buildFullReplay } from './clientDiagnostics.ts';
+import { ClientLifecycleMachine } from './clientLifecycle.ts';
 import { ClientP2pController, byteArraysEqual } from './clientP2pController.ts';
 import { createClientSessionState } from './clientSessionState.ts';
 import {
@@ -72,7 +73,6 @@ import type {
   LockstepSimHost,
   LockstepSyncMode,
   RollbackSimHost,
-  RoomConnectionPhase,
 } from './types.ts';
 
 export type {
@@ -185,8 +185,8 @@ export class LockstepClient<
 
   private readonly tabTokenLease: TabTokenLease;
   private readonly jitterBuffer: TickJitterBuffer<TCmd>;
+  private readonly lifecycle = new ClientLifecycleMachine();
 
-  private phase: RoomConnectionPhase = 'disconnected';
   private roomId: string | null = null;
   private sessionToken: string | null = null;
   private slot = 0;
@@ -216,17 +216,11 @@ export class LockstepClient<
   private lobbyCountdownSyncedAtMs = 0;
   private lastError: string | null = null;
 
-  private socket: RoomSocketConnection | null = null;
-  private hydrating = false;
-  private rehydrationSeq = 0;
   private readonly hydrationGate = new HydrationGate();
-  private preHydrationFrames: Uint8Array[] = [];
 
   private cancelClockPingInterval: (() => void) | null = null;
   private nextClockPingSeq = 1;
   private readonly peerLinkStates = new Map<number, PeerLinkState>();
-  private connectionEpoch = 0;
-  private disposed = false;
 
   public constructor(
     host: LockstepSimHost<TConfig, TCmd> | RollbackSimHost<TConfig, TCmd>,
@@ -318,12 +312,12 @@ export class LockstepClient<
     this.matchStatus = adapter.activeMatchStatus;
 
     const session = createClientSessionState<TConfig, TMatchStatus>({
-      disposed: () => this.disposed,
+      disposed: () => this.lifecycle.isDisposed(),
       connected: () => this.isConnected(),
-      hydrating: () => this.hydrating,
+      hydrating: () => this.lifecycle.isHydrating(),
       inLobby: () => this.lobbyInLobby,
       paused: () => this.paused,
-      socket: () => this.socket,
+      socket: () => this.lifecycle.getSocket(),
       activePlayerSocket: () => this.getActivePlayerSocket(),
       roomId: () => this.roomId,
       sessionToken: () => this.sessionToken,
@@ -475,7 +469,7 @@ export class LockstepClient<
     this.jitterBuffer = new TickJitterBuffer<TCmd>(
       options.jitterBufferTicks ?? NET_TUNING.jitterBufferTicks,
       {
-        isDisposed: () => this.disposed,
+        isDisposed: () => this.lifecycle.isDisposed(),
         onDrainSingle: (entry) => {
           this.p2p.recordDrainedRemoteTick(entry.tick);
           const isVerified = entry.tick <= this.p2p.getHighestWsVerifiedTick();
@@ -504,7 +498,7 @@ export class LockstepClient<
           };
           let sliceStart = 0;
           for (let i = 0; i < batch.length; i++) {
-            if (this.disposed || this.branchId !== drainBranchId) {
+            if (this.lifecycle.isDisposed() || this.branchId !== drainBranchId) {
               return;
             }
             const entry = batch[i];
@@ -535,7 +529,7 @@ export class LockstepClient<
               sliceStart = i + 1;
             }
           }
-          if (this.disposed || this.branchId !== drainBranchId) {
+          if (this.lifecycle.isDisposed() || this.branchId !== drainBranchId) {
             return;
           }
           if (sliceStart < batch.length) {
@@ -650,7 +644,7 @@ export class LockstepClient<
   }
 
   public getRollbackNetMetrics(): RollbackNetMetrics | null {
-    if (this.resolveHostClockMode() !== 'rollback' || this.phase !== 'connected') {
+    if (this.resolveHostClockMode() !== 'rollback' || !this.lifecycle.isConnected()) {
       return null;
     }
     const tel = this.host.getTelemetry();
@@ -711,11 +705,11 @@ export class LockstepClient<
   }
 
   public isConnected(): boolean {
-    return this.phase === 'connected' && this.socket !== null;
+    return this.lifecycle.isConnected();
   }
 
   public isActiveOrConnecting(): boolean {
-    return this.phase === 'connecting' || this.phase === 'connected';
+    return this.lifecycle.isActiveOrConnecting();
   }
 
   public getSessionToken(): string | null {
@@ -728,10 +722,7 @@ export class LockstepClient<
 
   public hasActiveHostSocket(): boolean {
     return (
-      !this.disposed &&
-      !this.hydrating &&
-      this.isConnected() &&
-      this.socket !== null &&
+      this.lifecycle.getReadySocket() !== null &&
       this.slot === 1 &&
       this.role === 'host'
     );
@@ -769,7 +760,7 @@ export class LockstepClient<
 
   public getState(): LockstepClientState<TConfig, TSlotLabel, TMatchStatus> {
     return {
-      phase: this.phase,
+      phase: this.lifecycle.getPhase(),
       roomId: this.roomId,
       slot: this.slot,
       role: this.role,
@@ -806,7 +797,7 @@ export class LockstepClient<
     rawRoomId: string,
     joinOptions?: TJoinReq,
   ): Promise<LockstepClientState<TConfig, TSlotLabel, TMatchStatus>> {
-    if (this.disposed) {
+    if (this.lifecycle.isDisposed()) {
       throw new Error(
         `${this.adapter.clientName ?? 'LockstepClient'} has already been disposed`,
       );
@@ -819,11 +810,8 @@ export class LockstepClient<
     }
 
     this.disconnectInternal(false);
-    const epoch = ++this.connectionEpoch;
-    let connectInFlight = true;
-    let closedDuringConnectError: string | null = null;
+    const epoch = this.lifecycle.beginConnect();
 
-    this.phase = 'connecting';
     this.roomId = roomId;
     this.lastError = null;
     this.usedSnapshotFallback = false;
@@ -846,9 +834,9 @@ export class LockstepClient<
           const claimedElsewhere = await this.tabTokenLease.probe(
             roomId,
             candidateToken,
-            () => epoch !== this.connectionEpoch || this.disposed,
+            () => !this.lifecycle.isCurrentEpoch(epoch),
           );
-          if (epoch !== this.connectionEpoch || this.disposed) {
+          if (!this.lifecycle.isCurrentEpoch(epoch)) {
             return this.getState();
           }
           if (!claimedElsewhere) {
@@ -877,7 +865,7 @@ export class LockstepClient<
         const errText = await joinRes.text();
         throw new Error(`Failed to join room "${roomId}" (${joinRes.status}): ${errText}`);
       }
-      if (epoch !== this.connectionEpoch) {
+      if (!this.lifecycle.isCurrentEpoch(epoch)) {
         return this.getState();
       }
 
@@ -915,8 +903,7 @@ export class LockstepClient<
         this.writeStoredToken?.(roomId, joined.sessionToken);
       }
 
-      this.hydrating = true;
-      this.preHydrationFrames = [];
+      this.lifecycle.beginInitialHydration(epoch);
 
       const wsOrigin = toWebSocketOrigin(this.baseOrigin);
       const wsUrl = `${wsOrigin}/api/rooms/${encodeURIComponent(roomId)}/ws`;
@@ -929,66 +916,70 @@ export class LockstepClient<
           // Wait until hydration completes before transitioning phase -> connected
         },
         onMessage: (data) => {
-          if (epoch !== this.connectionEpoch) return;
+          if (!this.lifecycle.isCurrentEpoch(epoch)) return;
           this.handleRawSocketMessage(data);
         },
         onClose: (code, reason) => {
-          if (epoch !== this.connectionEpoch) return;
+          if (!this.lifecycle.isCurrentEpoch(epoch)) return;
           const message = formatDisconnectReason(this.roomId, code, reason);
-          if (connectInFlight) {
-            closedDuringConnectError = message;
-            this.socket = null;
+          if (this.lifecycle.recordCloseDuringConnect(epoch, message)) {
             this.hydrationGate.reject(message);
             return;
           }
-          if (this.phase !== 'disconnected') {
-            this.connectionEpoch++;
-            this.clearActiveSessionState({ gateRejectMessage: message });
-            this.phase = 'error';
+          if (this.lifecycle.getPhase() !== 'disconnected') {
+            const prevSocket = this.lifecycle.fail(message);
+            this.clearActiveSessionState({
+              detachedSocket: prevSocket,
+              gateRejectMessage: message,
+            });
             this.lastError = message;
             this.emitState();
             this.onError?.(message);
           }
         },
         onError: (msg) => {
-          if (epoch !== this.connectionEpoch) return;
+          if (!this.lifecycle.isCurrentEpoch(epoch)) return;
           this.reportError(msg);
         },
       });
 
-      if (epoch !== this.connectionEpoch) {
+      if (!this.lifecycle.isCurrentEpoch(epoch)) {
         socket.close(1000, 'Superseded');
         return this.getState();
       }
-      if (closedDuringConnectError !== null) {
+      const closeDuringOpenErr = this.lifecycle.getClosedDuringConnectError(epoch);
+      if (closeDuringOpenErr !== null) {
         socket.close(1000, 'Closed during connect');
-        throw new Error(closedDuringConnectError);
+        throw new Error(closeDuringOpenErr);
       }
-      this.socket = socket;
+      this.lifecycle.attachHydratingSocket(epoch, socket);
 
       const catchupBundle = await this.fetchCatchupBundle(roomId, false);
-      if (epoch !== this.connectionEpoch) {
+      if (!this.lifecycle.isCurrentEpoch(epoch)) {
         return this.getState();
       }
-      if (closedDuringConnectError !== null) {
-        throw new Error(closedDuringConnectError);
+      const closeDuringFetchErr = this.lifecycle.getClosedDuringConnectError(epoch);
+      if (closeDuringFetchErr !== null) {
+        throw new Error(closeDuringFetchErr);
       }
 
       await this.hydrateWorkerFromBundle(roomId, catchupBundle, epoch);
-      if (epoch !== this.connectionEpoch) {
+      if (!this.lifecycle.isCurrentEpoch(epoch)) {
         return this.getState();
       }
-      if (closedDuringConnectError !== null) {
-        throw new Error(closedDuringConnectError);
+      const closeDuringHydrateErr = this.lifecycle.getClosedDuringConnectError(epoch);
+      if (closeDuringHydrateErr !== null) {
+        throw new Error(closeDuringHydrateErr);
       }
 
-      connectInFlight = false;
-      this.hydrating = false;
-      this.phase = 'connected';
+      const queuedFrames = this.lifecycle.completeInitialHydration(epoch);
+      if (queuedFrames === null) {
+        return this.getState();
+      }
       this.p2p.syncMeshState();
 
-      this.drainPreHydrationFrames(epoch);
-      if (epoch !== this.connectionEpoch) {
+      this.drainPreHydrationFrames(queuedFrames, epoch);
+      if (!this.lifecycle.isCurrentEpoch(epoch)) {
         return this.getState();
       }
 
@@ -998,13 +989,14 @@ export class LockstepClient<
       this.emitState();
       return this.getState();
     } catch (err: unknown) {
-      connectInFlight = false;
-      if (epoch === this.connectionEpoch) {
-        this.connectionEpoch++;
+      if (this.lifecycle.isCurrentEpoch(epoch)) {
         const message = err instanceof Error ? err.message : String(err);
-        this.clearActiveSessionState({ closeSocketReason: 'Connect failed' });
+        const prevSocket = this.lifecycle.fail(message);
+        this.clearActiveSessionState({
+          detachedSocket: prevSocket,
+          closeSocketReason: 'Connect failed',
+        });
         this.latestSafeSpots = [];
-        this.phase = 'error';
         this.lastError = message;
         this.emitState();
         this.onError?.(message);
@@ -1018,9 +1010,17 @@ export class LockstepClient<
   }
 
   public dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.disconnectInternal(false);
+    if (this.lifecycle.isDisposed()) return;
+    const prevSocket = this.lifecycle.dispose();
+    this.clearActiveSessionState({
+      detachedSocket: prevSocket,
+      closeSocketReason: 'Client left room',
+      gateRejectMessage: `${this.adapter.clientName ?? 'LockstepClient'} disconnected during hydration`,
+    });
+    this.roomId = null;
+    this.sessionToken = null;
+    this.latestSafeSpots = [];
+    this.lastError = null;
     this.tabTokenLease.dispose();
   }
 
@@ -1031,11 +1031,11 @@ export class LockstepClient<
     hashes: StateDigest,
     matchStatus: TMatchStatus,
   ): void {
-    if (this.disposed) return;
+    if (this.lifecycle.isDisposed()) return;
 
     this.hydrationGate.settle(sessionId);
 
-    if (this.phase !== 'connected' && !this.hydrating) {
+    if (!this.lifecycle.acceptsSimFrames()) {
       return;
     }
 
@@ -1062,9 +1062,9 @@ export class LockstepClient<
     hashes: StateDigest,
     matchStatus: TMatchStatus,
   ): void {
-    if (this.disposed) return;
+    if (this.lifecycle.isDisposed()) return;
     this.hydrationGate.settle(sessionId);
-    if (this.phase !== 'connected' && !this.hydrating) {
+    if (!this.lifecycle.acceptsSimFrames()) {
       return;
     }
     this.checkpoints.applyConfirmedFrame(tick, branchId, hashes, matchStatus);
@@ -1142,10 +1142,11 @@ export class LockstepClient<
     readonly seed: number;
     readonly config: TConfig;
   }): boolean {
-    if (!this.hasActiveHostSocket() || this.socket === null || !this.lobbyInLobby) {
+    const socket = this.getActiveHostSocket();
+    if (socket === null || !this.lobbyInLobby) {
       return false;
     }
-    this.socket.send(
+    socket.send(
       this.adapter.protocol.encodeClientLobbyConfigFrame({
         branchId: this.branchId,
         seed: input.seed >>> 0,
@@ -1156,20 +1157,22 @@ export class LockstepClient<
   }
 
   public sendLobbyStart(): boolean {
-    if (!this.hasActiveHostSocket() || this.socket === null || !this.lobbyInLobby) {
+    const socket = this.getActiveHostSocket();
+    if (socket === null || !this.lobbyInLobby) {
       return false;
     }
-    this.socket.send(
+    socket.send(
       this.adapter.protocol.encodeClientLobbyStartFrame(this.branchId),
     );
     return true;
   }
 
   public sendReturnToLobby(): boolean {
-    if (!this.hasActiveHostSocket() || this.socket === null || this.lobbyInLobby) {
+    const socket = this.getActiveHostSocket();
+    if (socket === null || this.lobbyInLobby) {
       return false;
     }
-    this.socket.send(
+    socket.send(
       this.adapter.protocol.encodeClientReturnToLobbyFrame(this.branchId),
     );
     return true;
@@ -1249,10 +1252,11 @@ export class LockstepClient<
 
   /** Send an encoded game-specific binary frame strictly when connected as the room host (`slot === 1 && role === 'host'`). */
   public sendCustomHostFrame(bytes: Uint8Array): boolean {
-    if (!this.hasActiveHostSocket() || this.socket === null) {
+    const socket = this.getActiveHostSocket();
+    if (socket === null) {
       return false;
     }
-    this.socket.send(bytes);
+    socket.send(bytes);
     return true;
   }
 
@@ -1339,17 +1343,19 @@ export class LockstepClient<
   // --- Internal Hydration, Guards & Frame Handlers ---
 
   private getActivePlayerSocket(): RoomSocketConnection | null {
-    if (
-      this.disposed ||
-      this.hydrating ||
-      !this.isConnected() ||
-      this.socket === null ||
-      this.slot < 1 ||
-      this.role === 'spectator'
-    ) {
+    const socket = this.lifecycle.getReadySocket();
+    if (socket === null || this.slot < 1 || this.role === 'spectator') {
       return null;
     }
-    return this.socket;
+    return socket;
+  }
+
+  private getActiveHostSocket(): RoomSocketConnection | null {
+    const socket = this.lifecycle.getReadySocket();
+    if (socket === null || this.slot !== 1 || this.role !== 'host') {
+      return null;
+    }
+    return socket;
   }
 
   private fetchCatchupBundle(
@@ -1422,8 +1428,8 @@ export class LockstepClient<
       onClearLatestHashes: () => {
         this.checkpoints.clearLatestHashes();
       },
-      isEpochCurrent: () => epoch === this.connectionEpoch,
-      hasActiveSocket: () => this.socket !== null,
+      isEpochCurrent: () => this.lifecycle.isCurrentEpoch(epoch),
+      hasActiveSocket: () => this.lifecycle.getSocket() !== null,
       onSnapshotFallback: () => {
         this.usedSnapshotFallback = true;
       },
@@ -1444,14 +1450,15 @@ export class LockstepClient<
     }
   }
 
-  private drainPreHydrationFrames(epoch: number): void {
-    const queued = this.preHydrationFrames;
-    this.preHydrationFrames = [];
+  private drainPreHydrationFrames(
+    queued: readonly Uint8Array[],
+    epoch: number,
+  ): void {
     for (let i = 0; i < queued.length; i++) {
-      if (epoch !== this.connectionEpoch) {
+      if (!this.lifecycle.isCurrentEpoch(epoch)) {
         return;
       }
-      if (this.hydrating) {
+      if (this.lifecycle.isHydrating()) {
         const remaining: Uint8Array[] = [];
         for (let j = i; j < queued.length; j++) {
           const tail = queued[j];
@@ -1460,10 +1467,7 @@ export class LockstepClient<
           }
         }
         if (remaining.length > 0) {
-          this.preHydrationFrames =
-            this.preHydrationFrames.length > 0
-              ? [...remaining, ...this.preHydrationFrames]
-              : remaining;
+          this.lifecycle.prependPreHydrationFrames(remaining);
         }
         return;
       }
@@ -1478,12 +1482,11 @@ export class LockstepClient<
     if (typeof data === 'string') {
       return;
     }
-    if (this.phase !== 'connected' && !this.hydrating) {
+    if (!this.lifecycle.acceptsSimFrames()) {
       return;
     }
     const bytes = toUint8Array(data);
-    if (this.hydrating) {
-      this.preHydrationFrames.push(bytes);
+    if (this.lifecycle.enqueuePreHydrationFrame(bytes)) {
       return;
     }
     this.processDecodedServerFrame(bytes);
@@ -1811,9 +1814,7 @@ export class LockstepClient<
     readonly config: TConfig;
   }): void {
     const activeStatus = this.adapter.activeMatchStatus;
-    this.rehydrationSeq += 1;
-    this.hydrating = false;
-    this.preHydrationFrames = [];
+    this.lifecycle.cancelRehydration();
     this.seed = frame.seed;
     this.config = frame.config;
     this.syncJitterBufferTickHz();
@@ -1880,9 +1881,7 @@ export class LockstepClient<
       targetTick <= tel.maxRecordedTick;
 
     if (canBranchLocally) {
-      this.rehydrationSeq += 1;
-      this.hydrating = false;
-      this.preHydrationFrames = [];
+      this.lifecycle.cancelRehydration();
       this.host.pushRemoteBranch(nextBranchId, targetTick, paused);
       this.appliedTick = targetTick;
       this.syncClockPingLoop();
@@ -1905,16 +1904,14 @@ export class LockstepClient<
     readonly retryCatchupOnce?: boolean;
   }): void {
     const activeRoom = this.roomId;
-    const epoch = this.connectionEpoch;
-    if (
-      activeRoom === null ||
-      (options.guardAlreadyHydrating && this.hydrating)
-    ) {
+    if (activeRoom === null) {
       return;
     }
-    const seq = ++this.rehydrationSeq;
-    this.hydrating = true;
-    this.preHydrationFrames = [];
+    const token = this.lifecycle.beginRehydration(options.guardAlreadyHydrating);
+    if (token === null) {
+      return;
+    }
+    const { epoch, seq } = token;
     this.stopClockPingLoop();
 
     const fetchWithOptionalRetry = async (): Promise<
@@ -1925,9 +1922,7 @@ export class LockstepClient<
       } catch (firstErr: unknown) {
         if (
           options.retryCatchupOnce !== true ||
-          epoch !== this.connectionEpoch ||
-          seq !== this.rehydrationSeq ||
-          this.socket === null
+          !this.lifecycle.isRehydrationCurrent(epoch, seq)
         ) {
           throw firstErr;
         }
@@ -1937,16 +1932,16 @@ export class LockstepClient<
 
     void fetchWithOptionalRetry()
       .then(async (bundle) => {
-        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+        if (!this.lifecycle.isRehydrationCurrent(epoch, seq)) {
           return;
         }
         await this.hydrateWorkerFromBundle(activeRoom, bundle, epoch);
-        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+        const queuedFrames = this.lifecycle.completeRehydration(epoch, seq);
+        if (queuedFrames === null) {
           return;
         }
-        this.hydrating = false;
-        this.drainPreHydrationFrames(epoch);
-        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+        this.drainPreHydrationFrames(queuedFrames, epoch);
+        if (!this.lifecycle.isConnectedAtRehydration(epoch, seq)) {
           return;
         }
         this.p2p.syncMeshState();
@@ -1955,22 +1950,21 @@ export class LockstepClient<
         this.emitState();
       })
       .catch((err: unknown) => {
-        if (epoch !== this.connectionEpoch || seq !== this.rehydrationSeq) {
+        if (!this.lifecycle.isCurrentRehydrationSeq(epoch, seq)) {
           return;
         }
         const msg = err instanceof Error ? err.message : String(err);
         if (options.disconnectOnError) {
           const fullMessage = `${options.errorPrefix}: ${msg}`;
-          this.connectionEpoch++;
+          const prevSocket = this.lifecycle.fail(fullMessage);
           this.clearActiveSessionState({
+            detachedSocket: prevSocket,
             closeSocketReason: options.errorPrefix,
             gateRejectMessage: fullMessage,
           });
-          this.phase = 'error';
           this.reportError(fullMessage);
         } else {
-          this.hydrating = false;
-          this.preHydrationFrames = [];
+          this.lifecycle.cancelRehydration();
           this.reportError(`${options.errorPrefix}: ${msg}`);
         }
       });
@@ -1984,6 +1978,7 @@ export class LockstepClient<
 
   private clearActiveSessionState(
     options: {
+      readonly detachedSocket?: RoomSocketConnection | null;
       readonly closeSocketReason?: string;
       readonly gateRejectMessage?: string;
     } = {},
@@ -2001,17 +1996,14 @@ export class LockstepClient<
     this.rollbackClock.reset();
     this.peerLinkStates.clear();
     this.jitterBuffer.clear();
-    this.rehydrationSeq += 1;
-    this.hydrating = false;
-    this.preHydrationFrames = [];
     this.checkpoints.resetForSessionClear();
     this.hydrationGate.cancel(options.gateRejectMessage);
-    if (this.socket !== null) {
-      const sock = this.socket;
-      this.socket = null;
-      if (options.closeSocketReason !== undefined) {
-        sock.close(1000, options.closeSocketReason);
-      }
+    if (
+      options.detachedSocket !== undefined &&
+      options.detachedSocket !== null &&
+      options.closeSocketReason !== undefined
+    ) {
+      options.detachedSocket.close(1000, options.closeSocketReason);
     }
     this.slot = 0;
     this.role = null;
@@ -2033,12 +2025,12 @@ export class LockstepClient<
   }
 
   private disconnectInternal(emit: boolean): void {
-    this.connectionEpoch++;
+    const prevSocket = this.lifecycle.disconnect();
     this.clearActiveSessionState({
+      detachedSocket: prevSocket,
       closeSocketReason: 'Client left room',
       gateRejectMessage: `${this.adapter.clientName ?? 'LockstepClient'} disconnected during hydration`,
     });
-    this.phase = 'disconnected';
     this.roomId = null;
     this.sessionToken = null;
     this.latestSafeSpots = [];
@@ -2050,11 +2042,8 @@ export class LockstepClient<
 
   private shouldSendClockPing(): boolean {
     return (
-      !this.disposed &&
+      this.lifecycle.getReadySocket() !== null &&
       this.resolveHostClockMode() === 'rollback' &&
-      this.phase === 'connected' &&
-      !this.hydrating &&
-      this.socket !== null &&
       !this.lobbyInLobby &&
       !this.paused &&
       this.matchStatus === this.adapter.activeMatchStatus &&
@@ -2089,13 +2078,14 @@ export class LockstepClient<
   }
 
   private sendClockPingOnce(): void {
-    if (this.socket === null || !this.shouldSendClockPing()) {
+    const socket = this.lifecycle.getReadySocket();
+    if (socket === null || !this.shouldSendClockPing()) {
       return;
     }
     const seq = this.nextClockPingSeq;
     this.nextClockPingSeq = ((this.nextClockPingSeq + 1) >>> 0) || 1;
     const clientSendMs = Math.trunc(this.nowFn()) >>> 0;
-    this.socket.send(
+    socket.send(
       this.adapter.protocol.encodeClientClockPingFrame({
         branchId: this.branchId,
         seq,
@@ -2105,7 +2095,7 @@ export class LockstepClient<
   }
 
   private refreshPeerLinkStates(): void {
-    if (this.phase !== 'connected' && !this.hydrating) {
+    if (!this.lifecycle.acceptsSimFrames()) {
       return;
     }
     if (this.connectedMask === 0 && this.peerLinkStates.size === 0) {
@@ -2173,7 +2163,11 @@ export class LockstepClient<
       }
     }
 
-    if (changed.length > 0 && this.onPeerLinkStateChange !== undefined && !this.disposed) {
+    if (
+      changed.length > 0 &&
+      this.onPeerLinkStateChange !== undefined &&
+      !this.lifecycle.isDisposed()
+    ) {
       const allPeers = this.getPeerLinkStates();
       for (let i = 0; i < changed.length; i += 1) {
         const entry = changed[i];
@@ -2222,7 +2216,7 @@ export class LockstepClient<
   }
 
   private emitState(): void {
-    if (!this.disposed) {
+    if (!this.lifecycle.isDisposed()) {
       this.onStateChange?.(this.getState());
     }
   }

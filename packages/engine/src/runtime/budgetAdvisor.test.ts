@@ -197,11 +197,11 @@ describe('opt-in Dev Budget Advisor', () => {
     const host = new DirectSimHost(sim, {
       scheduler,
       tickHz: 20,
-      snapshotIntervalTicks: 2,
-      onBudgetWarning: (w) => warnings.push(w),
+      timeline: { snapshotIntervalTicks: 2 },
       budgetAdvisor: {
         maxSnapshotBytes: 2048,
         stepWarningCooldownTicks: 5,
+        onWarning: (w) => warnings.push(w),
       },
     });
 
@@ -251,7 +251,7 @@ describe('opt-in Dev Budget Advisor', () => {
     });
     const host = new DirectSimHost(sim, {
       tickHz: 30,
-      onBudgetWarning: (w) => warnings.push(w),
+      budgetAdvisor: { onWarning: (w) => warnings.push(w) },
     });
 
     host.init(7, { tickHz: 30 }, { clockMode: 'local', paused: true });
@@ -425,10 +425,10 @@ describe('opt-in Dev Budget Advisor', () => {
     const host = new DirectSimHost(sim, {
       scheduler,
       tickHz: 20,
-      onBudgetWarning: (w) => warnings.push(w),
       budgetAdvisor: {
         maxSnapshotBytes: 1024,
         stepWarningCooldownTicks: 50,
+        onWarning: (w) => warnings.push(w),
       },
     });
 
@@ -462,8 +462,10 @@ describe('opt-in Dev Budget Advisor', () => {
     });
     const snapHost = new DirectSimHost(noInPlaceSim, {
       tickHz: 20,
-      onBudgetWarning: (w) => noInPlaceWarnings.push(w),
-      budgetAdvisor: { maxSnapshotBytes: 1024 },
+      budgetAdvisor: {
+        maxSnapshotBytes: 1024,
+        onWarning: (w) => noInPlaceWarnings.push(w),
+      },
     });
     const snapBytes = noInPlaceSim.serialize();
     const hashes = noInPlaceSim.hash();

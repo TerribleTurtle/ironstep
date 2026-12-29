@@ -144,12 +144,12 @@ describe('BudgetLabSimProxy & DevBudgetAdvisor integration', () => {
 
     const host = new DirectSimHost<LabConfig, LabCommand, null, LabHud>(proxy, {
       tickHz: 30,
-      snapshotIntervalTicks: 1,
-      onBudgetWarning: (w) => warnings.push(w),
+      timeline: { snapshotIntervalTicks: 1 },
       budgetAdvisor: {
         stepBudgetRatio: 0.6, // 60% of 33.333ms = 20ms
         maxSnapshotBytes: 16_384,
         stepWarningCooldownTicks: 5,
+        onWarning: (w) => warnings.push(w),
       },
     });
 

@@ -821,8 +821,10 @@ describe('LockstepClient rewind, rollback spoofing guards, desync diagnostics & 
       ArenaCustomS2C
     > | null = null;
     const host = new DirectSimHost(sim, {
-      maxSnapshots: 2,
-      snapshotIntervalTicks: 2,
+      timeline: {
+        maxSnapshots: 2,
+        snapshotIntervalTicks: 2,
+      },
       onFrame: (f, t) => bridge.onFrame(f, t),
       onConfirmedTick: (e, t) => bridge.onConfirmedTick(e, t),
       onError: (msg) => {
