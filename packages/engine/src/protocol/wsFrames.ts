@@ -199,6 +199,180 @@ export function decodeSubsystemSlotCode<TSlotLabel extends string>(
   throw new RangeError(`Invalid desync subsystem code: ${code}`);
 }
 
+function encodeU32Frame(opcode: number, value: number, label: string): Uint8Array {
+  assertU32(value, label);
+  const out = new Uint8Array(5);
+  const view = new DataView(out.buffer);
+  out[0] = opcode;
+  view.setUint32(1, value >>> 0, true);
+  return out;
+}
+
+function encodeBoolU32Frame(
+  opcode: number,
+  flag: boolean,
+  value: number,
+  label: string,
+): Uint8Array {
+  assertU32(value, label);
+  const out = new Uint8Array(6);
+  const view = new DataView(out.buffer);
+  out[0] = opcode;
+  out[1] = flag ? 1 : 0;
+  view.setUint32(2, value >>> 0, true);
+  return out;
+}
+
+function encodeTwoU32Frame(
+  opcode: number,
+  first: number,
+  second: number,
+  firstLabel: string,
+  secondLabel: string,
+): Uint8Array {
+  assertU32(first, firstLabel);
+  assertU32(second, secondLabel);
+  const out = new Uint8Array(9);
+  const view = new DataView(out.buffer);
+  out[0] = opcode;
+  view.setUint32(1, first >>> 0, true);
+  view.setUint32(5, second >>> 0, true);
+  return out;
+}
+
+function encodeRtcSignalFrame(
+  opcode: number,
+  slot: number,
+  signalKind: RtcSignalKind,
+  branchId: number,
+  payload: Uint8Array,
+  maxPlayers: number,
+  slotLabel: string,
+): Uint8Array {
+  assertU32(branchId, 'rtcSignal.branchId');
+  assertByteRange(slot, 1, maxPlayers, slotLabel);
+  if (payload.byteLength > MAX_RTC_SIGNAL_BYTES) {
+    throw new RangeError(
+      `Invalid rtcSignal payload byteLength: ${payload.byteLength} (max ${MAX_RTC_SIGNAL_BYTES})`,
+    );
+  }
+  const out = new Uint8Array(10 + payload.byteLength);
+  const view = new DataView(out.buffer);
+  out[0] = opcode;
+  out[1] = slot & 0xff;
+  out[2] = encodeRtcSignalKindCode(signalKind);
+  out[3] = 0;
+  view.setUint32(4, branchId >>> 0, true);
+  view.setUint16(8, payload.byteLength, true);
+  out.set(payload, 10);
+  return out;
+}
+
+function decodeRtcSignalFrame(
+  bytes: Uint8Array,
+  view: DataView,
+  maxPlayers: number,
+  slotLabel: string,
+): {
+  readonly branchId: number;
+  readonly slot: number;
+  readonly signalKind: RtcSignalKind;
+  readonly payload: Uint8Array;
+} {
+  if (bytes.byteLength < 10) {
+    throw new RangeError(
+      `Truncated rtcSignal frame header (${bytes.byteLength} B)`,
+    );
+  }
+  const slot = bytes[1] ?? 0;
+  assertByteRange(slot, 1, maxPlayers, slotLabel);
+  const signalKind = decodeRtcSignalKindCode(bytes[2] ?? 0);
+  assertReservedZero(bytes[3] ?? 0, 'rtcSignal reserved byte');
+  const payloadByteLen = view.getUint16(8, true);
+  if (
+    payloadByteLen > MAX_RTC_SIGNAL_BYTES ||
+    bytes.byteLength !== 10 + payloadByteLen
+  ) {
+    throw new RangeError(
+      `Invalid rtcSignal frame length: ${bytes.byteLength} (payloadByteLength=${payloadByteLen})`,
+    );
+  }
+  return {
+    branchId: view.getUint32(4, true),
+    slot,
+    signalKind,
+    payload: bytes.slice(10, 10 + payloadByteLen),
+  };
+}
+
+function assertExactFrameLength(
+  bytes: Uint8Array,
+  expectedLength: number,
+  frameLabel: string,
+): void {
+  if (bytes.byteLength !== expectedLength) {
+    throw new RangeError(
+      `Invalid ${frameLabel} frame length: ${bytes.byteLength}`,
+    );
+  }
+}
+
+function readWireBoolFlag(rawFlag: number, label: string): boolean {
+  if (rawFlag !== 0 && rawFlag !== 1) {
+    throw new RangeError(`Invalid ${label}: ${rawFlag}`);
+  }
+  return rawFlag === 1;
+}
+
+function assertReservedZero(value: number, label: string): void {
+  if (value !== 0) {
+    throw new RangeError(`Non-zero ${label}: ${value}`);
+  }
+}
+
+function encodeValidatedConfig<TConfig>(
+  encodeConfig: (config: TConfig) => Uint8Array,
+  config: TConfig,
+  label: string,
+): Uint8Array {
+  const configBytes = encodeConfig(config);
+  if (
+    configBytes.byteLength === 0 ||
+    configBytes.byteLength > MAX_CONFIG_WIRE_BYTES
+  ) {
+    throw new RangeError(
+      `Invalid ${label} configByteLength: ${configBytes.byteLength}`,
+    );
+  }
+  return configBytes;
+}
+
+function decodeValidatedConfigTail<TConfig>(
+  bytes: Uint8Array,
+  view: DataView,
+  headerBytes: number,
+  lenOffset: number,
+  decodeConfig: (bytes: Uint8Array) => TConfig,
+  label: string,
+): TConfig {
+  if (bytes.byteLength < headerBytes) {
+    throw new RangeError(
+      `Truncated ${label} frame header (${bytes.byteLength} B)`,
+    );
+  }
+  const configByteLen = view.getUint16(lenOffset, true);
+  if (
+    configByteLen === 0 ||
+    configByteLen > MAX_CONFIG_WIRE_BYTES ||
+    bytes.byteLength !== headerBytes + configByteLen
+  ) {
+    throw new RangeError(
+      `Invalid ${label} frame length: ${bytes.byteLength} (configByteLength=${configByteLen})`,
+    );
+  }
+  return decodeConfig(bytes.subarray(headerBytes, headerBytes + configByteLen));
+}
+
 // --- Stateless Core Client -> Server Frame Encoders ---
 
 export function encodeClientHeartbeatFrame(
@@ -354,13 +528,7 @@ export function encodeClientSnapshotUploadChunkFrames(
 }
 
 export function encodeClientPauseFrame(branchId: number, paused: boolean): Uint8Array {
-  assertU32(branchId, 'pause.branchId');
-  const out = new Uint8Array(6);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_PAUSE;
-  out[1] = paused ? 1 : 0;
-  view.setUint32(2, branchId >>> 0, true);
-  return out;
+  return encodeBoolU32Frame(WS_C2S_PAUSE, paused, branchId, 'pause.branchId');
 }
 
 export function encodeClientRewindVoteFrame(
@@ -383,57 +551,44 @@ export function encodeClientRewindVoteFrame(
 }
 
 export function encodeClientRewindCancelFrame(branchId: number): Uint8Array {
-  assertU32(branchId, 'rewindCancel.branchId');
-  const out = new Uint8Array(5);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_REWIND_CANCEL;
-  view.setUint32(1, branchId >>> 0, true);
-  return out;
+  return encodeU32Frame(WS_C2S_REWIND_CANCEL, branchId, 'rewindCancel.branchId');
 }
 
 export function encodeClientDismissSafeSpotFrame(
   branchId: number,
   safeSpotId: number,
 ): Uint8Array {
-  assertU32(branchId, 'dismissSafeSpot.branchId');
-  assertU32(safeSpotId, 'dismissSafeSpot.safeSpotId');
-  const out = new Uint8Array(9);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_DISMISS_SAFE_SPOT;
-  view.setUint32(1, branchId >>> 0, true);
-  view.setUint32(5, safeSpotId >>> 0, true);
-  return out;
+  return encodeTwoU32Frame(
+    WS_C2S_DISMISS_SAFE_SPOT,
+    branchId,
+    safeSpotId,
+    'dismissSafeSpot.branchId',
+    'dismissSafeSpot.safeSpotId',
+  );
 }
 
 export function encodeClientLobbyReadyFrame(
   branchId: number,
   ready: boolean,
 ): Uint8Array {
-  assertU32(branchId, 'lobbyReady.branchId');
-  const out = new Uint8Array(6);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_LOBBY_READY;
-  out[1] = ready ? 1 : 0;
-  view.setUint32(2, branchId >>> 0, true);
-  return out;
+  return encodeBoolU32Frame(
+    WS_C2S_LOBBY_READY,
+    ready,
+    branchId,
+    'lobbyReady.branchId',
+  );
 }
 
 export function encodeClientLobbyStartFrame(branchId: number): Uint8Array {
-  assertU32(branchId, 'lobbyStart.branchId');
-  const out = new Uint8Array(5);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_LOBBY_START;
-  view.setUint32(1, branchId >>> 0, true);
-  return out;
+  return encodeU32Frame(WS_C2S_LOBBY_START, branchId, 'lobbyStart.branchId');
 }
 
 export function encodeClientReturnToLobbyFrame(branchId: number): Uint8Array {
-  assertU32(branchId, 'returnToLobby.branchId');
-  const out = new Uint8Array(5);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_RETURN_TO_LOBBY;
-  view.setUint32(1, branchId >>> 0, true);
-  return out;
+  return encodeU32Frame(
+    WS_C2S_RETURN_TO_LOBBY,
+    branchId,
+    'returnToLobby.branchId',
+  );
 }
 
 export function encodeClientClockPingFrame(
@@ -455,23 +610,15 @@ export function encodeClientRtcSignalFrame(
   payload: ClientRtcSignalPayload,
   maxPlayers: number = MAX_SUPPORTED_PLAYERS,
 ): Uint8Array {
-  assertU32(payload.branchId, 'rtcSignal.branchId');
-  assertByteRange(payload.toSlot, 1, maxPlayers, 'rtcSignal.toSlot');
-  if (payload.payload.byteLength > MAX_RTC_SIGNAL_BYTES) {
-    throw new RangeError(
-      `Invalid rtcSignal payload byteLength: ${payload.payload.byteLength} (max ${MAX_RTC_SIGNAL_BYTES})`,
-    );
-  }
-  const out = new Uint8Array(10 + payload.payload.byteLength);
-  const view = new DataView(out.buffer);
-  out[0] = WS_C2S_RTC_SIGNAL;
-  out[1] = payload.toSlot & 0xff;
-  out[2] = encodeRtcSignalKindCode(payload.signalKind);
-  out[3] = 0;
-  view.setUint32(4, payload.branchId >>> 0, true);
-  view.setUint16(8, payload.payload.byteLength, true);
-  out.set(payload.payload, 10);
-  return out;
+  return encodeRtcSignalFrame(
+    WS_C2S_RTC_SIGNAL,
+    payload.toSlot,
+    payload.signalKind,
+    payload.branchId,
+    payload.payload,
+    maxPlayers,
+    'rtcSignal.toSlot',
+  );
 }
 
 // --- Stateless Core Server -> Client Frame Encoders ---
@@ -591,14 +738,13 @@ export function encodeServerHashCheckFrame(
   branchId: number,
   tick: number,
 ): Uint8Array {
-  assertU32(branchId, 'hashCheck.branchId');
-  assertU32(tick, 'hashCheck.tick');
-  const out = new Uint8Array(9);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_HASH_CHECK;
-  view.setUint32(1, branchId >>> 0, true);
-  view.setUint32(5, tick >>> 0, true);
-  return out;
+  return encodeTwoU32Frame(
+    WS_S2C_HASH_CHECK,
+    branchId,
+    tick,
+    'hashCheck.branchId',
+    'hashCheck.tick',
+  );
 }
 
 export function encodeServerPlayerDirectoryFrame(
@@ -627,14 +773,13 @@ export function encodeServerPlayerDirectoryFrame(
 export function encodeServerSafeSpotDismissedFrame(
   payload: ServerSafeSpotDismissedPayload,
 ): Uint8Array {
-  assertU32(payload.branchId, 'safeSpotDismissed.branchId');
-  assertU32(payload.safeSpotId, 'safeSpotDismissed.safeSpotId');
-  const out = new Uint8Array(9);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_SAFE_SPOT_DISMISSED;
-  view.setUint32(1, payload.branchId >>> 0, true);
-  view.setUint32(5, payload.safeSpotId >>> 0, true);
-  return out;
+  return encodeTwoU32Frame(
+    WS_S2C_SAFE_SPOT_DISMISSED,
+    payload.branchId,
+    payload.safeSpotId,
+    'safeSpotDismissed.branchId',
+    'safeSpotDismissed.safeSpotId',
+  );
 }
 
 export function encodeServerLobbyStateFrame(
@@ -675,23 +820,15 @@ export function encodeServerRtcSignalFrame(
   payload: ServerRtcSignalPayload,
   maxPlayers: number = MAX_SUPPORTED_PLAYERS,
 ): Uint8Array {
-  assertU32(payload.branchId, 'rtcSignal.branchId');
-  assertByteRange(payload.fromSlot, 1, maxPlayers, 'rtcSignal.fromSlot');
-  if (payload.payload.byteLength > MAX_RTC_SIGNAL_BYTES) {
-    throw new RangeError(
-      `Invalid rtcSignal payload byteLength: ${payload.payload.byteLength} (max ${MAX_RTC_SIGNAL_BYTES})`,
-    );
-  }
-  const out = new Uint8Array(10 + payload.payload.byteLength);
-  const view = new DataView(out.buffer);
-  out[0] = WS_S2C_RTC_SIGNAL;
-  out[1] = payload.fromSlot & 0xff;
-  out[2] = encodeRtcSignalKindCode(payload.signalKind);
-  out[3] = 0;
-  view.setUint32(4, payload.branchId >>> 0, true);
-  view.setUint16(8, payload.payload.byteLength, true);
-  out.set(payload.payload, 10);
-  return out;
+  return encodeRtcSignalFrame(
+    WS_S2C_RTC_SIGNAL,
+    payload.fromSlot,
+    payload.signalKind,
+    payload.branchId,
+    payload.payload,
+    maxPlayers,
+    'rtcSignal.fromSlot',
+  );
 }
 
 // --- Codec-Bound Frame Helpers (Length-Prefixed u16 configByteLength + Commands) ---
@@ -792,15 +929,11 @@ export function createWsFrameCodecs<
     ): Uint8Array {
       assertU32(payload.branchId, 'lobbyConfig.branchId');
       assertU32(payload.seed, 'lobbyConfig.seed');
-      const configBytes = deps.encodeConfig(payload.config);
-      if (
-        configBytes.byteLength === 0 ||
-        configBytes.byteLength > MAX_CONFIG_WIRE_BYTES
-      ) {
-        throw new RangeError(
-          `Invalid lobbyConfig configByteLength: ${configBytes.byteLength}`,
-        );
-      }
+      const configBytes = encodeValidatedConfig(
+        deps.encodeConfig,
+        payload.config,
+        'lobbyConfig',
+      );
       const out = new Uint8Array(11 + configBytes.byteLength);
       const view = new DataView(out.buffer);
       out[0] = WS_C2S_LOBBY_CONFIG;
@@ -1017,26 +1150,18 @@ export function createWsFrameCodecs<
           };
         }
         case WS_C2S_PAUSE: {
-          if (bytes.byteLength !== 6) {
-            throw new RangeError(`Invalid pause frame length: ${bytes.byteLength}`);
-          }
-          const rawFlag = bytes[1] ?? 0;
-          if (rawFlag !== 0 && rawFlag !== 1) {
-            throw new RangeError(`Invalid pause flag: ${rawFlag}`);
-          }
+          assertExactFrameLength(bytes, 6, 'pause');
           return {
             kind: 'core',
             frame: {
               type: 'pause',
               branchId: view.getUint32(2, true),
-              paused: rawFlag === 1,
+              paused: readWireBoolFlag(bytes[1] ?? 0, 'pause flag'),
             },
           };
         }
         case WS_C2S_REWIND_VOTE: {
-          if (bytes.byteLength !== 10) {
-            throw new RangeError(`Invalid rewindVote frame length: ${bytes.byteLength}`);
-          }
+          assertExactFrameLength(bytes, 10, 'rewindVote');
           const rawFlags = bytes[1] ?? 0;
           if ((rawFlags & 0xf0) !== 0) {
             throw new RangeError(
@@ -1059,11 +1184,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_C2S_REWIND_CANCEL: {
-          if (bytes.byteLength !== 5) {
-            throw new RangeError(
-              `Invalid rewindCancel frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 5, 'rewindCancel');
           return {
             kind: 'core',
             frame: {
@@ -1073,11 +1194,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_C2S_DISMISS_SAFE_SPOT: {
-          if (bytes.byteLength !== 9) {
-            throw new RangeError(
-              `Invalid dismissSafeSpot frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 9, 'dismissSafeSpot');
           return {
             kind: 'core',
             frame: {
@@ -1088,52 +1205,37 @@ export function createWsFrameCodecs<
           };
         }
         case WS_C2S_LOBBY_READY: {
-          if (bytes.byteLength !== 6) {
-            throw new RangeError(`Invalid lobbyReady frame length: ${bytes.byteLength}`);
-          }
-          const rawFlag = bytes[1] ?? 0;
-          if (rawFlag !== 0 && rawFlag !== 1) {
-            throw new RangeError(`Invalid lobbyReady flag: ${rawFlag}`);
-          }
+          assertExactFrameLength(bytes, 6, 'lobbyReady');
           return {
             kind: 'core',
             frame: {
               type: 'lobbyReady',
               branchId: view.getUint32(2, true),
-              ready: rawFlag === 1,
+              ready: readWireBoolFlag(bytes[1] ?? 0, 'lobbyReady flag'),
             },
           };
         }
         case WS_C2S_LOBBY_CONFIG: {
-          if (bytes.byteLength < 11) {
-            throw new RangeError(
-              `Truncated lobbyConfig frame header (${bytes.byteLength} B)`,
-            );
-          }
-          const configByteLen = view.getUint16(9, true);
-          if (
-            configByteLen === 0 ||
-            configByteLen > MAX_CONFIG_WIRE_BYTES ||
-            bytes.byteLength !== 11 + configByteLen
-          ) {
-            throw new RangeError(
-              `Invalid lobbyConfig frame length: ${bytes.byteLength} (configByteLength=${configByteLen})`,
-            );
-          }
+          const decodedConfig = decodeValidatedConfigTail(
+            bytes,
+            view,
+            11,
+            9,
+            deps.decodeConfig,
+            'lobbyConfig',
+          );
           return {
             kind: 'core',
             frame: {
               type: 'lobbyConfig',
               branchId: view.getUint32(1, true),
               seed: view.getUint32(5, true),
-              config: deps.decodeConfig(bytes.subarray(11, 11 + configByteLen)),
+              config: decodedConfig,
             },
           };
         }
         case WS_C2S_LOBBY_START: {
-          if (bytes.byteLength !== 5) {
-            throw new RangeError(`Invalid lobbyStart frame length: ${bytes.byteLength}`);
-          }
+          assertExactFrameLength(bytes, 5, 'lobbyStart');
           return {
             kind: 'core',
             frame: {
@@ -1143,11 +1245,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_C2S_RETURN_TO_LOBBY: {
-          if (bytes.byteLength !== 5) {
-            throw new RangeError(
-              `Invalid returnToLobby frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 5, 'returnToLobby');
           return {
             kind: 'core',
             frame: {
@@ -1157,11 +1255,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_C2S_CLOCK_PING: {
-          if (bytes.byteLength !== 13) {
-            throw new RangeError(
-              `Invalid clockPing frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 13, 'clockPing');
           return {
             kind: 'core',
             frame: {
@@ -1173,35 +1267,20 @@ export function createWsFrameCodecs<
           };
         }
         case WS_C2S_RTC_SIGNAL: {
-          if (bytes.byteLength < 10) {
-            throw new RangeError(
-              `Truncated rtcSignal frame header (${bytes.byteLength} B)`,
-            );
-          }
-          const toSlot = bytes[1] ?? 0;
-          assertByteRange(toSlot, 1, deps.maxPlayers, 'rtcSignal.toSlot');
-          const signalKind = decodeRtcSignalKindCode(bytes[2] ?? 0);
-          const reserved = bytes[3] ?? 0;
-          if (reserved !== 0) {
-            throw new RangeError(`Non-zero rtcSignal reserved byte: ${reserved}`);
-          }
-          const payloadByteLen = view.getUint16(8, true);
-          if (
-            payloadByteLen > MAX_RTC_SIGNAL_BYTES ||
-            bytes.byteLength !== 10 + payloadByteLen
-          ) {
-            throw new RangeError(
-              `Invalid rtcSignal frame length: ${bytes.byteLength} (payloadByteLength=${payloadByteLen})`,
-            );
-          }
+          const sig = decodeRtcSignalFrame(
+            bytes,
+            view,
+            deps.maxPlayers,
+            'rtcSignal.toSlot',
+          );
           return {
             kind: 'core',
             frame: {
               type: 'rtcSignal',
-              branchId: view.getUint32(4, true),
-              toSlot,
-              signalKind,
-              payload: bytes.slice(10, 10 + payloadByteLen),
+              branchId: sig.branchId,
+              toSlot: sig.slot,
+              signalKind: sig.signalKind,
+              payload: sig.payload,
             },
           };
         }
@@ -1253,15 +1332,11 @@ export function createWsFrameCodecs<
       const pausedBySlot = welcome.pausedBySlot ?? 0;
       assertByteRange(pausedBySlot, 0, deps.maxPlayers, 'welcome.pausedBySlot');
 
-      const configBytes = deps.encodeConfig(welcome.config);
-      if (
-        configBytes.byteLength === 0 ||
-        configBytes.byteLength > MAX_CONFIG_WIRE_BYTES
-      ) {
-        throw new RangeError(
-          `Invalid welcome configByteLength: ${configBytes.byteLength}`,
-        );
-      }
+      const configBytes = encodeValidatedConfig(
+        deps.encodeConfig,
+        welcome.config,
+        'welcome',
+      );
 
       const out = new Uint8Array(23 + configBytes.byteLength);
       const view = new DataView(out.buffer);
@@ -1338,15 +1413,11 @@ export function createWsFrameCodecs<
       assertByteRange(payload.actorSlot, 0, deps.maxPlayers, 'roomReset.actorSlot');
       assertU32(payload.seed, 'roomReset.seed');
       assertU32(payload.branchId, 'roomReset.branchId');
-      const configBytes = deps.encodeConfig(payload.config);
-      if (
-        configBytes.byteLength === 0 ||
-        configBytes.byteLength > MAX_CONFIG_WIRE_BYTES
-      ) {
-        throw new RangeError(
-          `Invalid roomReset configByteLength: ${configBytes.byteLength}`,
-        );
-      }
+      const configBytes = encodeValidatedConfig(
+        deps.encodeConfig,
+        payload.config,
+        'roomReset',
+      );
 
       const out = new Uint8Array(14 + configBytes.byteLength);
       const view = new DataView(out.buffer);
@@ -1367,15 +1438,11 @@ export function createWsFrameCodecs<
       assertByteRange(payload.actorSlot, 0, deps.maxPlayers, 'lobbyConfig.actorSlot');
       assertU32(payload.branchId, 'lobbyConfig.branchId');
       assertU32(payload.seed, 'lobbyConfig.seed');
-      const configBytes = deps.encodeConfig(payload.config);
-      if (
-        configBytes.byteLength === 0 ||
-        configBytes.byteLength > MAX_CONFIG_WIRE_BYTES
-      ) {
-        throw new RangeError(
-          `Invalid lobbyConfig configByteLength: ${configBytes.byteLength}`,
-        );
-      }
+      const configBytes = encodeValidatedConfig(
+        deps.encodeConfig,
+        payload.config,
+        'lobbyConfig',
+      );
 
       const out = new Uint8Array(14 + configBytes.byteLength);
       const view = new DataView(out.buffer);
@@ -1420,49 +1487,33 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_WELCOME: {
-          if (bytes.byteLength < 23) {
-            throw new RangeError(
-              `Truncated welcome frame header (${bytes.byteLength} B)`,
-            );
-          }
-          const configByteLen = view.getUint16(21, true);
-          if (
-            configByteLen === 0 ||
-            configByteLen > MAX_CONFIG_WIRE_BYTES ||
-            bytes.byteLength !== 23 + configByteLen
-          ) {
-            throw new RangeError(
-              `Invalid welcome frame length: ${bytes.byteLength} (configByteLength=${configByteLen})`,
-            );
-          }
+          const decodedConfig = decodeValidatedConfigTail(
+            bytes,
+            view,
+            23,
+            21,
+            deps.decodeConfig,
+            'welcome',
+          );
           const slot = bytes[1] ?? 0;
           if (slot > deps.maxPlayers) {
             throw new RangeError(`Invalid welcome slot: ${slot}`);
           }
           const role = decodeRoleCode(bytes[2] ?? 0);
-          const rawPaused = bytes[3] ?? 0;
-          if (rawPaused !== 0 && rawPaused !== 1) {
-            throw new RangeError(`Invalid welcome paused flag: ${rawPaused}`);
-          }
+          const paused = readWireBoolFlag(bytes[3] ?? 0, 'welcome paused flag');
           const matchStatus = assertMatchStatus(bytes[4] ?? 0);
           const pausedBySlot = bytes[7] ?? 0;
           if (pausedBySlot > deps.maxPlayers) {
             throw new RangeError(`Invalid welcome pausedBySlot: ${pausedBySlot}`);
           }
-          const reserved = bytes[8] ?? 0;
-          if (reserved !== 0) {
-            throw new RangeError(`Non-zero welcome reserved byte: ${reserved}`);
-          }
-          const decodedConfig = deps.decodeConfig(
-            bytes.subarray(23, 23 + configByteLen),
-          );
+          assertReservedZero(bytes[8] ?? 0, 'welcome reserved byte');
           return {
             kind: 'core',
             frame: {
               type: 'welcome',
               slot,
               role,
-              paused: rawPaused === 1,
+              paused,
               ...(pausedBySlot > 0 ? { pausedBySlot } : {}),
               matchStatus,
               connectedMask: bytes[5] ?? 0,
@@ -1475,20 +1526,12 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_PAUSE_STATE: {
-          if (bytes.byteLength !== 12) {
-            throw new RangeError(
-              `Invalid pauseState frame length: ${bytes.byteLength}`,
-            );
-          }
-          const rawPaused = bytes[1] ?? 0;
-          if (rawPaused !== 0 && rawPaused !== 1) {
-            throw new RangeError(`Invalid pauseState paused flag: ${rawPaused}`);
-          }
+          assertExactFrameLength(bytes, 12, 'pauseState');
           return {
             kind: 'core',
             frame: {
               type: 'pauseState',
-              paused: rawPaused === 1,
+              paused: readWireBoolFlag(bytes[1] ?? 0, 'pauseState paused flag'),
               matchStatus: assertMatchStatus(bytes[2] ?? 0),
               actorSlot: bytes[3] ?? 0,
               branchId: view.getUint32(4, true),
@@ -1539,24 +1582,17 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_REMOTE_BRANCH: {
-          if (bytes.byteLength !== 12) {
-            throw new RangeError(
-              `Invalid remoteBranch frame length: ${bytes.byteLength}`,
-            );
-          }
-          const rawPaused = bytes[1] ?? 0;
-          if (rawPaused !== 0 && rawPaused !== 1) {
-            throw new RangeError(`Invalid remoteBranch paused flag: ${rawPaused}`);
-          }
-          const reserved = bytes[3] ?? 0;
-          if (reserved !== 0) {
-            throw new RangeError(`Non-zero remoteBranch reserved byte: ${reserved}`);
-          }
+          assertExactFrameLength(bytes, 12, 'remoteBranch');
+          const paused = readWireBoolFlag(
+            bytes[1] ?? 0,
+            'remoteBranch paused flag',
+          );
+          assertReservedZero(bytes[3] ?? 0, 'remoteBranch reserved byte');
           return {
             kind: 'core',
             frame: {
               type: 'remoteBranch',
-              paused: rawPaused === 1,
+              paused,
               actorSlot: bytes[2] ?? 0,
               branchId: view.getUint32(4, true),
               targetTick: view.getUint32(8, true),
@@ -1564,11 +1600,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_PEER_ROSTER: {
-          if (bytes.byteLength !== 12) {
-            throw new RangeError(
-              `Invalid peerRoster frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 12, 'peerRoster');
           return {
             kind: 'core',
             frame: {
@@ -1582,9 +1614,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_SAFE_SPOT: {
-          if (bytes.byteLength !== 16) {
-            throw new RangeError(`Invalid safeSpot frame length: ${bytes.byteLength}`);
-          }
+          assertExactFrameLength(bytes, 16, 'safeSpot');
           if ((bytes[2] ?? 0) !== 0 || (bytes[3] ?? 0) !== 0) {
             throw new RangeError('Non-zero safeSpot reserved bytes');
           }
@@ -1600,11 +1630,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_DESYNC_ALERT: {
-          if (bytes.byteLength !== 20) {
-            throw new RangeError(
-              `Invalid desyncAlert frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 20, 'desyncAlert');
           return {
             kind: 'core',
             frame: {
@@ -1636,9 +1662,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_HASH_CHECK: {
-          if (bytes.byteLength !== 9) {
-            throw new RangeError(`Invalid hashCheck frame length: ${bytes.byteLength}`);
-          }
+          assertExactFrameLength(bytes, 9, 'hashCheck');
           return {
             kind: 'core',
             frame: {
@@ -1704,11 +1728,7 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_SAFE_SPOT_DISMISSED: {
-          if (bytes.byteLength !== 9) {
-            throw new RangeError(
-              `Invalid safeSpotDismissed frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 9, 'safeSpotDismissed');
           return {
             kind: 'core',
             frame: {
@@ -1719,57 +1739,39 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_ROOM_RESET: {
-          if (bytes.byteLength < 14) {
-            throw new RangeError(
-              `Truncated roomReset frame header (${bytes.byteLength} B)`,
-            );
-          }
-          const configByteLen = view.getUint16(12, true);
-          if (
-            configByteLen === 0 ||
-            configByteLen > MAX_CONFIG_WIRE_BYTES ||
-            bytes.byteLength !== 14 + configByteLen
-          ) {
-            throw new RangeError(
-              `Invalid roomReset frame length: ${bytes.byteLength} (configByteLength=${configByteLen})`,
-            );
-          }
+          const decodedConfig = decodeValidatedConfigTail(
+            bytes,
+            view,
+            14,
+            12,
+            deps.decodeConfig,
+            'roomReset',
+          );
           const actorSlot = bytes[1] ?? 0;
           assertByteRange(actorSlot, 0, deps.maxPlayers, 'roomReset.actorSlot');
-          const rawPaused = bytes[2] ?? 0;
-          if (rawPaused !== 0 && rawPaused !== 1) {
-            throw new RangeError(`Invalid roomReset paused flag: ${rawPaused}`);
-          }
-          const reserved = bytes[3] ?? 0;
-          if (reserved !== 0) {
-            throw new RangeError(`Non-zero roomReset reserved byte: ${reserved}`);
-          }
+          const paused = readWireBoolFlag(bytes[2] ?? 0, 'roomReset paused flag');
+          assertReservedZero(bytes[3] ?? 0, 'roomReset reserved byte');
           return {
             kind: 'core',
             frame: {
               type: 'roomReset',
               actorSlot,
-              paused: rawPaused === 1,
+              paused,
               seed: view.getUint32(4, true),
               branchId: view.getUint32(8, true),
-              config: deps.decodeConfig(bytes.subarray(14, 14 + configByteLen)),
+              config: decodedConfig,
             },
           };
         }
         case WS_S2C_LOBBY_STATE: {
-          if (bytes.byteLength !== 12) {
-            throw new RangeError(`Invalid lobbyState frame length: ${bytes.byteLength}`);
-          }
+          assertExactFrameLength(bytes, 12, 'lobbyState');
           const rawFlags = bytes[1] ?? 0;
           if ((rawFlags & 0xfe) !== 0) {
             throw new RangeError(
               `Non-zero reserved bits in lobbyState flags: ${rawFlags}`,
             );
           }
-          const reserved = bytes[3] ?? 0;
-          if (reserved !== 0) {
-            throw new RangeError(`Non-zero lobbyState reserved byte: ${reserved}`);
-          }
+          assertReservedZero(bytes[3] ?? 0, 'lobbyState reserved byte');
           return {
             kind: 'core',
             frame: {
@@ -1782,21 +1784,14 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_LOBBY_CONFIG: {
-          if (bytes.byteLength < 14) {
-            throw new RangeError(
-              `Truncated lobbyConfig frame header (${bytes.byteLength} B)`,
-            );
-          }
-          const configByteLen = view.getUint16(12, true);
-          if (
-            configByteLen === 0 ||
-            configByteLen > MAX_CONFIG_WIRE_BYTES ||
-            bytes.byteLength !== 14 + configByteLen
-          ) {
-            throw new RangeError(
-              `Invalid lobbyConfig frame length: ${bytes.byteLength} (configByteLength=${configByteLen})`,
-            );
-          }
+          const decodedConfig = decodeValidatedConfigTail(
+            bytes,
+            view,
+            14,
+            12,
+            deps.decodeConfig,
+            'lobbyConfig',
+          );
           const actorSlot = bytes[1] ?? 0;
           assertByteRange(actorSlot, 0, deps.maxPlayers, 'lobbyConfig.actorSlot');
           if ((bytes[2] ?? 0) !== 0 || (bytes[3] ?? 0) !== 0) {
@@ -1809,16 +1804,12 @@ export function createWsFrameCodecs<
               actorSlot,
               branchId: view.getUint32(4, true),
               seed: view.getUint32(8, true),
-              config: deps.decodeConfig(bytes.subarray(14, 14 + configByteLen)),
+              config: decodedConfig,
             },
           };
         }
         case WS_S2C_CLOCK_PONG: {
-          if (bytes.byteLength !== 17) {
-            throw new RangeError(
-              `Invalid clockPong frame length: ${bytes.byteLength}`,
-            );
-          }
+          assertExactFrameLength(bytes, 17, 'clockPong');
           return {
             kind: 'core',
             frame: {
@@ -1831,35 +1822,20 @@ export function createWsFrameCodecs<
           };
         }
         case WS_S2C_RTC_SIGNAL: {
-          if (bytes.byteLength < 10) {
-            throw new RangeError(
-              `Truncated rtcSignal frame header (${bytes.byteLength} B)`,
-            );
-          }
-          const fromSlot = bytes[1] ?? 0;
-          assertByteRange(fromSlot, 1, deps.maxPlayers, 'rtcSignal.fromSlot');
-          const signalKind = decodeRtcSignalKindCode(bytes[2] ?? 0);
-          const reserved = bytes[3] ?? 0;
-          if (reserved !== 0) {
-            throw new RangeError(`Non-zero rtcSignal reserved byte: ${reserved}`);
-          }
-          const payloadByteLen = view.getUint16(8, true);
-          if (
-            payloadByteLen > MAX_RTC_SIGNAL_BYTES ||
-            bytes.byteLength !== 10 + payloadByteLen
-          ) {
-            throw new RangeError(
-              `Invalid rtcSignal frame length: ${bytes.byteLength} (payloadByteLength=${payloadByteLen})`,
-            );
-          }
+          const sig = decodeRtcSignalFrame(
+            bytes,
+            view,
+            deps.maxPlayers,
+            'rtcSignal.fromSlot',
+          );
           return {
             kind: 'core',
             frame: {
               type: 'rtcSignal',
-              branchId: view.getUint32(4, true),
-              fromSlot,
-              signalKind,
-              payload: bytes.slice(10, 10 + payloadByteLen),
+              branchId: sig.branchId,
+              fromSlot: sig.slot,
+              signalKind: sig.signalKind,
+              payload: sig.payload,
             },
           };
         }

@@ -1,3 +1,4 @@
+import { bytesToHex } from '../sim/bytes.ts';
 import {
   cloneStateDigest,
   digestsEqual,
@@ -26,7 +27,6 @@ import type {
   StateDigest,
   SyncTestReproBundle,
 } from '../sim/types.ts';
-import { bytesToLowerHex } from './runtimeHex.ts';
 import type { PeerInputHintEntry, RemoteTickEntry } from './workerProtocol.ts';
 
 export const DEFAULT_MAX_ROLLBACK_FRAMES = 16 as const;
@@ -1331,7 +1331,7 @@ export class RollbackDriver<
       let replayStreamHex = '';
       if (this.encodeReplayCommandStream !== undefined) {
         try {
-          replayStreamHex = bytesToLowerHex(
+          replayStreamHex = bytesToHex(
             this.encodeReplayCommandStream(confirmedCommands),
           );
         } catch {

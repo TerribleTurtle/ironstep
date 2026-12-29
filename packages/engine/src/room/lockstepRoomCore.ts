@@ -1162,135 +1162,67 @@ export class LockstepRoomCore<
 
     const attachment = this.peers.readPeerAttachment(peer);
     if (attachment === null) {
-      this.host.sendBinary(
-        peer,
-        this.adapter.protocol.encodeServerErrorFrame(
-          WS_ERR_UNAUTHORIZED,
-          'Missing WebSocket attachment',
-        ),
-        'reliable',
-      );
+      this.sendErrorFrame(peer, WS_ERR_UNAUTHORIZED, 'Missing WebSocket attachment');
       return;
     }
 
     const bytes = coerceBinaryPayload(message);
     if (bytes === null) {
-      this.host.sendBinary(
-        peer,
-        this.adapter.protocol.encodeServerErrorFrame(
-          WS_ERR_BAD_FRAME,
-          'Unsupported binary frame payload',
-        ),
-        'reliable',
-      );
+      this.sendErrorFrame(peer, WS_ERR_BAD_FRAME, 'Unsupported binary frame payload');
       return;
     }
     const frameTag = bytes[0] ?? 0;
     let snapshotQuotaAlreadyConsumed = false;
 
-    if (frameTag === WS_C2S_SNAPSHOT_UPLOAD_LZ4) {
+    if (
+      frameTag === WS_C2S_SNAPSHOT_UPLOAD_LZ4 ||
+      frameTag === WS_C2S_SNAPSHOT_UPLOAD_CHUNK
+    ) {
       if (
-        !this.requirePlayerRole(
+        !this.requireActiveMatchPlayer(
           peer,
           attachment,
           'Spectators cannot upload snapshots',
+          'Cannot upload snapshots before match starts',
         )
       ) {
         return;
       }
-      if (this.lobby.inLobby) {
-        this.host.sendBinary(
-          peer,
-          this.adapter.protocol.encodeServerErrorFrame(
-            WS_ERR_INVALID_LOBBY,
-            'Cannot upload snapshots before match starts',
-          ),
-          'reliable',
-        );
-        return;
-      }
-      if (bytes.byteLength > 17) {
+      const isChunk = frameTag === WS_C2S_SNAPSHOT_UPLOAD_CHUNK;
+      const minHeaderBytes = isChunk ? 26 : 17;
+      if (bytes.byteLength > minHeaderBytes) {
         const hdrView = new DataView(
           bytes.buffer,
           bytes.byteOffset,
           bytes.byteLength,
         );
-        const preflight = this.consensus.preflightSnapshotUploadHeader(
-          attachment.slot,
-          hdrView.getUint32(1, true),
-          hdrView.getUint32(5, true),
-        );
+        const preflight = isChunk
+          ? this.consensus.preflightSnapshotUploadChunkHeader(
+              attachment.slot,
+              hdrView.getUint32(2, true),
+              hdrView.getUint32(6, true),
+              hdrView.getUint32(14, true),
+              hdrView.getUint32(18, true),
+              hdrView.getUint16(22, true),
+              hdrView.getUint16(24, true),
+            )
+          : this.consensus.preflightSnapshotUploadHeader(
+              attachment.slot,
+              hdrView.getUint32(1, true),
+              hdrView.getUint32(5, true),
+            );
         if (!preflight.accepted) {
           if (
             preflight.reason !== undefined &&
             preflight.reason !== 'stale_branch'
           ) {
-            this.host.sendBinary(
-              peer,
-              this.adapter.protocol.encodeServerErrorFrame(
-                WS_ERR_INVALID_SNAPSHOT,
-                preflight.reason,
-              ),
-              'reliable',
-            );
+            this.sendErrorFrame(peer, WS_ERR_INVALID_SNAPSHOT, preflight.reason);
           }
           return;
         }
-        snapshotQuotaAlreadyConsumed = true;
-      }
-    } else if (frameTag === WS_C2S_SNAPSHOT_UPLOAD_CHUNK) {
-      if (
-        !this.requirePlayerRole(
-          peer,
-          attachment,
-          'Spectators cannot upload snapshots',
-        )
-      ) {
-        return;
-      }
-      if (this.lobby.inLobby) {
-        this.host.sendBinary(
-          peer,
-          this.adapter.protocol.encodeServerErrorFrame(
-            WS_ERR_INVALID_LOBBY,
-            'Cannot upload snapshots before match starts',
-          ),
-          'reliable',
-        );
-        return;
-      }
-      if (bytes.byteLength > 26) {
-        const hdrView = new DataView(
-          bytes.buffer,
-          bytes.byteOffset,
-          bytes.byteLength,
-        );
-        const preflight = this.consensus.preflightSnapshotUploadChunkHeader(
-          attachment.slot,
-          hdrView.getUint32(2, true),
-          hdrView.getUint32(6, true),
-          hdrView.getUint32(14, true),
-          hdrView.getUint32(18, true),
-          hdrView.getUint16(22, true),
-          hdrView.getUint16(24, true),
-        );
-        if (!preflight.accepted) {
-          if (
-            preflight.reason !== undefined &&
-            preflight.reason !== 'stale_branch'
-          ) {
-            this.host.sendBinary(
-              peer,
-              this.adapter.protocol.encodeServerErrorFrame(
-                WS_ERR_INVALID_SNAPSHOT,
-                preflight.reason,
-              ),
-              'reliable',
-            );
-          }
-          return;
-        }
-        snapshotQuotaAlreadyConsumed = hdrView.getUint16(22, true) === 0;
+        snapshotQuotaAlreadyConsumed = isChunk
+          ? hdrView.getUint16(22, true) === 0
+          : true;
       }
     }
 
@@ -1306,23 +1238,16 @@ export class LockstepRoomCore<
         frameTag === WS_C2S_COMMANDS && msg.includes('disallowed')
           ? WS_ERR_DISALLOWED_CMD
           : WS_ERR_BAD_FRAME;
-      this.host.sendBinary(
-        peer,
-        this.adapter.protocol.encodeServerErrorFrame(code, msg),
-        'reliable',
-      );
+      this.sendErrorFrame(peer, code, msg);
       return;
     }
 
     if (tagged.kind === 'custom') {
       if (this.adapter.handleCustomFrame === undefined) {
-        this.host.sendBinary(
+        this.sendErrorFrame(
           peer,
-          this.adapter.protocol.encodeServerErrorFrame(
-            WS_ERR_BAD_FRAME,
-            `Unsupported custom client frame opcode: 0x${tagged.opcode.toString(16)}`,
-          ),
-          'reliable',
+          WS_ERR_BAD_FRAME,
+          `Unsupported custom client frame opcode: 0x${tagged.opcode.toString(16)}`,
         );
         return;
       }
@@ -1343,11 +1268,7 @@ export class LockstepRoomCore<
         sendBinary: (targetPeer, payload, delivery) =>
           this.host.sendBinary(targetPeer, payload, delivery ?? 'reliable'),
         sendError: (errorCode, errorMessage) =>
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(errorCode, errorMessage),
-            'reliable',
-          ),
+          this.sendErrorFrame(peer, errorCode, errorMessage),
         broadcastBinary: (payload, excludePeer, delivery) =>
           this.broadcastBinary(payload, excludePeer, delivery),
         setPausedStateSync: (nextPaused, actorSlot) =>
@@ -1368,11 +1289,7 @@ export class LockstepRoomCore<
         this.adapter.handleCustomFrame(tagged.frame, customCtx);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.host.sendBinary(
-          peer,
-          this.adapter.protocol.encodeServerErrorFrame(WS_ERR_BAD_FRAME, msg),
-          'reliable',
-        );
+        this.sendErrorFrame(peer, WS_ERR_BAD_FRAME, msg);
       }
       return;
     }
@@ -1381,23 +1298,13 @@ export class LockstepRoomCore<
     switch (decoded.type) {
       case 'commands': {
         if (
-          !this.requirePlayerRole(
+          !this.requireActiveMatchPlayer(
             peer,
             attachment,
             'Spectators cannot enqueue simulation commands',
+            'Match has not started yet',
           )
         ) {
-          return;
-        }
-        if (this.lobby.inLobby) {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Match has not started yet',
-            ),
-            'reliable',
-          );
           return;
         }
         if (decoded.packet.branchId !== this.branchId) {
@@ -1415,11 +1322,7 @@ export class LockstepRoomCore<
           const code = msg.includes('disallowed')
             ? WS_ERR_DISALLOWED_CMD
             : WS_ERR_BAD_FRAME;
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(code, msg),
-            'reliable',
-          );
+          this.sendErrorFrame(peer, code, msg);
           return;
         }
         this.recordPeerLinkActivitySync(attachment.slot);
@@ -1429,23 +1332,13 @@ export class LockstepRoomCore<
 
       case 'heartbeat': {
         if (
-          !this.requirePlayerRole(
+          !this.requireActiveMatchPlayer(
             peer,
             attachment,
             'Spectators cannot report simulation heartbeats',
+            'Match has not started yet',
           )
         ) {
-          return;
-        }
-        if (this.lobby.inLobby) {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Match has not started yet',
-            ),
-            'reliable',
-          );
           return;
         }
         if (
@@ -1483,123 +1376,56 @@ export class LockstepRoomCore<
         return;
       }
 
-      case 'snapshotUpload': {
-        if (
-          !this.requirePlayerRole(
-            peer,
-            attachment,
-            'Spectators cannot upload snapshots',
-          )
-        ) {
-          return;
-        }
-        if (this.lobby.inLobby) {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Cannot upload snapshots before match starts',
-            ),
-            'reliable',
-          );
-          return;
-        }
-        const res = this.consensus.acceptPeerSnapshotSync(
-          attachment.slot,
-          decoded.branchId,
-          decoded.tick,
-          decoded.rootHash,
-          decoded.stateBlob,
-          snapshotQuotaAlreadyConsumed,
-        );
-        if (res.accepted) {
-          this.recordPeerLinkActivitySync(attachment.slot);
-        } else if (res.reason !== undefined && res.reason !== 'stale_branch') {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_SNAPSHOT,
-              res.reason,
-            ),
-            'reliable',
-          );
-        }
-        return;
-      }
-
+      case 'snapshotUpload':
       case 'snapshotUploadChunk': {
         if (
-          !this.requirePlayerRole(
+          !this.requireActiveMatchPlayer(
             peer,
             attachment,
             'Spectators cannot upload snapshots',
+            'Cannot upload snapshots before match starts',
           )
         ) {
           return;
         }
-        if (this.lobby.inLobby) {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Cannot upload snapshots before match starts',
-            ),
-            'reliable',
-          );
-          return;
-        }
-        const res = this.consensus.acceptPeerSnapshotChunkSync(
-          attachment.slot,
-          decoded,
-          snapshotQuotaAlreadyConsumed,
-        );
-        if (res.accepted) {
-          this.recordPeerLinkActivitySync(attachment.slot);
-        } else if (res.reason !== undefined && res.reason !== 'stale_branch') {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_SNAPSHOT,
-              res.reason,
-            ),
-            'reliable',
-          );
-        }
+        const res =
+          decoded.type === 'snapshotUpload'
+            ? this.consensus.acceptPeerSnapshotSync(
+                attachment.slot,
+                decoded.branchId,
+                decoded.tick,
+                decoded.rootHash,
+                decoded.stateBlob,
+                snapshotQuotaAlreadyConsumed,
+              )
+            : this.consensus.acceptPeerSnapshotChunkSync(
+                attachment.slot,
+                decoded,
+                snapshotQuotaAlreadyConsumed,
+              );
+        this.reportSnapshotUploadResult(peer, attachment.slot, res);
         return;
       }
 
       case 'pause': {
         if (
-          !this.requirePlayerRole(
+          !this.requireActiveMatchPlayer(
             peer,
             attachment,
             'Spectators cannot toggle pause',
+            'Match has not started yet',
           )
         ) {
-          return;
-        }
-        if (this.lobby.inLobby) {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Match has not started yet',
-            ),
-            'reliable',
-          );
           return;
         }
         if (decoded.branchId !== this.branchId) {
           return;
         }
         if (!decoded.paused && this.consensus.getActiveDesync() !== null) {
-          this.host.sendBinary(
+          this.sendErrorFrame(
             peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_BAD_FRAME,
-              'Room is halted due to desync; rewind to recover',
-            ),
-            'reliable',
+            WS_ERR_BAD_FRAME,
+            'Room is halted due to desync; rewind to recover',
           );
           return;
         }
@@ -1608,13 +1434,10 @@ export class LockstepRoomCore<
           this.matchStatus !== this.adapter.activeMatchStatus &&
           !this.endedMatchContinueEnabled
         ) {
-          this.host.sendBinary(
+          this.sendErrorFrame(
             peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_BAD_FRAME,
-              'Match has ended; continue in sandbox or reset to unpause',
-            ),
-            'reliable',
+            WS_ERR_BAD_FRAME,
+            'Match has ended; continue in sandbox or reset to unpause',
           );
           return;
         }
@@ -1637,23 +1460,13 @@ export class LockstepRoomCore<
 
       case 'rewindVote': {
         if (
-          !this.requirePlayerRole(
+          !this.requireActiveMatchPlayer(
             peer,
             attachment,
             'Spectators cannot vote to rewind',
+            'Cannot rewind before match starts',
           )
         ) {
-          return;
-        }
-        if (this.lobby.inLobby) {
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_LOBBY,
-              'Cannot rewind before match starts',
-            ),
-            'reliable',
-          );
           return;
         }
         if (decoded.branchId !== this.branchId) {
@@ -1695,14 +1508,7 @@ export class LockstepRoomCore<
           );
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
-          this.host.sendBinary(
-            peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_INVALID_REWIND,
-              msg,
-            ),
-            'reliable',
-          );
+          this.sendErrorFrame(peer, WS_ERR_INVALID_REWIND, msg);
         }
         return;
       }
@@ -1832,24 +1638,18 @@ export class LockstepRoomCore<
         }
         const playerCount = this.adapter.getPlayerCount(this.roomConfig);
         if (decoded.toSlot < 1 || decoded.toSlot > playerCount) {
-          this.host.sendBinary(
+          this.sendErrorFrame(
             peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_BAD_FRAME,
-              `Invalid rtcSignal target slot: ${decoded.toSlot}`,
-            ),
-            'reliable',
+            WS_ERR_BAD_FRAME,
+            `Invalid rtcSignal target slot: ${decoded.toSlot}`,
           );
           return;
         }
         if (decoded.toSlot === attachment.slot) {
-          this.host.sendBinary(
+          this.sendErrorFrame(
             peer,
-            this.adapter.protocol.encodeServerErrorFrame(
-              WS_ERR_BAD_FRAME,
-              'Cannot relay WebRTC signaling to self',
-            ),
-            'reliable',
+            WS_ERR_BAD_FRAME,
+            'Cannot relay WebRTC signaling to self',
           );
           return;
         }
@@ -2210,58 +2010,63 @@ export class LockstepRoomCore<
     };
   }
 
-  private consumeRtcSignalQuota(playerUid: string, nowMs: number): boolean {
-    const cutoff = nowMs - RTC_SIGNAL_RATE_LIMIT_WINDOW_MS;
-    let timestamps = this.rtcSignalTimestampsByUid.get(playerUid);
-    if (timestamps === undefined) {
-      if (this.rtcSignalTimestampsByUid.size >= 32) {
-        for (const [uid, list] of this.rtcSignalTimestampsByUid) {
-          const newest = list[list.length - 1];
-          if (newest === undefined || newest <= cutoff) {
-            this.rtcSignalTimestampsByUid.delete(uid);
-          }
-        }
-      }
-      timestamps = [];
-      this.rtcSignalTimestampsByUid.set(playerUid, timestamps);
-    }
-    let dropCount = 0;
-    while (
-      dropCount < timestamps.length &&
-      (timestamps[dropCount] ?? 0) <= cutoff
-    ) {
-      dropCount++;
-    }
-    if (dropCount > 0) {
-      timestamps.splice(0, dropCount);
-    }
-    if (timestamps.length >= RTC_SIGNAL_RATE_LIMIT_MAX) {
+  private sendErrorFrame(peer: TPeer, errorCode: number, message: string): void {
+    this.host.sendBinary(
+      peer,
+      this.adapter.protocol.encodeServerErrorFrame(errorCode, message),
+      'reliable',
+    );
+  }
+
+  private requireActiveMatchPlayer(
+    peer: TPeer,
+    attachment: SocketAttachment,
+    spectatorMsg: string,
+    lobbyMsg: string,
+  ): boolean {
+    if (!this.requirePlayerRole(peer, attachment, spectatorMsg)) {
       return false;
     }
-    timestamps.push(nowMs);
+    if (this.lobby.inLobby) {
+      this.sendErrorFrame(peer, WS_ERR_INVALID_LOBBY, lobbyMsg);
+      return false;
+    }
     return true;
   }
 
-  private consumeControlFrameQuota(
-    actionKey: string,
-    playerUid: string,
+  private reportSnapshotUploadResult(
+    peer: TPeer,
+    slot: number,
+    res: UploadSnapshotRpcResult,
+  ): void {
+    if (res.accepted) {
+      this.recordPeerLinkActivitySync(slot);
+    } else if (res.reason !== undefined && res.reason !== 'stale_branch') {
+      this.sendErrorFrame(peer, WS_ERR_INVALID_SNAPSHOT, res.reason);
+    }
+  }
+
+  private consumeSlidingWindowQuota(
+    buckets: Map<string, number[]>,
+    key: string,
     nowMs: number,
+    windowMs: number,
     maxPerWindow: number,
+    maxBuckets: number,
   ): boolean {
-    const cutoff = nowMs - CONTROL_FRAME_RATE_LIMIT_WINDOW_MS;
-    const compositeKey = `${actionKey}:${playerUid}`;
-    let timestamps = this.controlFrameTimestampsByKey.get(compositeKey);
+    const cutoff = nowMs - windowMs;
+    let timestamps = buckets.get(key);
     if (timestamps === undefined) {
-      if (this.controlFrameTimestampsByKey.size >= 128) {
-        for (const [key, list] of this.controlFrameTimestampsByKey) {
+      if (buckets.size >= maxBuckets) {
+        for (const [entryKey, list] of buckets) {
           const newest = list[list.length - 1];
           if (newest === undefined || newest <= cutoff) {
-            this.controlFrameTimestampsByKey.delete(key);
+            buckets.delete(entryKey);
           }
         }
       }
       timestamps = [];
-      this.controlFrameTimestampsByKey.set(compositeKey, timestamps);
+      buckets.set(key, timestamps);
     }
     let dropCount = 0;
     while (
@@ -2278,6 +2083,33 @@ export class LockstepRoomCore<
     }
     timestamps.push(nowMs);
     return true;
+  }
+
+  private consumeRtcSignalQuota(playerUid: string, nowMs: number): boolean {
+    return this.consumeSlidingWindowQuota(
+      this.rtcSignalTimestampsByUid,
+      playerUid,
+      nowMs,
+      RTC_SIGNAL_RATE_LIMIT_WINDOW_MS,
+      RTC_SIGNAL_RATE_LIMIT_MAX,
+      32,
+    );
+  }
+
+  private consumeControlFrameQuota(
+    actionKey: string,
+    playerUid: string,
+    nowMs: number,
+    maxPerWindow: number,
+  ): boolean {
+    return this.consumeSlidingWindowQuota(
+      this.controlFrameTimestampsByKey,
+      `${actionKey}:${playerUid}`,
+      nowMs,
+      CONTROL_FRAME_RATE_LIMIT_WINDOW_MS,
+      maxPerWindow,
+      128,
+    );
   }
 
   private readPlayerProfilesSync(connectedMask: number): RoomPlayerProfile[] {

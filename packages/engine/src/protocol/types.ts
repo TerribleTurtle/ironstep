@@ -1,3 +1,4 @@
+import { bytesToHex, hexToBytes } from '../sim/bytes.ts';
 import { firstDivergingDigestSlot } from '../sim/hash.ts';
 import { MAX_LENGTH_PREFIXED_CONFIG_BYTES } from '../sim/replayCodec.ts';
 import type { CommandPacket } from '../sim/replayCodec.ts';
@@ -144,7 +145,6 @@ const REWIND_REASON_SAFE_SPOT = 2 as const;
 const REWIND_REASON_DESYNC = 3 as const;
 
 const ROOM_ID_RE = /^[A-Za-z0-9_-]{3,32}$/;
-const EVEN_HEX_RE = /^(?:[0-9a-f]{2})*$/;
 const DISCONNECT_SAFE_SPOT_RE = /^disconnect:slot-(\d+)$/;
 
 /** Shared UTF-8 codecs for sibling protocol modules (not re-exported on public barrel; typed structurally for pure ES2022 `.d.ts` consumers). */
@@ -839,25 +839,7 @@ export function isValidRoomId(roomId: string): boolean {
   return ROOM_ID_RE.test(roomId);
 }
 
-export function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
-export function hexToBytes(hex: string): Uint8Array {
-  const normalized = hex.toLowerCase();
-  if (!EVEN_HEX_RE.test(normalized)) {
-    throw new RangeError('Invalid hex string');
-  }
-  const out = new Uint8Array(normalized.length >>> 1);
-  for (let i = 0; i < out.byteLength; i++) {
-    out[i] = Number.parseInt(normalized.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
+export { bytesToHex, hexToBytes };
 
 function isCrossRealmArrayBuffer(value: unknown): value is ArrayBuffer {
   return (

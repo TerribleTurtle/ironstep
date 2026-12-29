@@ -1,6 +1,7 @@
 import type { CatchupTickEntry } from '../protocol/index.ts';
 import { DEFAULT_TICK_HZ, tickHzToMs, validateTickHz } from '../sim/types.ts';
 import type { BaseSimCommand } from '../sim/types.ts';
+import { defaultNowMs } from './monotonicClock.ts';
 
 export interface TickJitterBufferCallbacks<TCmd extends BaseSimCommand> {
   readonly isDisposed: () => boolean;
@@ -43,7 +44,7 @@ export class TickJitterBuffer<TCmd extends BaseSimCommand> {
     this.callbacks = callbacks;
     this.tickHz = validateTickHz(options.tickHz ?? DEFAULT_TICK_HZ);
     this.tickMs = tickHzToMs(this.tickHz);
-    this.now = options.now ?? (() => performance.now());
+    this.now = options.now ?? defaultNowMs;
     this.scheduleTimeout =
       options.scheduleTimeout ??
       ((cb, delayMs) => {

@@ -1,5 +1,6 @@
 import { Q10_SCALE } from '../sim/types.ts';
 import type { RenderFrame } from '../sim/types.ts';
+import { defaultNowMs } from './monotonicClock.ts';
 import type { ViteHotLike } from './workerHost.ts';
 import type {
   ConfirmedTickEvent,
@@ -28,13 +29,6 @@ function clampUnitAlpha(alpha: number): number {
   if (alpha <= 0) return 0;
   if (alpha >= 1) return 1;
   return Number.isNaN(alpha) ? 1 : alpha;
-}
-
-function defaultNowMs(): number {
-  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-    return performance.now();
-  }
-  return Date.now();
 }
 
 /**

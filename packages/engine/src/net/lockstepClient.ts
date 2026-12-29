@@ -58,6 +58,7 @@ import {
   normalizeCatchupRewindProposal,
 } from './hydrationGate.ts';
 import { TickJitterBuffer } from './jitterBuffer.ts';
+import { defaultNowMs } from './monotonicClock.ts';
 import { RollbackClockController } from './rollbackClock.ts';
 import { TabTokenLease } from './tabTokenLease.ts';
 import { isRollbackSimHost } from './types.ts';
@@ -261,12 +262,7 @@ export class LockstepClient<
       MIN_CLOCK_PING_INTERVAL_MS,
       Number.isFinite(rawPingMs) ? Math.trunc(rawPingMs) : DEFAULT_CLOCK_PING_INTERVAL_MS,
     );
-    this.nowFn =
-      options.now ??
-      (() =>
-        typeof performance !== 'undefined' && typeof performance.now === 'function'
-          ? performance.now()
-          : Date.now());
+    this.nowFn = options.now ?? defaultNowMs;
     this.scheduleIntervalFn =
       options.scheduleInterval ??
       ((cb, intervalMs) => {

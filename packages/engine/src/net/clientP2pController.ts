@@ -9,12 +9,15 @@ import type {
   RtcTickBundleEntry,
   ServerRtcSignalPayload,
 } from '../protocol/index.ts';
+import { byteArraysEqual } from '../sim/bytes.ts';
 import type {
   BaseSimCommand,
   BaseSimConfig,
   DevBudgetAdvisorCallback,
   RollbackConfig,
 } from '../sim/types.ts';
+
+export { byteArraysEqual };
 import type { ClientSessionState } from './clientSessionState.ts';
 import { DEFAULT_RTC_MAX_PLAYERS, RtcPeerMesh } from './rtcPeerMesh.ts';
 import type { RtcPeerMetrics } from './rtcPeerMesh.ts';
@@ -36,14 +39,6 @@ interface TrackedPeerHintRevision {
 interface PeerInputTokenBucket {
   tokens: number;
   lastRefillMs: number;
-}
-
-export function byteArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 }
 
 export interface ClientP2pControllerDeps<

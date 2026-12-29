@@ -1,3 +1,4 @@
+import { bytesToHex } from '../sim/bytes.ts';
 import type {
   CommandPayloadComparator,
   InputPredictor,
@@ -18,9 +19,9 @@ import type {
   SimModule,
   SyncTestReproBundle,
 } from '../sim/types.ts';
+import { defaultNowMs } from './monotonicClock.ts';
 import { RollbackDriver, SyncTestMismatchError } from './rollbackDriver.ts';
 import { RuntimeBudgetAdvisor } from './runtimeBudgetAdvisor.ts';
-import { bytesToLowerHex } from './runtimeHex.ts';
 import type {
   ConfirmedTickEvent,
   HostToWorkerMessage,
@@ -105,7 +106,7 @@ const EMPTY_UNIT_BUFFER = new ArrayBuffer(0);
 
 export function createDefaultScheduler(): RuntimeScheduler {
   return {
-    now: () => performance.now(),
+    now: defaultNowMs,
     setTimeout: (callback, delayMs) => {
       const id = Number(globalThis.setTimeout(callback, delayMs));
       return { id };
@@ -486,7 +487,7 @@ export class WorkerRuntime<
       let configHex = '';
       if (this.encodeConfig !== undefined && activeConfig !== null) {
         try {
-          configHex = bytesToLowerHex(this.encodeConfig(activeConfig));
+          configHex = bytesToHex(this.encodeConfig(activeConfig));
         } catch {
           configHex = '';
         }

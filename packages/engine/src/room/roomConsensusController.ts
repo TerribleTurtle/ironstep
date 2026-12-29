@@ -66,6 +66,42 @@ const HEARTBEAT_REFILL_PER_TICK = 0.05;
 const SNAPSHOT_UPLOAD_BUCKET_CAPACITY = 4 as const;
 const SNAPSHOT_UPLOAD_REFILL_PER_MS = 1 / 1000;
 
+function consumeDualClockTokenBucket(
+  existing: RateTokenBucketState | undefined,
+  nowMs: number,
+  currentTick: number,
+  capacity: number,
+  refillPerMs: number,
+  refillPerTick: number,
+): { readonly bucket: RateTokenBucketState; readonly allowed: boolean } {
+  if (existing === undefined) {
+    return {
+      bucket: {
+        tokens: capacity - 1,
+        lastMs: nowMs,
+        lastTick: currentTick,
+      },
+      allowed: true,
+    };
+  }
+  const elapsedMs = Math.max(0, nowMs - existing.lastMs);
+  const elapsedTicks = Math.max(0, currentTick - existing.lastTick);
+  if (elapsedMs > 0 || elapsedTicks > 0) {
+    const refill = Math.max(
+      elapsedMs * refillPerMs,
+      elapsedTicks * refillPerTick,
+    );
+    existing.tokens = Math.min(capacity, existing.tokens + refill);
+    existing.lastMs = nowMs;
+    existing.lastTick = currentTick;
+  }
+  if (existing.tokens < 1) {
+    return { bucket: existing, allowed: false };
+  }
+  existing.tokens -= 1;
+  return { bucket: existing, allowed: true };
+}
+
 export interface RoomConsensusAdapterView<
   TConfig extends BaseSimConfig,
   TSlotLabel extends string = DefaultDigestSlotLabel,
@@ -201,68 +237,33 @@ export class RoomConsensusController<
   }
 
   public consumeHeartbeatQuota(slot: number): boolean {
-    const now = this.deps.state.nowMs();
-    const tick = this.deps.state.currentTick;
-    let bucket = this.heartbeatBucketsBySlot.get(slot);
-    if (bucket === undefined) {
-      bucket = {
-        tokens: HEARTBEAT_BUCKET_CAPACITY - 1,
-        lastMs: now,
-        lastTick: tick,
-      };
+    const existing = this.heartbeatBucketsBySlot.get(slot);
+    const { bucket, allowed } = consumeDualClockTokenBucket(
+      existing,
+      this.deps.state.nowMs(),
+      this.deps.state.currentTick,
+      HEARTBEAT_BUCKET_CAPACITY,
+      HEARTBEAT_REFILL_PER_MS,
+      HEARTBEAT_REFILL_PER_TICK,
+    );
+    if (existing === undefined) {
       this.heartbeatBucketsBySlot.set(slot, bucket);
-      return true;
     }
-    const elapsedMs = Math.max(0, now - bucket.lastMs);
-    const elapsedTicks = Math.max(0, tick - bucket.lastTick);
-    if (elapsedMs > 0 || elapsedTicks > 0) {
-      const refill = Math.max(
-        elapsedMs * HEARTBEAT_REFILL_PER_MS,
-        elapsedTicks * HEARTBEAT_REFILL_PER_TICK,
-      );
-      bucket.tokens = Math.min(HEARTBEAT_BUCKET_CAPACITY, bucket.tokens + refill);
-      bucket.lastMs = now;
-      bucket.lastTick = tick;
-    }
-    if (bucket.tokens < 1) {
-      return false;
-    }
-    bucket.tokens -= 1;
-    return true;
+    return allowed;
   }
 
   public consumeSnapshotUploadQuota(): boolean {
-    const now = this.deps.state.nowMs();
-    const tick = this.deps.state.currentTick;
     const tickRefillRate = 1 / Math.max(1, this.deps.resolveRoomTickHz());
-    const bucket = this.snapshotUploadBucket;
-    if (bucket === null) {
-      this.snapshotUploadBucket = {
-        tokens: SNAPSHOT_UPLOAD_BUCKET_CAPACITY - 1,
-        lastMs: now,
-        lastTick: tick,
-      };
-      return true;
-    }
-    const elapsedMs = Math.max(0, now - bucket.lastMs);
-    const elapsedTicks = Math.max(0, tick - bucket.lastTick);
-    if (elapsedMs > 0 || elapsedTicks > 0) {
-      const refill = Math.max(
-        elapsedMs * SNAPSHOT_UPLOAD_REFILL_PER_MS,
-        elapsedTicks * tickRefillRate,
-      );
-      bucket.tokens = Math.min(
-        SNAPSHOT_UPLOAD_BUCKET_CAPACITY,
-        bucket.tokens + refill,
-      );
-      bucket.lastMs = now;
-      bucket.lastTick = tick;
-    }
-    if (bucket.tokens < 1) {
-      return false;
-    }
-    bucket.tokens -= 1;
-    return true;
+    const { bucket, allowed } = consumeDualClockTokenBucket(
+      this.snapshotUploadBucket ?? undefined,
+      this.deps.state.nowMs(),
+      this.deps.state.currentTick,
+      SNAPSHOT_UPLOAD_BUCKET_CAPACITY,
+      SNAPSHOT_UPLOAD_REFILL_PER_MS,
+      tickRefillRate,
+    );
+    this.snapshotUploadBucket = bucket;
+    return allowed;
   }
 
   public handlePeerHeartbeatSync(
@@ -527,27 +528,13 @@ export class RoomConsensusController<
     branchId: number,
     tick: number,
   ): UploadSnapshotRpcResult {
-    const { state, peers } = this.deps;
-    if ((branchId >>> 0) !== state.branchId) {
-      return { accepted: false, reason: 'stale_branch' };
-    }
-    if (this.activeDesync !== null) {
-      return { accepted: false, reason: 'Room is halted due to active desync' };
-    }
-    const designated = peers.getDesignatedUploaderSlot();
-    if (designated !== 0 && uploaderSlot !== designated) {
-      return {
-        accepted: false,
-        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
-      };
-    }
-    const targetTick = tick >>> 0;
-    const currentTick = state.currentTick;
-    if (targetTick > currentTick) {
-      return {
-        accepted: false,
-        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${currentTick})`,
-      };
+    const eligibilityErr = this.validateSnapshotUploadEligibility(
+      uploaderSlot,
+      branchId,
+      tick,
+    );
+    if (eligibilityErr !== null) {
+      return eligibilityErr;
     }
     if (!this.consumeSnapshotUploadQuota()) {
       return {
@@ -567,29 +554,17 @@ export class RoomConsensusController<
     chunkIndex: number,
     chunkCount: number,
   ): UploadSnapshotRpcResult {
-    const { state, peers, maxSnapshotBytes } = this.deps;
+    const eligibilityErr = this.validateSnapshotUploadEligibility(
+      uploaderSlot,
+      branchId,
+      tick,
+    );
+    if (eligibilityErr !== null) {
+      return eligibilityErr;
+    }
+    const { state, maxSnapshotBytes } = this.deps;
     const roomBranchId = state.branchId;
-    if ((branchId >>> 0) !== roomBranchId) {
-      return { accepted: false, reason: 'stale_branch' };
-    }
-    if (this.activeDesync !== null) {
-      return { accepted: false, reason: 'Room is halted due to active desync' };
-    }
-    const designated = peers.getDesignatedUploaderSlot();
-    if (designated !== 0 && uploaderSlot !== designated) {
-      return {
-        accepted: false,
-        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
-      };
-    }
     const targetTick = tick >>> 0;
-    const currentTick = state.currentTick;
-    if (targetTick > currentTick) {
-      return {
-        accepted: false,
-        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${currentTick})`,
-      };
-    }
     if (totalRawBytes === 0 || totalRawBytes > maxSnapshotBytes) {
       return {
         accepted: false,
@@ -621,16 +596,17 @@ export class RoomConsensusController<
       }
       return { accepted: true };
     }
-    const pending = this.pendingChunkUpload;
     if (
-      pending === null ||
-      pending.uploaderSlot !== uploaderSlot ||
-      pending.branchId !== roomBranchId ||
-      pending.tick !== targetTick ||
-      pending.totalRawBytes !== totalRawBytes ||
-      pending.totalWireBytes !== totalWireBytes ||
-      pending.chunkCount !== chunkCount ||
-      pending.nextChunkIndex !== chunkIndex
+      !this.matchesPendingChunkUpload(
+        this.pendingChunkUpload,
+        uploaderSlot,
+        roomBranchId,
+        targetTick,
+        totalRawBytes,
+        totalWireBytes,
+        chunkCount,
+        chunkIndex,
+      )
     ) {
       return {
         accepted: false,
@@ -645,35 +621,19 @@ export class RoomConsensusController<
     chunk: ClientSnapshotUploadChunkPayload,
     quotaAlreadyConsumed = false,
   ): SnapshotChunkAcceptResult {
-    const { state, peers, maxSnapshotBytes } = this.deps;
-    const roomBranchId = state.branchId;
+    const { maxSnapshotBytes } = this.deps;
     const targetBranch = chunk.branchId >>> 0;
     const targetTick = chunk.tick >>> 0;
-    if (targetBranch !== roomBranchId) {
-      return { accepted: false, completed: false, reason: 'stale_branch' };
-    }
-    if (this.activeDesync !== null) {
-      this.pendingChunkUpload = null;
-      return {
-        accepted: false,
-        completed: false,
-        reason: 'Room is halted due to active desync',
-      };
-    }
-    const designated = peers.getDesignatedUploaderSlot();
-    if (designated !== 0 && uploaderSlot !== designated) {
-      return {
-        accepted: false,
-        completed: false,
-        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
-      };
-    }
-    if (targetTick > state.currentTick) {
-      return {
-        accepted: false,
-        completed: false,
-        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${state.currentTick})`,
-      };
+    const eligibilityErr = this.validateSnapshotUploadEligibility(
+      uploaderSlot,
+      targetBranch,
+      targetTick,
+    );
+    if (eligibilityErr !== null) {
+      if (this.activeDesync !== null) {
+        this.pendingChunkUpload = null;
+      }
+      return { ...eligibilityErr, completed: false };
     }
     if (
       chunk.totalRawBytes === 0 ||
@@ -725,16 +685,18 @@ export class RoomConsensusController<
     } else {
       const active = this.pendingChunkUpload;
       if (
-        active === null ||
-        active.uploaderSlot !== uploaderSlot ||
-        active.branchId !== targetBranch ||
-        active.tick !== targetTick ||
-        active.rootHash !== (chunk.rootHash >>> 0) ||
-        active.compression !== chunk.compression ||
-        active.totalRawBytes !== chunk.totalRawBytes ||
-        active.totalWireBytes !== chunk.totalWireBytes ||
-        active.chunkCount !== chunk.chunkCount ||
-        active.nextChunkIndex !== chunk.chunkIndex
+        !this.matchesPendingChunkUpload(
+          active,
+          uploaderSlot,
+          targetBranch,
+          targetTick,
+          chunk.totalRawBytes,
+          chunk.totalWireBytes,
+          chunk.chunkCount,
+          chunk.chunkIndex,
+          chunk.rootHash >>> 0,
+          chunk.compression,
+        )
       ) {
         this.pendingChunkUpload = null;
         return {
@@ -814,26 +776,14 @@ export class RoomConsensusController<
   ): UploadSnapshotRpcResult {
     const { state, peers, adapter, store } = this.deps;
     const roomBranchId = state.branchId;
-    if ((branchId >>> 0) !== roomBranchId) {
-      return { accepted: false, reason: 'stale_branch' };
-    }
-    if (this.activeDesync !== null) {
-      return { accepted: false, reason: 'Room is halted due to active desync' };
-    }
-    const designated = peers.getDesignatedUploaderSlot();
-    if (designated !== 0 && uploaderSlot !== designated) {
-      return {
-        accepted: false,
-        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
-      };
-    }
     const targetTick = tick >>> 0;
-    const currentTick = state.currentTick;
-    if (targetTick > currentTick) {
-      return {
-        accepted: false,
-        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${currentTick})`,
-      };
+    const eligibilityErr = this.validateSnapshotUploadEligibility(
+      uploaderSlot,
+      branchId,
+      targetTick,
+    );
+    if (eligibilityErr !== null) {
+      return eligibilityErr;
     }
     if (stateBlob.byteLength > this.deps.maxSnapshotBytes) {
       return {
@@ -959,6 +909,63 @@ export class RoomConsensusController<
       );
     }
     return { accepted: true };
+  }
+
+  private validateSnapshotUploadEligibility(
+    uploaderSlot: number,
+    branchId: number,
+    tick: number,
+  ): UploadSnapshotRpcResult | null {
+    const { state, peers } = this.deps;
+    if ((branchId >>> 0) !== state.branchId) {
+      return { accepted: false, reason: 'stale_branch' };
+    }
+    if (this.activeDesync !== null) {
+      return { accepted: false, reason: 'Room is halted due to active desync' };
+    }
+    const designated = peers.getDesignatedUploaderSlot();
+    if (designated !== 0 && uploaderSlot !== designated) {
+      return {
+        accepted: false,
+        reason: `Only designated uploader slot #${designated} may upload snapshots (got slot #${uploaderSlot})`,
+      };
+    }
+    const targetTick = tick >>> 0;
+    const currentTick = state.currentTick;
+    if (targetTick > currentTick) {
+      return {
+        accepted: false,
+        reason: `Snapshot tick (${targetTick}) exceeds room currentTick (${currentTick})`,
+      };
+    }
+    return null;
+  }
+
+  private matchesPendingChunkUpload(
+    pending: PendingChunkedSnapshotUpload | null,
+    uploaderSlot: number,
+    branchId: number,
+    tick: number,
+    totalRawBytes: number,
+    totalWireBytes: number,
+    chunkCount: number,
+    chunkIndex: number,
+    expectedRootHash?: number,
+    expectedCompression?: SnapshotCompression,
+  ): pending is PendingChunkedSnapshotUpload {
+    return (
+      pending !== null &&
+      pending.uploaderSlot === uploaderSlot &&
+      pending.branchId === branchId &&
+      pending.tick === tick &&
+      (expectedRootHash === undefined || pending.rootHash === expectedRootHash) &&
+      (expectedCompression === undefined ||
+        pending.compression === expectedCompression) &&
+      pending.totalRawBytes === totalRawBytes &&
+      pending.totalWireBytes === totalWireBytes &&
+      pending.chunkCount === chunkCount &&
+      pending.nextChunkIndex === chunkIndex
+    );
   }
 
   private getSnapshotConsensusTarget(): number {

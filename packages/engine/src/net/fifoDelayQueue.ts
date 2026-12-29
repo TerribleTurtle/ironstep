@@ -1,5 +1,6 @@
 import { defaultOpenBrowserSocket } from './browserSocket.ts';
 import type { OpenRoomSocketFn } from './browserSocket.ts';
+import { defaultNowMs } from './monotonicClock.ts';
 
 /**
  * Clock and timer adapter for deterministic testing and virtualized transports
@@ -13,12 +14,6 @@ export interface FifoDelayScheduler {
 interface QueuedDelivery {
   readonly deliverAtMs: number;
   readonly fn: () => void;
-}
-
-function defaultNowMs(): number {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
 }
 
 function createDefaultScheduler(

@@ -4,14 +4,12 @@ import type {
   BaseJoinRoomRequest,
   DefaultDigestSlotLabel,
 } from '../protocol/index.ts';
-import type { RoomLockstepAdapter } from '../room/hostPort.ts';
+import type { CatchupQueryOptions, RoomLockstepAdapter } from '../room/hostPort.ts';
 import { createUninitializedRoomInspection } from '../room/lockstepRoomCore.ts';
 import type { LockstepRoomCore } from '../room/lockstepRoomCore.ts';
 import {
   DEFAULT_IP_HASH_SALT_PREFIX,
   createRoomNotInitializedError,
-  extractBearerToken,
-  hashClientIp,
   normalizeClientIpForRateLimit,
   parseRoomRpcError,
 } from '../room/roomHelpers.ts';
@@ -20,16 +18,14 @@ import {
   EDGE_RATE_LIMIT_RETRY_AFTER_SEC,
   MAX_BOUNDED_REQUEST_BYTES_LIMIT,
   MAX_JOIN_JSON_BYTES,
+  dispatchRoomHttpRoute,
   extractWsAuthToken,
-  formatRoomRpcHttpError,
   isOriginAllowed,
-  parseCatchupQueryParams,
-  parseRoomApiRoute,
   readBoundedStreamBytes,
   selectTrustedProxyHop,
   selectWsSubprotocol,
-  validateJoinRequestHeaders,
 } from '../room/roomHttpCore.ts';
+import type { RoomHttpReadAction } from '../room/roomHttpCore.ts';
 import type { RoomSqlPort } from '../room/sqlPort.ts';
 import type { BaseSimCommand, BaseSimConfig } from '../sim/types.ts';
 import {
@@ -942,169 +938,65 @@ export class NodeRoomServer<
     readJoinBodyBytes: () => Promise<Uint8Array | 'too_large'>,
     remoteIp?: string,
   ): Promise<Response | null> {
-    if (!url.pathname.startsWith('/api/rooms/')) {
-      if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-        return jsonNoStoreResponse({ error: 'Not Found' }, 404);
-      }
-      return null;
-    }
-
-    const parsed = parseRoomApiRoute(url.pathname);
-    if (parsed === null) {
-      return jsonNoStoreResponse(
-        {
-          error:
-            'Invalid room route or roomId (expected 3..32 [A-Za-z0-9_-] chars)',
-        },
-        400,
-      );
-    }
-
-    if (!FETCH_ALLOWED_METHODS.has(method)) {
-      return jsonNoStoreResponse({ error: 'Method Not Allowed' }, 405);
-    }
-
-    if (parsed.action === 'ws') {
-      if (method !== 'GET') {
-        return jsonNoStoreResponse({ error: 'Method Not Allowed' }, 405);
-      }
-      return jsonNoStoreResponse(
-        { error: 'Expected WebSocket Upgrade via attachWebSocket()' },
-        426,
-      );
-    }
-
-    const isMatchedJoin = parsed.action === 'join' && method === 'POST';
-    const isMatchedRead =
-      (parsed.action === 'catchup' ||
-        parsed.action === 'status' ||
-        parsed.action === 'bug-bundle') &&
-      method === 'GET';
-    if (!isMatchedJoin && !isMatchedRead) {
-      return jsonNoStoreResponse({ error: 'Not Found' }, 404);
-    }
-
-    if (isMatchedJoin) {
-      const headerErr = validateJoinRequestHeaders(
-        headers,
-        url.origin,
-        this.options.allowedOrigins,
-      );
-      if (headerErr !== null) {
-        return jsonNoStoreResponse({ error: headerErr.error }, headerErr.status);
-      }
-    }
-
-    const clientIpKey = this.extractClientIp(
-      headers.get('x-forwarded-for'),
-      remoteIp,
-    );
-
-    if (this.options.checkRateLimit !== undefined) {
-      const rateLimitAction: NodeRoomRateLimitAction =
-        parsed.action === 'join'
-          ? 'join'
-          : parsed.action === 'catchup'
-            ? 'catchup'
-            : parsed.action === 'status'
-              ? 'status'
-              : 'bug-bundle';
-      const decision = await this.evaluateRateLimit({
-        action: rateLimitAction,
-        roomId: parsed.roomId,
-        clientIp: clientIpKey,
-        method,
-      });
-      if (!decision.allowed) {
-        const retryAfter = String(
-          resolveRateLimitRetryAfterSeconds(decision.retryAfterSeconds),
-        );
-        return jsonNoStoreResponse(
-          { error: decision.message ?? 'Rate limit exceeded' },
-          decision.status ?? 429,
-          { 'Retry-After': retryAfter },
-        );
-      }
-    }
-
-    try {
-      if (isMatchedJoin) {
-        return await this.handleJoinAction(
-          parsed.roomId,
-          clientIpKey,
-          readJoinBodyBytes,
-        );
-      }
-
-      if (
-        parsed.action === 'catchup' ||
-        parsed.action === 'status' ||
-        parsed.action === 'bug-bundle'
-      ) {
-        return await this.handleReadAction(
-          parsed.action,
-          parsed.roomId,
-          url,
-          headers,
-        );
-      }
-
-      return jsonNoStoreResponse({ error: 'Not Found' }, 404);
-    } catch (err: unknown) {
-      const rpcErr = formatRoomRpcHttpError(err);
-      if (rpcErr.status >= 500) {
-        console.error({
-          event: 'node_room_rpc_error',
-          roomId: parsed.roomId,
-          action: parsed.action,
-          code: rpcErr.code,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-      return jsonNoStoreResponse(
-        { error: rpcErr.message },
-        rpcErr.status,
-        rpcErr.extraHeaders,
-      );
-    }
+    return dispatchRoomHttpRoute<TJoinReq, Response>({
+      method,
+      url,
+      headers,
+      allowedOrigins: this.options.allowedOrigins,
+      ipHashSaltPrefix:
+        this.options.ipHashSaltPrefix ?? DEFAULT_IP_HASH_SALT_PREFIX,
+      requireAuthOnRead: this.options.requireAuthOnRead,
+      sealUnmatchedApi: true,
+      resolveClientIpKey: () =>
+        this.extractClientIp(headers.get('x-forwarded-for'), remoteIp),
+      readJoinBodyBytes,
+      parseJoinRequest: this.options.parseJoinRequest,
+      checkRateLimit:
+        this.options.checkRateLimit !== undefined
+          ? async ({ action, roomId, clientIpKey, method: reqMethod }) => {
+              const decision = await this.evaluateRateLimit({
+                action,
+                roomId,
+                clientIp: clientIpKey,
+                method: reqMethod,
+              });
+              if (decision.allowed) {
+                return { allowed: true };
+              }
+              return {
+                allowed: false,
+                status: decision.status ?? 429,
+                error: decision.message ?? 'Rate limit exceeded',
+                retryAfterSec: String(
+                  resolveRateLimitRetryAfterSeconds(decision.retryAfterSeconds),
+                ),
+              };
+            }
+          : undefined,
+      handleJoin: ({ roomId, joinReq, getCreatorIpHash }) =>
+        this.handleJoinAction(roomId, joinReq, getCreatorIpHash),
+      handleRead: ({ action, roomId, readToken, catchupOptions }) =>
+        this.handleReadAction(action, roomId, readToken, catchupOptions),
+      jsonResponse: jsonNoStoreResponse,
+      onRpcError: ({ roomId, action, code, status, error }) => {
+        if (status >= 500) {
+          console.error({
+            event: 'node_room_rpc_error',
+            roomId,
+            action,
+            code,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      },
+    });
   }
 
   private async handleJoinAction(
     roomId: string,
-    clientIpKey: string,
-    readJoinBodyBytes: () => Promise<Uint8Array | 'too_large'>,
+    joinReq: TJoinReq,
+    getCreatorIpHash: () => Promise<string>,
   ): Promise<Response> {
-    const joinBytes = await readJoinBodyBytes();
-    if (joinBytes === 'too_large') {
-      return jsonNoStoreResponse({ error: 'Join request payload too large' }, 413);
-    }
-
-    let body: unknown = {};
-    if (joinBytes.byteLength > 0) {
-      const text = new TextDecoder().decode(joinBytes);
-      if (text.trim().length > 0) {
-        try {
-          body = JSON.parse(text);
-        } catch {
-          return jsonNoStoreResponse(
-            { error: 'Invalid JSON in join request body' },
-            400,
-          );
-        }
-      }
-    }
-    let joinReq: TJoinReq;
-    try {
-      joinReq = this.options.parseJoinRequest(body);
-    } catch (err: unknown) {
-      const msg =
-        err instanceof RangeError ||
-        err instanceof TypeError ||
-        err instanceof SyntaxError
-          ? err.message
-          : 'Invalid join request payload';
-      return jsonNoStoreResponse({ error: msg }, 400);
-    }
     if (joinReq.spectator === true) {
       const existingEntry = await this.registry.getExistingEntry(roomId, true);
       if (existingEntry === null) {
@@ -1123,10 +1015,7 @@ export class NodeRoomServer<
       }
     }
 
-    const ipHash = await hashClientIp(
-      clientIpKey,
-      this.options.ipHashSaltPrefix ?? DEFAULT_IP_HASH_SALT_PREFIX,
-    );
+    const ipHash = await getCreatorIpHash();
     let entry = await this.registry.openExistingOrProbeEntry(roomId, true);
     if (entry === null) {
       // Pre-validate brand-new room config before creating any SQLite file on disk
@@ -1158,18 +1047,11 @@ export class NodeRoomServer<
   }
 
   private async handleReadAction(
-    action: 'catchup' | 'status' | 'bug-bundle',
+    action: RoomHttpReadAction,
     roomId: string,
-    url: URL,
-    headers: Headers,
+    readToken: string | null,
+    catchupOptions: CatchupQueryOptions | undefined,
   ): Promise<Response> {
-    const readToken = this.extractRequiredReadToken(headers);
-    if (readToken === 'missing') {
-      return jsonNoStoreResponse(
-        { error: 'Missing or malformed session token' },
-        401,
-      );
-    }
     const allowUninitialized = action === 'status';
     const entry = allowUninitialized
       ? await this.registry.openExistingOrProbeEntry(roomId, true)
@@ -1204,11 +1086,6 @@ export class NodeRoomServer<
       }
 
       if (action === 'catchup') {
-        const catchupOptions = parseCatchupQueryParams(
-          url.searchParams.get('ignoreSnapshots'),
-          url.searchParams.get('fromTick'),
-          url.searchParams.get('snapshotCompression'),
-        );
         const bytes = await entry.core.getCatchupBundleBytes(catchupOptions);
         const copy = new Uint8Array(bytes.byteLength);
         copy.set(bytes);
@@ -1276,13 +1153,6 @@ export class NodeRoomServer<
       return normalizeClientIpForRateLimit(validRemote ?? remoteIp);
     }
     return '127.0.0.1';
-  }
-
-  private extractRequiredReadToken(headers: Headers): string | null | 'missing' {
-    if (this.options.requireAuthOnRead !== true) {
-      return null;
-    }
-    return extractBearerToken(headers.get('Authorization')) ?? 'missing';
   }
 
   private async verifyReadTokenIfRequired(

@@ -203,6 +203,7 @@ export type {
 } from './presentationDriver.ts';
 
 export {
+  DEFAULT_MAX_PENDING_CONFIRMED_TICKS,
   DEFAULT_PROCEDURAL_AUDIO_CONFIG,
   ProceduralSoundEngine,
   createBrowserAudioBackend,
@@ -217,6 +218,7 @@ export type {
   ProceduralAudioConfig,
   ProceduralSoundEngineOptions,
   ProceduralSoundEngineRuntimeOptions,
+  RollbackFxDispatchOptions,
   SfxBodyLayer,
   SfxChordStep,
   SfxFilterType,
