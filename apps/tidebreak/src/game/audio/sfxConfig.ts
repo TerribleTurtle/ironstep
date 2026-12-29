@@ -10,7 +10,7 @@ import type {
   SfxTailLayer,
   SfxTransientLayer,
 } from '@terribleturtles/ironstep/runtime';
-import { FX_TURRET_PULSE } from '../sim/config.ts';
+import { FX_BOMB_BLAST, FX_LURE_DROP, FX_TURRET_PULSE } from '../sim/config.ts';
 
 export type {
   SfxBodyLayer,
@@ -29,6 +29,8 @@ export type TidebreakSfxCueId =
   | 'beacon'
   | 'build'
   | 'turret_pulse'
+  | 'bomb_blast'
+  | 'lure_drop'
   | 'swarm_clash'
   | 'hive_destroyed'
   | 'core_breach'
@@ -43,7 +45,7 @@ export const TIDEBREAK_AUDIO_CONFIG = {
   minExpValue: 0.0001,
   stopPaddingSec: 0.01,
   noiseBufferDurationSec: 0.75,
-  masterGainDefault: 0.7,
+  masterGainDefault: 0.45,
   muteRampTimeConstantSec: 0.01,
   muteStorageKey: 'tidebreak.audio.muted',
   analyserFftSize: 256,
@@ -169,47 +171,99 @@ export const TIDEBREAK_SFX_CONFIG = {
   turret_pulse: {
     id: 'turret_pulse',
     priority: 'combat',
-    minIntervalMs: 65,
-    gain: 0.22,
+    minIntervalMs: 180,
+    gain: 0.13,
     detuneJitterRatio: 0.045,
     transient: {
-      noise: 'white',
+      noise: 'pink',
       filterType: 'bandpass',
-      filterFreqHz: 3900,
-      filterQ: 2.4,
-      durationSec: 0.015,
-      gain: 0.42,
+      filterFreqHz: 2200,
+      filterQ: 2.0,
+      durationSec: 0.012,
+      gain: 0.22,
     },
     body: {
-      oscType: 'sawtooth',
-      startFreqHz: 940,
-      endFreqHz: 320,
-      durationSec: 0.08,
-      gain: 0.62,
-      attackSec: 0.002,
+      oscType: 'triangle',
+      startFreqHz: 760,
+      endFreqHz: 280,
+      durationSec: 0.075,
+      gain: 0.55,
+      attackSec: 0.003,
+    },
+  },
+  bomb_blast: {
+    id: 'bomb_blast',
+    priority: 'critical',
+    minIntervalMs: 120,
+    gain: 0.58,
+    detuneJitterRatio: 0.03,
+    transient: {
+      noise: 'pink',
+      filterType: 'bandpass',
+      filterFreqHz: 920,
+      filterQ: 1.1,
+      durationSec: 0.03,
+      gain: 0.65,
+    },
+    body: {
+      oscType: 'sine',
+      startFreqHz: 155,
+      endFreqHz: 38,
+      durationSec: 0.34,
+      gain: 0.92,
+      attackSec: 0.003,
+    },
+    tail: {
+      noise: 'brown',
+      filterType: 'lowpass',
+      startFreqHz: 520,
+      endFreqHz: 65,
+      filterQ: 1.0,
+      durationSec: 0.42,
+      gain: 0.68,
+    },
+  },
+  lure_drop: {
+    id: 'lure_drop',
+    priority: 'combat',
+    minIntervalMs: 100,
+    gain: 0.28,
+    detuneJitterRatio: 0.02,
+    body: {
+      oscType: 'sine',
+      startFreqHz: 480,
+      endFreqHz: 720,
+      durationSec: 0.18,
+      gain: 0.72,
+      attackSec: 0.006,
+      chordSteps: [
+        { offsetSec: 0, freqRatio: 1.0, durationSec: 0.14, gainScale: 0.72 },
+        { offsetSec: 0.055, freqRatio: 1.25, durationSec: 0.16, gainScale: 0.78 },
+        { offsetSec: 0.11, freqRatio: 1.5, durationSec: 0.18, gainScale: 0.65 },
+      ],
     },
   },
   swarm_clash: {
     id: 'swarm_clash',
     priority: 'ambient',
-    minIntervalMs: 60,
-    gain: 0.16,
+    minIntervalMs: 260,
+    gain: 0.075,
     detuneJitterRatio: 0.05,
     transient: {
-      noise: 'white',
-      filterType: 'highpass',
-      filterFreqHz: 2600,
-      filterQ: 1.5,
-      durationSec: 0.014,
-      gain: 0.48,
+      noise: 'pink',
+      filterType: 'bandpass',
+      filterFreqHz: 1100,
+      filterQ: 1.4,
+      durationSec: 0.012,
+      gain: 0.22,
     },
     body: {
-      oscType: 'triangle',
-      startFreqHz: 390,
-      endFreqHz: 180,
-      durationSec: 0.042,
-      gain: 0.56,
-      attackSec: 0.002,
+      oscType: 'sine',
+      startFreqHz: 240,
+      endFreqHz: 130,
+      durationSec: 0.04,
+      gain: 0.45,
+      attackSec: 0.003,
     },
   },
   hive_destroyed: {
@@ -338,6 +392,8 @@ export const TIDEBREAK_SFX_CUE_IDS = [
   'beacon',
   'build',
   'turret_pulse',
+  'bomb_blast',
+  'lure_drop',
   'swarm_clash',
   'hive_destroyed',
   'core_breach',
@@ -346,5 +402,8 @@ export const TIDEBREAK_SFX_CUE_IDS = [
 ] as const satisfies readonly TidebreakSfxCueId[];
 
 export function getTidebreakSfxCueForFxKind(fxKind: number): TidebreakSfxCueId | null {
-  return fxKind === FX_TURRET_PULSE ? 'turret_pulse' : null;
+  if (fxKind === FX_TURRET_PULSE) return 'turret_pulse';
+  if (fxKind === FX_BOMB_BLAST) return 'bomb_blast';
+  if (fxKind === FX_LURE_DROP) return 'lure_drop';
+  return null;
 }

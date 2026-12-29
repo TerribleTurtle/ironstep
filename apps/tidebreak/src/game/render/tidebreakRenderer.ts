@@ -8,20 +8,23 @@ import {
   Rectangle,
   Sprite,
   Texture,
-  TextureSource,
 } from 'pixi.js';
-import { lerpQ10ToFloat } from '@terribleturtles/ironstep/runtime';
 import { FX_STRIDE_I32, Q10_SCALE, UNIT_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import type { RenderFrame, RendererModule } from '@terribleturtles/ironstep/sim';
 import {
   DEFAULT_GRID_SIZE,
+  FX_BOMB_BLAST,
+  FX_LURE_DROP,
+  FX_SPAWN_PULSE,
   FX_TURRET_PULSE,
   MAX_PACKED_RENDER_UNITS,
   STRUCT_HIVE,
+  STRUCT_LURE,
   STRUCT_SPAWNER,
   STRUCT_STRIDE_I32,
   STRUCT_TURRET,
   TEAM_FRIENDLY,
+  TIDEBREAK_TUNING,
   TILE_CORE,
   TILE_EMPTY,
   TILE_HIVE,
@@ -33,17 +36,19 @@ import type { TidebreakHudState, TidebreakViewportRect, TidebreakWorldDelta } fr
 export const TILE_PX = 4 as const;
 const OFF_SCREEN = -1_000_000 as const;
 const ATLAS_SLOT_PX = 16 as const;
-const PX_EMPTY = 0xff140c08;
-const PX_WALL = 0xffd89622;
-const PX_WALL_DMG = 0xff705018;
+const PX_EMPTY = 0xff120804;
+const PX_WALL = 0xff52dcff;
+const PX_WALL_DMG = 0xff2c82b8;
 const PX_CORE = 0xfff6d322;
 const PX_HIVE = 0xff5e3ff4;
 
 interface PulseFx {
+  kind: 'turret' | 'bomb' | 'spawn' | 'lure';
   sx: number;
   sy: number;
   dx: number;
   dy: number;
+  radius: number;
   ttl: number;
 }
 
@@ -90,6 +95,8 @@ export class PixiTidebreakRenderer
   private terrainTex: Texture | null = null;
   private terrainSprite: Sprite | null = null;
   private terrainSize = 0;
+  private pendingTerrainGrid: Uint8Array | null = null;
+  private lastTerrainUploadMs = 0;
 
   private unitContainer: ParticleContainer<Particle> | null = null;
   private unitPool: Particle[] = [];
@@ -138,7 +145,7 @@ export class PixiTidebreakRenderer
     this.app.stage.addChild(this.world);
     this.ensureTerrain(DEFAULT_GRID_SIZE);
 
-    const atlasSrc = new TextureSource({ resource: createNeonAtlas(), scaleMode: 'linear' });
+    const atlasSrc = new CanvasSource({ resource: createNeonAtlas(), scaleMode: 'linear' });
     this.unitTextures = [0, 1, 2, 3].map(
       (i) => new Texture({ source: atlasSrc, frame: new Rectangle(i * ATLAS_SLOT_PX, 0, ATLAS_SLOT_PX, ATLAS_SLOT_PX) }),
     );
@@ -293,25 +300,46 @@ export class PixiTidebreakRenderer
     };
   }
 
+  private flushTerrainUpload(grid: Uint8Array): void {
+    if (
+      this.terrainCtx === null ||
+      this.terrainImg === null ||
+      this.terrainPx === null ||
+      this.terrainTex === null
+    ) {
+      return;
+    }
+    const px = this.terrainPx;
+    const len = Math.min(grid.length, px.length);
+    const halfHp = TILE_WALL_MAX_HP >> 1;
+    for (let i = 0; i < len; i += 1) {
+      const v = grid[i]!;
+      px[i] =
+        v === TILE_EMPTY
+          ? PX_EMPTY
+          : v === TILE_CORE
+            ? PX_CORE
+            : v === TILE_HIVE
+              ? PX_HIVE
+              : v > halfHp
+                ? PX_WALL
+                : PX_WALL_DMG;
+    }
+    this.terrainCtx.putImageData(this.terrainImg, 0, 0);
+    this.terrainTex.source.update();
+    this.lastTerrainUploadMs = performance.now();
+  }
+
   private applyWorldDelta(delta: TidebreakWorldDelta): void {
     this.ensureTerrain(delta.gridSize);
-    if (delta.grid !== null && this.terrainCtx !== null && this.terrainImg !== null && this.terrainPx !== null && this.terrainTex !== null) {
-      const len = Math.min(delta.grid.length, this.terrainPx.length);
-      for (let i = 0; i < len; i += 1) {
-        const v = delta.grid[i] ?? TILE_EMPTY;
-        this.terrainPx[i] =
-          v === TILE_EMPTY
-            ? PX_EMPTY
-            : v === TILE_CORE
-              ? PX_CORE
-              : v === TILE_HIVE
-                ? PX_HIVE
-                : v > TILE_WALL_MAX_HP >> 1
-                  ? PX_WALL
-                  : PX_WALL_DMG;
+    if (delta.grid !== null) {
+      const now = performance.now();
+      if (this.lastTerrainUploadMs === 0 || now - this.lastTerrainUploadMs >= 150) {
+        this.pendingTerrainGrid = null;
+        this.flushTerrainUpload(delta.grid);
+      } else {
+        this.pendingTerrainGrid = delta.grid;
       }
-      this.terrainCtx.putImageData(this.terrainImg, 0, 0);
-      this.terrainTex.source.update();
     }
 
     const g = this.structsGfx;
@@ -323,8 +351,14 @@ export class PixiTidebreakRenderer
 
     const bx = (delta.beaconX + 0.5) * TILE_PX;
     const by = (delta.beaconY + 0.5) * TILE_PX;
-    g.circle(bx, by, TILE_PX * 2.4).stroke({ width: 1.5, color: 0x22d3ee, alpha: 0.85 });
+    g.circle(bx, by, TIDEBREAK_TUNING.beaconOrbitRadiusTiles * TILE_PX)
+      .fill({ color: 0x22d3ee, alpha: 0.04 })
+      .stroke({ width: 1.5, color: 0x22d3ee, alpha: 0.38 });
+    g.circle(bx, by, TILE_PX * 2.4).stroke({ width: 1.8, color: 0x67e8f9, alpha: 0.9 });
     g.moveTo(bx - 10, by).lineTo(bx + 10, by).moveTo(bx, by - 10).lineTo(bx, by + 10).stroke({ width: 1.5, color: 0x67e8f9 });
+
+    const turretRangePx = (TIDEBREAK_TUNING.turretRangeQ10 / Q10_SCALE) * TILE_PX;
+    const lureRangePx = TIDEBREAK_TUNING.lureRangeTiles * TILE_PX;
 
     for (let i = 0; i < delta.structureCount; i += 1) {
       const b = i * STRUCT_STRIDE_I32;
@@ -335,14 +369,22 @@ export class PixiTidebreakRenderer
       const sy = ((delta.structures[b + 2] ?? 0) + 0.5) * TILE_PX;
       const maxHp = Math.max(1, delta.structures[b + 4] ?? 1);
       if (kind === STRUCT_HIVE) {
-        g.circle(sx, sy, TILE_PX * 3.0).fill({ color: 0xf43f5e, alpha: 0.28 });
-        g.circle(sx, sy, TILE_PX * 1.9).stroke({ width: 2, color: 0xfb7185 });
-        g.rect(sx - 12, sy - 16, 24 * Math.min(1, hp / maxHp), 3).fill(0xf43f5e);
+        g.circle(sx, sy, TILE_PX * 3.4).fill({ color: 0xf43f5e, alpha: 0.28 });
+        g.circle(sx, sy, TILE_PX * 2.1).stroke({ width: 2, color: 0xfb7185 });
+        g.rect(sx - 14, sy - 18, 28 * Math.min(1, hp / maxHp), 3).fill(0xf43f5e);
       } else if (kind === STRUCT_SPAWNER) {
-        g.rect(sx - 6, sy - 6, 12, 12).fill({ color: 0x10b981, alpha: 0.85 }).stroke({ width: 1.5, color: 0x6ee7b7 });
+        g.circle(sx, sy, TILE_PX * 3.0).fill({ color: 0x10b981, alpha: 0.14 });
+        g.rect(sx - 7, sy - 7, 14, 14).fill({ color: 0x10b981, alpha: 0.9 }).stroke({ width: 1.5, color: 0xa7f3d0 });
       } else if (kind === STRUCT_TURRET) {
-        g.circle(sx, sy, 12 * TILE_PX).stroke({ width: 1, color: 0xf59e0b, alpha: 0.14 });
-        g.circle(sx, sy, 5.5).fill(0xf59e0b).stroke({ width: 1.5, color: 0xfef08a });
+        g.circle(sx, sy, turretRangePx).stroke({ width: 1.2, color: 0xf59e0b, alpha: 0.22 });
+        g.circle(sx, sy, 6.5).fill(0xf59e0b).stroke({ width: 1.8, color: 0xfef08a });
+      } else if (kind === STRUCT_LURE) {
+        g.circle(sx, sy, lureRangePx)
+          .fill({ color: 0x34d399, alpha: 0.035 })
+          .stroke({ width: 1.2, color: 0x34d399, alpha: 0.34 });
+        g.circle(sx, sy, TILE_PX * 3.2).fill({ color: 0x34d399, alpha: 0.28 });
+        g.circle(sx, sy, 6.5).fill(0x34d399).stroke({ width: 1.8, color: 0xd1fae5 });
+        g.rect(sx - 12, sy - 15, 24 * Math.min(1, hp / maxHp), 3).fill(0x34d399);
       }
     }
   }
@@ -361,6 +403,14 @@ export class PixiTidebreakRenderer
       return;
     }
     if (meta.worldDelta !== null) this.applyWorldDelta(meta.worldDelta);
+    if (
+      this.pendingTerrainGrid !== null &&
+      performance.now() - this.lastTerrainUploadMs >= 150
+    ) {
+      const pending = this.pendingTerrainGrid;
+      this.pendingTerrainGrid = null;
+      this.flushTerrainUpload(pending);
+    }
     this.renderedFrameCount += 1;
     if (this.trauma > 0) {
       this.shakePhase += 1;
@@ -372,21 +422,28 @@ export class PixiTidebreakRenderer
     if (pc !== null && this.unitTextures.length >= 4) {
       const words = new Int32Array(unitBuf);
       const count = Math.min(meta.activeUnits, Math.floor(words.length / UNIT_STRIDE_I32), this.unitPool.length);
-      const [texF, texE, texB, texFl] = [this.unitTextures[0]!, this.unitTextures[1]!, this.unitTextures[2]!, this.unitTextures[3]!];
+      const texF = this.unitTextures[0]!;
+      const texE = this.unitTextures[1]!;
+      const texB = this.unitTextures[2]!;
+      const texFl = this.unitTextures[3]!;
+      const pool = this.unitPool;
+      const invQ = TILE_PX / Q10_SCALE;
       for (let i = 0; i < count; i += 1) {
         const b = i * UNIT_STRIDE_I32;
-        const p = this.unitPool[i];
-        if (p === undefined) break;
-        p.x = lerpQ10ToFloat(words[b] ?? 0, words[b + 2] ?? 0, alpha, TILE_PX);
-        p.y = lerpQ10ToFloat(words[b + 1] ?? 0, words[b + 3] ?? 0, alpha, TILE_PX);
-        const flags = words[b + 4] ?? 0;
-        p.texture = ((flags >>> 6) & 1) !== 0
+        const p = pool[i]!;
+        const px = words[b]!;
+        const py = words[b + 1]!;
+        p.x = (px + (words[b + 2]! - px) * alpha) * invQ;
+        p.y = (py + (words[b + 3]! - py) * alpha) * invQ;
+        const flags = words[b + 4]!;
+        const nextTex = ((flags >>> 6) & 1) !== 0
           ? texFl
           : (flags & 0x3) === TEAM_FRIENDLY
             ? texF
             : ((flags >>> 2) & 0xf) === UNIT_BREACHER
               ? texB
               : texE;
+        if (p.texture !== nextTex) p.texture = nextTex;
       }
       for (let i = count; i < this.prevVisible; i += 1) {
         const p = this.unitPool[i];
@@ -402,13 +459,47 @@ export class PixiTidebreakRenderer
     if (meta.fxEvents !== null && meta.fxEvents !== undefined && meta.tick !== this.lastFxTick) {
       this.lastFxTick = meta.tick;
       const k = TILE_PX / Q10_SCALE;
+      const turretRangePx = (TIDEBREAK_TUNING.turretRangeQ10 / Q10_SCALE) * TILE_PX;
       for (let i = 0; i + 5 < meta.fxEvents.length; i += FX_STRIDE_I32) {
-        if ((meta.fxEvents[i] ?? 0) === FX_TURRET_PULSE) {
+        const fxKind = meta.fxEvents[i] ?? 0;
+        if (fxKind === FX_TURRET_PULSE) {
           this.pulses.push({
+            kind: 'turret',
             sx: (meta.fxEvents[i + 1] ?? 0) * k,
             sy: (meta.fxEvents[i + 2] ?? 0) * k,
             dx: (meta.fxEvents[i + 3] ?? 0) * k,
             dy: (meta.fxEvents[i + 4] ?? 0) * k,
+            radius: turretRangePx,
+            ttl: 1,
+          });
+        } else if (fxKind === FX_BOMB_BLAST) {
+          this.pulses.push({
+            kind: 'bomb',
+            sx: (meta.fxEvents[i + 1] ?? 0) * k,
+            sy: (meta.fxEvents[i + 2] ?? 0) * k,
+            dx: 0,
+            dy: 0,
+            radius: (meta.fxEvents[i + 3] ?? 0) * k,
+            ttl: 1,
+          });
+        } else if (fxKind === FX_SPAWN_PULSE) {
+          this.pulses.push({
+            kind: 'spawn',
+            sx: (meta.fxEvents[i + 1] ?? 0) * k,
+            sy: (meta.fxEvents[i + 2] ?? 0) * k,
+            dx: 0,
+            dy: 0,
+            radius: TILE_PX * 10,
+            ttl: 1,
+          });
+        } else if (fxKind === FX_LURE_DROP) {
+          this.pulses.push({
+            kind: 'lure',
+            sx: (meta.fxEvents[i + 1] ?? 0) * k,
+            sy: (meta.fxEvents[i + 2] ?? 0) * k,
+            dx: 0,
+            dy: 0,
+            radius: (meta.fxEvents[i + 3] ?? 0) * k,
             ttl: 1,
           });
         }
@@ -419,13 +510,32 @@ export class PixiTidebreakRenderer
     for (let i = this.pulses.length - 1; i >= 0; i -= 1) {
       const fx = this.pulses[i];
       if (fx === undefined) continue;
-      fx.ttl -= 0.08;
+      fx.ttl -= fx.kind === 'bomb' ? 0.045 : fx.kind === 'lure' ? 0.05 : 0.08;
       if (fx.ttl <= 0) {
         this.pulses.splice(i, 1);
         continue;
       }
-      this.fxGfx.moveTo(fx.sx, fx.sy).lineTo(fx.dx, fx.dy).stroke({ width: 2, color: 0xfef08a, alpha: fx.ttl });
-      this.fxGfx.circle(fx.sx, fx.sy, (1 - fx.ttl) * 12 * TILE_PX).stroke({ width: 1.5, color: 0xf59e0b, alpha: fx.ttl * 0.55 });
+      if (fx.kind === 'turret') {
+        this.fxGfx.moveTo(fx.sx, fx.sy).lineTo(fx.dx, fx.dy).stroke({ width: 2.2, color: 0xfef08a, alpha: fx.ttl });
+        this.fxGfx.circle(fx.sx, fx.sy, (1 - fx.ttl) * fx.radius).stroke({ width: 1.5, color: 0xf59e0b, alpha: fx.ttl * 0.45 });
+      } else if (fx.kind === 'bomb') {
+        const prog = 1 - fx.ttl;
+        this.fxGfx
+          .circle(fx.sx, fx.sy, fx.radius * (0.18 + prog * 0.82))
+          .fill({ color: 0xf97316, alpha: fx.ttl * 0.28 })
+          .stroke({ width: 3.5, color: 0xfef08a, alpha: fx.ttl });
+        this.fxGfx
+          .circle(fx.sx, fx.sy, fx.radius * prog * 0.65)
+          .stroke({ width: 2, color: 0xfb923c, alpha: fx.ttl * 0.85 });
+      } else if (fx.kind === 'spawn') {
+        this.fxGfx
+          .circle(fx.sx, fx.sy, (1 - fx.ttl) * fx.radius)
+          .stroke({ width: 1.5, color: 0x38bdf8, alpha: fx.ttl * 0.65 });
+      } else {
+        this.fxGfx
+          .circle(fx.sx, fx.sy, (1 - fx.ttl) * fx.radius)
+          .stroke({ width: 2, color: 0x34d399, alpha: fx.ttl * 0.65 });
+      }
     }
   }
 

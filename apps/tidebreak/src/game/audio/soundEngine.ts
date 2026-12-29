@@ -9,7 +9,9 @@ import type {
   ProceduralSoundEngineRuntimeOptions,
   StorageLike,
 } from '@terribleturtles/ironstep/runtime';
+import { FX_STRIDE_I32 } from '@terribleturtles/ironstep/sim';
 import {
+  FX_BOMB_BLAST,
   MATCH_ACTIVE,
   MATCH_DEFEAT,
   MATCH_VICTORY,
@@ -178,6 +180,15 @@ export class TidebreakSoundEngine {
       fxEvents,
       getTidebreakSfxCueForFxKind,
     );
+
+    if (fxEvents !== null && fxEvents !== undefined) {
+      for (let i = 0; i + 5 < fxEvents.length; i += FX_STRIDE_I32) {
+        if ((fxEvents[i] ?? 0) === FX_BOMB_BLAST) {
+          traumaPulse = Math.max(traumaPulse, 0.42);
+          break;
+        }
+      }
+    }
 
     return { triggered, traumaPulse, coreBreached };
   }

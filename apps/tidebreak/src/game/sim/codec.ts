@@ -5,6 +5,8 @@ import {
   zigzagEncodeI32,
 } from '@terribleturtles/ironstep/sim';
 import {
+  CMD_DROP_BOMB,
+  CMD_DROP_LURE,
   CMD_ERASE_WALL,
   CMD_PAINT_WALL,
   CMD_PLACE_SPAWNER,
@@ -32,7 +34,9 @@ export function isValidTidebreakCommandKind(kind: number): boolean {
     kind === CMD_ERASE_WALL ||
     kind === CMD_SET_BEACON ||
     kind === CMD_PLACE_SPAWNER ||
-    kind === CMD_PLACE_TURRET
+    kind === CMD_PLACE_TURRET ||
+    kind === CMD_DROP_BOMB ||
+    kind === CMD_DROP_LURE
   );
 }
 

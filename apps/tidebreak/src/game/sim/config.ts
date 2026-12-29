@@ -34,6 +34,7 @@ export const UNIT_BREACHER = 1 as const;
 export const STRUCT_SPAWNER = 1 as const;
 export const STRUCT_TURRET = 2 as const;
 export const STRUCT_HIVE = 3 as const;
+export const STRUCT_LURE = 4 as const;
 
 export const MATCH_ACTIVE = 0 as const;
 export const MATCH_VICTORY = 1 as const;
@@ -49,7 +50,12 @@ export const CMD_ERASE_WALL = 2 as const;
 export const CMD_SET_BEACON = 3 as const;
 export const CMD_PLACE_SPAWNER = 4 as const;
 export const CMD_PLACE_TURRET = 5 as const;
+export const CMD_DROP_BOMB = 6 as const;
+export const CMD_DROP_LURE = 7 as const;
 export const FX_TURRET_PULSE = 1 as const;
+export const FX_BOMB_BLAST = 2 as const;
+export const FX_SPAWN_PULSE = 3 as const;
+export const FX_LURE_DROP = 4 as const;
 
 export const TIDEBREAK_SNAPSHOT_MAGIC = 0x4b424454 as const;
 export const TIDEBREAK_SNAPSHOT_VERSION = 1 as const;
@@ -60,23 +66,35 @@ export const UNIT_SNAPSHOT_BYTES = 40 as const;
 export const TIDEBREAK_DIGEST_LABELS = ['meta', 'terrain', 'structures', 'units', 'flow'] as const;
 
 export const TIDEBREAK_TUNING = {
-  coreMaxHp: 20_000,
+  coreMaxHp: 60_000,
   coreHalfTiles: 2,
-  wallCostPerTile: 2,
+  wallCostPerTile: 1,
   wallRefundPerTile: 1,
   spawnerCost: 150,
   spawnerMaxHp: 1_200,
   turretCost: 220,
   turretMaxHp: 1_000,
-  turretRangeQ10: 12 * Q10_SCALE,
-  turretDamage: 32,
-  turretCooldownTicks: 12,
-  turretMaxTargets: 24,
+  turretRangeQ10: 24 * Q10_SCALE,
+  turretDamage: 40,
+  turretCooldownTicks: 8,
+  turretMaxTargets: 32,
+  bombCost: 60,
+  bombKillRadiusTiles: 16,
+  bombPushRadiusTiles: 30,
+  bombDamage: 160,
+  lureCost: 40,
+  lureMaxHp: 650,
+  lureRangeTiles: 56,
+  lureFeedRadiusTiles: 6,
+  beaconOrbitRadiusTiles: 14,
+  beaconInnerRadiusTiles: 5,
+  passiveFluxIntervalTicks: 10,
+  passiveFluxAmount: 8,
   hiveCount: 6,
   hiveMaxHp: 5_000,
   hiveKillReward: 250,
   enemyKillReward: 1,
-  startingResources: 600,
+  startingResources: 2_000,
   friendlyHp: 48,
   friendlySpeedQ10: 196,
   friendlyDamage: 12,
@@ -88,7 +106,7 @@ export const TIDEBREAK_TUNING = {
   enemyBreacherDamage: 16,
   enemyWallDamage: 6,
   breacherWallDamage: 18,
-  maxStepDeltaQ10: 320,
+  maxStepDeltaQ10: 360,
   spawnIntervalTicks: 5,
   wavePeriodTicks: 200,
   friendlyCapPct: 45,

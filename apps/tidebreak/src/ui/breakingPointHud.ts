@@ -12,7 +12,82 @@ import type { TidebreakRoomState } from '../game/net/tidebreakRoomClient.ts';
 import { MATCH_DEFEAT, MATCH_VICTORY, UNIT_CAP_PRESETS } from '../game/sim/config.ts';
 import type { TidebreakHudState } from '../game/sim/config.ts';
 
-export type TidebreakTool = 'wall' | 'erase' | 'beacon' | 'spawner' | 'turret';
+export type TidebreakTool =
+  | 'wall'
+  | 'erase'
+  | 'beacon'
+  | 'spawner'
+  | 'turret'
+  | 'bomb'
+  | 'lure';
+
+interface ToolMeta {
+  readonly id: TidebreakTool;
+  readonly hotkey: string;
+  readonly label: string;
+  readonly cost: string;
+  readonly hint: string;
+  readonly accent: string;
+}
+
+const TIDEBREAK_TOOLS: readonly ToolMeta[] = [
+  {
+    id: 'wall',
+    hotkey: '1',
+    label: 'Wall',
+    cost: '1/tile',
+    hint: 'Drag to sculpt smooth seawalls that funnel enemy tides into choke points.',
+    accent: '#38bdf8',
+  },
+  {
+    id: 'erase',
+    hotkey: '2',
+    label: 'Erase',
+    cost: '+1 refund',
+    hint: 'Drag to carve openings through walls and redirect flow.',
+    accent: '#fb7185',
+  },
+  {
+    id: 'beacon',
+    hotkey: '3',
+    label: 'Rally',
+    cost: 'Free · RMB',
+    hint: 'Click (or right-click anywhere) to pull your blue swarm into a swirling fighting ring.',
+    accent: '#22d3ee',
+  },
+  {
+    id: 'spawner',
+    hotkey: '4',
+    label: 'Spawner',
+    cost: '150 Flux',
+    hint: 'Places a friendly bio-spawner that pulses out fresh waves of cyan swarmers.',
+    accent: '#10b981',
+  },
+  {
+    id: 'turret',
+    hotkey: '5',
+    label: 'Turret',
+    cost: '220 Flux',
+    hint: 'Places a 24-tile arc turret that zaps up to 32 nearby enemies per pulse.',
+    accent: '#f59e0b',
+  },
+  {
+    id: 'bomb',
+    hotkey: '6',
+    label: 'Shock Bomb',
+    cost: '60 Flux',
+    hint: 'Click inside a wave to blast enemies and ripple a 30-tile shockwave crater.',
+    accent: '#f97316',
+  },
+  {
+    id: 'lure',
+    hotkey: '7',
+    label: 'Food Lure',
+    cost: '40 Flux',
+    hint: 'Drops a bio-bait pod that pulls enemy waves within 56 tiles off course to feast.',
+    accent: '#34d399',
+  },
+] as const;
 
 export interface SnapshotProbeStats {
   readonly rawBytes: number;
@@ -74,6 +149,8 @@ export class BreakingPointHud {
   private readonly pauseBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
   private readonly toolBtns = new Map<TidebreakTool, HTMLButtonElement>();
+  private readonly toyHint: HTMLElement;
+  private readonly brushGroup: HTMLElement;
   private readonly drawer: HTMLElement;
   private readonly capBtns = new Map<number, HTMLButtonElement>();
   private readonly wasmBtn: HTMLButtonElement;
@@ -120,42 +197,53 @@ export class BreakingPointHud {
     vitals.append(this.coreWrap, this.hivesText, this.fluxText, this.unitsText);
 
     const actions = el('div', 'tb-actions');
-    const tools: readonly [TidebreakTool, string][] = [
-      ['wall', '1 Wall'],
-      ['erase', '2 Erase'],
-      ['beacon', '3 Beacon'],
-      ['spawner', '4 Spawner (150)'],
-      ['turret', '5 Turret (220)'],
-    ];
-    for (const [id, label] of tools) {
-      const b = btn(label, () => cb.onSelectTool(id));
-      this.toolBtns.set(id, b);
-      actions.appendChild(b);
+    this.pauseBtn = btn('Pause', cb.onTogglePause);
+    this.muteBtn = btn('SFX: ON [M]', cb.onToggleMute);
+    this.muteBtn.setAttribute('aria-pressed', 'false');
+    actions.append(
+      this.pauseBtn,
+      this.muteBtn,
+      btn('Fit', cb.onFitCamera),
+      btn('Restart', cb.onRestart, 'tb-btn tb-btn-warn'),
+      btn('Telemetry [H]', () => this.toggleDrawer(), 'tb-btn tb-btn-accent'),
+    );
+    top.append(brand, vitals, actions);
+
+    const dockWrap = el('div', 'tb-dock-wrap');
+    this.toyHint = el('div', 'tb-toy-hint', '');
+    const dock = el('nav', 'tb-dock');
+    dock.setAttribute('aria-label', 'Sandbox toys');
+    for (const meta of TIDEBREAK_TOOLS) {
+      const b = el('button', 'tb-toy-btn');
+      b.type = 'button';
+      b.title = `${meta.label} (${meta.cost}) — ${meta.hint}`;
+      b.style.setProperty('--toy-accent', meta.accent);
+      const topLine = el('span', 'tb-toy-top');
+      topLine.append(
+        el('kbd', 'tb-toy-key', meta.hotkey),
+        el('span', 'tb-toy-name', meta.label),
+      );
+      b.append(topLine, el('span', 'tb-toy-cost', meta.cost));
+      b.addEventListener('click', () => cb.onSelectTool(meta.id));
+      this.toolBtns.set(meta.id, b);
+      dock.appendChild(b);
     }
-    const brushLabel = el('span', 'tb-stat', 'Brush 3');
+    this.brushGroup = el('div', 'tb-brush-group');
+    const brushLabel = el('span', 'tb-brush-lbl', 'Brush 3');
     const slider = el('input', 'tb-slider');
     slider.type = 'range';
     slider.min = '1';
     slider.max = '6';
     slider.value = '3';
+    slider.setAttribute('aria-label', 'Wall brush radius');
     slider.addEventListener('input', () => {
       const r = Number.parseInt(slider.value, 10) || 3;
       brushLabel.textContent = `Brush ${r}`;
       cb.onChangeBrush(r);
     });
-    this.pauseBtn = btn('Pause', cb.onTogglePause);
-    this.muteBtn = btn('SFX: ON [M]', cb.onToggleMute);
-    this.muteBtn.setAttribute('aria-pressed', 'false');
-    actions.append(
-      brushLabel,
-      slider,
-      this.pauseBtn,
-      this.muteBtn,
-      btn('Fit', cb.onFitCamera),
-      btn('Restart', cb.onRestart, 'tb-btn tb-btn-warn'),
-      btn('Breaking-Point HUD', () => this.toggleDrawer(), 'tb-btn tb-btn-accent'),
-    );
-    top.append(brand, vitals, actions);
+    this.brushGroup.append(brushLabel, slider);
+    dock.appendChild(this.brushGroup);
+    dockWrap.append(this.toyHint, dock);
 
     this.drawer = el('aside', 'tb-drawer');
     this.drawer.appendChild(
@@ -267,7 +355,7 @@ export class BreakingPointHud {
     );
     this.overlay.appendChild(card);
 
-    this.root.append(top, this.drawer, this.overlay);
+    this.root.append(top, this.drawer, dockWrap, this.overlay);
     parent.appendChild(this.root);
     this.setTool('wall');
     this.syncHighlights();
@@ -275,8 +363,16 @@ export class BreakingPointHud {
 
   public setTool(tool: TidebreakTool): void {
     for (const [id, b] of this.toolBtns) {
-      b.classList.toggle('tb-btn-active', id === tool);
+      b.classList.toggle('tb-toy-active', id === tool);
     }
+    const meta = TIDEBREAK_TOOLS.find((t) => t.id === tool);
+    if (meta !== undefined) {
+      this.toyHint.textContent = `${meta.label} (${meta.cost}) — ${meta.hint}`;
+    }
+    this.brushGroup.classList.toggle(
+      'tb-brush-dim',
+      tool !== 'wall' && tool !== 'erase',
+    );
   }
 
   public setPaused(paused: boolean): void {
@@ -442,7 +538,13 @@ export class BreakingPointHud {
       hud.totalUnits > 0
         ? Math.round(((hud.totalUnits - hud.visibleUnits) / hud.totalUnits) * 100)
         : 0;
-    const overCap = rawBytes > NET_TUNING.maxSnapshotBytes;
+    const overSingleFrame = rawBytes > NET_TUNING.maxSnapshotBytes;
+    const overChunkedCap = rawBytes > 16 * 1024 * 1024;
+    const rawSuffix = overSingleFrame
+      ? this.lz4Enabled
+        ? ' (LZ4/chunked OK)'
+        : ' (chunked <=16 MiB)'
+      : '';
     const stepMs = hud.stepMs ?? telemetry?.simEmaMs ?? 0;
     const flowMs = hud.flowRebuildMs ?? 0;
     const ringBytes = telemetry?.snapshotTotalBytes ?? 0;
@@ -456,7 +558,7 @@ export class BreakingPointHud {
         'Visible / Total',
         `${hud.visibleUnits.toLocaleString()} / ${hud.totalUnits.toLocaleString()} (${culledPct}% culled)`,
       ],
-      ['Raw Snapshot', `${fmtMb(rawBytes)}${overCap ? ' (>4 MiB!)' : ''}`, overCap],
+      ['Raw Snapshot', `${fmtMb(rawBytes)}${rawSuffix}`, overChunkedCap],
       [
         this.lz4Enabled ? 'LZ4 Snapshot' : 'Wire (LZ4 off)',
         this.probeStats !== null
@@ -466,7 +568,7 @@ export class BreakingPointHud {
       ['4G (10 Mbps) Join', `${join4gSec.toFixed(2)} s`, join4gSec > 3],
       [
         'Snapshot Ring',
-        `${fmtMb(ringBytes)} / ${fmtMb(ringCap)} (evict ${telemetry?.snapshotByteEvictions ?? 0})`,
+        `${fmtMb(ringBytes)} (${fmtMb(ringCap)} ring + floor, evict ${telemetry?.snapshotByteEvictions ?? 0})`,
       ],
       [
         'Kills / Walls',
